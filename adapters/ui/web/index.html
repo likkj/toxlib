@@ -1,0 +1,1765 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>toxlib · 实验工作台</title>
+  <link rel="stylesheet" href="/style.css" />
+  <style>
+    /* b-708：导入引导弹窗一页内可滚动；正文图片按弹窗宽度缩放。 */
+    #pubchem-guide-dialog { width: min(900px, 94vw); max-height: 88vh; }
+    #pubchem-guide-body { overflow: auto; max-height: 68vh; }
+    #pubchem-guide-body img { max-width: 100%; height: auto; display: block; }
+    #entities-guide-empty { background: none; border: 0; padding: 0; color: inherit;
+      font: inherit; text-decoration: underline; cursor: pointer; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <header id="titlebar" class="titlebar">
+    <div class="titlebar-left">
+      <span class="brand">toxlib</span>
+      <span id="title-project" class="title-project">未打开项目</span>
+      <nav class="menubar" aria-label="主菜单">
+      <div class="menu">
+        <button type="button" class="menu-trigger" data-menu="file" aria-haspopup="true" aria-expanded="false">文件</button>
+        <ul class="menu-list" role="menu" hidden="hidden">
+          <li role="none"><button type="button" role="menuitem" data-action="welcome" data-context="always">欢迎</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="open-folder" data-context="always">打开文件夹…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="new-project" data-context="always">新建项目…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="close-project" data-context="project">关闭项目</button></li>
+        </ul>
+      </div>
+      <div class="menu">
+        <button type="button" class="menu-trigger" data-menu="edit" aria-haspopup="true" aria-expanded="false">编辑</button>
+        <ul class="menu-list" role="menu" hidden="hidden">
+          <li role="none"><button type="button" role="menuitem" data-action="focus-grid" data-context="plate">选中网格</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="clear-selection" data-context="plate">清空选区</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="unassign" data-context="plate">移出选中孔</button></li>
+        </ul>
+      </div>
+      <div class="menu">
+        <button type="button" class="menu-trigger" data-menu="view" aria-haspopup="true" aria-expanded="false">视图</button>
+        <ul class="menu-list" role="menu" hidden="hidden">
+          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="true" data-action="toggle-explorer" data-context="always">资源管理器</button></li>
+          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-panel" data-context="always">底部面板</button></li>
+          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-right-panel" data-context="always">右侧栏</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="welcome" data-context="always">欢迎</button></li>
+        </ul>
+      </div>
+      <div class="menu">
+        <button type="button" class="menu-trigger" data-menu="experiment" aria-haspopup="true" aria-expanded="false">实验</button>
+        <ul class="menu-list" role="menu" hidden="hidden">
+          <li role="none"><button type="button" role="menuitem" data-action="new-experiment" data-context="project">新建实验…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="new-plate" data-context="experiment">新建板…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="reagent" data-context="calculator">计算试剂</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="qpcr" data-context="experiment">qPCR 分析</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="run" data-context="experiment">运行</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="overview" data-context="experiment">实验概览</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="rename" data-context="selected">重命名</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="delete-experiment" data-context="experiment">删除实验…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="export-csv" data-context="plate_groups">导出 7 列 CSV</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="export-svg" data-context="plate">导出 SVG</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="export-labels" data-context="plate">导出标签映射</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="detach" data-context="plate">从实验移出</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="reveal" data-context="project">在文件夹中显示</button></li>
+        </ul>
+      </div>
+      <div class="menu">
+        <button type="button" class="menu-trigger" data-menu="reference" aria-haspopup="true" aria-expanded="false">参考</button>
+        <ul class="menu-list" role="menu" hidden="hidden">
+          <li role="none"><button type="button" role="menuitem" data-action="reference" data-context="always">实验设计规范参考</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="plugin-guide" data-context="always">插件制作指南（下载）</button></li>
+        </ul>
+      </div>
+      <div class="menu">
+        <button type="button" class="menu-trigger" data-menu="help" aria-haspopup="true" aria-expanded="false">帮助</button>
+        <ul class="menu-list" role="menu" hidden="hidden">
+          <li role="none"><button type="button" role="menuitem" data-action="about" data-context="always">关于 toxlib</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="shortcuts" data-context="always">快捷键</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="feedback" data-context="always">使用体验反馈…</button></li>
+        </ul>
+      </div>
+      </nav>
+    </div>
+    <div class="titlebar-center">
+      <button type="button" id="palette-open" class="palette-open-btn" aria-label="搜索功能与运行记录" title="搜索（Ctrl+F）">⌕ 搜索</button>
+    </div>
+    <div class="titlebar-right">
+      <span id="title-badge" class="badge" hidden="hidden">只读</span>
+      <div class="layout-controls" role="group" aria-label="布局切换">
+        <button type="button" class="layout-btn" data-layout="explorer" aria-pressed="true" aria-label="资源管理器" title="资源管理器（Ctrl+Shift+E）">▤</button>
+        <button type="button" class="layout-btn" data-layout="panel" aria-pressed="false" aria-label="底部面板" title="底部面板（Ctrl+`）">▬</button>
+        <button type="button" class="layout-btn" data-layout="right-panel" aria-pressed="false" aria-label="右侧栏" title="右侧栏">▥</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 顶栏命令面板（b-490）：默认 display:none，打开时是标题栏下方的浮层 -->
+  <div id="command-palette" class="command-palette" aria-label="命令面板">
+    <div class="command-palette-box">
+      <div class="field command-palette-field">
+        <label for="command-palette-input" class="sr-only">搜索功能、实验与运行记录</label>
+        <input
+          id="command-palette-input"
+          type="text"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded="false"
+          placeholder="搜索功能、实验、运行记录…"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <p class="hint sr-only">输入关键词筛选四类条目</p>
+      </div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="搜索结果"></ul>
+      <p id="command-palette-empty" class="palette-empty" hidden="hidden"></p>
+    </div>
+  </div>
+
+  <div class="workbench">
+    <nav id="activity-bar" class="activity-bar" aria-label="活动栏">
+      <button type="button" class="activity-btn active" data-activity="explorer" aria-label="资源管理器" title="资源管理器（Ctrl+Shift+E）">▤</button>
+      <button type="button" class="activity-btn" data-activity="search" aria-label="搜索" title="搜索（Ctrl+F）">⌕</button>
+      <button type="button" class="activity-btn" data-activity="entities" aria-label="化合物库" title="化合物库">⚗</button>
+      <button type="button" class="activity-btn" data-activity="right-panel" aria-label="右侧栏" title="右侧栏">▥</button>
+      <button type="button" class="activity-btn activity-bottom" data-activity="settings" aria-label="设置" title="设置">⚙<span id="settings-update-badge" class="badge" hidden="hidden"></span></button>
+    </nav>
+
+    <aside id="explorer" class="explorer" aria-label="资源管理器">
+      <div class="explorer-head">
+        <span class="explorer-title">资源管理器</span>
+      </div>
+      <div id="tree-filter-field" class="field tree-filter" hidden="hidden">
+        <label for="tree-filter" class="sr-only">搜索</label>
+        <input id="tree-filter" type="text" placeholder="按名称筛选" />
+        <p class="hint sr-only">按名称筛选树节点</p>
+      </div>
+      <div id="tree" class="tree" role="tree" aria-label="项目对象树"></div>
+      <div id="tree-empty" class="empty-state" hidden="hidden">
+        <p>还没有实验</p>
+        <p class="hint">新建一个实验后，树里会出现设计与板</p>
+        <button type="button" id="tree-empty-new">新建实验…</button>
+      </div>
+      <div id="explorer-empty" class="empty-state" hidden="hidden">
+        <p>未打开文件夹</p>
+        <p class="hint">打开一个含 study.toxproj 的目录</p>
+        <button type="button" id="explorer-open">打开文件夹…</button>
+      </div>
+    </aside>
+
+    <main class="editor-area">
+      <div id="error-summary" class="error-summary" role="alert" hidden="hidden"></div>
+
+      <div id="editor-tabs" class="editor-tabs" role="tablist" aria-label="打开的编辑器"></div>
+
+      <div id="editor-views" class="editor-views">
+        <!-- 欢迎 -->
+        <section id="view-welcome" class="editor-view" role="tabpanel" aria-label="欢迎">
+          <div class="welcome">
+            <h1 class="welcome-title">toxlib</h1>
+            <p class="welcome-lead">本地实验设计工作台：从项目树打开实验与板，把 96 孔布局画出来。</p>
+            <div class="welcome-actions">
+              <button type="button" id="welcome-open">打开文件夹…</button>
+              <button type="button" id="welcome-new" class="secondary">新建项目…</button>
+            </div>
+            <h2>常用工具</h2>
+            <div class="tool-grid">
+              <section class="tool-group">
+                <h3>计算类</h3>
+                <button type="button" class="tool-card" data-tool="solution">溶液配制<span class="tool-desc">母液 / 换算 / 稀释</span></button>
+                <button type="button" class="tool-card" data-tool="reagent">试剂计划<span class="tool-desc">按实验单元算用量与损耗</span></button>
+                <button type="button" class="tool-card" data-tool="exposure">环境暴露基准<span class="tool-desc">实测浓度换算到统一口径</span></button>
+              </section>
+              <section class="tool-group">
+                <h3>设计类</h3>
+                <button type="button" class="tool-card" data-tool="board">板布局与铺孔<span class="tool-desc">选孔、赋组、画布局</span></button>
+              </section>
+              <section class="tool-group">
+                <h3>库类</h3>
+                <button type="button" class="tool-card" data-tool="entities">化合物库<span class="tool-desc">化合物与检索</span></button>
+                <button type="button" class="tool-card" data-tool="reagents">试剂库<span class="tool-desc">项目里的试剂清单</span></button>
+              </section>
+              <section class="tool-group">
+                <h3>记录与查阅类</h3>
+                <button type="button" class="tool-card" data-tool="qpcr">qPCR 分析<span class="tool-desc">状态板图、ΔCt 聚合与投影下载</span></button>
+                <button type="button" class="tool-card" data-tool="runs">运行记录与结果回看<span class="tool-desc">看每次运行与产物</span></button>
+                <button type="button" class="tool-card" data-tool="reference">规范参考查阅<span class="tool-desc">只读实验设计规范</span></button>
+              </section>
+            </div>
+            <h2>最近项目</h2>
+            <ul id="recent-list" class="recent-list"></ul>
+            <div id="recent-empty" class="empty-state" hidden="hidden">
+              <p>还没有最近项目</p>
+              <p class="hint">打开文件夹后，最近项目会列在这里</p>
+              <button type="button" id="recent-open">打开文件夹…</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 板编辑器：内部为 b-377 的左属性面板 + 右 96 孔网格，原样保留 -->
+        <section id="view-board" class="editor-view" role="tabpanel" aria-label="板编辑器">
+          <div class="view-head">
+            <h2 id="board-view-title">板编辑器</h2>
+          </div>
+          <section id="panel-board" class="panel">
+            <div class="board-toolbar">
+              <div class="field inline">
+                <label for="board-exp">实验</label>
+                <select id="board-exp"></select>
+                <p class="hint">选择要编辑的实验</p>
+              </div>
+              <button id="new-experiment" class="secondary">新建实验</button>
+              <div class="field inline">
+                <label for="plate-select">板</label>
+                <select id="plate-select"></select>
+                <p class="hint">选择要画的板</p>
+              </div>
+              <button id="new-plate" class="secondary">新建板</button>
+            </div>
+
+            <div class="board-layout">
+              <aside class="board-left">
+                <section class="card" id="selection-card">
+                  <h2>选区</h2>
+                  <p id="selection-count" class="selection-count" aria-live="polite">已选 0 孔</p>
+                  <ul id="selection-wells" class="chip-list"></ul>
+                  <div id="selection-empty" class="empty-state">
+                    <p>还没有选孔</p>
+                    <button id="focus-grid">去选孔</button>
+                  </div>
+                </section>
+
+                <section class="card" id="assign-card">
+                  <h2>赋组</h2>
+                  <div id="field-error" class="field-error" role="alert" hidden="hidden"></div>
+                  <div id="copied-group-panel" class="copied-group-panel" role="group" aria-label="按组复制" hidden="hidden">
+                    <p id="copied-group-text" class="hint"></p>
+                    <div class="row">
+                      <button id="apply-copied-group">套用到选中孔</button>
+                      <button id="clear-copied-group" class="secondary">取消复制</button>
+                    </div>
+                  </div>
+                  <div id="copy-alias-panel" class="field" role="alertdialog" aria-label="按组复制新别名" hidden="hidden">
+                    <label for="copy-alias-input">新组别名</label>
+                    <input id="copy-alias-input" type="text" autocomplete="off" />
+                    <p id="copy-alias-hint" class="hint">位数与本板一致，段非空</p>
+                    <p id="copy-alias-error" class="field-error" role="alert" hidden="hidden"></p>
+                    <div class="row">
+                      <button type="button" id="copy-alias-ok">确定别名</button>
+                      <button type="button" id="copy-alias-cancel" class="secondary">取消</button>
+                    </div>
+                  </div>
+                  <div id="conflict-panel" class="conflict-panel" role="alertdialog" aria-label="冲突处理" hidden="hidden">
+                    <p id="conflict-text"></p>
+                    <div class="row">
+                      <button id="conflict-overwrite">覆盖</button>
+                      <button id="conflict-skip" class="secondary">跳过</button>
+                      <button id="conflict-cancel" class="secondary">取消</button>
+                    </div>
+                  </div>
+                  <div class="field" data-field="group.alias">
+                    <label for="group-name">组别前缀</label>
+                    <input id="group-name" type="text" placeholder="例如 BC 或 BC-A-GAPDH" />
+                    <button type="button" id="open-segment-notes" class="secondary"></button>
+                    <p class="hint">用 “-” 分隔各位，后两位自动生成</p>
+                    <p id="group-segments-preview" class="hint" aria-live="polite">输入前缀后自动识别位数</p>
+                  </div>
+                  <div class="field" data-field="group.type">
+                    <label for="group-type">孔类型</label>
+                    <select id="group-type"></select>
+                    <p class="hint">孔在板上的角色，不是组别名</p>
+                  </div>
+                  <div class="field" data-field="group.direction">
+                    <label for="group-direction">铺板方向</label>
+                    <select id="group-direction"></select>
+                    <p class="hint">决定组内序号的排列方式</p>
+                  </div>
+                  <div class="field" data-field="group.bio_repeats">
+                    <label for="group-bio">生物学重复数</label>
+                    <input id="group-bio" type="number" min="1" value="1" data-unit="个" />
+                    <span class="unit">个</span>
+                    <p class="hint">同一处理取几个独立样本；≠组内动物数</p>
+                  </div>
+                  <div class="field" data-field="group.tech_repeats">
+                    <label for="group-tech">技术重复数</label>
+                    <input id="group-tech" type="number" min="1" value="1" data-unit="个" />
+                    <span class="unit">个</span>
+                    <p class="hint">每个样本在同一板内的复孔数</p>
+                  </div>
+                  <div class="field" data-field="group.order_within_group">
+                    <label for="group-order">组内先变哪个</label>
+                    <select id="group-order"></select>
+                    <p class="hint">先排技术重复还是先排生物学重复</p>
+                  </div>
+                  <div class="row">
+                    <button id="generate-group"></button>
+                    <button id="assign-group" class="secondary">赋组到选中孔</button>
+                    <button id="unassign-group" class="secondary">移出组</button>
+                  </div>
+                </section>
+
+                <section class="card" id="groups-card">
+                  <h2>板上的组</h2>
+                  <ul id="group-list" class="group-list"></ul>
+                  <div id="groups-empty" class="empty-state">
+                    <p>板上还没有组</p>
+                    <button id="new-group">新建组</button>
+                  </div>
+                </section>
+              </aside>
+
+              <div class="board-right">
+                <div id="board-svg" class="board-svg">正在加载板</div>
+                <div id="board-empty" class="empty-state" hidden="hidden">
+                  <p id="board-empty-text">选择实验和板后开始画</p>
+                  <div class="row">
+                    <button id="empty-open-project">打开项目</button>
+                    <button id="empty-init-project" class="secondary">初始化为项目</button>
+                    <button id="empty-new-exp" class="secondary">新建实验</button>
+                    <button id="empty-new-plate" class="secondary">新建板</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- 实验概览 -->
+        <section id="view-experiment" class="editor-view" role="tabpanel" aria-label="实验概览">
+          <div class="view-head">
+            <h2 id="overview-title">实验概览</h2>
+          </div>
+          <div class="view-body">
+            <div id="overview-empty" class="empty-state">
+              <p>还没有实验</p>
+              <p class="hint">新建实验后，这里显示设计与运行记录</p>
+              <button type="button" id="overview-new-exp">新建实验…</button>
+            </div>
+            <div id="overview-content" hidden="hidden">
+              <h3 id="overview-summary-title">设计摘要</h3>
+              <dl id="overview-summary" class="meta-list"></dl>
+              <div class="row">
+                <button type="button" id="overview-reagent" data-context="calculator">计算试剂</button>
+                <button type="button" id="overview-run" class="secondary">运行</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 项目信息（树里项目根下的「项目信息」节点） -->
+        <section id="view-project" class="editor-view" role="tabpanel" aria-label="项目信息">
+          <div class="view-head">
+            <h2 id="project-title">项目信息</h2>
+            <p class="hint">项目级字段：研究编号、标题、目的、受试物、化合物关联、伦理、地点、周期、背景与立足点；在本页编辑，保存后写回项目文件。</p>
+          </div>
+          <div class="view-body">
+            <div id="project-empty" class="empty-state">
+              <p>未打开项目</p>
+              <p class="hint">打开一个含 study.toxproj 的目录后显示项目信息</p>
+              <button type="button" id="project-open">打开文件夹…</button>
+            </div>
+            <div id="project-content" hidden="hidden">
+              <h3>项目概要</h3>
+              <div id="project-form" class="project-form"></div>
+              <p id="project-warnings" class="hint project-warning" role="status" hidden="hidden"></p>
+              <p id="project-edit-status" class="edit-status" role="status" hidden="hidden"></p>
+              <div class="row">
+                <button type="button" id="project-save">保存项目信息</button>
+                <button type="button" id="project-reload" class="secondary">重新载入</button>
+              </div>
+              <h3>暴露基准</h3>
+              <p id="project-baselines" class="hint"></p>
+              <h3>试剂与素材</h3>
+              <dl id="project-assets" class="meta-list"></dl>
+              <p id="project-assets-link" class="hint"></p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 实验设计（树里实验下的「设计」节点） -->
+        <section id="view-design" class="editor-view" role="tabpanel" aria-label="实验设计">
+          <div class="view-head">
+            <h2 id="design-title">实验设计</h2>
+            <p class="hint">设计组、重复设置与观察指标；内容取自实验文件。</p>
+          </div>
+          <div class="view-body">
+            <div id="design-empty" class="empty-state" hidden="hidden">
+              <p>还没有实验</p>
+              <p class="hint">新建实验后，这里显示它的设计</p>
+              <button type="button" id="design-new-exp">新建实验…</button>
+            </div>
+            <div id="design-content" hidden="hidden">
+              <!-- b-768：实验级 route 可写控件（无条件显示；声明了 route 的目的再由声明接管显隐） -->
+              <div class="field design-route-field">
+                <label for="design-route">给药途径</label>
+                <input id="design-route" type="text" placeholder="如：口服灌胃" />
+                <p class="hint">实验级字段；保存设计时一起提交，不留两处入口</p>
+              </div>
+              <!-- b-768：实验级母液（design.reagent_refs）；组级是补充，不覆盖这里 -->
+              <div id="design-reagents-block" hidden="hidden">
+                <h3 id="design-reagents-title">实验级母液</h3>
+                <p class="hint">这里选的母液对所有设计组都可见；组级试剂是额外补充，不替换实验级</p>
+                <div id="design-reagents-host"></div>
+              </div>
+              <h3 id="design-groups-title">设计组</h3>
+              <table id="design-groups-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th data-col="id">组编号</th>
+                    <th data-col="label">组标签</th>
+                    <th data-col="animals_per_group" title="这一组放几只动物；与下方「生物学重复数」各自独立">组内动物数</th>
+                    <th data-col="role">角色</th>
+                    <th data-col="control_type" hidden="hidden">对照类型</th>
+                    <th data-col="uses_vehicle" hidden="hidden">用助溶剂</th>
+                    <th data-col="vehicle_concentration" hidden="hidden">组助溶剂</th>
+                    <th data-col="dose" id="design-dose-head">剂量</th>
+                    <th data-col="reagent_refs" id="design-reagent-head" title="工作液 / 试剂盒 / 缓冲液；补充实验级母液" hidden="hidden">组级试剂</th>
+                    <th data-col="actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="design-groups-body"></tbody>
+              </table>
+              <div id="design-groups-empty" class="empty-state" hidden="hidden">
+                <p>还没有设计组</p>
+                <p class="hint">点「添加设计组」新建一行</p>
+              </div>
+              <div class="row" id="design-add-group-row">
+                <button type="button" id="design-add-group" class="secondary">添加设计组</button>
+              </div>
+              <p id="design-groups-hint" class="hint">
+                组内动物数 = 这一组放几只动物；生物学重复数 = 整个实验做几次生物学重复。
+                两者各自独立，新建组时组内动物数默认等于生物学重复数，可单独修改。
+                组标签可留空：记录表里这一列显示为「组编号 + 组标签」，标签留空时只显示组编号。
+              </p>
+              <h3 id="design-replicates-title">重复设置</h3>
+              <div id="design-replicates" class="design-edit-grid">
+                <div class="field">
+                  <label for="design-treatnum">处理数</label>
+                  <input id="design-treatnum" type="number" min="1" value="1" data-unit="个" />
+                  <span class="unit">个</span>
+                  <p class="hint">设计组个数；改它会同步增删设计组</p>
+                </div>
+                <div class="field">
+                  <label for="design-biological">生物学重复数</label>
+                  <input id="design-biological" type="number" min="1" value="3" data-unit="个" />
+                  <span class="unit">个</span>
+                  <p class="hint">整个实验做几次生物学重复；与各组「组内动物数」各自独立</p>
+                </div>
+                <div class="field">
+                  <label for="design-technical">技术重复数</label>
+                  <input id="design-technical" type="number" min="1" value="3" data-unit="个" />
+                  <span class="unit">个</span>
+                  <p class="hint">同一样本在同一板内的复孔数</p>
+                </div>
+              </div>
+              <!-- b-773：设计子树「急性设计」的同一页区块；字段由 shell.js 按 design_fields 声明动态建 -->
+              <div id="design-acute-block" hidden="hidden">
+                <h3 id="design-acute-title">急性条件</h3>
+                <p class="hint" id="design-acute-hint">急性专属字段；与上方设计组一次保存，不留第二个编辑入口</p>
+                <div id="design-acute-fields" class="design-edit-grid"></div>
+                <h3 id="design-acute-vehicle-title">助溶剂</h3>
+                <div id="design-acute-vehicle" class="design-edit-grid"></div>
+                <h3 id="design-acute-rules-title">判据适用性</h3>
+                <div id="design-acute-rules"></div>
+                <div class="row">
+                  <button type="button" id="design-acute-check" class="secondary">打开判据检查</button>
+                </div>
+              </div>
+              <!-- b-812：设计子树「慢性设计」的同一页区块；字段由 shell.js 按 design_fields 声明动态建 -->
+              <div id="design-chronic-block" hidden="hidden">
+                <h3 id="design-chronic-title">慢性条件</h3>
+                <p id="design-chronic-hint" class="hint">周期 / 给药频率 / 观察时点 / 终点；与上方设计组一次保存，不留第二个编辑入口</p>
+                <div id="design-chronic-fields" class="design-edit-grid"></div>
+                <h3 id="design-chronic-endpoints-title">终点清单</h3>
+                <p class="hint">终点名称要与记录的「指标」字字相同，分析时才能对齐</p>
+                <table id="design-chronic-endpoints" class="data-table">
+                  <thead>
+                    <tr>
+                      <th>终点名称</th>
+                      <th>单位</th>
+                      <th>观察时点（天）</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="design-chronic-endpoints-body"></tbody>
+                </table>
+                <div class="row">
+                  <button type="button" id="design-chronic-endpoint-add" class="secondary">添加终点</button>
+                </div>
+              </div>
+              <h3>其它设计</h3>
+              <dl id="design-details" class="meta-list"></dl>
+              <p id="design-source-note" class="hint">设计来自实验文件；在本页编辑，保存后才写回实验文件。</p>
+              <div id="design-edit-status" class="edit-status" role="status" hidden="hidden"></div>
+              <div class="row">
+                <button type="button" id="design-save">保存设计</button>
+                <button type="button" id="design-reload" class="secondary">重新载入</button>
+                <button type="button" id="design-reveal" class="secondary">在文件夹中显示</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 急性毒性设计填写框（b-431）：用户填浓度，软件只校验不生成梯度 -->
+        <section id="view-acute" class="editor-view" role="tabpanel" aria-label="急性设计">
+          <div class="view-head">
+            <h2>急性设计</h2>
+            <p class="hint">浓度列表由你填写，软件不生成梯度；下方提示参考 TG 202，只提示不阻止保存。</p>
+          </div>
+          <div class="view-body">
+            <div id="acute-empty" class="empty-state" hidden="hidden">
+              <p>还没有选择实验</p>
+              <p class="hint">先在资源管理器里选一个实验，再打开急性设计</p>
+            </div>
+            <div id="acute-content" hidden="hidden">
+              <h3>实验条件</h3>
+              <div id="acute-fields"></div>
+              <h3>助溶剂</h3>
+              <div id="acute-vehicle-fields" class="design-edit-grid"></div>
+              <h3>浓度列表</h3>
+              <table id="acute-groups-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th>组编号</th>
+                    <th>组标签</th>
+                    <th>浓度</th>
+                    <th>组内动物数</th>
+                    <th>角色</th>
+                    <th>对照类型</th>
+                    <th>用助溶剂</th>
+                    <th>组助溶剂浓度</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="acute-groups-body"></tbody>
+              </table>
+              <div id="acute-actions" class="row"></div>
+              <p id="acute-inline-hint" class="hint" role="status" hidden="hidden"></p>
+              <p id="acute-error" class="field-error" role="alert" hidden="hidden"></p>
+              <p id="acute-status" class="edit-status" role="status" hidden="hidden"></p>
+              <div id="acute-applicability" class="acute-applicability"></div>
+              <div id="acute-findings" class="acute-findings"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- qPCR 分析（b-471）：状态板图 + 孔详情 + 分组聚合 + QC；计算全走 /api/qpcr/* -->
+        <section id="view-qpcr" class="editor-view" role="tabpanel" aria-label="qPCR 分析">
+          <div class="view-head">
+            <h2>qPCR 分析</h2>
+            <p class="hint">只读回实验记录里已保存的 qPCR 数据；板图、聚合、QC 与投影拟合都在服务端完成。录入请在「实验记录」里进行。</p>
+          </div>
+          <div class="view-body">
+            <div id="qpcr-empty" class="empty-state" hidden="hidden">
+              <p>还没有 qPCR 实验</p>
+              <p class="hint">先在资源管理器里新建一个「基因表达定量」实验并挂上板</p>
+            </div>
+            <div id="qpcr-content" hidden="hidden">
+              <p id="qpcr-notice" class="qpcr-notice hint">探索口径，论文数值以最终确认为准</p>
+              <div id="qpcr-toolbar" class="qpcr-toolbar"></div>
+              <p id="qpcr-status" class="edit-status" role="status" hidden="hidden"></p>
+              <p id="qpcr-error" class="field-error" role="alert" hidden="hidden"></p>
+              <div class="qpcr-layout">
+                <div class="qpcr-board-wrap">
+                  <h3>96 孔板（按状态着色）</h3>
+                  <div id="qpcr-board" class="board-svg qpcr-board"></div>
+                  <div id="qpcr-legend" class="qpcr-legend"></div>
+                </div>
+                <aside id="qpcr-well-detail" class="entity-detail qpcr-well-detail">
+                  <h3>选中孔</h3>
+                  <p class="hint">点板上的孔查看仪器侧与设计侧字段</p>
+                </aside>
+              </div>
+              <div id="qpcr-actions" class="row qpcr-actions"></div>
+              <h3>分组聚合</h3>
+              <table id="qpcr-groups-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th>组别</th>
+                    <th>基因</th>
+                    <th>n</th>
+                    <th>有效孔</th>
+                    <th>均值 Ct</th>
+                    <th>SD</th>
+                    <th>ΔCt</th>
+                    <th>ΔΔCt</th>
+                    <th>相对表达量</th>
+                  </tr>
+                </thead>
+                <tbody id="qpcr-groups-body"></tbody>
+              </table>
+              <p id="qpcr-groups-empty" class="empty-state" hidden="hidden">还没有可分析的结果；先在「实验记录」里录入 qPCR 数据。</p>
+              <h3>QC 与口径提示</h3>
+              <div id="qpcr-qc" class="qpcr-qc"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- RNA 结果录入（b-542）：从 qPCR 视图拆出的独立视图，树节点按实验目的出现 -->
+        <section id="view-rna" class="editor-view" role="tabpanel" aria-label="RNA 结果录入">
+          <div class="view-head">
+            <h2>RNA 结果录入</h2>
+            <p class="hint">记录每份 RNA 的浓度、纯度与测量照片；照片会复制进项目 assets/rna/。</p>
+          </div>
+          <div class="view-body">
+            <div id="rna-empty" class="empty-state" hidden="hidden">
+              <p>还没有基因表达定量实验</p>
+              <p class="hint">先在资源管理器里新建一个「基因表达定量」实验</p>
+            </div>
+            <div id="rna-content" hidden="hidden">
+              <div class="field">
+                <label for="rna-exp">实验</label>
+                <select id="rna-exp"></select>
+                <p class="hint">只列基因表达定量实验</p>
+              </div>
+              <p id="rna-status" class="edit-status" role="status" hidden="hidden"></p>
+              <p id="rna-error" class="field-error" role="alert" hidden="hidden"></p>
+              <h3>RNA 测量记录</h3>
+              <div id="rna-form"></div>
+              <table id="rna-table" class="data-table">
+                <thead>
+                  <tr>
+                    <th>组</th>
+                    <th>浓度</th>
+                    <th>测量日期</th>
+                    <th>来源</th>
+                    <th>照片</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="rna-body"></tbody>
+              </table>
+              <p id="rna-list-empty" class="empty-state" hidden="hidden">还没有 RNA 测量记录。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 单次运行详情（b-485：右栏「运行记录」点一条后按 run id 打开） -->
+        <section id="view-run" class="editor-view" role="tabpanel" aria-label="运行详情">
+          <div class="view-head">
+            <h2 id="run-title">运行详情</h2>
+            <p class="hint">这是一次历史运行；产物、命令与当时的计划只读显示。</p>
+          </div>
+          <div class="view-body">
+            <div id="run-detail" class="run-detail">载入运行详情…</div>
+            <div id="run-plan-detail" class="run-plan-detail" hidden="hidden"></div>
+          </div>
+        </section>
+
+        <!-- 试剂计划 -->
+        <section id="view-reagent" class="editor-view" role="tabpanel" aria-label="试剂计划">
+          <div class="view-head">
+            <h2>试剂计划</h2>
+            <p class="hint">处理数、生物学重复数、技术重复数取自实验设计，可在本页改成临时值试算；实验单元数由处理数 × 生物学重复数派生。</p>
+          </div>
+          <div class="view-body">
+            <div id="reagent-source" class="design-source">
+              <h3>实验设计来源</h3>
+              <dl id="reagent-source-list" class="meta-list"></dl>
+              <p id="reagent-source-note" class="hint">来自实验设计</p>
+            </div>
+            <fieldset class="field" data-field="assay">
+              <legend>检测项目</legend>
+              <p class="hint">这块板要做的检测；BCA 必测</p>
+              <div id="assay-options" class="check-list"></div>
+            </fieldset>
+            <div class="field" data-field="treatnum">
+              <label for="reagent-treat">处理数</label>
+              <input id="reagent-treat" type="number" min="1" value="1" data-unit="个" />
+              <span class="unit">个</span>
+              <p class="hint">不同的处理各算一个单元</p>
+              <p id="reagent-status-treatnum" class="field-status" aria-live="polite"></p>
+            </div>
+            <div class="field" data-field="bio_repeats">
+              <label for="reagent-bio">生物学重复数</label>
+              <input id="reagent-bio" type="number" min="1" value="3" data-unit="个" />
+              <span class="unit">个</span>
+              <p class="hint">独立样本的个数，各自裂解</p>
+              <p id="reagent-status-bio_repeats" class="field-status" aria-live="polite"></p>
+            </div>
+            <div class="field" data-field="units">
+              <label for="reagent-units">实验单元数</label>
+              <input id="reagent-units" type="number" min="1" value="3" data-unit="个" readonly="readonly" aria-readonly="true" />
+              <span class="unit">个</span>
+              <p class="hint">派生：处理数 × 生物学重复数</p>
+              <p id="reagent-status-units" class="field-status">派生值，不可直接修改</p>
+            </div>
+            <div class="field" data-field="repeats">
+              <label for="reagent-repeats">技术重复数</label>
+              <input id="reagent-repeats" type="number" min="1" value="3" data-unit="个" />
+              <span class="unit">个</span>
+              <p class="hint">同一样本在同一块板内的复孔数</p>
+              <p id="reagent-status-repeats" class="field-status" aria-live="polite"></p>
+            </div>
+            <div class="field" data-field="include_standard_curve">
+              <label for="include-standard-curve">是否做标准曲线</label>
+              <input id="include-standard-curve" type="checkbox" checked="checked" />
+              <p class="hint">本页设置；关闭后标准孔减少</p>
+            </div>
+            <div class="row">
+              <button id="plan">计算</button>
+              <button type="button" id="reagent-writeback" class="secondary">写回实验设计</button>
+            </div>
+            <div id="reagent-plate-banner" class="banner warning" hidden="hidden" role="status">
+              <p id="reagent-plate-banner-text"></p>
+              <button type="button" id="reagent-sync-plate" class="secondary">同步板组</button>
+            </div>
+            <div id="reagent-stale" class="stale-banner" hidden="hidden" role="status">
+              结果已过期，请重新计算。
+              <span class="hint">输入已变化，保存 / 导出已禁用，重新计算后恢复。</span>
+            </div>
+            <div id="reagent-result" class="empty-state">
+              <p>还没有计算结果</p>
+              <p class="hint">点「计算」得到每种试剂的用量</p>
+            </div>
+            <div class="row plan-actions">
+              <button type="button" id="reagent-save-run" class="secondary">保存为运行记录</button>
+              <button type="button" id="reagent-export-html" class="secondary">导出 HTML</button>
+              <button type="button" id="reagent-export-md" class="secondary">导出 Markdown</button>
+              <button type="button" id="reagent-print" class="secondary">打印</button>
+            </div>
+            <p class="hint">导出与打印的内容就是上面这次计算结果；文件落在项目 <code>assets/exports/</code>，可带去实验台。</p>
+          </div>
+        </section>
+
+        <!-- 试剂列表（树里「试剂」子项） -->
+        <section id="view-reagents" class="editor-view" role="tabpanel" aria-label="试剂列表">
+          <div class="view-head">
+            <h2 id="reagents-title">试剂列表</h2>
+            <p class="hint">项目内的试剂；点一行看详情。</p>
+            <div class="row">
+              <button type="button" id="reagents-add">新增试剂</button>
+              <button type="button" id="reagents-import-solution" class="secondary">从溶液配制导入</button>
+            </div>
+          </div>
+          <div class="view-body">
+            <table id="reagents-table" class="data-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>种类</th>
+                  <th>浓度</th>
+                  <th>溶剂</th>
+                  <th>体积</th>
+                  <th>批号</th>
+                  <th>有效期</th>
+                </tr>
+              </thead>
+              <tbody id="reagents-body"></tbody>
+            </table>
+            <div id="reagents-empty" class="empty-state" hidden="hidden">
+              <p>本项目还没有试剂</p>
+              <p class="hint">点上方「新增试剂」录入第一条</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 素材列表（树里「素材」子项） -->
+        <section id="view-assets" class="editor-view" role="tabpanel" aria-label="素材列表">
+          <div class="view-head">
+            <h2 id="assets-title">素材列表</h2>
+            <p class="hint">项目引用的原始文件；路径来自项目文件。</p>
+          </div>
+          <div class="view-body">
+            <table id="assets-table" class="data-table">
+              <thead>
+                <tr>
+                  <th>文件</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="assets-body"></tbody>
+            </table>
+            <div id="assets-empty" class="empty-state" hidden="hidden">
+              <p>本项目还没有素材</p>
+              <p class="hint">界面暂不支持添加；可在项目文件里填写</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 回收站（b-799）：项目回收站，可恢复；彻底删除送系统回收站 -->
+        <section id="view-trash" class="editor-view" role="tabpanel" aria-label="回收站">
+          <div class="view-head">
+            <h2 id="trash-title">回收站</h2>
+            <p class="hint">项目回收站（可恢复，永不自动清理）。「删除所选」把条目送进系统回收站，由操作系统负责。</p>
+            <div class="row">
+              <button type="button" id="trash-restore">恢复</button>
+              <button type="button" id="trash-purge" class="secondary">删除所选</button>
+            </div>
+          </div>
+          <div class="view-body">
+            <table id="trash-table" class="data-table">
+              <thead>
+                <tr>
+                  <th>选择</th>
+                  <th>实验</th>
+                  <th>编号</th>
+                  <th>删除时间</th>
+                  <th>条目</th>
+                  <th>占用</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="trash-body"></tbody>
+            </table>
+            <div id="trash-empty" class="empty-state" hidden="hidden">
+              <p>回收站是空的</p>
+              <p class="hint">删除实验后，它先到这里，可随时恢复。</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 参考文档 -->
+        <section id="view-reference" class="editor-view" role="tabpanel" aria-label="参考文档">
+          <div class="view-head">
+            <h2>参考文档</h2>
+            <p class="hint">实验设计规范参考；只读，不写项目数据。</p>
+            <div class="row">
+              <button type="button" id="reference-reload" class="secondary">重新读取</button>
+            </div>
+          </div>
+          <div class="view-body reference-layout">
+            <aside class="reference-toc">
+              <div class="field" data-field="shell.reference.search">
+                <label for="reference-search">搜索文档</label>
+                <input id="reference-search" type="text" placeholder="关键词" />
+                <p class="hint">按关键词筛选条目</p>
+              </div>
+              <h3>目录</h3>
+              <div class="toc-scroll">
+                <div id="reference-guides" class="toc-list"></div>
+                <div id="reference-toc" class="toc-list"></div>
+              </div>
+            </aside>
+            <div class="reference-main">
+              <article id="reference-content" class="reference-content"></article>
+              <div id="reference-empty" class="empty-state">
+                <p>规则文档尚未生成</p>
+                <p class="hint">core/rules 下没有可读的 .yaml；先放入规则 YAML 再生成。</p>
+                <code id="reference-command">python -m adapters.reference --out &lt;目录&gt;</code>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 化合物库 -->
+        <section id="view-entities" class="editor-view" role="tabpanel" aria-label="化合物库">
+          <div class="view-head">
+            <h2>化合物库</h2>
+            <p class="hint">共享库 + 本项目的化合物与试剂；导入的化合物写进共享库。</p>
+          </div>
+          <div id="entities-config-hint" class="notice" role="status" hidden="hidden">
+            <p>请先在设置 → 存储位置 里选择跨项目共享库位置</p>
+            <p class="hint">导入的化合物写进共享库，才能在多个项目间复用。</p>
+            <button type="button" id="entities-open-settings">去设置</button>
+          </div>
+          <div class="view-body entities-layout">
+            <div class="entities-list-pane">
+              <div class="field" data-field="shell.entity.search">
+                <label for="entity-search">搜索化合物</label>
+                <input id="entity-search" type="text" placeholder="名称 / CAS / InChIKey" />
+                <p class="hint">按名称 / CAS / InChIKey 筛选</p>
+              </div>
+              <div class="row entities-actions">
+                <button type="button" id="entities-import">导入化合物</button>
+                <button type="button" id="entities-reload" class="secondary">重新读取</button>
+                <!-- b-700：引导入口常驻，不再随空态一起隐藏。b-708：改为应用内弹窗入口。 -->
+                <button type="button" id="entities-guide">导入引导</button>
+              </div>
+              <div class="field inline">
+                <label for="entity-show-archived">显示已归档</label>
+                <input type="checkbox" id="entity-show-archived" />
+                <p class="hint">勾选后列出已归档化合物，可在这里取消归档</p>
+              </div>
+              <table class="data-table entities-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>CAS 号</th>
+                    <th>InChIKey</th>
+                  </tr>
+                </thead>
+                <tbody id="entities-body"></tbody>
+              </table>
+              <div id="entities-empty" class="empty-state">
+                <p>这里是跨实验复用的化合物与试剂</p>
+                <p class="hint">导入 PubChem 页面后，这里会列出化合物</p>
+                <p class="hint">没导出过？看<button type="button" id="entities-guide-empty">《化合物库 PubChem 导入引导》</button>（「参考」栏也有）</p>
+              </div>
+            </div>
+            <aside id="entity-detail" class="entity-detail">
+              <h3>化合物详情</h3>
+              <dl id="entity-detail-list" class="meta-list"></dl>
+              <div class="row">
+                <button type="button" id="entity-open-source" class="secondary" disabled="disabled">打开原始记录</button>
+                <button type="button" id="entity-archive" class="secondary" disabled="disabled">归档</button>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- 溶液配制（b-404） -->
+        <section id="view-solution" class="editor-view" role="tabpanel" aria-label="溶液配制">
+          <div class="view-head">
+            <h2>溶液配制</h2>
+            <p class="hint">母液配制、浓度换算与稀释共用同一套计算；液体溶质可量体积，固体溶质称质量。</p>
+          </div>
+          <div class="view-body solution-body">
+            <div class="segmented" role="tablist" aria-label="计算类型">
+              <button type="button" class="segment active" data-solution-mode="prepare" role="tab" aria-selected="true">配制母液</button>
+              <button type="button" class="segment" data-solution-mode="convert" role="tab" aria-selected="false">浓度换算</button>
+              <button type="button" class="segment" data-solution-mode="dilute" role="tab" aria-selected="false">稀释</button>
+            </div>
+
+            <div id="solution-panel-prepare" class="solution-panel">
+              <div class="field" data-field="solution.from_reagent">
+                <label for="solution-reagent">从试剂库选</label>
+                <select id="solution-reagent"></select>
+                <p class="hint">选中后带出浓度、溶剂与体积</p>
+              </div>
+              <!-- 数值 + 单位是一个控件：数字框右侧紧贴单位下拉（b-407），由 solution.js 按术语表生成。 -->
+              <div class="field" id="solution-conc-host"></div>
+              <div class="field" id="solution-volume-host"></div>
+              <div class="field" data-field="solution.solvent">
+                <label for="solution-solvent">溶剂</label>
+                <select id="solution-solvent"></select>
+                <p class="hint">从化合物库或 Water 选</p>
+              </div>
+              <div class="field" data-field="solution.cosolvent">
+                <label for="solution-cosolvent">助溶剂</label>
+                <select id="solution-cosolvent"></select>
+                <p class="hint">可从化合物库选，留空表示不用</p>
+              </div>
+              <div class="field" data-field="solution.cosolvent_pct">
+                <label for="solution-cosolvent-pct">助溶剂占比</label>
+                <input id="solution-cosolvent-pct" type="text" inputmode="decimal" placeholder="0" />
+                <p class="hint">占终体积的百分比，0–100</p>
+              </div>
+              <div class="field" data-field="solution.solute">
+                <label for="solution-solute">溶质</label>
+                <select id="solution-solute">
+                  <option value="">不指定（手动填写）</option>
+                </select>
+                <p class="hint">可从化合物库选，也可留空</p>
+              </div>
+              <div class="field" data-field="solution.mw">
+                <label for="solution-mw">摩尔质量</label>
+                <input id="solution-mw" type="text" inputmode="decimal" placeholder="g/mol" />
+                <p class="hint">g/mol；摩尔浓度时必填</p>
+              </div>
+              <div class="field" data-field="solution.density">
+                <label for="solution-density">密度</label>
+                <input id="solution-density" type="text" inputmode="decimal" placeholder="g/mL" />
+                <p class="hint">g/mL；液体溶质时必填</p>
+              </div>
+              <div class="field" data-field="solution.purity">
+                <label for="solution-purity">纯度</label>
+                <input id="solution-purity" type="text" inputmode="decimal" placeholder="100" />
+                <p class="hint">百分比；100 表示纯品</p>
+              </div>
+              <div class="field" data-field="solution.state">
+                <label for="solution-state">溶质状态</label>
+                <select id="solution-state">
+                  <option value="solid" selected="selected">固体</option>
+                  <option value="liquid">液体</option>
+                </select>
+                <p class="hint">固体称质量，液体量体积</p>
+              </div>
+              <div class="row">
+                <button type="button" id="solution-prepare-calc">计算</button>
+                <button type="button" id="solution-save-artifact" class="secondary">保存为产物</button>
+              </div>
+              <p class="hint" id="solution-artifact-status"></p>
+            </div>
+
+            <div id="solution-panel-convert" class="solution-panel" hidden="hidden">
+              <div class="field" id="solution-conv-value-host"></div>
+              <div class="field" data-field="solution.conv_to">
+                <label for="solution-conv-to">目标单位</label>
+                <select id="solution-conv-to"></select>
+                <p class="hint">换算后的目标单位</p>
+              </div>
+              <div class="field" data-field="solution.mw">
+                <label for="solution-conv-mw">摩尔质量</label>
+                <input id="solution-conv-mw" type="text" inputmode="decimal" placeholder="g/mol" />
+                <p class="hint">g/mol；摩尔浓度时必填</p>
+              </div>
+              <div class="field" data-field="solution.density">
+                <label for="solution-conv-density">密度</label>
+                <input id="solution-conv-density" type="text" inputmode="decimal" placeholder="g/mL" />
+                <p class="hint">g/mL；液体溶质时必填</p>
+              </div>
+              <div class="row">
+                <button type="button" id="solution-convert-calc">换算</button>
+              </div>
+              <p class="hint" id="solution-convert-note"></p>
+            </div>
+
+            <div id="solution-panel-dilute" class="solution-panel" hidden="hidden">
+              <div class="field" id="solution-stock-conc-host"></div>
+              <div class="field" id="solution-target-conc-host"></div>
+              <div class="field" id="solution-dilute-volume-host"></div>
+              <div class="field" data-field="solution.steps">
+                <label for="solution-dilute-steps">稀释序列</label>
+                <input id="solution-dilute-steps" type="text" placeholder="1:10,1:100" />
+                <p class="hint">留空只算一步；逗号分隔各步</p>
+              </div>
+              <div class="field" data-field="solution.purity">
+                <label for="solution-dilute-purity">纯度</label>
+                <input id="solution-dilute-purity" type="text" inputmode="decimal" placeholder="100" />
+                <p class="hint">百分比；100 表示纯品</p>
+              </div>
+              <div class="field" data-field="solution.mw">
+                <label for="solution-dilute-mw">摩尔质量</label>
+                <input id="solution-dilute-mw" type="text" inputmode="decimal" placeholder="g/mol" />
+                <p class="hint">g/mol；摩尔浓度时必填</p>
+              </div>
+              <div class="row">
+                <button type="button" id="solution-dilute-calc">稀释</button>
+              </div>
+              <p class="hint" id="solution-dilute-note"></p>
+            </div>
+
+            <p id="solution-error" class="field-error" role="alert" hidden="hidden"></p>
+            <div id="solution-result" class="empty-state">
+              <p>还没有计算结果</p>
+              <p class="hint">填好参数后点「计算」</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 环境暴露基准（b-425） -->
+        <section id="view-exposure" class="editor-view" role="tabpanel" aria-label="环境暴露基准">
+          <div class="view-head">
+            <h2>环境暴露基准</h2>
+            <p class="hint">把实测环境浓度换到统一口径，给出基准与建议倍数；经验式标出处与适用域，超出范围会提示。</p>
+          </div>
+          <div class="view-body exposure-body">
+            <h3>登记环境基准</h3>
+            <div class="field" data-field="exposure.add.compound">
+              <label for="exposure-add-compound">化合物编号</label>
+              <input id="exposure-add-compound" type="text" placeholder="cmp-1234" />
+              <p class="hint">化合物 id，如 cmp-1234</p>
+            </div>
+            <div class="field" data-field="exposure.add.name">
+              <label for="exposure-add-name">化合物名称</label>
+              <input id="exposure-add-name" type="text" placeholder="苯并[a]芘" />
+              <p class="hint">名称快照</p>
+            </div>
+            <div class="field" data-field="exposure.add.medium">
+              <label for="exposure-add-medium">介质</label>
+              <select id="exposure-add-medium">
+                <option value="water">水体</option>
+                <option value="sediment" selected="selected">沉积物</option>
+                <option value="pore_water">孔隙水</option>
+                <option value="soil">土壤</option>
+                <option value="biota">生物体</option>
+              </select>
+              <p class="hint">实测介质</p>
+            </div>
+            <div class="field" id="exposure-add-conc-host"></div>
+            <div class="field" data-field="exposure.add.site">
+              <label for="exposure-add-site">点位</label>
+              <input id="exposure-add-site" type="text" placeholder="例如 S03" />
+              <p class="hint">采样点位，可留空</p>
+            </div>
+            <div class="field" data-field="exposure.add.date">
+              <label for="exposure-add-date">采样时间</label>
+              <input id="exposure-add-date" type="text" placeholder="2026-11-18" />
+              <p class="hint">YYYY-MM-DD，可留空</p>
+            </div>
+            <div class="field" data-field="exposure.add.doi">
+              <label for="exposure-add-doi">文献 DOI</label>
+              <input id="exposure-add-doi" type="text" placeholder="10.1021/…" />
+              <p class="hint">可留空；保存时校验</p>
+            </div>
+            <div class="row">
+              <button type="button" id="exposure-add">登记基准</button>
+            </div>
+            <h3>换算与建议倍数</h3>
+            <div class="field" data-field="exposure.filter.site">
+              <label for="exposure-filter-site">按点位筛选</label>
+              <input id="exposure-filter-site" type="text" placeholder="例如 S03" />
+              <p class="hint">子串匹配，可留空</p>
+            </div>
+            <div class="field" data-field="exposure.filter.after">
+              <label for="exposure-filter-after">采样时间从</label>
+              <input id="exposure-filter-after" type="text" placeholder="2026-01-01" />
+              <p class="hint">ISO 日期，含当天</p>
+            </div>
+            <div class="field" data-field="exposure.filter.before">
+              <label for="exposure-filter-before">采样时间到</label>
+              <input id="exposure-filter-before" type="text" placeholder="2026-12-31" />
+              <p class="hint">ISO 日期，含当天</p>
+            </div>
+            <div class="row">
+              <button type="button" id="exposure-filter-apply">按条件筛选</button>
+            </div>
+            <div class="field" data-field="exposure.baseline">
+              <label for="exposure-baseline">环境基准</label>
+              <select id="exposure-baseline"></select>
+              <p class="hint">从基准库选一条</p>
+            </div>
+            <div class="field" data-field="exposure.ref.exp">
+              <label for="exposure-ref-exp">引用到实验</label>
+              <select id="exposure-ref-exp"></select>
+              <p class="hint">不选实验时引用到项目级</p>
+            </div>
+            <div class="row">
+              <button type="button" id="exposure-ref-apply">引用到实验</button>
+              <button type="button" id="exposure-ref-study">引用到项目</button>
+            </div>
+            <div class="field" data-field="exposure.foc">
+              <label for="exposure-foc">有机碳分数</label>
+              <input id="exposure-foc" type="text" inputmode="decimal" placeholder="0.05" />
+              <p class="hint">大于 0 且不超过 1；沉积物/土壤换算必填</p>
+            </div>
+            <div class="field" data-field="exposure.koc">
+              <label for="exposure-koc">Koc</label>
+              <input id="exposure-koc" type="text" inputmode="decimal" placeholder="L/kg" />
+              <p class="hint">L/kg；留空用经验式估算</p>
+            </div>
+            <div class="field" data-field="exposure.logkow">
+              <label for="exposure-logkow">logKow</label>
+              <input id="exposure-logkow" type="text" inputmode="decimal" placeholder="6.0" />
+              <p class="hint">经验式估算 / DOC 校正必填</p>
+            </div>
+            <div class="field" data-field="exposure.logkow.doi">
+              <label for="exposure-logkow-doi">Kow 来源</label>
+              <input id="exposure-logkow-doi" type="text" placeholder="10.1021/…" />
+              <p class="hint">单独存值与来源；校验不阻断保存</p>
+            </div>
+            <div class="field" data-field="exposure.method">
+              <label for="exposure-method">估算方法</label>
+              <select id="exposure-method"></select>
+              <p class="hint">每条注明出处与适用域；超出范围会提示</p>
+            </div>
+            <div class="field" data-field="exposure.doc">
+              <label for="exposure-doc">溶解有机碳</label>
+              <input id="exposure-doc" type="text" inputmode="decimal" placeholder="kg/L" />
+              <p class="hint">kg/L，可留空；填了须同时给 logKow</p>
+            </div>
+            <div class="field" data-field="exposure.multipliers">
+              <label for="exposure-multipliers">倍数区间</label>
+              <input id="exposure-multipliers" type="text" placeholder="0.1,1,10,100" />
+              <p class="hint">默认 0.1,1,10,100</p>
+            </div>
+            <div class="field" data-field="exposure.level.doi">
+              <label for="exposure-level-doi">倍数依据 DOI</label>
+              <input id="exposure-level-doi" type="text" placeholder="10.1021/…" />
+              <p class="hint">另填定量文献；与来源 DOI 同形状落盘</p>
+            </div>
+            <div class="row">
+              <button type="button" id="exposure-reload">重新读取</button>
+              <button type="button" id="exposure-convert">换算</button>
+            </div>
+            <p id="exposure-error" class="field-error" role="alert" hidden="hidden"></p>
+            <div id="exposure-detail" class="empty-state">
+              <p>还没有选择基准</p>
+              <p class="hint">选一条基准后点「换算」</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 设置 -->
+        <section id="view-settings" class="editor-view" role="tabpanel" aria-label="设置">
+          <div class="view-head">
+            <h2>设置</h2>
+            <p class="hint">保存后立即生效；快捷键与存储位置重启后仍生效。</p>
+          </div>
+          <div class="settings-layout">
+            <nav id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置页签">
+              <button type="button" class="settings-tab active" data-settings-tab="general" role="tab" aria-selected="true">通用</button>
+              <button type="button" class="settings-tab" data-settings-tab="shortcuts" role="tab" aria-selected="false">快捷键</button>
+              <button type="button" class="settings-tab" data-settings-tab="storage" role="tab" aria-selected="false">存储位置</button>
+              <button type="button" class="settings-tab" data-settings-tab="run" role="tab" aria-selected="false">运行</button>
+              <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false">插件</button>
+              <button type="button" class="settings-tab" data-settings-tab="about" role="tab" aria-selected="false">关于</button>
+            </nav>
+            <div class="settings-main">
+              <div id="settings-status" class="settings-status" role="status" aria-live="polite"></div>
+              <div id="settings-body" class="settings-body"></div>
+              <div class="row settings-actions">
+                <button type="button" id="settings-save">保存</button>
+                <button type="button" id="settings-cancel" class="secondary">取消</button>
+                <button type="button" id="settings-reset" class="secondary">恢复默认</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Records view (b-559): DOM is built by records.js from labels.json. -->
+        <section id="view-records" class="editor-view" role="tabpanel"></section>
+
+        <!-- 分析视图（b-596 / b-611）：宿主四段式骨架由 analysis.js 生成；
+             插件清单已搬进右栏「本页信息」，主区不再留 slot 占位。 -->
+        <section id="view-analysis" class="editor-view" role="tabpanel" aria-label="分析">
+          <div class="editor-header">
+            <h2 id="analysis-title">分析</h2>
+          </div>
+          <!-- b-757：「分析…」与插件「导出」并排在同一行。插件挂载点独立于宿主
+               按钮（插件渲染会重建挂载点内容），所以宿主按钮不能塞进
+               #analysis-plugin-actions，只能与它并列放在这层横排容器里。 -->
+          <div class="analysis-action-row">
+            <button type="button" id="analysis-open-dialog">分析…</button>
+            <button type="button" id="analysis-export-tables" class="secondary">导出数据表</button>
+            <div id="analysis-plugin-actions" class="analysis-plugin-actions"></div>
+          </div>
+          <div class="analysis-data" id="analysis-data">
+            <div class="analysis-data-bar">
+              <div id="analysis-table-switch" class="analysis-table-switch" role="radiogroup" aria-label="表型"></div>
+              <div id="analysis-table-tabs" class="analysis-table-tabs"></div>
+              <button type="button" id="analysis-add-table" class="secondary">＋添加数据表</button>
+            </div>
+            <p id="analysis-unit-line" class="hint"></p>
+            <div id="analysis-data-meta" class="analysis-data-meta"></div>
+            <div id="analysis-table-host" class="analysis-table-host"></div>
+            <p id="analysis-table-message" class="muted"></p>
+            <p id="analysis-message" class="muted"></p>
+          </div>
+          <!-- b-735：历史分析（从磁盘列 / 读回）。只读磁盘，不碰导出按钮布局。 -->
+          <div class="analysis-history" id="analysis-history">
+            <h3 class="analysis-subhead">历史分析</h3>
+            <p id="analysis-history-message" class="muted"></p>
+            <ul id="analysis-history-list" class="analysis-history-list"></ul>
+          </div>
+        </section>
+
+        <!-- 分析结果（b-613）：开在新标签页，共享同一段 DOM -->
+        <section id="view-analysis-result" class="editor-view" role="tabpanel" aria-label="分析结果">
+          <div class="editor-header">
+            <h2 id="analysis-result-title">分析结果</h2>
+          </div>
+          <div id="analysis-result-body" class="analysis-result"></div>
+        </section>
+
+        <!-- 空编辑器 -->
+        <section id="view-empty" class="editor-view" role="tabpanel" aria-label="空">
+          <div class="empty-state large">
+            <p>没有打开的编辑器</p>
+            <p class="hint">从左侧项目树打开板，或从「文件」菜单打开文件夹</p>
+            <div class="row center">
+              <button type="button" id="empty-open">打开文件夹…</button>
+              <button type="button" id="empty-welcome" class="secondary">回到欢迎页</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 全局确认条：任何视图（试剂页 / 设计编辑器 / 板编辑器）都能用 -->
+      <div id="confirm-panel" class="confirm-panel" role="alertdialog" aria-label="确认操作" hidden="hidden">
+        <p id="confirm-text"></p>
+        <div class="row">
+          <button id="confirm-ok">确认</button>
+          <button id="confirm-cancel" class="secondary">取消</button>
+        </div>
+      </div>
+
+      <section id="panel" class="bottom-panel collapsed" aria-label="输出面板">
+        <div class="panel-head">
+          <div class="panel-tabs" role="tablist" aria-label="面板">
+            <button type="button" class="panel-tab active" data-panel-tab="problems" role="tab" aria-selected="true">问题 <span id="problems-count" class="count">0</span></button>
+            <button type="button" class="panel-tab" data-panel-tab="output" role="tab" aria-selected="false">输出</button>
+          </div>
+          <button type="button" id="panel-toggle" class="icon-btn" aria-label="展开底部面板" aria-expanded="false">▴</button>
+        </div>
+        <div class="panel-body">
+          <ul id="problems-list" class="list" aria-live="polite"></ul>
+          <div id="problems-empty" class="empty-state">
+            <p>没有问题</p>
+            <p class="hint">接口错误与警告会列在这里</p>
+          </div>
+          <pre id="output-log" class="output" aria-live="polite"></pre>
+          <div id="output-empty" class="empty-state">
+            <p>还没有输出</p>
+            <p class="hint">计算与操作结果会写在这里</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 右侧栏（b-481）：工作台第四栏，与资源管理器、主区同级 -->
+    <aside id="right-panel" class="right-panel hidden" aria-label="右侧栏">
+      <div id="right-panel-resizer" class="right-panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度"></div>
+      <div class="right-panel-head">
+        <div class="right-panel-tabs" role="tablist" aria-label="右侧栏内容">
+          <button type="button" class="right-panel-tab" data-right-tab="runs" role="tab" aria-selected="false">运行记录</button>
+          <button type="button" class="right-panel-tab active" data-right-tab="assets" role="tab" aria-selected="true">素材</button>
+          <button type="button" class="right-panel-tab" data-right-tab="terms" role="tab" aria-selected="false">本页信息</button>
+        </div>
+        <button type="button" id="right-panel-close" class="icon-btn" aria-label="收起右侧栏" title="收起右侧栏">▸</button>
+      </div>
+      <div class="right-panel-body">
+        <section id="right-tab-runs" class="right-panel-view" data-right-view="runs" role="tabpanel" hidden="hidden">
+          <p class="hint">按时间倒序；每条显示时间 / 状态 / 摘要 / 是否与当前设计一致，计算器版本在悬停提示里。</p>
+          <p id="right-runs-summary" class="hint"></p>
+          <ul id="right-runs-list" class="right-runs-list"></ul>
+          <div id="right-runs-empty" class="empty-state" hidden="hidden">
+            <p id="right-runs-empty-text">当前实验还没有运行记录</p>
+            <div id="right-runs-actions" class="row">
+              <button type="button" id="right-runs-reagent" data-context="calculator">计算试剂</button>
+              <button type="button" id="right-runs-run" class="secondary">运行</button>
+            </div>
+          </div>
+        </section>
+        <section id="right-tab-assets" class="right-panel-view" data-right-view="assets" role="tabpanel">
+          <ul id="right-assets-list" class="right-assets-list"></ul>
+          <div id="right-assets-empty" class="empty-state" hidden="hidden">
+            <p>本项目还没有素材</p>
+            <p class="hint">界面暂不支持添加；可在项目文件里填写</p>
+          </div>
+        </section>
+        <section id="right-tab-terms" class="right-panel-view" data-right-view="terms" role="tabpanel" hidden="hidden">
+          <div id="right-terms-host" class="right-terms-host"></div>
+          <div id="right-terms-empty" class="empty-state" hidden="hidden">
+            <p>这个视图没有领域术语</p>
+          </div>
+          <!-- b-611：分析视图的「可用分析后端」搬进右栏；宿主直取 /api/analysis/methods，
+               插件没装也能显示。插件 slot 渲染到 #right-info-plugin 时，宿主清单隐藏。 -->
+          <div id="right-info-backends" class="right-info-backends" hidden="hidden">
+            <h3>可用分析后端</h3>
+            <p class="hint">数据来自 /api/analysis/methods；插件未安装时也显示。</p>
+            <ul id="right-info-backend-list" class="right-info-backend-list"></ul>
+          </div>
+          <div id="right-info-plugin" class="right-info-plugin"></div>
+        </section>
+      </div>
+    </aside>
+  </div>
+
+  <footer id="status-bar" class="status-bar">
+    <span id="status-project" class="status-item">未打开项目</span>
+    <span id="status-crumbs" class="status-item status-crumbs"></span>
+    <span id="status-selection" class="status-item status-center">已选 0 孔</span>
+    <span class="status-right">
+      <span id="status-lock" class="status-item">可写</span>
+      <span id="status-problems" class="status-item">0 个问题</span>
+      <span id="status-calc" class="status-item">calc_version —</span>
+      <span id="status-version" class="status-item">界面版本 __TOXLIB_BUILD__</span>
+      <span id="status-download" class="status-item"></span>
+      <span id="status-saved" class="status-item">最后保存 —</span>
+      <span id="status" class="status-item" role="status" aria-live="polite">就绪</span>
+    </span>
+  </footer>
+</div>
+
+<div id="tree-menu" class="context-menu" role="menu" hidden="hidden"></div>
+
+<!-- 打开文件夹 -->
+<dialog id="open-dialog" class="dialog">
+  <h2>打开文件夹</h2>
+  <div class="field" data-field="project.path">
+    <label for="project-path">项目根</label>
+    <input id="project-path" type="text" placeholder="~/path/to/project" />
+    <p class="hint">指向含 study.toxproj 的目录</p>
+  </div>
+  <div class="row">
+    <button type="button" id="browse-project" class="secondary">浏览…</button>
+    <button type="button" id="open-project">打开项目</button>
+  </div>
+</dialog>
+
+<!-- 新建项目 -->
+<dialog id="new-project-dialog" class="dialog">
+  <h2>新建项目</h2>
+  <div class="field" data-field="project.path">
+    <label for="new-project-path">项目根</label>
+    <input id="new-project-path" type="text" placeholder="D:\\path\\to\\project" />
+    <p class="hint">指向含 study.toxproj 的目录</p>
+  </div>
+  <div class="field" data-field="project.study_id">
+    <label for="new-study-id">项目编号（可选）</label>
+    <input id="new-study-id" type="text" placeholder="留空则按目录名生成" />
+    <p class="hint">留空则按目录名生成</p>
+  </div>
+  <div class="row">
+    <button type="button" id="browse-new-project" class="secondary">浏览…</button>
+    <button type="button" id="init-project">初始化为项目</button>
+  </div>
+</dialog>
+
+<!-- 新建实验 -->
+<dialog id="experiment-dialog" class="dialog">
+  <h2>新建实验</h2>
+  <div class="field" data-field="experiment.id">
+    <label for="new-exp-id">实验编号</label>
+    <input id="new-exp-id" type="text" placeholder="例如 exp-a" />
+    <p class="hint">项目内唯一的实验标识</p>
+  </div>
+  <div class="field" data-field="experiment.goal">
+    <label for="new-exp-goal">实验目的</label>
+    <select id="new-exp-goal"></select>
+    <p class="hint">决定可选检测指标与计算</p>
+  </div>
+  <div class="field" data-field="experiment.indicators">
+    <label>检测指标</label>
+    <div id="exp-assay-options" class="check-list"></div>
+    <p class="hint">勾选可增减；必测项恒生效</p>
+  </div>
+  <div class="field" data-field="experiment.title">
+    <label for="new-exp-title">标题（可选）</label>
+    <input id="new-exp-title" type="text" placeholder="可留空" />
+    <p class="hint">人读标题，可留空</p>
+  </div>
+  <div class="row">
+    <button type="button" id="create-experiment">新建实验</button>
+  </div>
+</dialog>
+
+<!-- 新建板 -->
+<dialog id="plate-dialog" class="dialog">
+  <h2>新建板</h2>
+  <div class="field" data-field="plate.id">
+    <label for="new-plate-id">板编号</label>
+    <input id="new-plate-id" type="text" placeholder="例如 plate-1" />
+    <p class="hint">项目内唯一的板标识</p>
+  </div>
+  <div class="field" data-field="plate.name">
+    <label for="new-plate-name">板名称（可选）</label>
+    <input id="new-plate-name" type="text" placeholder="可留空" />
+    <p class="hint">显示在板下拉里的名字</p>
+  </div>
+  <div class="field" data-field="plate.assay">
+    <label for="new-plate-assay">检测项目（可选）</label>
+    <select id="new-plate-assay"></select>
+    <p class="hint">可不填；留空表示无关</p>
+  </div>
+  <div class="row">
+    <button type="button" id="create-plate">新建板</button>
+  </div>
+</dialog>
+
+<!-- 选择实验（欢迎页工具入口需要实验时弹出，b-432） -->
+<dialog id="tool-experiment-dialog" class="dialog">
+  <h2>选择实验</h2>
+  <p class="hint">选定后直接打开工具；当前项目里还没有实验时先新建一个</p>
+  <div id="tool-experiment-list" class="tool-exp-list"></div>
+  <p id="tool-experiment-empty" class="hint" hidden="hidden">这个项目还没有实验</p>
+  <div class="row">
+    <button type="button" id="tool-experiment-new">新建实验…</button>
+  </div>
+</dialog>
+
+<!-- 挂接已有板 -->
+<dialog id="attach-plate-dialog" class="dialog">
+  <h2>挂接已有板</h2>
+  <div class="field" data-field="shell.attach.plate">
+    <label for="attach-plate-select">选择板</label>
+    <select id="attach-plate-select"></select>
+    <p class="hint">只列未挂接的板</p>
+  </div>
+  <div class="row">
+    <button type="button" id="attach-plate-ok">挂接</button>
+  </div>
+</dialog>
+
+<!-- 导入化合物 -->
+<dialog id="entity-import-dialog" class="dialog">
+  <h2>导入化合物</h2>
+  <div class="field" data-field="shell.entity.import_path">
+    <label for="entity-import-path">页面路径</label>
+    <input id="entity-import-path" type="text" placeholder="D:\\path\\to\\export.html 或 .webarchive" />
+    <p class="hint">PubChem 导出的 HTML 或网页归档路径</p>
+  </div>
+  <div class="row">
+    <button type="button" id="entity-import-browse" class="secondary">浏览…</button>
+    <button type="button" id="entity-import-ok">导入</button>
+  </div>
+</dialog>
+
+<!-- 新增 / 编辑试剂（b-408；编辑 b-693：覆盖写 + 修订记录） -->
+<dialog id="reagent-dialog" class="dialog">
+  <h2 id="reagent-dialog-title">新增试剂</h2>
+  <p class="hint" id="reagent-source-note" hidden="hidden"></p>
+  <div class="field" data-field="shell.reagents.id">
+    <label for="reagent-id">试剂编号</label>
+    <input id="reagent-id" type="text" placeholder="例如 母液-1" />
+    <p class="hint">项目内唯一，例如 母液-1</p>
+  </div>
+  <div class="field" data-field="shell.reagents.kind">
+    <label for="reagent-kind">种类</label>
+    <select id="reagent-kind"></select>
+    <p class="hint">母液、工作液、试剂盒或缓冲液</p>
+  </div>
+  <div class="field" id="reagent-conc-host"></div>
+  <div class="field" data-field="shell.reagents.solvent">
+    <label for="reagent-solvent">溶剂</label>
+    <input id="reagent-solvent" type="text" placeholder="例如 DMSO、PBS" />
+    <p class="hint">溶解该试剂的溶剂名称</p>
+  </div>
+  <!-- b-885：助溶剂浓度（可选）由 mountUnitField 在打开表单时生成。 -->
+  <div class="field" id="reagent-solvent-conc-host"></div>
+  <div class="field" id="reagent-volume-host"></div>
+  <div class="field" data-field="shell.reagents.batch">
+    <label for="reagent-batch">批号</label>
+    <input id="reagent-batch" type="text" placeholder="可留空" />
+    <p class="hint">可留空</p>
+  </div>
+  <div class="field" data-field="shell.reagents.prepared_on">
+    <label for="reagent-prepared">配制日期</label>
+    <input id="reagent-prepared" type="date" />
+    <p class="hint">默认今天</p>
+  </div>
+  <div class="field" data-field="shell.reagents.expires_on">
+    <label for="reagent-expires">有效期</label>
+    <input id="reagent-expires" type="date" />
+    <p class="hint">可留空</p>
+  </div>
+  <div class="field" data-field="shell.reagents.entity">
+    <label for="reagent-entity">关联化合物</label>
+    <select id="reagent-entity"></select>
+    <p class="hint">可选，关联化合物库条目</p>
+  </div>
+  <div class="field" id="reagent-reason-field" data-field="shell.reagents.reason" hidden="hidden">
+    <label for="reagent-reason">修改理由</label>
+    <input id="reagent-reason" type="text" placeholder="例如 配制日期记错" />
+    <p class="hint">ALCOA：修改需注明日期与理由</p>
+  </div>
+  <p id="reagent-error" class="field-error" role="alert" hidden="hidden"></p>
+  <div class="row">
+    <button type="button" id="reagent-save">保存</button>
+  </div>
+</dialog>
+
+<!-- 试剂详情（b-408：全部字段 + 来源层级；b-693：编辑 + 修订记录） -->
+<dialog id="reagent-detail-dialog" class="dialog">
+  <h2>试剂详情</h2>
+  <dl id="reagent-detail-list" class="meta-list"></dl>
+  <h3 id="reagent-revisions-title" hidden="hidden">修订记录</h3>
+  <dl id="reagent-revisions-list" class="meta-list" hidden="hidden"></dl>
+  <div class="row">
+    <button type="button" id="reagent-detail-edit">编辑</button>
+  </div>
+</dialog>
+
+<!-- 从溶液配制产物导入试剂（b-867）：选中 → 填入试剂表单 → 确认保存才写库 -->
+<dialog id="solution-import-dialog" class="dialog">
+  <h2 id="solution-import-title">从溶液配制导入</h2>
+  <p class="hint">选择一份配制产物；选中后填入新增试剂表单，确认保存才写入试剂库。</p>
+  <div id="solution-import-list" class="solution-import-list"></div>
+  <p id="solution-import-empty" class="hint" hidden="hidden"></p>
+  <div class="row">
+    <button type="button" id="solution-import-close" class="secondary">关闭</button>
+  </div>
+</dialog>
+
+<!-- 删除实验（b-799）：实验本体固定随删；关联项由用户勾选是否一起移入回收站 -->
+<dialog id="delete-experiment-dialog" class="dialog">
+  <h2>删除实验</h2>
+  <div id="delete-experiment-body"></div>
+  <div class="row">
+    <button type="button" id="delete-experiment-ok">移入回收站</button>
+  </div>
+</dialog>
+
+<!-- 重命名 -->
+<dialog id="rename-dialog" class="dialog">
+  <h2>重命名</h2>
+  <div class="field" data-field="shell.rename.value">
+    <label for="rename-value">新名称</label>
+    <input id="rename-value" type="text" />
+    <p class="hint">留空则不修改</p>
+    <p id="rename-error" class="field-error" role="alert" hidden="hidden"></p>
+  </div>
+  <div class="row">
+    <button type="button" id="rename-ok">重命名</button>
+  </div>
+</dialog>
+
+<!-- 导出 SVG 预览（b-402：先预览、调纸张与字号，确认后下载） -->
+<dialog id="export-svg-dialog" class="dialog export-dialog">
+  <h2 id="export-svg-title">导出预览</h2>
+  <div class="export-layout">
+    <section class="export-preview">
+      <h3 id="export-preview-title">实时预览</h3>
+      <div id="export-preview" class="export-preview-box">
+        <img id="export-preview-img" alt="板图预览" hidden="hidden" />
+        <p id="export-preview-placeholder" class="hint">正在生成预览…</p>
+      </div>
+      <p id="export-preview-error" class="field-error" role="alert" hidden="hidden"></p>
+      <ul class="export-readout">
+        <li id="export-readout-font"></li>
+        <li id="export-readout-page"></li>
+        <li id="export-readout-size"></li>
+        <li id="export-readout-boundary"></li>
+      </ul>
+    </section>
+    <section class="export-controls">
+      <div class="field" data-field="shell.export.paper">
+        <label for="export-paper">纸张尺寸</label>
+        <select id="export-paper"></select>
+        <p class="hint">四周留 10 毫米页边距</p>
+      </div>
+      <div class="field" data-field="shell.export.orientation">
+        <label for="export-orientation">方向</label>
+        <select id="export-orientation"></select>
+        <p class="hint">竖版更高，横版更宽</p>
+      </div>
+      <div class="field" data-field="shell.export.font">
+        <label for="export-font">目标字号</label>
+        <input id="export-font" type="range" min="3" max="24" step="1" value="9" />
+        <p class="hint">3–24 pt；装不下自动缩小</p>
+        <p class="hint" id="export-font-value">9 pt</p>
+      </div>
+    </section>
+  </div>
+  <div class="row">
+    <button type="button" id="export-svg-ok">导出 SVG</button>
+  </div>
+</dialog>
+
+<!-- 实现冲突（b-603 / 2c）：同一后端扩展点有两个及以上实际注册者时弹出。
+     只在有未决冲突时打开；每个 (registry, key) 单选一个来源，保存后重启生效。 -->
+<dialog id="registry-conflict-dialog" class="dialog" aria-label="实现冲突">
+  <h2>同一功能有多个实现</h2>
+  <p class="hint">选择每个功能由哪个实现生效。保存后需要重启 ToxLib 才会切换。</p>
+  <div id="registry-conflict-body"></div>
+  <p id="registry-conflict-status" class="hint" role="status" aria-live="polite"></p>
+  <div class="row">
+    <button type="button" id="registry-conflict-save">保存选择</button>
+  </div>
+</dialog>
+
+<!-- 分析参数（b-613）：左侧分析库列表（目的分组 + 搜索），右侧设计假设 / 报告选项两个选项卡 -->
+<dialog id="analysis-dialog" class="dialog analysis-dialog" aria-label="分析">
+  <h2>分析</h2>
+  <div class="analysis-dialog-body">
+    <div class="analysis-dialog-lib">
+      <div class="field">
+        <label for="analysis-lib-search">搜索分析</label>
+        <input id="analysis-lib-search" type="search" placeholder="按名称过滤分析库" />
+        <p class="hint">只在后端已注册的分析里搜索</p>
+      </div>
+      <p id="analysis-lib-message" class="muted"></p>
+      <div id="analysis-lib-list" class="analysis-lib-list"></div>
+    </div>
+    <div class="analysis-dialog-params">
+      <div id="analysis-param-tabs" class="analysis-param-tabs" role="tablist">
+        <button type="button" class="analysis-param-tab active" data-param-tab="design" role="tab" aria-selected="true">设计假设</button>
+        <button type="button" class="analysis-param-tab" data-param-tab="report" role="tab" aria-selected="false">报告选项</button>
+      </div>
+      <div id="analysis-param-design" class="analysis-param-pane" role="tabpanel"></div>
+      <div id="analysis-param-report" class="analysis-param-pane" role="tabpanel"></div>
+    </div>
+  </div>
+  <p id="analysis-dialog-message" class="muted"></p>
+  <div class="row">
+    <button type="button" id="analysis-dialog-ok">确定</button>
+  </div>
+</dialog>
+
+<!-- 板注释（b-892）：从左栏常驻卡改成按需弹窗，入口在赋组卡「组别前缀」右侧。
+     文案由 labels.json 的 shell.board.segment_notes* 提供（app.js 的 applyBoardSegmentLabels）；
+     注释输入框由 renderSegmentNotes 动态生成，index 里不放静态输入控件。
+     data-skip-dirty：逐位注释改一次即自动保存，关闭时无需再弹「未保存」确认。 -->
+<dialog id="segment-notes-dialog" class="dialog segment-notes-dialog" aria-labelledby="segment-notes-title" data-skip-dirty="1">
+  <h2 id="segment-notes-title"></h2>
+  <p id="segment-count" class="hint" aria-live="polite"></p>
+  <div id="segment-notes" class="segment-notes"></div>
+  <p id="segment-notes-hint" class="hint"></p>
+  <div class="row">
+    <button type="button" id="segment-notes-done"></button>
+  </div>
+</dialog>
+
+<!-- 逐位统一编辑（b-944 / b-954）：Ctrl（Mac 为 Cmd）+左键点在当前选区内打开。按选区里的组逐位比较：
+     取值一致的位可改并同步到所有参与组，不一致的位标灰只读；末两位自动值只读。
+     底部「删除选中单元格」与键盘 Delete / Backspace 走同一条删除路径（两层组先扩成整组）。
+     输入框由 app.js 的 renderSegmentEditDigits 动态生成，index 里不放静态输入控件。 -->
+<dialog id="group-info-dialog" class="dialog group-info-dialog" aria-labelledby="group-info-title">
+  <h2 id="group-info-title"></h2>
+  <p class="hint"><span id="group-info-id-label"></span>：<span id="group-info-id-value"></span></p>
+  <div class="field">
+    <label id="group-info-digits-label"></label>
+    <div id="group-info-segments" class="segment-notes"></div>
+    <p id="group-info-segments-hint" class="hint"></p>
+    <p id="group-info-excluded" class="hint" hidden="hidden"></p>
+  </div>
+  <div class="field" data-field="group.type">
+    <label for="group-info-type">孔类型</label>
+    <select id="group-info-type"></select>
+    <p class="hint">孔在板上的角色，不是组别名</p>
+  </div>
+  <p id="group-info-duplicate" class="field-error" role="alert" hidden="hidden"></p>
+  <p class="hint"><span id="group-info-direction-label"></span>：<span id="group-info-direction-value"></span></p>
+  <p class="hint"><span id="group-info-repeat-label"></span>：<span id="group-info-repeat-value"></span></p>
+  <p class="hint"><span id="group-info-wells-label"></span>：<span id="group-info-wells-value"></span></p>
+  <p id="group-info-scope" class="hint"></p>
+  <div class="row">
+    <button type="button" id="board-delete-selection" class="secondary"></button>
+    <button type="button" id="group-info-save"></button>
+    <button type="button" id="group-info-cancel" class="secondary"></button>
+  </div>
+</dialog>
+
+<!-- 粘贴冲突（b-894）：Ctrl/Cmd+V 撞到已被其它组占用的孔时，逐孔选覆盖 / 跳过；
+     取消则整次粘贴都不写。冲突行由 app.js 动态生成，文案取自 labels.json 的
+     shell.board.paste* 与 shell.board.well_*。data-skip-dirty：弹窗里没有可丢的输入。 -->
+<dialog id="paste-conflict-dialog" class="dialog paste-conflict-dialog" aria-labelledby="paste-conflict-title" data-skip-dirty="1">
+  <h2 id="paste-conflict-title"></h2>
+  <p id="paste-conflict-hint" class="hint"></p>
+  <ul id="paste-conflict-list" class="paste-conflict-list"></ul>
+  <p id="paste-conflict-error" class="field-error" role="alert" hidden="hidden"></p>
+  <div class="row">
+    <button type="button" id="paste-conflict-cancel" class="secondary"></button>
+    <button type="button" id="paste-conflict-confirm"></button>
+  </div>
+</dialog>
+
+<!-- 化合物库导入引导（b-708）：应用内弹窗，正文由 view_reference.mjs 取回 HTML。
+     标题 / 下载的文案以 labels.json 的 shell.guide.* 为准，
+     这里的中文只是未取到术语时的兜底（b-715）。关闭由统一右上角 X / Esc 负责（b-860）。 -->
+<dialog id="pubchem-guide-dialog" class="dialog guide-dialog" aria-label="化合物库 PubChem 导入引导">
+  <h2>化合物库 PubChem 导入引导</h2>
+  <div id="pubchem-guide-body" class="reference-content" aria-live="polite"></div>
+  <div class="row">
+    <button type="button" id="pubchem-guide-download" class="secondary">下载 .md</button>
+  </div>
+</dialog>
+
+<!-- 使用体验反馈（b-647）：帮助菜单入口；对话框正文由 feedback.js 动态建，
+     避免 index 里出现静态 input/textarea 控件契约。 -->
+<dialog id="feedback-dialog" class="dialog feedback-dialog" aria-label="使用体验反馈">
+  <h2>使用体验反馈</h2>
+  <div id="feedback-body"></div>
+  <p id="feedback-status" class="hint" role="status" aria-live="polite"></p>
+</dialog>
+
+<!-- 酶标仪读数导入（b-737）：实验记录视图的入口打开这个 <dialog>；
+     正文与控件由 records.js 动态建（避免 index 里出现静态 input 触发标签契约）。
+     标题 / 按钮的中文以 labels.json 的 records.instrument_import.* 为准，
+     这里只是未取到术语时的兜底。 -->
+<dialog id="instrument-import-dialog" class="dialog" aria-label="导入酶标仪数据">
+  <h2 id="instrument-import-title">导入酶标仪数据</h2>
+  <div id="instrument-import-body"></div>
+  <div class="row">
+    <button type="button" id="instrument-import-confirm">确认导入</button>
+  </div>
+</dialog>
+
+<!-- 急性 probit / LC50 录入（b-746）：急性视图的「LC50分析」按钮打开这个 <dialog>；
+     两块宽表的正文与控件由 acute.js 动态建（避免 index 里出现静态输入控件、
+     也就不用逐格挂 label / hint 契约）。 -->
+<dialog id="acute-probit-dialog" class="dialog" aria-label="急性 probit / LC50">
+  <h2>急性 probit / LC50</h2>
+  <div id="acute-probit-body"></div>
+  <p id="acute-probit-preview" class="hint"></p>
+  <p id="acute-probit-message" class="muted"></p>
+  <div class="row">
+    <button type="button" id="acute-probit-run">运行分析</button>
+  </div>
+</dialog>
+
+<!-- 图片应用内预览（b-794）：实验记录 / RNA 照片点「预览」打开；
+     不调用外部图片查看器，图片字节由 GET /api/photo 内联返回。 -->
+<dialog id="image-preview-dialog" class="dialog image-preview-dialog" aria-label="图片预览">
+  <div class="row dialog-head">
+    <strong id="image-preview-title"></strong>
+  </div>
+  <img id="image-preview-img" alt="" />
+</dialog>
+
+<script type="module" src="/shell.js"></script>
+</body>
+</html>

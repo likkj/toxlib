@@ -1,0 +1,13 @@
+{
+  "manifestVersion": 1,
+  "plugin_id": "demo-calculator",
+  "name": "示例计算器插件",
+  "version": "1.0.0",
+  "host_api_version": "1.0.0",
+  "description": "只演示字段形状，不是内置能力；内置能力不搬进插件目录。",
+  "author": "toxlib",
+  "entry": { "backend": "plugin.py" },
+  "provides": [
+    { "registry": "calculator", "key": "demo_calc", "replace": false }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": "2.0",
+  "kind": "experiment",
+  "exp_id": "exp-antiox-01",
+  "purpose": "antioxidant_capacity",
+  "assays": ["MDA", "SOD"],
+  "type": "antioxidant_capacity",
+  "title": "肝组织抗氧化能力（MDA / SOD）",
+  "design": {
+    "groups": [
+      { "id": "G1", "label": "溶媒对照", "animals_per_group": 6, "dose": 0, "dose_unit": "mg/kg", "role": "control" },
+      { "id": "G2", "label": "低剂量组", "animals_per_group": 6, "dose": 50, "dose_unit": "mg/kg", "role": "test",
+        "reagent_refs": [
+          { "id": "working-drugx-1mgml", "name": "Drug X 1 mg/mL 工作液", "target_conc": 1.0, "target_unit": "mg/ml", "solvent": { "name": "DMSO" }, "batch": "B2026-02", "parent_id": "stock-drugx-10mgml" }
+        ] }
+    ],
+    "n_per_group": 6,
+    "replicates": { "biological": 6, "technical": 3 },
+    "protocol": ["GB/T 21826-2025"],
+    "route": "灌胃",
+    "duration_days": 14,
+    "observation": ["体重", "摄食量", "一般状态"],
+    "reagent_refs": [
+      { "id": "stock-drugx-10mgml", "name": "Drug X 10 mg/mL 母液", "target_conc": 10.0, "target_unit": "mg/ml", "solvent": { "name": "DMSO" }, "batch": "B2026-01" }
+    ]
+  },
+  "plate_ids": ["plate-antiox-01"],
+  "purity_pct": 98.0,
+  "nominal_conc": 50,
+  "nominal_conc_unit": "mg/kg",
+  "measured_conc": 48.2,
+  "measured_conc_unit": "mg/kg",
+  "solvent": { "name": "DMSO", "max_conc_pct": 0.1 },
+  "solubility_limit": 2.5,
+  "solubility_limit_unit": "mg/mL",
+  "reagents_used": ["STOCK-DRUGX-1"]
+}

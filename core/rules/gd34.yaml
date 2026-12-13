@@ -1,0 +1,291 @@
+id: gd34
+title: OECD GD 34 试验方法验证
+spec: gd34
+description: OECD 危害评估试验方法验证与监管接受指南：Solna 八原则、Table 1 验证判据、模块化验证七模块。
+source: {doc: "OECD GD 34 (3DQB3WXC)", version: "ENV/JM/MONO(2005)14"}
+sections:
+  - title: §12 Solna 验证原则
+    anchor: solna
+    items:
+      - id: gd34_solna_1
+        message: 试验方法要有明确理由
+        description: 方法应有可获得的理论依据，清楚说明科学需求与监管目的。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 没有科学需求与监管目的，验证无法确定适用边界。
+        check: 是否说明方法的科学依据、监管目的与需求？
+        verbatim_safe: true
+        fix_hint: 补方法理由与预期用途。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 1}
+      - id: gd34_solna_2
+        message: 说明终点与在体生物学效应的关系
+        description: 论述方法测定的终点与在体生物效应及目标毒性之间的关系，并描述方法局限（如代谢能力）。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 终点与目标效应的联系决定方法是否有生物学意义。
+        check: 是否说明终点与目标毒性的机制或相关性联系及局限？
+        verbatim_safe: true
+        fix_hint: 补终点与目标效应的关系论证。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 2}
+      - id: gd34_solna_3
+        message: 提供详细且公开的正式方案
+        description: 必须提供正式详细方案并可在公共领域获取，方案要足以让使用者遵循，包含数据分析与判定标准；方法与结果最好经独立同行评审。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 方案不公开不详细，独立实验室无法复现。
+        check: 是否有详细方案、公开可得，并含数据分析与判定标准？
+        verbatim_safe: true
+        fix_hint: 补完整方案与公开获取方式。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 3}
+      - id: gd34_solna_4
+        message: 证明实验室内与实验室间变异
+        description: 应证明方法在实验室内与实验室间的试验内变异、重复性与再现性，给出随时间的变异数据。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 不知道变异水平就无法判断结果差异是否真实。
+        check: 是否报告实验室内与实验室间重复性、再现性及随时间变化？
+        verbatim_safe: true
+        fix_hint: 补重复性与再现性数据。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 4}
+      - id: gd34_solna_5
+        message: 用参考化学品证明方法性能
+        description: 必须用一系列参考化学品证明方法性能，参考品最好设盲编码以排除偏倚。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 只用少数熟悉化学品无法检验方法的稳健性。
+        check: 是否用足够数量、覆盖适用范围的参考化学品并最好编码测试？
+        verbatim_safe: true
+        fix_hint: 补参考化学品清单与编码测试说明。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 5}
+      - id: gd34_solna_6
+        message: 对照现有毒性与目标物种信息评价性能
+        description: 方法性能应结合现有相关毒性数据以及相关目标物种的信息进行评价。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 脱离已有数据无法判断新方法是否更好或等效。
+        check: 是否把方法性能与现有毒性数据及目标物种信息对照？
+        verbatim_safe: true
+        fix_hint: 补与已有方法的比较分析。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 6}
+      - id: gd34_solna_7
+        message: 验证数据全集可供审查
+        description: 支持有效性评价的全部数据，包括验证研究中收集的完整数据集，必须可供审查。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 只给汇总结果无法独立复核验证结论。
+        check: 是否提供验证研究的完整数据集供独立审查？
+        verbatim_safe: true
+        fix_hint: 补数据可得性安排。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 7}
+      - id: gd34_solna_8
+        message: 数据通常应来自 GLP 研究
+        description: 通常这些数据应按 OECD GLP 原则获得。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: GLP 提供记录与质量保证，是验证数据可信度的基线。
+        check: 验证数据是否在 GLP 条件下获得；非 GLP 部分是否标明并评估影响？
+        verbatim_safe: true
+        fix_hint: 补 GLP 声明或非 GLP 部分的说明。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§12", principle: 8}
+  - title: Table 1 验证原则与判据
+    anchor: criteria
+    items:
+      - id: gd34_criterion_a
+        message: 判据 a 方法理由
+        description: 应提供方法理由，包括科学基础、监管目的与试验需求的清楚陈述。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 与 Solna 原则 1 对应，Table 1 要求落到书面理由。
+        check: 是否书面说明科学基础、监管目的与需求？
+        verbatim_safe: true
+        fix_hint: 在验证报告中单列方法理由。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "a"}
+      - id: gd34_criterion_b
+        message: 判据 b 终点与关注现象的关系
+        description: 描述方法终点与关注生物现象之间的关系，说明机制性或经验性联系；优先选择有生物学相关性的方法。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 只有相关终点才能支撑危害判断。
+        check: 是否说明终点的机制或经验相关性并优先选择生物学相关方法？
+        verbatim_safe: true
+        fix_hint: 补终点相关性论证。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "b"}
+      - id: gd34_criterion_c
+        message: 判据 c 详细方案
+        description: 提供足够详细的方案，包括材料、测量内容与方法、数据分析、判定标准与可接受性能标准。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 方案是独立复现与转移的前提。
+        check: 方案是否覆盖材料、测量、分析、判定与性能标准？
+        verbatim_safe: true
+        fix_hint: 补方案缺失章节。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "c"}
+      - id: gd34_criterion_d
+        message: 判据 d 实验室内与实验室间再现性
+        description: 应证明实验室内与实验室间的再现性，提供随时间变化的重复性与变异数据，并说明生物变异的影响。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 再现性决定方法能否跨实验室使用。
+        check: 是否给出实验室内外再现性、变异与生物变异影响？
+        verbatim_safe: true
+        fix_hint: 补再现性数据。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "d"}
+      - id: gd34_criterion_e
+        message: 判据 e 代表性参考化学品
+        description: 方法性能应用代表其适用物质类型的参考化学品证明，足够数量的参考品应在编码条件下测试以排除偏倚。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 参考品不具代表性会高估方法适用范围。
+        check: 参考化学品是否覆盖适用范围且足够数量、编码测试？
+        verbatim_safe: true
+        fix_hint: 补参考品选择依据与编码测试。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "e"}
+      - id: gd34_criterion_f
+        message: 判据 f 与目标物种及现有数据比较
+        description: 方法性能应结合关注物种的相关信息与现有相关毒性数据评价；替代方法要有足够数据与所替代方法比较。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 替代方法必须证明与原有方法可比。
+        check: 是否与目标物种信息及现有方法数据做了可比性分析？
+        verbatim_safe: true
+        fix_hint: 补可比性分析。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "f"}
+      - id: gd34_criterion_g
+        message: 判据 g 数据最好来自 GLP
+        description: 支持方法有效性的数据最好按 GLP 原则获得；非 GLP 部分应清楚标明并说明其对验证状态的影响。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 标明非 GLP 部分才能评估记录风险。
+        check: 是否声明 GLP 状态并标明、评估非 GLP 部分？
+        verbatim_safe: true
+        fix_hint: 补 GLP 声明与非 GLP 影响评估。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "g"}
+      - id: gd34_criterion_h
+        message: 判据 h 数据可供专家审查
+        description: 支持有效性评价的全部数据应可供专家审查，方案应公开，数据组织到可独立复核，描述足以让独立实验室复现。
+        spec: gd34
+        applicability: method_validation
+        severity: warning
+        kind: judgement
+        rationale: 可审查与可复现是验证结论被接受的条件。
+        check: 数据与方案是否公开、可独立复核并足以支持复现？
+        verbatim_safe: true
+        fix_hint: 补数据与方案的公开安排。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", table: "Table 1", criterion: "h"}
+  - title: §40 模块化验证框架
+    anchor: modules
+    items:
+      - id: gd34_module_1
+        message: 模块 i 试验定义
+        description: 模块化验证应提供试验定义，包括目的、需求与科学基础。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 试验定义是其余模块的锚点。
+        check: 是否提供目的、需求与科学基础？
+        verbatim_safe: true
+        fix_hint: 补试验定义模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "i"}
+      - id: gd34_module_2
+        message: 模块 ii 实验室内重复性与再现性
+        description: 模块化验证应提供实验室内重复性与再现性信息。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 实验室内稳定性是实验室间比较的基础。
+        check: 是否提供实验室内重复性与再现性数据？
+        verbatim_safe: true
+        fix_hint: 补实验室内变异模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "ii"}
+      - id: gd34_module_3
+        message: 模块 iii 实验室间可转移性
+        description: 模块化验证应提供实验室间可转移性信息。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 方法要能被其他实验室接手。
+        check: 是否提供实验室间转移数据？
+        verbatim_safe: true
+        fix_hint: 补转移性模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "iii"}
+      - id: gd34_module_4
+        message: 模块 iv 实验室间再现性
+        description: 模块化验证应提供实验室间再现性信息。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 多实验室结果一致才支持广泛使用。
+        check: 是否提供实验室间再现性数据？
+        verbatim_safe: true
+        fix_hint: 补实验室间再现性模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "iv"}
+      - id: gd34_module_5
+        message: 模块 v 预测能力
+        description: 模块化验证应提供预测能力（准确度）信息。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 准确度决定方法能否替代或补充现有方法。
+        check: 是否提供预测能力或准确度评价？
+        verbatim_safe: true
+        fix_hint: 补预测能力模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "v"}
+      - id: gd34_module_6
+        message: 模块 vi 适用范围
+        description: 模块化验证应说明方法的适用范围与边界。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 适用范围不清会导致错误外推。
+        check: 是否说明适用域与不适用情形？
+        verbatim_safe: true
+        fix_hint: 补适用范围模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "vi"}
+      - id: gd34_module_7
+        message: 模块 vii 性能标准
+        description: 模块化验证应提供性能标准，供同类新方法对照。
+        spec: gd34
+        applicability: method_validation
+        severity: advice
+        kind: judgement
+        rationale: 性能标准让新方法有可比较的门槛。
+        check: 是否给出性能标准？
+        verbatim_safe: true
+        fix_hint: 补性能标准模块。
+        source: {doc: "OECD GD 34 (3DQB3WXC)", section: "§40", module: "vii"}

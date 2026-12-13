@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "kind": "environmental_baseline",
+  "id": "env-0a1b2c3d",
+  "compound": { "id": "cmp-2336", "name": "苯并[a]芘" },
+  "medium": "sediment",
+  "site": "某河口 S03",
+  "sampled_at": "2026-11-18",
+  "concentration": 42.5,
+  "unit": "µg/kg dw",
+  "basis": "dry",
+  "source": {
+    "doi": "10.1021/es980893j",
+    "title": "Seth et al. (1999)",
+    "year": 1999
+  },
+  "doi_check": {
+    "doi": "10.1021/es980893j",
+    "verdict": "exists",
+    "checked_at": "2026-12-04T08:00:00Z",
+    "source": "doi.org"
+  },
+  "notes": "表层 0–5 cm 混合样",
+  "archived": false
+}

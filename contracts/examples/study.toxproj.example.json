@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "kind": "study",
+  "study_id": "study-mvg-2026",
+  "title": "MVG 亚慢性经口毒性研究",
+  "purpose": "评价某类药物对生物的影响",
+  "compound": {
+    "entity_id": "cmp-6781",
+    "name": "邻苯二甲酸二乙酯",
+    "cas": "84-66-2",
+    "purity_pct": 98.0,
+    "mw": 222.24,
+    "solvent": "DMSO",
+    "solubility_limit": 2.5,
+    "solubility_limit_unit": "mg/mL"
+  },
+  "subject": {
+    "type": "animal",
+    "species": "Mus musculus",
+    "strain": "C57BL/6",
+    "sex": "male",
+    "age_weeks": 8
+  },
+  "ethics_approval": "IACUC-2026-041",
+  "site": "实验动物中心",
+  "period": {
+    "start": "2026-11-01",
+    "end": "2027-02-28"
+  },
+  "experiments": [
+    {
+      "exp_id": "exp-acute-01",
+      "type": "acute_toxicity",
+      "file": "experiments/exp-acute-01.toxj",
+      "title": "急性经口毒性",
+      "latest_run_id": "2026-12-03T06-31-05Z-exp-acute-01-a3f9"
+    }
+  ],
+  "reagents": ["STOCK-DRUGX-1"],
+  "assets": [
+    {
+      "path": "assets/qpcr/2026-11-19_Mesostoma.xls",
+      "sha256": "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c",
+      "kind": "qpcr_export",
+      "added_at": "2026-11-19T18:02:00+08:00"
+    }
+  ],
+  "latest_run_id": "2026-12-03T06-31-05Z-exp-acute-01-a3f9"
+}

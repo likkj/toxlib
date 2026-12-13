@@ -1,0 +1,266 @@
+id: arrive_2
+title: ARRIVE 2.0
+spec: arrive_2
+description: 动物在体实验的报告与设计质量清单（Essential 10 + Recommended Set）。
+source: {doc: "ARRIVE 2.0 (7TBDJHD5)", ref: "10.1371/journal.pbio.3000410"}
+sections:
+  - title: Essential 10（基本最低要求）
+    anchor: essential
+    items:
+      - id: arrive_1
+        message: 写明比较组、对照与实验单元
+        description: 说明每个实验的研究设计，包括比较的组与对照组；未设对照须说明理由，并说明实验单元（单只动物、窝或笼）。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 没有组、对照与实验单元信息，读者无法判断结果是否可解释。
+        check: 每个实验是否列出比较组、对照（或未设对照的理由）与实验单元？
+        verbatim_safe: true
+        fix_hint: 在方法或实验设计一节补齐组、对照与实验单元。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 1}
+      - id: arrive_2
+        message: 给出每组与每个实验的准确样本量
+        description: 写明分配到每组的实验单元准确数量与每个实验的总数，并说明总共用了多少动物；交代样本量是如何确定的，做过先验样本量计算的要给出细节。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: assertion
+        rationale: 样本量决定统计功效与结果稳定性，缺数字无法复现或评价。
+        check: 是否给出每组实验单元数、每个实验总数与动物总数，并说明样本量依据？
+        verbatim_safe: false
+        fix_hint: 补每组 n、总数与样本量确定方式。
+        note: OCR 在条目 2 有粘连（anya priorisample），故只给要点不抄原文。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 2}
+      - id: arrive_3
+        message: 交代纳入排除标准与各组分析 n
+        description: 说明实验期间与数据分析时使用的纳入、排除标准，并说明标准是否预先设定；逐组报告未纳入分析的动物、实验单元或数据点及原因，无排除也要明说；每个分析报告各组准确的 n。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 事后挑选数据会引入偏倚，必须让读者看到排除是否预先设定。
+        check: 是否说明了纳入排除标准、排除数量与原因，并逐分析给出各组 n？
+        verbatim_safe: false
+        fix_hint: 在结果或方法中补齐排除流程与各分析 n。
+        note: OCR 在条目 3 有粘连（establishedapriori），故只给要点不抄原文。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 3}
+      - id: arrive_4
+        message: 说明随机化与混杂因素控制
+        description: 说明是否用随机化把实验单元分配到对照与处理组，用了就给出随机序列的生成方法；描述为减少处理顺序、测量顺序或笼位等混杂因素采取的策略，未控制要明说。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 非随机分配与未控制的混杂会系统性扭曲组间比较。
+        check: 是否说明随机化有无、随机序列生成方法与混杂因素控制策略？
+        verbatim_safe: true
+        fix_hint: 在方法中补随机化与混杂控制说明。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 4}
+      - id: arrive_5
+        message: 说明各阶段谁知晓分组
+        description: 描述在分配、实验实施、结果评估与数据分析各阶段，谁知道动物属于哪一组。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 未盲法评估容易受期望影响，读者需要知道盲法覆盖到哪一步。
+        check: 是否分阶段说明分配、实施、结果评估与数据分析的盲法情况？
+        verbatim_safe: true
+        fix_hint: 补盲法实施与揭盲时点。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 5}
+      - id: arrive_6
+        message: 定义全部结局指标并指明主要指标
+        description: 清楚定义所有评估的结局指标；假设检验研究要指明主要结局指标，即用于确定样本量的那个指标。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 主要指标不明确会导致事后挑选显著结果。
+        check: 是否列出全部结局指标并标明主要结局指标？
+        verbatim_safe: true
+        fix_hint: 在方法中补结局指标清单与主要指标。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 6}
+      - id: arrive_7
+        message: 说明统计方法与假设检验
+        description: 给出每个分析使用的统计方法与软件；说明是否检查统计假设以及假设不满足时如何处理。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 统计方法不透明无法判断结论是否成立。
+        check: 是否逐分析给出统计方法、软件与假设检查处理？
+        verbatim_safe: true
+        fix_hint: 补统计方法、软件版本与假设检查。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 7}
+      - id: arrive_8
+        message: 交代动物品系、性别、年龄与来源
+        description: 提供物种、品系与亚系、性别、年龄或发育阶段、必要时体重；并补充来源、健康或免疫状态、基因修饰状态、基因型与既往操作。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 动物背景决定结果外推范围与可重复性。
+        check: 是否给出物种、品系、性别、年龄或发育阶段及来源与健康状态？
+        verbatim_safe: true
+        fix_hint: 在动物一节补齐品系、性别、年龄、来源与健康状态。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 8}
+      - id: arrive_9
+        message: 实验操作写到可复现
+        description: 对每组（含对照）描述操作，包括做了什么、怎么做、用了什么、何时与频率、在哪里（含适应期）以及为什么这样做。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 操作细节缺失是动物实验不可重复的主要原因之一。
+        check: 是否按组说明操作内容、时机、地点与理由？
+        verbatim_safe: true
+        fix_hint: 补操作细节、时间线与适应期。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 9}
+      - id: arrive_10
+        message: 报告描述统计、变异与效应量
+        description: 对每个实验（含独立重复）报告各组的描述统计与变异度量，适用时给出效应量及置信区间。
+        spec: arrive_2
+        applicability: animal_study
+        severity: warning
+        kind: assertion
+        rationale: 只有 p 值不足以判断效应大小与不确定性。
+        check: 是否逐组报告描述统计、变异度量与效应量置信区间？
+        verbatim_safe: true
+        fix_hint: 补均值或中位数、变异度量与效应量。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Essential 10", item: 10}
+  - title: Recommended Set（补充背景）
+    anchor: recommended
+    items:
+      - id: arrive_11
+        message: 摘要覆盖目标、物种、方法与结论
+        description: 提供研究目标、动物物种、品系与性别、关键方法、主要发现与研究结论的准确摘要。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 摘要常是读者唯一会读的部分，必须能独立说明研究。
+        check: 摘要是否包含目标、物种品系性别、关键方法、主要发现与结论？
+        verbatim_safe: true
+        fix_hint: 按条目补齐摘要要素。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 11}
+      - id: arrive_12
+        message: 给出科学背景与模型选择理由
+        description: 提供足够背景说明研究理由与实验路径；解释所用物种与模型如何回应科学目标，并说明与人类生物学的相关性。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 模型是否合适需要背景信息支撑。
+        check: 是否说明科学背景、实验路径与模型选择理由？
+        verbatim_safe: true
+        fix_hint: 在引言补背景与模型理由。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 12}
+      - id: arrive_13
+        message: 明确研究问题、目标与假设
+        description: 清楚描述研究问题、研究目标，适用时给出要检验的具体假设。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 问题不明确会让设计与分析失去锚点。
+        check: 是否明确写出研究问题、目标与假设？
+        verbatim_safe: true
+        fix_hint: 在引言末尾写清研究问题与假设。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 13}
+      - id: arrive_14
+        message: 给出伦理审批与许可信息
+        description: 提供批准动物使用的伦理审查委员会名称，以及相关许可或方案编号；未申请或未获批准要说明理由。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 伦理审批是动物研究合规性的基本证据。
+        check: 是否给出伦理审查机构与许可编号，或未审批的理由？
+        verbatim_safe: true
+        fix_hint: 补伦理批件名称与编号。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 14}
+      - id: arrive_15
+        message: 交代饲养与环境丰富条件
+        description: 提供饲养与照料条件细节，包括环境丰富措施。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 饲养条件会影响生理与行为结局。
+        check: 是否说明饲养条件与环境丰富？
+        verbatim_safe: true
+        fix_hint: 补笼具、密度、光照、温度与丰富措施。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 15}
+      - id: arrive_16
+        message: 报告减痛措施、不良事件与安乐死终点
+        description: 描述为减少疼痛、痛苦与不适采取的措施；报告预期或非预期不良事件；说明设定的安乐死终点、监测体征与频率，未设终点要明说。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 动物福利信息也是结果解释与伦理评价的一部分。
+        check: 是否报告减痛措施、不良事件与安乐死终点？
+        verbatim_safe: true
+        fix_hint: 补福利措施与安乐死终点。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 16}
+      - id: arrive_17
+        message: 解释结果并讨论局限
+        description: 结合研究目标、假设、现有理论与相关文献解释结果；评论研究局限，包括潜在偏倚、动物模型局限与结果不精确性。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 不讨论局限会把局部结果误当成普遍结论。
+        check: 讨论是否覆盖结果解释、偏倚来源与模型局限？
+        verbatim_safe: true
+        fix_hint: 在讨论中补局限与偏倚。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 17}
+      - id: arrive_18
+        message: 讨论外推与转化
+        description: 评论研究结果能否以及如何外推到其他物种或实验条件，适用时说明与人类生物学的相关性。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 外推边界不清会导致过度解读。
+        check: 是否讨论结果可外推的范围与条件？
+        verbatim_safe: true
+        fix_hint: 补外推与转化讨论。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 18}
+      - id: arrive_19
+        message: 声明是否有预注册方案
+        description: 说明研究前是否准备了包含研究问题、关键设计与分析计划的方案，以及是否注册、注册在哪里。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 预注册能约束事后改设计或改分析。
+        check: 是否声明方案有无预注册及注册位置？
+        verbatim_safe: true
+        fix_hint: 补预注册声明或说明未注册。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 19}
+      - id: arrive_20
+        message: 说明数据可获取性
+        description: 提供声明说明研究数据是否可得、在哪里可得。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 数据可得性是复核与二次分析的前提。
+        check: 是否说明数据是否公开、在哪里获取？
+        verbatim_safe: true
+        fix_hint: 补数据可得性声明。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 20}
+      - id: arrive_21
+        message: 声明利益冲突与资助
+        description: 声明任何财务与非财务潜在利益冲突，没有也要声明；列出全部资助来源（含资助编号）以及资助方在设计、分析与报告中的作用。
+        spec: arrive_2
+        applicability: animal_study
+        severity: advice
+        kind: judgement
+        rationale: 利益冲突与资助角色影响结论可信度。
+        check: 是否声明利益冲突、资助来源与资助方角色？
+        verbatim_safe: true
+        fix_hint: 补利益冲突与资助声明。
+        source: {doc: "ARRIVE 2.0 (7TBDJHD5)", section: "Recommended Set", item: 21}

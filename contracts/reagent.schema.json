@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/reagent.schema.json",
+  "title": "reagent",
+  "description": "library/reagents/<id>.json。见 docs/architecture/08_契约与文件格式.md §7.2。",
+  "type": "object",
+  "required": [
+    "schema_version", "kind", "id", "reagent_type",
+    "target_conc", "target_unit", "solvent", "volume_ml", "batch", "prepared_on"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^\\d+\\.\\d+$" },
+    "kind": { "const": "reagent" },
+    "id": { "type": "string", "minLength": 1 },
+    "reagent_type": { "type": "string", "enum": ["stock", "working", "kit", "buffer"] },
+    "entity_id": { "type": "string" },
+    "target_conc": { "type": "number" },
+    "target_unit": {
+      "type": "string",
+      "description": "core 归一后的浓度单位短符号；写入前 normalize_conc_unit。",
+      "enum": [
+        "M", "mM", "uM", "nM", "pM",
+        "g/l", "mg/ml", "mg/l", "ug/ml", "ug/l", "ng/ml", "ng/l",
+        "w/v%", "wt%", "vol%"
+      ]
+    },
+    "solvent": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "concentration": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "b-881：助溶剂浓度，可选。旧试剂对象没有此字段照读；工作液勾选到设计组时同步到组助溶剂浓度。"
+        },
+        "unit": {
+          "type": "string",
+          "description": "b-881：助溶剂浓度单位，可选；写法与 target_unit 同一套短符号。缺省时不覆盖已有单位。",
+          "enum": [
+            "M", "mM", "uM", "nM", "pM",
+            "g/l", "mg/ml", "mg/l", "ug/ml", "ug/l", "ng/ml", "ng/l",
+            "w/v%", "wt%", "vol%"
+          ]
+        }
+      }
+    },
+    "volume_ml": { "type": "number", "exclusiveMinimum": 0 },
+    "batch": { "type": "string" },
+    "prepared_on": { "type": "string", "format": "date" },
+    "expires_on": { "type": "string", "format": "date" },
+    "notes": { "type": "string" },
+    "revisions": {
+      "type": "array",
+      "description": "b-693：覆盖写前的修订记录（只增不改）。每条含时间、理由与逐字段旧值/新值；理由必填。",
+      "items": {
+        "type": "object",
+        "required": ["revised_at", "reason", "changes"],
+        "properties": {
+          "revised_at": {
+            "type": "string",
+            "description": "修改发生时间（UTC ISO 8601）。"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "修改理由（ALCOA：修改需注明日期与理由），必填。"
+          },
+          "changes": {
+            "type": "object",
+            "description": "改了哪些字段：字段名 → {old, new}。",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["old", "new"],
+              "properties": {
+                "old": {},
+                "new": {}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,532 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/experiment.toxj.schema.json",
+  "title": "experiment.toxj",
+  "description": "一个实验一个文件。见 docs/architecture/08_契约与文件格式.md §3、§4；板对象与 plate.schema.json 等价（内联副本，避免跨文件 $ref）。schema 2.0（b-387）：实验目的 purpose + 检测指标 assays 两层；type 保留为 deprecated 别名，旧 1.0 文件仍可读（purpose 缺失时由 type 迁移）。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "exp_id",
+    "design"
+  ],
+  "anyOf": [
+    {
+      "required": [
+        "purpose"
+      ]
+    },
+    {
+      "required": [
+        "type"
+      ]
+    }
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$"
+    },
+    "kind": {
+      "const": "experiment"
+    },
+    "exp_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "purpose": {
+      "type": "string",
+      "enum": [
+        "acute_toxicity",
+        "antioxidant_capacity",
+        "qpcr",
+        "other",
+        "chronic_toxicity"
+      ],
+      "description": "实验目的（新语义，2.0 起；b-812 加 chronic_toxicity）"
+    },
+    "assays": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "BCA",
+          "MDA",
+          "SOD",
+          "GPx",
+          "CAT",
+          "qPCR"
+        ]
+      },
+      "description": "用户勾选的检测指标；required_assays（如 BCA）不写进文件，由 purpose 派生"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "acute_toxicity",
+        "antioxidant_capacity",
+        "qpcr",
+        "other",
+        "chronic_toxicity",
+        "bca",
+        "mda",
+        "sod",
+        "gpx",
+        "cat"
+      ],
+      "deprecated": true,
+      "description": "deprecated：purpose 的旧别名，仅保留一个主版本；旧值读入时自动迁移"
+    },
+    "title": {
+      "type": "string"
+    },
+    "design": {
+      "type": "object",
+      "required": [
+        "groups",
+        "n_per_group",
+        "replicates"
+      ],
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "role"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^\\S+$",
+                "description": "组编号；不能含空格等空白字符（b-825：分析按显示名的前导组编号归并新旧记录）"
+              },
+              "label": {
+                "type": "string",
+                "description": "组标签（b-825 起可留空；留空时记录列只用组编号）"
+              },
+              "animals_per_group": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "组内动物数：这一组放几只动物。与生物学重复数相互独立，新建时默认取生物学重复数（b-627）"
+              },
+              "n": {
+                "type": "integer",
+                "minimum": 1,
+                "deprecated": true,
+                "description": "已移除：b-627 前的「样本数」（当时恒等于生物学重复数）。旧文件读入时迁移为 animals_per_group，写回只写新键"
+              },
+              "dose": {
+                "type": "number"
+              },
+              "dose_unit": {
+                "type": "string"
+              },
+              "control_type": {
+                "type": "string",
+                "enum": [
+                  "blank",
+                  "solvent"
+                ]
+              },
+              "uses_vehicle": {
+                "type": "boolean"
+              },
+              "vehicle_concentration": {
+                "type": "number"
+              },
+              "vehicle_unit": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string",
+                "enum": [
+                  "control",
+                  "test"
+                ]
+              },
+              "reagent_refs": {
+                "type": "array",
+                "description": "组级试剂引用（b-762，A6）：通常是工作液 / 试剂盒 / 缓冲液；对实验级 design.reagent_refs 是补充，不做覆盖。parent_id 指向稀释来源母液。",
+                "items": {
+                  "$ref": "#/$defs/groupReagentRef"
+                }
+              }
+            }
+          }
+        },
+        "n_per_group": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "replicates": {
+          "type": "object",
+          "required": [
+            "biological",
+            "technical"
+          ],
+          "properties": {
+            "biological": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "technical": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "protocol": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "route": {
+          "type": "string"
+        },
+        "duration_days": {
+          "type": "number"
+        },
+        "observation": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "range_finding",
+            "definitive"
+          ]
+        },
+        "observation_hours": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "exposure_mode": {
+          "type": "string",
+          "enum": [
+            "static",
+            "semi_static",
+            "flow_through"
+          ]
+        },
+        "renewal_frequency": {
+          "type": "string"
+        },
+        "animals_per_unit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "每皿（每个暴露容器 / 实验单元）只数；与 groups[].animals_per_group（组内动物数）是两个口径：前者每容器只数，后者整组动物只数"
+        },
+        "period": {
+          "type": "string",
+          "enum": ["subchronic_28d", "subchronic_90d", "chronic"],
+          "description": "慢性周期档位（b-812）：亚慢性 28 天 / 亚慢性 90 天 / 慢性。软件只记录，不判是否合规"
+        },
+        "dosing_frequency": {
+          "type": "string",
+          "description": "给药频率（b-812）：自由文本；前端给预设（每日 1 次 / 隔天一次 / 每周 5 次），也可自定义"
+        },
+        "observation_timepoints": {
+          "type": "array",
+          "items": {"type": "integer", "minimum": 0},
+          "description": "观察时点（整数天）列表（b-812）。只存结构，软件不自动展开给药 / 观察日程"
+        },
+        "endpoints": {
+          "type": "array",
+          "description": "终点清单（b-812）：name 与记录长表 series 字字对齐；unit 可空；timepoints 是该终点自己的观察时点（空 = 沿用 observation_timepoints）",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "additionalProperties": true,
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "unit": {"type": "string"},
+              "timepoints": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+            }
+          }
+        },
+        "acute_enabled_rules": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "TG202-14-01",
+              "TG202-14-02",
+              "TG202-14-03",
+              "TG202-15-01",
+              "TG202-15-02",
+              "TG202-16-01A",
+              "TG202-17-01",
+              "TG202-17-02",
+              "TG202-17-03",
+              "TG202-17-04",
+              "ACUTE-VEH-01",
+              "ACUTE-VEH-02",
+              "ACUTE-VEH-03"
+            ]
+          },
+          "description": "实验级显式启用的判据编号；默认不适用集合（全局设置）里被启用的规则走原判定逻辑。§16 拆为 16-01A（每浓度 5 只，可启用）与 16-01B（≤48 h / 不设重复，始终适用、不可启用或关闭）"
+        },
+        "vehicle": {
+          "type": "object",
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "entity_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "concentration": {
+              "type": "number"
+            },
+            "unit": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "entity",
+                "manual"
+              ]
+            }
+          }
+        },
+        "reagent_refs": {
+          "type": "array",
+          "description": "实验级试剂引用（b-762，A6）：通常是母液（stock），配一次、多组共用。组级 groups[].reagent_refs 是补充，不做覆盖。契约不硬绑 reagent_type 与层级。",
+          "items": {
+            "$ref": "#/$defs/reagentRef"
+          }
+        }
+      }
+    },
+    "plate_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+      }
+    },
+    "purity_pct": {
+      "type": "number"
+    },
+    "exposure_baselines": {
+      "type": "array",
+      "description": "引用的环境基准（b-440）：存 id + 引用时快照；实体 append-only，快照冻结当时取值",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "concentration",
+          "unit",
+          "medium",
+          "captured_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "concentration": {
+            "type": "number"
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1
+          },
+          "medium": {
+            "type": "string",
+            "enum": [
+              "water",
+              "sediment",
+              "pore_water",
+              "soil",
+              "biota"
+            ]
+          },
+          "basis": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "dry",
+              "wet",
+              null
+            ]
+          },
+          "doi": {
+            "type": "string"
+          },
+          "doi_verdict": {
+            "type": "string",
+            "enum": [
+              "exists",
+              "not_found",
+              "error"
+            ]
+          },
+          "captured_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
+    },
+    "nominal_conc": {
+      "type": "number"
+    },
+    "nominal_conc_unit": {
+      "type": "string",
+      "enum": [
+        "mg/mL",
+        "mg/kg",
+        "µg/mL",
+        "mM",
+        "µM",
+        "%",
+        "µL"
+      ]
+    },
+    "measured_conc": {
+      "type": "number"
+    },
+    "measured_conc_unit": {
+      "type": "string",
+      "enum": [
+        "mg/mL",
+        "mg/kg",
+        "µg/mL",
+        "mM",
+        "µM",
+        "%",
+        "µL"
+      ]
+    },
+    "solvent": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_conc_pct": {
+          "type": "number"
+        }
+      }
+    },
+    "solubility_limit": {
+      "type": "number"
+    },
+    "solubility_limit_unit": {
+      "type": "string",
+      "enum": [
+        "mg/mL",
+        "mg/kg",
+        "µg/mL",
+        "mM",
+        "µM",
+        "%",
+        "µL"
+      ]
+    },
+    "reagents_used": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "reagentRef": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "description": "对试剂库某一瓶的引用（b-762，A5）：id 是引用本体，其余是引用时刻的快照，库里的值改了不自动回填。实验级通常装母液（stock）。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "target_conc": {
+          "type": "number"
+        },
+        "target_unit": {
+          "type": "string"
+        },
+        "solvent": {
+          "type": [
+            "object",
+            "string"
+          ],
+          "description": "引用时快照：试剂库的 solvent 原样（通常是 {\"name\": ...}）"
+        },
+        "batch": {
+          "type": "string"
+        }
+      }
+    },
+    "groupReagentRef": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "description": "组级试剂引用（b-762，A6）：通常装工作液 / 试剂盒 / 缓冲液；parent_id 指向稀释来源的母液。快照字段同 reagentRef。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "target_conc": {
+          "type": "number"
+        },
+        "target_unit": {
+          "type": "string"
+        },
+        "solvent": {
+          "type": [
+            "object",
+            "string"
+          ]
+        },
+        "batch": {
+          "type": "string"
+        },
+        "parent_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "这瓶工作液从哪瓶母液稀释来（引用实验级 reagent_refs 或试剂库里的母液 id）"
+        }
+      }
+    }
+  }
+}

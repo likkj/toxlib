@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/analysis.manifest.schema.json",
+  "title": "analysis.manifest",
+  "description": "analysis/<analysis_id>/manifest.json：一份分析产物的清单（方法 / 输入记录 / 参数 / 产物 sha256）。由 adapters/analysis/storage.py::write_analysis 写出，读侧按 artifacts[].sha256 复核完整性。",
+  "type": "object",
+  "required": [
+    "schema_version", "analysis_id", "created_at", "method", "method_version",
+    "experiment", "record_ids", "params", "warnings", "has_figure", "artifacts"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "analysis_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "created_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "method": { "type": "string", "minLength": 1 },
+    "method_version": { "type": "string", "minLength": 1 },
+    "experiment": { "type": ["string", "null"] },
+    "record_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "params": { "type": "object" },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "has_figure": { "type": "boolean" },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "path", "sha256", "size"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "size": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

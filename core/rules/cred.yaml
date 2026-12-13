@@ -1,0 +1,1222 @@
+id: cred
+title: CRED 生态毒理数据报告与评价准则
+spec: cred
+description: CRED 的可靠性类别 R1 到 R4、二十条可靠性判据、相关性类别 C1 到 C4、十三条相关性判据与五十条报告建议。
+source: {doc: "CRED (9JWA5DRB)", ref: "10.1002/etc.3259"}
+sections:
+  - title: Table 1 可靠性类别
+    anchor: reliability-categories
+    items:
+      - id: cred_r1
+        message: R1 无限制可靠
+        description: 该研究的全部关键可靠性判据均满足；设计实施良好，不含影响可靠性的缺陷。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: R1 可作为该用途下可靠性最高的证据。
+        check: 全部关键可靠性判据是否满足且无影响可靠性的缺陷？
+        verbatim_safe: true
+        clause_text: "Reliable without restrictions: All critical reliability criteria for this study are fulfilled."
+        fix_hint: 保留评价依据与判据逐项结论。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 1", score: "R1"}
+      - id: cred_r2
+        message: R2 有限制可靠
+        description: 研究总体设计与实施良好，但文档或设置可能存在一些轻微缺陷。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: R2 数据可用，但需说明限制及对外推的影响。
+        check: 研究是否总体良好但存在轻微文档或设置缺陷？
+        verbatim_safe: true
+        clause_text: "Reliable with restrictions: The study is generally well designed and performed, but some minor flaws in the documentation or setup may be present."
+        fix_hint: 列出限制及影响。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 1", score: "R2"}
+      - id: cred_r3
+        message: R3 不可靠
+        description: 并非全部关键可靠性判据满足；研究设计或实施存在明显缺陷。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: R3 数据一般不宜直接用于风险结论。
+        check: 是否有明显设计或实施缺陷、关键判据未满足？
+        verbatim_safe: true
+        clause_text: "Not reliable: Not all critical reliability criteria for this study are fulfilled."
+        fix_hint: 说明不可靠原因。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 1", score: "R3"}
+      - id: cred_r4
+        message: R4 不可归类
+        description: 缺少评价所需信息，例如只有摘要或二次文献，或关键参数文档不足。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 信息不足时不能给出可靠性结论。
+        check: 是否因信息不足而无法评价一个或多个关键参数？
+        verbatim_safe: true
+        clause_text: "Not assignable: Information needed to make an assessment of the study is missing."
+        fix_hint: 获取原始报告或补资料后再评。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 1", score: "R4"}
+  - title: Table 2 可靠性判据
+    anchor: reliability-criteria
+    items:
+      - id: cred_c1
+        message: 是否使用指南或改良指南方法
+        description: 判断研究是否采用 OECD、ISO 等指南方法或改良指南；指南本身不保证可靠，不能作为关键判据单独使用。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 指南方法便于比较，但设计与实施缺陷仍会使其不可靠。
+        check: 是否使用指南或改良指南方法，并说明改良之处？
+        verbatim_safe: true
+        clause_text: "Is a guideline method (e.g., OECD/ISO) or modified guideline used?"
+        fix_hint: 说明指南版本与偏离。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 1}
+      - id: cred_c2
+        message: 是否在 GLP 条件下实施
+        description: 判断研究是否在 GLP 条件下完成；GLP 反映文档质量，不直接等于可靠性，不应作为唯一关键判据。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: GLP 有助于透明评价，但不能代替设计与实施质量判断。
+        check: 是否声明 GLP 状态并给出可核查信息？
+        verbatim_safe: true
+        clause_text: "Is the test performed under GLP conditions?"
+        fix_hint: 补 GLP 声明。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 2}
+      - id: cred_c3
+        message: 是否满足有效性判据
+        description: 适用时检查对照存活、生长等指南规定的有效性判据是否满足。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 有效性判据不满足时结果不能按指南解释。
+        check: 对照存活、生长等有效性判据是否满足？
+        verbatim_safe: true
+        clause_text: "If applicable, are validity criteria fulfilled (e.g., control survival, growth)?"
+        fix_hint: 补有效性判据核对结果。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 3}
+      - id: cred_c4
+        message: 对照是否适当
+        description: 检查是否设置适当对照，包括阴性对照、溶剂对照与必要时的阳性对照；使用溶剂时必须设同浓度溶剂对照。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 没有适当对照无法区分处理效应与系统漂移。
+        check: 是否按受试物与指南设置阴性、溶剂与阳性对照？
+        verbatim_safe: true
+        clause_text: "Are appropriate controls performed (e.g., solvent control, negative and positive controls)?"
+        fix_hint: 补缺失对照。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 4}
+      - id: cred_c5
+        message: 受试物是否被明确识别
+        description: 检查受试物是否以名称或 CAS 号明确识别，结果是否针对正确物质报告；盐类要说明盐型与结果口径。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 物质身份不明时结果无法归因。
+        check: 是否以名称或 CAS 号识别受试物并说明盐型与报告口径？
+        verbatim_safe: true
+        clause_text: "Is the test substance identified with name or CAS number? Are test results reported for the appropriate compound?"
+        fix_hint: 补名称、CAS 号与盐型。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 5}
+      - id: cred_c6
+        message: 纯度是否报告或来源可信
+        description: 检查是否报告受试物纯度，或其来源是否可信；纯度通常应不低于 80%，但需逐案判断杂质影响。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 杂质可能显著改变毒性。
+        check: 是否报告纯度或给出可信来源，并评估杂质影响？
+        verbatim_safe: true
+        clause_text: "Is the purity of the test substance reported? Or, is the source of the test substance trustworthy?"
+        fix_hint: 补纯度与来源。
+        note: 纯度 80% 阈值在 Table 2 说明正文，不在判据单元格内。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 6}
+      - id: cred_c7
+        message: 制剂或杂质是否影响结果
+        description: 使用制剂或存在杂质时，检查其他成分是否产生效应，制剂中受试物含量是否已知。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 制剂辅料可能本身有毒或改变暴露。
+        check: 是否说明制剂成分、受试物含量与辅料效应？
+        verbatim_safe: true
+        clause_text: "If a formulation is used or if impurities are present: Do other ingredients in the formulation exert an effect? Is the amount of test substance in the formulation known?"
+        fix_hint: 补制剂成分与对照设计。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 7}
+      - id: cred_c8
+        message: 试验生物是否描述充分
+        description: 检查是否描述生物的科学名称、体重、长度、生长、年龄或生活史阶段、品系或克隆、适用时的性别。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 生物背景决定结果的可比性与外推。
+        check: 是否给出物种、规格、年龄或生活史阶段与品系？
+        verbatim_safe: true
+        clause_text: "Are the organisms well described (e.g., scientific name, weight, length, growth, age/life stage, strain/clone, gender if appropriate)?"
+        fix_hint: 补试验生物描述。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 8}
+      - id: cred_c9
+        message: 来源可信且已适应、未预暴露
+        description: 检查试验生物是否来自可信来源、是否适应试验条件、是否未预先暴露于受试物或其他非预期胁迫。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 预暴露或未适应个体会改变敏感性。
+        check: 是否说明来源、适应期与无预暴露？
+        verbatim_safe: true
+        clause_text: "Are the test organisms from a trustworthy source and acclimatized to test conditions? Have the organisms not been pre-exposed to test compound or other unintended stressors?"
+        fix_hint: 补来源与适应记录。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 9}
+      - id: cred_c10
+        message: 试验系统是否适合受试物
+        description: 结合受试物理化性质，检查试验系统是否适合，考虑挥发、水解、光解与吸附等行为。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 系统不适合会让实际暴露偏离设计。
+        check: 是否根据理化性质选择并说明试验系统？
+        verbatim_safe: true
+        clause_text: "Is the experimental system appropriate for the test substance, taking into account its physicochemical characteristics?"
+        fix_hint: 补系统选择依据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 10}
+      - id: cred_c11
+        message: 试验系统是否适合试验生物
+        description: 检查介质或试验用水、投喂、水质、温度、光暗、pH 与溶氧等条件是否适合试验生物，并在试验期间保持稳定。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 条件不适或波动会造成非处理相关效应。
+        check: 试验条件是否适合物种并在试验期间稳定？
+        verbatim_safe: true
+        clause_text: "Is the experimental system appropriate for the test organism (e.g., choice of medium or test water, feeding, water characteristics, temperature, light/dark conditions, pH, oxygen content)? Have conditions been stable during the test?"
+        fix_hint: 补条件监测记录。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 11}
+      - id: cred_c12
+        message: 浓度是否低于溶解度并正确使用溶剂
+        description: 检查暴露浓度是否低于水溶解度（计入溶剂影响）；使用溶剂时溶剂浓度应在适当范围，并设溶剂对照；溶剂用量宜不超过 0.01%。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 超过溶解度会沉淀，溶剂过量会带来额外毒性。
+        check: 最高浓度是否低于溶解度，溶剂是否在允许范围并有溶剂对照？
+        verbatim_safe: true
+        clause_text: "Were exposure concentrations below the limit of water solubility (taking the use of a solvent into account)? If a solvent is used, is the solvent within the appropriate range and is a solvent control included?"
+        fix_hint: 补溶解度依据与溶剂对照。
+        note: 溶剂 0.01% 上限在 Table 2 说明正文。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 12}
+      - id: cred_c13
+        message: 浓度间距是否合理
+        description: 检查暴露浓度之间的间距是否按指南或剂量反应设计合理设置。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 间距过大或过小会影响终点估计。
+        check: 浓度序列与间距是否有依据？
+        verbatim_safe: true
+        clause_text: "Is correct spacing between exposure concentrations applied?"
+        fix_hint: 补浓度设置依据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 13}
+      - id: cred_c14
+        message: 暴露时长是否明确
+        description: 检查是否明确暴露持续时间，并与终点和物种要求匹配。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 时长不明会使终点无法比较。
+        check: 是否报告暴露时长并说明其适当性？
+        verbatim_safe: true
+        clause_text: "Is the exposure duration defined?"
+        fix_hint: 补暴露时长。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 14}
+      - id: cred_c15
+        message: 化学分析是否足以核实浓度
+        description: 检查是否对试验期间受试物浓度做了足够频次与质量的化学分析，以核实实际暴露。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 不给实测浓度就无法知道真实暴露。
+        check: 是否报告实测浓度、采样时点与分析方法？
+        verbatim_safe: true
+        clause_text: "Are chemical analyses adequate to verify concentrations of the test substance over the duration of the study?"
+        fix_hint: 补浓度实测数据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 15}
+      - id: cred_c16
+        message: 生物量负载是否在合理范围
+        description: 检查试验系统内生物量负载是否在适当范围，例如低于 1 g/L，避免缺氧或负载过高。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 负载过高会改变水质与暴露。
+        check: 生物量负载是否报告并处于合理范围？
+        verbatim_safe: true
+        clause_text: "Is the biomass loading of the organisms in the test system within the appropriate range (e.g., <1 g/L)?"
+        fix_hint: 补生物量负载计算。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 16}
+      - id: cred_c17
+        message: 重复数与每重复生物数是否足够
+        description: 检查对照与各试验浓度是否有足够重复数，每个重复是否有足够生物数；要求 n 足够并说明各组不等 n 的理由。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 重复不足会降低统计功效，但 CRED 不要求各组 n 必须相等。
+        check: 对照与各浓度重复数、每重复生物数是否足够并说明了设计依据？
+        verbatim_safe: true
+        clause_text: "Is a sufficient number of replicates used? Is a sufficient number of organisms per replicate used for all controls and test concentrations?"
+        fix_hint: 补重复数依据或不等 n 的理由。
+        note: CRED 只要求重复数足够，不要求各组 n 相等；据此改写。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 17}
+      - id: cred_c18
+        message: 统计方法是否适当
+        description: 检查是否使用与设计、终点和数据分布相符的统计方法，并说明软件与假设处理。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 统计方法不当会给出错误终点或显著性。
+        check: 统计方法、软件与假设检查是否说明且适当？
+        verbatim_safe: true
+        clause_text: "Are appropriate statistical methods used?"
+        fix_hint: 补统计方法说明。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 18}
+      - id: cred_c19
+        message: 是否观察到浓度反应且响应显著
+        description: 检查是否得到浓度反应曲线以及响应是否具有统计显著性，并说明与生物学意义的关系。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 无浓度反应或响应不显著会限制终点解释。
+        check: 是否报告浓度反应曲线与显著性判断？
+        verbatim_safe: true
+        clause_text: "Is a concentration-response curve observed? Is the response statistically significant?"
+        fix_hint: 补浓度反应图与统计结果。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 19}
+      - id: cred_c20
+        message: 是否足以复核终点计算
+        description: 检查是否提供对照数据、浓度反应曲线等足够数据，以复核终点与有效性判据的计算。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 不能复核的计算无法确认终点正确。
+        check: 是否提供复核终点与有效性判据所需的原始或汇总数据？
+        verbatim_safe: true
+        clause_text: "Are sufficient data available to check the calculation of endpoints and (if applicable) validity criteria (e.g., control data, concentration-response curves)?"
+        fix_hint: 补对照与浓度反应数据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 2", criterion: 20}
+  - title: Table 3 相关性类别
+    anchor: relevance-categories
+    items:
+      - id: cred_rel_cat1
+        message: C1 无限制相关
+        description: 研究对所评价的用途具有相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: C1 可直接用于该监管用途。
+        check: 研究是否完全适合所评价的用途？
+        verbatim_safe: true
+        clause_text: "Relevant without restrictions: The study is relevant for the purpose for which it is evaluated."
+        fix_hint: 保留相关性论证。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 3", score: "C1"}
+      - id: cred_rel_cat2
+        message: C2 有限制相关
+        description: 研究对所评价的用途只有有限相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: C2 可用但需说明外推限制。
+        check: 研究的限制是否使其只部分适合该用途？
+        verbatim_safe: true
+        clause_text: "Relevant with restrictions: The study has limited relevance for the purpose for which it is evaluated."
+        fix_hint: 列出限制。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 3", score: "C2"}
+      - id: cred_rel_cat3
+        message: C3 不相关
+        description: 研究对所评价的用途不相关。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: C3 不宜用于该用途的结论。
+        check: 研究是否与所评价的用途不匹配？
+        verbatim_safe: true
+        clause_text: "Not relevant: The study is not relevant for the purpose for which it is evaluated."
+        fix_hint: 说明不相关原因。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 3", score: "C3"}
+      - id: cred_rel_cat4
+        message: C4 不可归类
+        description: 研究细节不足（只有摘要或二次文献），或文档不足以评价一个或多个关键参数的相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 信息不足时不能判断相关性。
+        check: 是否因细节不足而无法评价相关性？
+        verbatim_safe: true
+        clause_text: "Not assignable: Studies that do not give sufficient details since the result is presented in abstracts or secondary literature or studies of which the documentation is not sufficient for assessment of relevance for one or more vital parameters."
+        fix_hint: 获取原始资料后再评。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 3", score: "C4"}
+  - title: Table 4 相关性判据
+    anchor: relevance-criteria
+    items:
+      - id: cred_rel1
+        message: 物种是否属于评价区室
+        description: 所测物种是否与所评价的环境区室相关。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 区室不匹配的物种不能直接代表目标生态风险。
+        check: 所测物种是否属于目标区室的代表类群？
+        verbatim_safe: true
+        clause_text: "Is the species tested relevant for the compartment under evaluation?"
+        fix_hint: 补物种与区室的对应关系。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 1}
+      - id: cred_rel2
+        message: 生物是否适合所测化合物
+        description: 所测生物是否对该化合物的作用方式具有相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 敏感性与作用靶标不匹配会低估或高估风险。
+        check: 所测生物是否对受试物的作用方式敏感且相关？
+        verbatim_safe: true
+        clause_text: "Are the organisms tested relevant for the tested compound?"
+        fix_hint: 补生物选择理由。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 2}
+      - id: cred_rel3
+        message: 终点是否适合监管目的
+        description: 所报告终点是否适合该监管用途的评价目标。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 终点不对应保护目标时数据无法支撑决策。
+        check: 终点是否对应监管保护目标？
+        verbatim_safe: true
+        clause_text: "Are the reported endpoints appropriate for the regulatory purpose?"
+        fix_hint: 补终点与保护目标的对应。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 3}
+      - id: cred_rel4
+        message: 终点是否对应作用方式
+        description: 所报告终点是否适合所研究的效应或受试物的作用方式。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 终点与作用方式脱节会误读效应。
+        check: 终点是否与受试物作用方式一致？
+        verbatim_safe: true
+        clause_text: "Are the reported endpoints appropriate for the investigated effects or the mode of action of the test substance?"
+        fix_hint: 补作用方式与终点的关系。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 4}
+      - id: cred_rel5
+        message: 效应是否在种群水平相关
+        description: 所观察效应是否在种群水平上具有相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 个体或分子效应不一定转化为种群风险。
+        check: 效应是否能与种群水平的保护目标建立联系？
+        verbatim_safe: true
+        clause_text: "Is the effect relevant on a population level?"
+        fix_hint: 补效应到种群的推断链。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 5}
+      - id: cred_rel6
+        message: 效应幅度是否显著且生物学相关
+        description: 效应幅度是否具有统计显著性，并且对监管目的具有生物学相关性，例如 EC10、EC50。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 统计显著不等于生态相关。
+        check: 是否同时报告统计显著性与效应的生物学相关性？
+        verbatim_safe: true
+        clause_text: "Is the magnitude of effect statistically significant and biologically relevant for the regulatory purpose (e.g., EC10, EC50)?"
+        fix_hint: 补效应幅度与相关性判断。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 6}
+      - id: cred_rel7
+        message: 生活史阶段是否适当
+        description: 所研究的生活史阶段是否适合该物种与所评价的效应。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 不同生活史阶段敏感性差异很大。
+        check: 所研究生活史阶段是否与保护目标匹配？
+        verbatim_safe: true
+        clause_text: "Are appropriate life stages studied?"
+        fix_hint: 补生活史阶段选择理由。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 7}
+      - id: cred_rel8
+        message: 实验条件是否适合物种
+        description: 实验条件是否对受试物种相关且适当。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 条件不适合会产生非生态相关的胁迫。
+        check: 温度、水质、光照等条件是否适合该物种？
+        verbatim_safe: true
+        clause_text: "Are the experimental conditions relevant for the tested species?"
+        fix_hint: 补条件选择依据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 8}
+      - id: cred_rel9
+        message: 暴露时长是否适当
+        description: 暴露时长是否与所研究终点和物种相关且适当。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 时长过短可能漏掉慢性效应。
+        check: 暴露时长是否覆盖终点所需的效应窗口？
+        verbatim_safe: true
+        clause_text: "Is the exposure duration relevant and appropriate for the studied endpoints and species?"
+        fix_hint: 补时长依据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 9}
+      - id: cred_rel10
+        message: 恢复研究是否与评价框架相关
+        description: 若研究恢复，判断恢复信息是否与所评价的监管框架相关。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 恢复数据只在支持相应决策框架时才有用。
+        check: 恢复设计与所评价框架的目标是否一致？
+        verbatim_safe: true
+        clause_text: "If recovery is studied, is this relevant for the framework for which the study is evaluated?"
+        fix_hint: 说明恢复信息的用途。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 10}
+      - id: cred_rel11
+        message: 受试物是否代表被评估物质
+        description: 制剂、混合物、盐或转化产物情形下，所测物质是否代表且相关于被评估物质。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 测错物质会让相关性归零。
+        check: 所测物质与被评估物质是否等同或已论证可比？
+        verbatim_safe: true
+        clause_text: "In case of a formulation, other mixture, salts, or transformation products, is the substance tested representative and relevant for the substance being assessed?"
+        fix_hint: 补物质代表性论证。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 11}
+      - id: cred_rel12
+        message: 暴露情景是否对物质相关
+        description: 所测试的暴露情景是否对受试物具有环境相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 实验室情景与真实环境差异过大会削弱相关性。
+        check: 暴露情景是否覆盖该物质的实际环境行为？
+        verbatim_safe: true
+        clause_text: "Is the tested exposure scenario relevant for the substance?"
+        fix_hint: 补情景选择依据。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 12}
+      - id: cred_rel13
+        message: 暴露情景是否对物种相关
+        description: 所测试的暴露情景是否对受试物种具有相关性。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 暴露途径与物种生境不匹配会误判风险。
+        check: 暴露情景是否与该物种的生境和暴露途径一致？
+        verbatim_safe: true
+        clause_text: "Is the tested exposure scenario relevant for the species?"
+        fix_hint: 补物种暴露途径说明。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 4", criterion: 13}
+  - title: Table 5 报告建议 1 一般信息
+    anchor: reporting-general
+    items:
+      - id: cred_rep_1a
+        message: 报告研究目的
+        description: 报告研究目的。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 目的决定结果如何被使用。
+        check: 是否写明研究目的？
+        verbatim_safe: false
+        fix_hint: 补研究目的。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "1a"}
+      - id: cred_rep_1b
+        message: 描述终点
+        description: 描述所测终点及其定义。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 终点定义不清会导致误读。
+        check: 是否列出并定义终点？
+        verbatim_safe: false
+        fix_hint: 补终点定义。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "1b"}
+  - title: Table 5 报告建议 2 试验设计
+    anchor: reporting-design
+    items:
+      - id: cred_rep_2a
+        message: 是否按标准或改良标准实施
+        description: 说明研究是否按标准或改良标准（如 OECD、USEPA）实施，以及偏离。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 标准与偏离影响结果可比性。
+        check: 是否说明所用标准与改良之处？
+        verbatim_safe: false
+        fix_hint: 补标准与偏离。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "2a"}
+      - id: cred_rep_2b
+        message: 是否按 GLP 实施
+        description: 说明研究是否按 GLP 实施。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: GLP 状态影响记录可信度评价。
+        check: 是否声明 GLP 状态？
+        verbatim_safe: false
+        fix_hint: 补 GLP 声明。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "2b"}
+      - id: cred_rep_2c
+        message: 描述对照设置
+        description: 描述阴性对照、溶剂对照与阳性对照的设置。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 对照是区分处理效应的基础。
+        check: 是否说明各类对照？
+        verbatim_safe: false
+        fix_hint: 补对照描述。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "2c"}
+      - id: cred_rep_2d
+        message: 报告对照死亡、生长与异常
+        description: 报告对照的死亡、生长、发病率及其他非标准效应，如行为与着色。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 对照异常提示试验条件问题。
+        check: 是否报告对照的健康与异常观察？
+        verbatim_safe: false
+        fix_hint: 补对照观察数据。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "2d"}
+      - id: cred_rep_2e
+        message: 对照与有效性判据比较
+        description: 把对照结果与相应指南方法的有效性判据比较。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 对照未达有效性判据时结果不能按指南解释。
+        check: 是否对照指南有效性判据评价对照？
+        verbatim_safe: false
+        fix_hint: 补有效性判据对照。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "2e"}
+  - title: Table 5 报告建议 3 受试物
+    anchor: reporting-compound
+    items:
+      - id: cred_rep_3a
+        message: 识别受试物
+        description: 给出名称、CAS 号，并说明测的是盐还是母体。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 物质身份是结果归因的前提。
+        check: 是否给出名称、CAS 号与盐型？
+        verbatim_safe: false
+        fix_hint: 补识别信息。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "3a"}
+      - id: cred_rep_3b
+        message: 报告影响行为的理化性质
+        description: 报告溶解度、挥发性、稳定性（水解、光解、降解）、log Kow、可降解性与吸附等可能影响试验行为的性质。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 理化性质决定暴露是否可控。
+        check: 是否报告相关理化性质？
+        verbatim_safe: false
+        fix_hint: 补理化性质表。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "3b"}
+      - id: cred_rep_3c
+        message: 报告受试物来源
+        description: 报告受试物来源。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 来源影响纯度与批次一致性。
+        check: 是否说明受试物来源？
+        verbatim_safe: false
+        fix_hint: 补来源。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "3c"}
+      - id: cred_rep_3d
+        message: 报告纯度百分比
+        description: 报告受试物纯度百分比。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 纯度影响毒性解释。
+        check: 是否报告纯度？
+        verbatim_safe: false
+        fix_hint: 补纯度。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "3d"}
+      - id: cred_rep_3e
+        message: 报告制剂成分与杂质
+        description: 报告产品制剂组成与杂质存在情况。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 辅料与杂质可能带来额外效应。
+        check: 是否说明制剂组成与杂质？
+        verbatim_safe: false
+        fix_hint: 补制剂信息。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "3e"}
+  - title: Table 5 报告建议 4 试验生物
+    anchor: reporting-organism
+    items:
+      - id: cred_rep_4a
+        message: 报告科学名称
+        description: 报告试验生物的科学名称。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 物种身份是可比性的基础。
+        check: 是否给出科学名称？
+        verbatim_safe: false
+        fix_hint: 补科学名称。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4a"}
+      - id: cred_rep_4b
+        message: 报告体重与体长
+        description: 报告试验生物的体重与体长。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 规格影响剂量与敏感性。
+        check: 是否报告体重、体长？
+        verbatim_safe: false
+        fix_hint: 补规格。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4b"}
+      - id: cred_rep_4c
+        message: 报告年龄或生活史阶段
+        description: 报告试验生物的年龄或生活史阶段。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 生活史阶段决定敏感性。
+        check: 是否报告年龄或生活史阶段？
+        verbatim_safe: false
+        fix_hint: 补年龄或阶段。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4c"}
+      - id: cred_rep_4d
+        message: 报告生长或生殖状态
+        description: 报告试验生物的生长或生殖状态。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 生理状态影响基线反应。
+        check: 是否报告生长或生殖状态？
+        verbatim_safe: false
+        fix_hint: 补生理状态。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4d"}
+      - id: cred_rep_4e
+        message: 报告性别
+        description: 报告试验生物性别。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 性别差异可能影响毒性。
+        check: 是否报告性别？
+        verbatim_safe: false
+        fix_hint: 补性别。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4e"}
+      - id: cred_rep_4f
+        message: 报告品系或克隆
+        description: 报告试验生物品系或克隆。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 遗传背景影响结果重复性。
+        check: 是否报告品系或克隆？
+        verbatim_safe: false
+        fix_hint: 补品系或克隆。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4f"}
+      - id: cred_rep_4g
+        message: 报告来源与野外预暴露
+        description: 报告来源，野外采集生物还要说明可能的预暴露。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 预暴露会改变敏感性。
+        check: 是否报告来源与预暴露情况？
+        verbatim_safe: false
+        fix_hint: 补来源与预暴露。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4g"}
+      - id: cred_rep_4h
+        message: 报告培养处理与适应
+        description: 报告培养处理与对暴露条件的适应过程。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 适应不足会造成额外胁迫。
+        check: 是否说明培养与适应？
+        verbatim_safe: false
+        fix_hint: 补培养与适应记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "4h"}
+  - title: Table 5 报告建议 5 暴露条件
+    anchor: reporting-exposure
+    items:
+      - id: cred_rep_5a
+        message: 报告暴露方式与流量或换水
+        description: 报告暴露方式（静态、半静态、流水式等）以及流量或换水间隔。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 暴露方式决定浓度维持。
+        check: 是否说明暴露方式与流量或换水？
+        verbatim_safe: false
+        fix_hint: 补暴露方式。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5a"}
+      - id: cred_rep_5b
+        message: 报告开放或封闭系统
+        description: 说明试验系统是开放还是封闭。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 开放系统可能有挥发或污染。
+        check: 是否说明开放或封闭系统？
+        verbatim_safe: false
+        fix_hint: 补系统类型。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5b"}
+      - id: cred_rep_5c
+        message: 报告试验介质与水源
+        description: 报告试验介质组成与试验用水来源，如井水、去离子水、自来水。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 水质影响受试物形态与生物状态。
+        check: 是否说明介质与水源？
+        verbatim_safe: false
+        fix_hint: 补介质与水源。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5c"}
+      - id: cred_rep_5d
+        message: 报告温度与测量时点
+        description: 报告温度及测量时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 温度影响毒性与生物代谢。
+        check: 是否报告温度与测量时点？
+        verbatim_safe: false
+        fix_hint: 补温度记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5d"}
+      - id: cred_rep_5e
+        message: 报告 pH 与测量时点
+        description: 报告 pH 及测量时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: pH 影响受试物解离与毒性。
+        check: 是否报告 pH 与测量时点？
+        verbatim_safe: false
+        fix_hint: 补 pH 记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5e"}
+      - id: cred_rep_5f
+        message: 报告水硬度与测量时点
+        description: 报告水硬度及测量时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 硬度影响金属等受试物毒性。
+        check: 是否报告硬度与测量时点？
+        verbatim_safe: false
+        fix_hint: 补硬度记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5f"}
+      - id: cred_rep_5g
+        message: 报告电导率与测量时点
+        description: 报告电导率及测量时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 电导率反映水质与离子组成。
+        check: 是否报告电导率与测量时点？
+        verbatim_safe: false
+        fix_hint: 补电导率记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5g"}
+      - id: cred_rep_5h
+        message: 报告溶氧与测量时点
+        description: 报告溶解氧含量及测量时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 缺氧会造成额外胁迫。
+        check: 是否报告溶氧与测量时点？
+        verbatim_safe: false
+        fix_hint: 补溶氧记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5h"}
+      - id: cred_rep_5i
+        message: 报告光照强度、质量与光暗周期
+        description: 报告光照强度与质量（光源、光谱、均匀性）以及光暗条件。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 光照影响藻类生长与昼夜节律。
+        check: 是否报告光照与光暗周期？
+        verbatim_safe: false
+        fix_hint: 补光照条件。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5i"}
+      - id: cred_rep_5j
+        message: 报告投喂方案与食物组成
+        description: 报告投喂方案与食物组成。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 投喂影响生长与暴露途径。
+        check: 是否说明投喂与食物？
+        verbatim_safe: false
+        fix_hint: 补投喂记录。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5j"}
+      - id: cred_rep_5k
+        message: 报告容器材料与体积
+        description: 报告水族箱或容器的材料、体积以及接触试验生物与受试物的其他设备。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 容器材料可能吸附受试物。
+        check: 是否说明容器与接触材料？
+        verbatim_safe: false
+        fix_hint: 补容器信息。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5k"}
+      - id: cred_rep_5l
+        message: 报告沉积物使用与性质
+        description: 说明是否使用沙或沉积物及其性质，如总有机碳、粒径等。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 沉积物性质影响分配与暴露。
+        check: 是否说明沉积物使用与性质？
+        verbatim_safe: false
+        fix_hint: 补沉积物信息。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5l"}
+      - id: cred_rep_5m
+        message: 报告储备液与溶剂浓度
+        description: 说明储备液配制以及试验用水与对照中的溶剂浓度。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 溶剂浓度影响对照与处理。
+        check: 是否说明储备液与溶剂浓度？
+        verbatim_safe: false
+        fix_hint: 补配制与溶剂信息。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5m"}
+      - id: cred_rep_5n
+        message: 报告标称浓度
+        description: 报告受试物标称浓度。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 标称浓度是计算暴露的基础。
+        check: 是否列出标称浓度？
+        verbatim_safe: false
+        fix_hint: 补标称浓度。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5n"}
+      - id: cred_rep_5o
+        message: 报告实测浓度与采样时点
+        description: 报告受试物实测浓度及采样时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 实测浓度反映真实暴露。
+        check: 是否报告实测浓度与采样时点？
+        verbatim_safe: false
+        fix_hint: 补实测浓度。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5o"}
+      - id: cred_rep_5p
+        message: 报告分析方法与检测限
+        description: 描述分析方法，包括检出限与定量限。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 方法灵敏度决定实测浓度是否可信。
+        check: 是否说明分析方法、LOD 与 LOQ？
+        verbatim_safe: false
+        fix_hint: 补分析方法。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5p"}
+      - id: cred_rep_5q
+        message: 报告暴露时长与试验总时长
+        description: 报告暴露持续时间与试验总持续时间。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 时长影响效应类型。
+        check: 是否报告暴露与总时长？
+        verbatim_safe: false
+        fix_hint: 补时长。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5q"}
+      - id: cred_rep_5r
+        message: 报告终点观察时点
+        description: 报告各终点的观察时点。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 观察时点影响终点值。
+        check: 是否列出终点观察时点？
+        verbatim_safe: false
+        fix_hint: 补观察时点。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5r"}
+      - id: cred_rep_5s
+        message: 说明结果基于标称还是实测浓度
+        description: 说明结果计算基于标称浓度还是实测浓度。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 口径不同会改变终点解释。
+        check: 是否说明结果所用浓度口径？
+        verbatim_safe: false
+        fix_hint: 补浓度口径。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5s"}
+      - id: cred_rep_5t
+        message: 报告生物量负载
+        description: 报告生物量负载，即每升生物量。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 负载影响水质与暴露。
+        check: 是否报告生物量负载？
+        verbatim_safe: false
+        fix_hint: 补负载计算。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "5t"}
+  - title: Table 5 报告建议 6 统计设计与生物响应
+    anchor: reporting-statistics
+    items:
+      - id: cred_rep_6a
+        message: 报告重复数与重复设置
+        description: 报告对照与各试验浓度的重复数及重复设置，避免伪重复。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 伪重复会夸大样本量。
+        check: 是否说明重复数与是否避免伪重复？
+        verbatim_safe: false
+        fix_hint: 补重复设计。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6a"}
+      - id: cred_rep_6b
+        message: 报告每重复生物数或藻浓度
+        description: 报告每重复生物数或藻细胞浓度。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 每重复数量影响统计与生物学解释。
+        check: 是否报告每重复数量？
+        verbatim_safe: false
+        fix_hint: 补每重复数量。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6b"}
+      - id: cred_rep_6c
+        message: 报告处理设计
+        description: 报告处理设计，如区组或随机化。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 处理设计影响偏倚控制。
+        check: 是否说明区组或随机化设计？
+        verbatim_safe: false
+        fix_hint: 补处理设计。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6c"}
+      - id: cred_rep_6d
+        message: 报告统计方法
+        description: 报告所用统计方法。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 统计方法影响终点与显著性。
+        check: 是否说明统计方法？
+        verbatim_safe: false
+        fix_hint: 补统计方法。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6d"}
+      - id: cred_rep_6e
+        message: 报告各浓度生物响应
+        description: 报告每个浓度下的生物响应。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 逐浓度响应是终点计算基础。
+        check: 是否报告各浓度响应？
+        verbatim_safe: false
+        fix_hint: 补逐浓度响应。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6e"}
+      - id: cred_rep_6f
+        message: 是否观察到剂量反应
+        description: 说明是否观察到剂量反应关系。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 剂量反应支持因果解释。
+        check: 是否报告剂量反应结果？
+        verbatim_safe: false
+        fix_hint: 补剂量反应。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6f"}
+      - id: cred_rep_6g
+        message: 标注统计显著响应
+        description: 标注具有统计显著性的响应，例如 ECx。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 显著性标注便于比较终点。
+        check: 是否标注显著响应与 ECx？
+        verbatim_safe: false
+        fix_hint: 补显著性标注。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6g"}
+      - id: cred_rep_6h
+        message: 报告 NOEC 与 LOEC 显著性水平
+        description: 报告 NOEC 与 LOEC 数据的显著性水平，通常为 0.05 或更小。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 显著性水平影响 NOEC 判定。
+        check: 是否给出 NOEC 与 LOEC 的显著性水平？
+        verbatim_safe: false
+        fix_hint: 补显著性水平。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6h"}
+      - id: cred_rep_6i
+        message: 报告 LCx 与 ECx 的变异性
+        description: 给出 LCx 与 ECx 数据的变异性估计。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 没有变异性无法判断终点精度。
+        check: 是否报告 LCx 与 ECx 的置信区间或变异？
+        verbatim_safe: false
+        fix_hint: 补变异性估计。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6i"}
+      - id: cred_rep_6j
+        message: 提供原始数据获取途径
+        description: 说明原始数据是否可通过补充材料、网站或索取获得。
+        spec: cred
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 原始数据可得性决定能否复核。
+        check: 是否说明原始数据获取方式？
+        verbatim_safe: false
+        fix_hint: 补数据获取声明。
+        note: Table 5 单元格 OCR 粘连，只给要点摘要。
+        source: {doc: "CRED (9JWA5DRB)", table: "Table 5", criterion: "6j"}

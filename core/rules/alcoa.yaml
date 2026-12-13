@@ -1,0 +1,76 @@
+id: alcoa
+title: ALCOA 数据完整性五要素
+spec: alcoa
+description: GIVIMP 第 2 版 §10.1 与 Table 10.1 的 Attributable、Legible、Contemporaneous、Original、Accurate 五要素。
+source: {doc: "GIVIMP 2nd ed (AXSB97UK)", version: "2025"}
+sections:
+  - title: Table 10.1 ALCOA
+    anchor: alcoa
+    items:
+      - id: alcoa_attributable
+        message: 数据可归属到人和时间
+        description: 记录谁在何时执行了操作；记录被修改时要能看出是谁改的、为什么改，并能链接到源数据。
+        spec: alcoa
+        applicability: data_integrity
+        severity: blocker
+        kind: judgement
+        rationale: 无法归属的记录不能用于追责与复核。
+        check: 每条记录是否能追溯到执行人、时间与源数据？
+        verbatim_safe: true
+        clause_text: "Who performed an action and when? If a record is changed, who did it and why? Link to the source data."
+        fix_hint: 补签名、时间戳与源数据链接。
+        note: 上游引 FDA 2007 与 WHO TRS 996，均不在库，只作说明。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", table: "Table 10.1", criterion: "Attributable"}
+      - id: alcoa_legible
+        message: 数据永久记录且可读
+        description: 数据必须以持久介质永久记录并保持可读。
+        spec: alcoa
+        applicability: data_integrity
+        severity: blocker
+        kind: judgement
+        rationale: 不可读的记录等于没有记录。
+        check: 记录是否写在持久介质上并清晰可读？
+        verbatim_safe: true
+        clause_text: "Data must be recorded permanently in a durable medium and be readable."
+        fix_hint: 改用持久介质并保证字迹可读。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", table: "Table 10.1", criterion: "Legible"}
+      - id: alcoa_contemporaneous
+        message: 数据实时记录且时间有序
+        description: 数据应在工作执行时记录，日期与时间戳应按顺序排列。
+        spec: alcoa
+        applicability: data_integrity
+        severity: blocker
+        kind: judgement
+        rationale: 事后补记容易混入记忆偏差或改动。
+        check: 记录是否在工作当时完成，时间戳是否有序？
+        verbatim_safe: true
+        clause_text: "The data should be recorded at the time the work is performed and date / time stamps should follow in order."
+        fix_hint: 改为一操作一记录并保留时间戳。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", table: "Table 10.1", criterion: "Contemporaneous"}
+      - id: alcoa_original
+        message: 保存原始记录或经认证副本
+        description: 信息应为原始记录或经认证的真实副本。
+        spec: alcoa
+        applicability: data_integrity
+        severity: blocker
+        kind: judgement
+        rationale: 无法区分原件与誊本会削弱证据力。
+        check: 所保存的是原始记录或经认证的真实副本吗？
+        verbatim_safe: true
+        clause_text: "Is the information the original record or a certified true copy?"
+        fix_hint: 保留原件并标注认证副本。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", table: "Table 10.1", criterion: "Original"}
+      - id: alcoa_accurate
+        message: 数据准确且修改有记录
+        description: 数据不得有错误，任何编辑都必须有文件化修订记录。
+        spec: alcoa
+        applicability: data_integrity
+        severity: blocker
+        kind: judgement
+        rationale: 无记录的修改会破坏数据可信度。
+        check: 是否存在未记录的错误或编辑？修改是否签名、注明日期与理由？
+        verbatim_safe: true
+        clause_text: "No errors or editing performed without documented amendments."
+        fix_hint: 补修订记录并保留原值。
+        note: 落点示例（b-693）：试剂 JSON 的 revisions[] 记录修改时间、理由与逐字段旧值 / 新值，理由必填。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", table: "Table 10.1", criterion: "Accurate"}

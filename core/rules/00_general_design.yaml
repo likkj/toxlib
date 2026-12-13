@@ -1,0 +1,99 @@
+id: toxlib_general
+title: 通用实验设计检查（内置最小清单）
+spec: internal
+description: 开箱即用的内部检查清单；正式规范 YAML 到位后可按文件替换或补充。
+source: internal
+sections:
+  - title: 项目与实验
+    anchor: project
+    items:
+      - id: general_project_1
+        message: 每个项目根要有 study.toxproj，实验编号在项目内唯一
+        description: 每个项目根要有 study.toxproj，实验编号在项目内唯一。
+        spec: internal
+        applicability: all
+        severity: warning
+        kind: judgement
+        rationale: 项目清单是定位与恢复项目的入口。
+        check: 项目根是否有 study.toxproj，实验编号是否唯一？
+        verbatim_safe: false
+        fix_hint: 打开项目后先确认项目清单，再新建实验
+        source: {doc: "toxlib 内部约定", section: 项目文件与分级}
+      - id: general_project_2
+        message: 实验类型决定可用的结果区计算；qPCR 不做试剂孔数计算
+        description: 实验类型决定可用的结果区计算；qPCR 不做试剂孔数计算。
+        spec: internal
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 类型与计算口径绑定，选错类型会得到无意义结果。
+        check: 实验类型与所用计算器是否匹配？
+        verbatim_safe: false
+        fix_hint: 新建实验时选对类型
+        source: {doc: "toxlib 内部约定", section: 计算器口径}
+  - title: 板与分组
+    anchor: plate
+    items:
+      - id: general_plate_1
+        message: 一块板要明确检测项目；BCA 必测
+        description: 一块板要明确检测项目；BCA 必测。
+        spec: internal
+        applicability: all
+        severity: warning
+        kind: judgement
+        rationale: 检测项目决定孔位与后续计算。
+        check: 板上是否标明检测项目且 BCA 已包含？
+        verbatim_safe: false
+        fix_hint: 在新建板或试剂计划里选检测项目
+        source: {doc: "toxlib 内部约定", section: 板布局交互}
+      - id: general_plate_2
+        message: 两组孔位不应重叠；冲突时要覆盖、跳过或取消，不能静默改写
+        description: 两组孔位不应重叠；冲突时要覆盖、跳过或取消，不能静默改写。
+        spec: internal
+        applicability: all
+        severity: blocker
+        kind: assertion
+        rationale: 静默覆盖会丢失已有数据且难以追溯。
+        check: 是否检测孔位冲突并要求用户显式选择？
+        verbatim_safe: false
+        fix_hint: 在冲突面板里明确选择
+        source: {doc: "toxlib 内部约定", section: 冲突与破坏性操作}
+      - id: general_plate_3
+        message: 两层编号要与铺板方向一致
+        description: 两层编号（组别名-生物学重复-技术重复）要与铺板方向一致。
+        spec: internal
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 编号方向与铺板不一致会把重复错配。
+        check: 组内变化方向是否与生成结果一致？
+        verbatim_safe: false
+        fix_hint: 检查「组内先变哪个」与生成结果
+        source: {doc: "toxlib 内部约定", section: 多选手势}
+  - title: 数据落盘
+    anchor: storage
+    items:
+      - id: general_storage_1
+        message: 项目数据随项目走；跨项目实体放共享库；缓存可随时重建
+        description: 项目数据随项目走；跨项目实体放共享库；缓存可随时重建。
+        spec: internal
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 把运行数据写进仓库或丢失共享库会破坏可追溯性。
+        check: 数据落盘位置是否符合项目、共享库与缓存三层约定？
+        verbatim_safe: false
+        fix_hint: 在设置 → 存储位置里确认共享库
+        source: {doc: "toxlib 内部约定", section: 存储与 run}
+      - id: general_storage_2
+        message: 覆盖写之前自动备份；备份份数可在设置里调整
+        description: 覆盖写之前自动备份；备份份数可在设置里调整。
+        spec: internal
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 没有备份的覆盖写不可逆。
+        check: 覆盖写路径是否先备份并保留可调份数？
+        verbatim_safe: false
+        fix_hint: 需要更久历史时调大备份份数
+        source: {doc: "toxlib 内部约定", section: 存储与 run}

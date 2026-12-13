@@ -1,0 +1,418 @@
+"""``python -m adapters.ui``：先起服务、再在界面里打开 / 初始化项目。
+
+``--project`` 可选；``--port`` 默认 8765（固定端口，双击 ``start-ui.bat`` 即用）；
+``--open-browser`` 用标准库 ``webbrowser`` 打开。pywebview 可用且未指定 ``--open-browser``
+时仍可开窗。只绑回环地址，不监听 ``0.0.0.0``。
+
+启动前先探端口：若被**旧版 toxlib 界面**占用（历史 bug：旧进程内存白名单缺新文件，
+页面 404 点不动），自动关闭旧实例再起新服务；被别的程序占用则报错退出，不静默共存。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from urllib.parse import quote
+
+from . import settings as settings_store
+from adapters.plugins import load_plugins
+from adapters.resource_paths import bundle_root
+from .server import (
+    _build_stamp,
+    consume_restart_request,
+    make_server,
+    set_restart_window_closer,
+)
+
+
+def _port_in_use(host: str, port: int, timeout: float = 0.3) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.connect((host, int(port)))
+            return True
+        except OSError:
+            return False
+
+
+def _served_by_toxlib(host: str, port: int) -> bool:
+    """问 ``/api/health``：旧版 toxlib 服务也认这个接口（早于 ``/api/ui-version``）。"""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{int(port)}/api/health", timeout=1.0) as resp:
+            body = json.load(resp)
+    except Exception:
+        return False
+    data = body.get("data") if isinstance(body, dict) else None
+    return isinstance(data, dict) and str(data.get("tool_version", "")).startswith("toxlib")
+
+
+def _listener_pids(port: int) -> list[int]:
+    """解析 ``netstat`` / ``lsof`` 找监听该端口的 PID（Windows / macOS / 其它 Unix）。"""
+    if sys.platform == "darwin":
+        return _listener_pids_darwin(port)
+    try:
+        out = subprocess.run(
+            ["netstat", "-ano"] if os.name == "nt" else ["netstat", "-tlnp"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+    except Exception:
+        return []
+    pids: set[int] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if os.name == "nt":
+            if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                if parts[1].endswith(f":{port}"):
+                    try:
+                        pids.add(int(parts[4]))
+                    except ValueError:
+                        pass
+        elif f":{port}" in line and "LISTEN" in line:
+            tail = line.split()[-1].split("/")[0]
+            if tail.isdigit():
+                pids.add(int(tail))
+    return sorted(pids)
+
+
+def _listener_pids_darwin(port: int) -> list[int]:
+    """macOS 的 netstat 没有 ``-p``；用 ``lsof -t`` 只取 PID。
+
+    Finder 启动的 .app PATH 只有 ``/usr/bin:/bin:/usr/sbin:/sbin``（PyInstaller 文档），
+    所以 ``shutil.which`` 落空时退回系统绝对路径。
+    """
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    try:
+        out = subprocess.run(
+            [lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+    except Exception:
+        return []
+    pids: set[int] = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            pids.add(int(line))
+    return sorted(pids)
+
+
+def _terminate(pid: int) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _wait_port_free(host: str, port: int, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_in_use(host, port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _takeover_stale(host: str, port: int) -> bool:
+    """端口被旧版 toxlib 占用时尝试关闭它。返回 True 表示端口已可再用。
+
+    进程可能以更高权限运行（``taskkill`` 报拒绝访问），所以这里只尽力而为：
+    关不掉时由调用方回退到下一个可用端口，绝不静默共存到旧进程上。
+    """
+    if not _port_in_use(host, port):
+        return True
+    if not _served_by_toxlib(host, port):
+        return False
+    pids = [pid for pid in _listener_pids(port) if pid != os.getpid()]
+    print(f"检测到旧版 toxlib 界面占用 {host}:{port}（PID {pids or '未知'}），尝试关闭后重启…")
+    for pid in pids:
+        _terminate(pid)
+    return _wait_port_free(host, port)
+
+
+def _resolve_server(host: str, requested: int) -> tuple[object | None, int, str]:
+    """选端口起服务：优先原端口，关不掉的旧实例 / 被占用则顺延到空闲端口。
+
+    返回 ``(server, port, note)``；``server`` 为 None 表示无可用端口。
+    """
+    if requested == 0:
+        try:
+            return make_server(host, 0), 0, ""
+        except OSError:
+            return None, 0, ""
+    note = ""
+    if _port_in_use(host, requested):
+        if _served_by_toxlib(host, requested) and _takeover_stale(host, requested):
+            note = "已关闭旧实例并在原端口重启"
+        elif _served_by_toxlib(host, requested):
+            note = f"旧实例无法关闭（权限不足），改在备用端口启动；旧窗口可手动关掉"
+        else:
+            note = f"端口 {requested} 被其它程序占用，改在备用端口启动"
+    candidates = [requested] + list(range(requested + 1, requested + 21))
+    for port in candidates:
+        if _port_in_use(host, port):
+            continue
+        try:
+            return make_server(host, port), port, note
+        except OSError:
+            continue
+    return None, requested, note
+
+
+def _restart_command(argv_list: list[str]) -> list[str]:
+    """按**当前启动方式**重建「再启动一次自己」的命令行（b-655）。
+
+    三种形态（按顺序判定）：
+
+    1. 冻结态（PyInstaller 等 ``sys.frozen``）：``[sys.executable, *args]``；
+    2. 显式启动器 ``TOXLIB_LAUNCHER``（安装器 / .app 设置）：重新拉起它，
+       参数原样转发；
+    3. ``sys.argv[0]`` 是一个**可执行文件**（薄壳 .app 的 Mach-O、控制台脚本）：
+       直接重新拉起它——薄壳自己会把参数转给 ``python -m adapters.ui``；
+    4. 开发态 ``python -m adapters.ui``（``argv[0]`` 是 ``__main__.py``）：
+       ``[sys.executable, "-m", "adapters.ui", *args]``。
+
+    以前无条件用第 4 种：薄壳下 ``sys.executable`` 是 app 自己，``-m adapters.ui``
+    变成普通参数 → 旧进程已退出、新进程 argparse 退 2，表现出来就是「点重启应用消失」。
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *argv_list]
+    launcher = os.environ.get("TOXLIB_LAUNCHER")
+    if launcher:
+        return [launcher, *argv_list]
+    argv0 = sys.argv[0] if sys.argv else ""
+    if (
+        argv0
+        and not argv0.endswith(".py")
+        and os.path.isfile(argv0)
+        and os.access(argv0, os.X_OK)
+    ):
+        return [argv0, *argv_list]
+    return [sys.executable, "-m", "adapters.ui", *argv_list]
+
+
+def _spawn_restart(argv_list: list[str]) -> None:
+    """另起一个新实例（``POST /api/plugins/restart`` 用）。
+
+    旧的监听端口已在 ``server.server_close()`` 释放；新进程沿用原命令行。端口若被
+    旧实例短暂占住，由启动时的 ``_takeover_stale`` 接管。
+    """
+    command = _restart_command(argv_list)
+    repo_root = bundle_root()
+    subprocess.Popen(command, cwd=str(repo_root), close_fds=True)
+
+
+def _serve_in_background(server: object) -> threading.Thread:
+    """把 ``serve_forever`` 放进 daemon 线程（b-655）。
+
+    pywebview 的 ``start()`` **必须在主线程**且阻塞（GUI 事件循环）；HTTP 服务只能
+    在工作线程里跑。关窗后由主线程 ``shutdown()`` 停掉这个线程。
+    """
+    thread = threading.Thread(
+        target=server.serve_forever, name="toxlib-http", daemon=True
+    )
+    thread.start()
+    return thread
+
+
+def _apply_macos_app_icon() -> None:
+    """窗口模式：把图标也设成当前进程的 Dock 图标（b-694）。
+
+    只在 macOS 生效；其它平台直接返回（no-op，不会 import objc/AppKit）。
+    从 ``TOXLIB_LAUNCHER`` 反推 .app 内的 Resources，或退回源码仓的 AppIcon.png。
+    pyobjc 缺失 / 图片读不到都静默——图标只是锦上添花，不能影响开窗。
+
+    〔未在 macOS 实测〕这里只写了代码路径，本机（Windows）无法运行验证。
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApplication, NSImage  # type: ignore[import-not-found]
+    except Exception:
+        return
+    candidates: list[str] = []
+    launcher = os.environ.get("TOXLIB_LAUNCHER")
+    if launcher:
+        resources = os.path.join(os.path.dirname(os.path.dirname(launcher)), "Resources")
+        candidates += [
+            os.path.join(resources, "AppIcon.icns"),
+            os.path.join(resources, "AppIcon.png"),
+        ]
+    candidates.append(
+        os.path.join(str(bundle_root()), "tools", "mac", "launcher", "AppIcon.png")
+    )
+    for candidate in candidates:
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            image = NSImage.alloc().initWithContentsOfFile_(candidate)
+        except Exception:
+            image = None
+        if image is not None:
+            try:
+                NSApplication.sharedApplication().setApplicationIconImage_(image)
+            except Exception:
+                pass
+            return
+
+
+#: 启动检查延迟，避开启动时的资源竞争。
+UPDATE_CHECK_DELAY_SECONDS = 5.0
+
+
+def _start_startup_update_check(stop_event: threading.Event) -> None:
+    """启动后延迟几秒查一次版（24h 节流在 updater 里），失败静默。"""
+
+    def work() -> None:
+        # 用 Event.wait 而不是 sleep：退出时 set 一下就能干净收尾。
+        if stop_event.wait(UPDATE_CHECK_DELAY_SECONDS):
+            return
+        try:
+            from adapters import updater
+
+            updater.maybe_check_and_prefetch(stop_event=stop_event)
+        except Exception:  # noqa: BLE001 - 检查失败必须静默，不进问题面板
+            pass
+
+    threading.Thread(
+        target=work, name="toxlib-update-check", daemon=True
+    ).start()
+
+
+def _apply_staged_update() -> None:
+    """进程退出前切换暂存版本；失败只打日志，继续用旧版重启。"""
+    try:
+        from adapters import updater
+
+        if updater.load_update_state().get("staged"):
+            updater.apply_staged()
+    except Exception as exc:  # noqa: BLE001 - 切换失败也要能重启旧版
+        print(f"应用暂存更新失败：{exc}", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    original_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(
+        prog="python -m adapters.ui",
+        description="toxlib 最小 GUI 壳（13 §1 / §3）",
+    )
+    parser.add_argument("--project", metavar="PATH", default=None, help="项目根（可选，启动后也可在界面里打开）")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认回环）")
+    parser.add_argument("--port", type=int, default=None, help="端口（默认取设置里的 8765）")
+    parser.add_argument("--settings", metavar="PATH", default=None, help="settings.json 路径（优先于环境变量与默认根）")
+    parser.add_argument("--open-browser", action="store_true", help="启动后用系统浏览器打开界面")
+    parser.add_argument("--no-window", action="store_true", help="不开 pywebview 窗口")
+    args = parser.parse_args(argv)
+
+    if args.settings:
+        settings_store.set_settings_path(args.settings)
+
+    # 插件在这里加载（make_server 里也会幂等调一次）：必须在服务开始处理请求前完成
+    # 后端 import；--settings 要先生效，state_home 才知道插件目录在哪。
+    try:
+        load_plugins()
+    except Exception:
+        pass
+
+    saved = settings_store.load_settings()["settings"]
+    requested_port = args.port if args.port is not None else int(saved["server"]["port"])
+    open_browser = bool(args.open_browser or saved["server"]["open_browser"])
+
+    server, port, note = _resolve_server(args.host, requested_port)
+    if server is None:
+        print(f"无法监听 {args.host}:{args.port} 及其后 20 个端口，均被占用。")
+        print("换一个端口再试：python -m adapters.ui --port 9000")
+        return 1
+    if note:
+        print(note)
+
+    host, port = server.server_address[:2]
+    url = f"http://{host}:{port}/"
+    if args.project:
+        url += "?project=" + quote(str(args.project))
+    print(f"toxlib GUI 已启动：{url}（界面版本 {_build_stamp()['display']}）")
+    print("Ctrl+C 退出")
+
+    # b-670：启动后延迟查一次版（24h 节流、失败静默）。放在 app 入口而不是
+    # make_server：测试/嵌入方起服务不该触发外网检查。
+    update_stop = threading.Event()
+    _start_startup_update_check(update_stop)
+
+    webview = None
+    if not open_browser and not args.no_window:
+        try:
+            import webview  # type: ignore[import-not-found]
+        except Exception:
+            webview = None
+        else:
+            # b-667：pywebview 默认 ALLOW_DOWNLOADS=False，WKWebView 里所有
+            # <a download> 静默无反应（导出 HTML/MD/CSV/zip 全坏）。只改设置，
+            # 失败不影响浏览器模式。
+            try:
+                webview.settings["ALLOW_DOWNLOADS"] = True
+            except Exception:
+                pass
+
+    if webview is not None:
+        # b-655：pywebview 的 start() 占主线程（GUI 循环阻塞），服务放后台线程。
+        # 以前这个分支根本没调 serve_forever，窗口里打开的是一个不处理请求的空服务。
+        _serve_in_background(server)
+        _apply_macos_app_icon()
+        try:
+            window = webview.create_window("toxlib", url, width=1200, height=800)
+            # b-670：重启时先关服务再关窗口，webview.start() 才会返回，
+            # 主线程才能切换暂存版本并拉起新进程。
+            set_restart_window_closer(lambda: window.destroy())
+            webview.start()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            update_stop.set()
+            server.shutdown()
+            server.server_close()
+        if consume_restart_request():
+            _apply_staged_update()
+            _spawn_restart(original_argv)
+        return 0
+
+    if open_browser:
+        webbrowser.open(url)
+    else:
+        print("（未检测到 pywebview，也未指定 --open-browser，请手动打开上面的 URL）")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        update_stop.set()
+        server.server_close()
+    if consume_restart_request():
+        print("正在重启（重新加载插件）…")
+        _apply_staged_update()
+        _spawn_restart(original_argv)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

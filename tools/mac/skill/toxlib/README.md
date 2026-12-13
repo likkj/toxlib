@@ -1,0 +1,122 @@
+# toxlib skill —— toxlib CLI 的客户端规程
+
+给 Claude runtime 按需加载的**作业规程**，不是终端用户文档。形状照 `paperflow-skill`：
+主文件短、细节分篇、机械参数不抄。
+
+## 三层分工
+
+| 层 | 载体 | 装什么 |
+|:--|:--|:--|
+| **规程层**（本目录） | `SKILL.md` + `references/` | 何时用、走哪条、怎么判、什么时候停 |
+| **机械层** | `toxlib` CLI（`$HOME/toxlib` 源码或安装后的 shim） | 全部实际读写：项目 / 实验 / 化合物 / 试剂 / 板 / 运行 / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 记录 / qPCR / 更新 |
+| **契约层** | `toxlib <组> <动词> --help`、仓库 `README.md`、`docs/architecture/11_CLI契约.md` | 子命令参数、信封字段、错误码、退出码 |
+
+**三条边界**
+
+1. `SKILL.md` 不抄子命令参数——参数以 `--help` 为准，抄了就会过期。
+2. 项目数据只经 CLI 读写；规程不另造实现，也不直接调 GUI 端点。
+3. 全局硬约束（不手改数据文件、写命令先确认、拿不准就问）以工作区 `CLAUDE.md` 为准，
+   本目录只做摘要 + 指回去。
+
+## 安装与加载位置
+
+**默认不装到任何全局目录。** 这份 skill 只对「要操作 toxlib 项目的 agent」有意义，
+不是全局常识。b-662 起的形态是**「共享源 + 项目级链接」**：
+
+1. **本体**（`SKILL.md` + `references/`）由安装器**复制**到一份**共享源**目录；
+   位置可自定义（`--skill-source-dir`，默认建议 `~/.toxlib/skill-source/toxlib`）。
+   用复制而不是软链，是因为仓库可能被换版本，而项目里的链接不该跟着断。
+2. 安装器**探测项目级 `.claude` 目录**（扫描根默认 `$HOME`，可改；判据见下），
+   把候选列给用户勾选；勾中的项目建
+   `<项目>/.claude/skills/toxlib` → 共享源的软链。
+3. **全局 `~/.claude/skills` 只列出、默认不勾**（标注「所有项目都会加载」）。
+   官方优先级 Personal > Project，家目录有同名 toxlib 会**遮蔽**项目级那份。
+
+### 项目级 `.claude` 怎么探测
+
+扫描根（默认 `$HOME`）下，深度 2 内、名字不以 `.` 开头的目录：
+
+- **项目根判据**：目录里有 `.git`、`study.toxproj`、`.claude` 任一；
+- 已有 `.claude` 的 → 可直接勾选建链（`skills` 子目录缺了就补建）；
+- 没有 `.claude` 的 → 默认只列出；**用户显式勾「新建」/ 加 `--create-claude`**
+  才会创建 `.claude/skills`（不主动往项目里塞目录）。
+
+其它 agent 的项目级目录（`.agents/skills`、`.codex/skills`、`.gemini/skills`、
+`.cursor/skills`、`.opencode/skills`、`.continue/skills`）**只探测列出、不建链**；
+本轮只实现 Claude。注意 `.claude/skills` 同时被 Cursor 与 OpenCode 兼容读取，
+所以项目级装一次对这三家都生效。
+
+### 同名冲突三态（安装器不覆盖）
+
+| 目标状态 | 行为 |
+|:--|:--|
+| 不存在 | 建软链 → 共享源 |
+| 是软链且指向同一共享源 | 「已就绪」，跳过 |
+| 普通文件 / 目录 / 指向别处的软链 | **报错，不覆盖**，由用户先改名或删除 |
+
+**家目录残留**：若 `~/.claude/skills/toxlib` 已存在，安装器打印 WARN——
+Personal 级会遮蔽项目级，用户会以为「明明装了却不生效」。
+
+### 软链形式
+
+```bash
+# TARGET 是勾中的项目根；源用共享源的绝对路径
+mkdir -p "$TARGET/.claude/skills"
+ln -sfn "$HOME/.toxlib/skill-source/toxlib" "$TARGET/.claude/skills/toxlib"
+```
+
+Windows 用目录联接（Junction），目标同样指向共享源副本：
+
+```powershell
+New-Item -ItemType Junction -Path "$TARGET\.claude\skills\toxlib" -Target "<共享源>"
+```
+
+**加载时机**：项目级 skill 只在**从该项目根或其子目录启动 Claude Code** 时加载；
+装完换到别处启动看不到，这不是装坏了。
+
+### CLI 入口（与 skill 位置无关）
+
+Mac 用 `tools/mac/toxlib` shim（安装器装到 `~/.local/bin/toxlib`）；
+开发态直接 `PYTHONPATH=<仓库> python3 -m adapters.cli`。skill 装不装、装给谁，
+都不影响 CLI 本身。
+
+### 安装器命令（b-662）
+
+```text
+toxlib-installer install --project <项目根> [--project <项目根>]...
+toxlib-installer --dry-run install --project <项目根>
+toxlib-installer scan-projects --json        # 探测结果（GUI 也用它）
+toxlib-installer preflight --project <项目根> # 只读预检，有 FAIL 退 1
+toxlib-installer --skill-only install --project <项目根>  # 只补 skill（不写安装配置）
+```
+
+CLI **一律要求显式 `--project`**；不给就只装共享源、不建任何项目链接。
+`--skill-target claude` 仍保留，表示**显式要全局链接**（不推荐）。
+`--no-skill` 跳过共享源与所有链接。
+
+## 文件
+
+| 文件 | 内容 |
+|:--|:--|
+| `SKILL.md` | 触发与边界、6 条硬规则、项目路径来源、调用方式、references 索引 |
+| `references/project.md` | 项目建/查、目录形状、板独立与 run 不可变 |
+| `references/experiment.md` | 实验生命周期、**设计写回**（groups / treatnum / bio-tech）与约束 |
+| `references/plate.md` | 板建/铺孔/注释/改名/卸挂、7 列 CSV 与侧车 |
+| `references/records.md` | record（长表、照片、xlsx、修订）与不可变 run |
+| `references/analysis.md` | 7 种分析 method、R+drc 剂量效应、external run |
+| `references/plugin.md` | 安装/启停/action、pending_restart、host_api_version |
+| `references/settings.md` | 可写节、路径 copy 迁移、校验范围 |
+| `references/troubleshooting.md` | 信封与退出码、锁、R/drc、中文方框 |
+
+## 维护
+
+- 版本号 + 日期写在 `SKILL.md` 顶部；本仓直接 `git commit`。
+- 改规程前先看 CLI `--help` 与 `11_CLI契约` 有没有更新；机械细节以那边为准。
+- **不搬进来**：全局铁律、子命令参数表、实现细节。
+
+## 姊妹
+
+| 仓 | 关系 |
+|:--|:--|
+| `paperflow-skill` | 本 skill 的**形状先例**（frontmatter、主文件 + references、README 分工） |
+| `tox-figure` / `toxfig` | 跨项目统计绘图流水线；toxlib 的内建分析只服务本项目记录 |

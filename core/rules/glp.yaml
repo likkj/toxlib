@@ -1,0 +1,87 @@
+id: glp
+title: OECD GLP 原则 §2.1 六阶段
+spec: glp
+description: OECD GLP 原则（1997 修订）§2.1 对非临床健康与环境安全研究生命周期的六个阶段。
+source: {doc: "OECD GLP Principles (53DJYWS4)", version: "1997 revision", status: "MAD C(81)30 Annex II"}
+sections:
+  - title: §2.1 研究生命周期
+    anchor: stages
+    items:
+      - id: glp_planned
+        message: 研究须有计划
+        description: 研究应在启动前形成书面计划，明确目的、设计与方法，并按规定审批。
+        spec: glp
+        applicability: data_integrity
+        severity: warning
+        kind: judgement
+        rationale: 没有计划就无法判断执行是否偏离。
+        check: 是否有经批准的研究计划？
+        verbatim_safe: true
+        clause_text: "planned"
+        fix_hint: 补研究计划与批准记录。
+        source: {doc: "OECD GLP Principles (53DJYWS4)", section: "§2.1", stage: "planned"}
+      - id: glp_performed
+        message: 研究须按计划实施
+        description: 研究应按批准的计划与 SOP 实施，偏离要记录并说明影响。
+        spec: glp
+        applicability: data_integrity
+        severity: warning
+        kind: judgement
+        rationale: 实施偏离若不记录，结果解释失去依据。
+        check: 实施是否遵循计划与 SOP，偏离是否有记录？
+        verbatim_safe: true
+        clause_text: "performed"
+        fix_hint: 补偏离记录与处理。
+        source: {doc: "OECD GLP Principles (53DJYWS4)", section: "§2.1", stage: "performed"}
+      - id: glp_monitored
+        message: 研究须被监督
+        description: 研究过程应被研究负责人与质量保证部门监督，关键阶段有检查记录。
+        spec: glp
+        applicability: data_integrity
+        severity: warning
+        kind: judgement
+        rationale: 没有监督就无法及时发现执行问题。
+        check: 是否有研究负责人与 QA 的监督记录？
+        verbatim_safe: true
+        clause_text: "monitored"
+        fix_hint: 补 QA 检查与监督记录。
+        source: {doc: "OECD GLP Principles (53DJYWS4)", section: "§2.1", stage: "monitored"}
+      - id: glp_recorded
+        message: 研究须完整记录
+        description: 原始数据、观察与计算应及时、准确、完整记录，修改要可追溯。
+        spec: glp
+        applicability: data_integrity
+        severity: warning
+        kind: judgement
+        rationale: 记录是重建研究与复核结论的唯一依据。
+        check: 原始数据是否及时完整记录且修改可追溯？
+        verbatim_safe: true
+        clause_text: "recorded"
+        fix_hint: 补原始记录与修改痕迹。
+        source: {doc: "OECD GLP Principles (53DJYWS4)", section: "§2.1", stage: "recorded"}
+      - id: glp_archived
+        message: 研究资料须归档
+        description: 研究计划、原始数据、样本与最终报告应按期限归档保存，并可检索。
+        spec: glp
+        applicability: data_integrity
+        severity: warning
+        kind: judgement
+        rationale: 未归档的资料会随时间丢失。
+        check: 资料是否按规定期限归档并可检索？
+        verbatim_safe: true
+        clause_text: "archived"
+        fix_hint: 补归档清单与保存期限。
+        source: {doc: "OECD GLP Principles (53DJYWS4)", section: "§2.1", stage: "archived"}
+      - id: glp_reported
+        message: 研究须形成最终报告
+        description: 研究结束应形成最终报告，完整反映方法、结果、偏离与结论，并经签署。
+        spec: glp
+        applicability: data_integrity
+        severity: warning
+        kind: judgement
+        rationale: 报告是研究对外交付与监管评价的载体。
+        check: 是否有完整、签署的最终报告？
+        verbatim_safe: true
+        clause_text: "reported"
+        fix_hint: 补最终报告与签署。
+        source: {doc: "OECD GLP Principles (53DJYWS4)", section: "§2.1", stage: "reported"}

@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/study.toxproj.schema.json",
+  "title": "study.toxproj",
+  "description": "项目清单：元数据 + 实验索引 + 资产索引 + 试剂引用。见 docs/architecture/08_契约与文件格式.md §2。",
+  "type": "object",
+  "required": ["schema_version", "kind", "study_id", "compound", "subject", "experiments"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+$",
+      "description": "MAJOR.MINOR；本版为 1.0"
+    },
+    "kind": { "const": "study" },
+    "study_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+    },
+    "title": { "type": "string" },
+    "purpose": { "type": "string" },
+    "background": {
+      "description": "研究背景（b-759）。两种形态二选一：一段自由文本，或结构化四子项（各自可选）；选型只记在界面层。",
+      "type": ["string", "object"],
+      "properties": {
+        "problem": { "type": "string" },
+        "objective": { "type": "string" },
+        "hypothesis": { "type": "string" },
+        "assessment_endpoints": { "type": "string" }
+      }
+    },
+    "rationale": {
+      "description": "立足点 / 选择该设计的理由（b-759）；形态同 background。",
+      "type": ["string", "object"],
+      "properties": {
+        "problem": { "type": "string" },
+        "objective": { "type": "string" },
+        "hypothesis": { "type": "string" },
+        "assessment_endpoints": { "type": "string" }
+      }
+    },
+    "compound": {
+      "type": "object",
+      "required": ["name", "purity_pct"],
+      "properties": {
+        "entity_id": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
+        "cas": { "type": "string" },
+        "purity_pct": { "type": "number" },
+        "mw": { "type": "number" },
+        "solvent": { "type": "string" },
+        "solubility_limit": { "type": "number" },
+        "solubility_limit_unit": {
+          "type": "string",
+          "enum": ["mg/mL", "mg/kg", "µg/mL", "mM", "µM", "%", "µL"]
+        }
+      }
+    },
+    "subject": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["animal", "cell", "other"] },
+        "species": { "type": "string" },
+        "strain": { "type": "string" },
+        "sex": { "type": "string", "enum": ["male", "female", "mixed"] },
+        "age_weeks": { "type": "number" }
+      }
+    },
+    "ethics_approval": { "type": "string" },
+    "site": { "type": "string" },
+    "period": {
+      "type": "object",
+      "properties": {
+        "start": { "type": "string", "format": "date" },
+        "end": { "type": "string", "format": "date" }
+      }
+    },
+    "experiments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["exp_id", "type", "file"],
+        "properties": {
+          "exp_id": { "type": "string", "minLength": 1 },
+          "type": {
+            "type": "string",
+            "enum": [
+              "acute_toxicity",
+              "antioxidant_capacity",
+              "qpcr",
+              "other",
+              "chronic_toxicity",
+              "bca",
+              "mda",
+              "sod",
+              "gpx",
+              "cat"
+            ],
+            "description": "实验索引里的 type 作为 purpose 的别名（b-387）；旧值仍接受"
+          },
+          "file": { "type": "string", "pattern": "^experiments/[^\\\\]+\\.toxj$" },
+          "title": { "type": "string" },
+          "latest_run_id": { "type": "string" }
+        }
+      }
+    },
+    "reagents": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "kind": { "type": "string" },
+          "added_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "latest_run_id": { "type": "string" },
+    "exposure_baselines": {
+      "type": "array",
+      "description": "引用的环境基准（b-440）：存 id + 引用时快照；实体 append-only，快照冻结当时取值",
+      "items": {
+        "type": "object",
+        "required": ["id", "concentration", "unit", "medium", "captured_at"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string" },
+          "concentration": { "type": "number" },
+          "unit": { "type": "string", "minLength": 1 },
+          "medium": {
+            "type": "string",
+            "enum": ["water", "sediment", "pore_water", "soil", "biota"]
+          },
+          "basis": { "type": ["string", "null"], "enum": ["dry", "wet", null] },
+          "doi": { "type": "string" },
+          "doi_verdict": {
+            "type": "string",
+            "enum": ["exists", "not_found", "error"]
+          },
+          "captured_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  }
+}

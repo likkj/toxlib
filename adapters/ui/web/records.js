@@ -1,0 +1,4815 @@
+/* Experiment records view (b-559). All visible text comes from labels.json. */
+import { term, msg, opt } from './app.js';
+
+import {
+  GRID_SHAPES,
+  emptyGrid,
+  setDefaultGroupColumnNames,
+  normalizeGrid,
+  gridToRows,
+  gridFromRows,
+  gridFromGroups,
+  gridHasData,
+  clearGridData,
+  switchShape,
+  validateGrid,
+  parseClipboard,
+  looksLikeHeader,
+  applyPaste,
+  navigate,
+  selectionOf,
+  selectionCells,
+  selectRow,
+  selectColumn,
+  selectAll,
+  clearSelection,
+  setCellValue,
+  setRowField,
+  addGridRow,
+  addGridColumn,
+  deleteGridRow,
+  deleteGridColumn,
+  countColumnValues,
+  countRowValues,
+  rowDisplayFields,
+  rowUnitSummary,
+  gridUnitSummary,
+  setAllUnits,
+  setRowUnit,
+  setCellUnit,
+  cellAt,
+  repsOf,
+  columnStats,
+  statsCellKey,
+  exclusionCell,
+  exclusionCellMap,
+  exclusionLocatableCell,
+  exclusionOrdinalAt,
+  semanticCoordAt,
+  remapExclusionsAfterDelete,
+  repinExclusions,
+  percentColumnReport,
+  RNA_METRICS,
+  emptyRnaGrid,
+  rnaGridFromRows,
+  rnaGridToRows,
+  validateRnaGrid,
+  addRnaRow,
+  deleteRnaRow,
+  setRnaField,
+  retableFormulas,
+} from './record_grid.mjs';
+/* b-737：酶标仪读数导入弹层的纯逻辑（默认勾选 / overrides 组装 / QC 分区）。 */
+import {
+  buildSeriesOverrides,
+  defaultSelectedBlocks,
+  formatQc,
+  partitionQc,
+  selectedBlockNames,
+  skippedWells,
+} from './instrument_import.mjs';
+/* b-638：qPCR 录入（导入 → compute → 保存为实验记录）走中立共享模块，
+   不 import qpcr.js（不共享它的模块级 view.exp）。 */
+import {
+  DEFAULT_REFERENCE_GENES,
+  TECH_AGG_OPTIONS,
+  chooseQpcrFile,
+  computeQpcr,
+  createEntryState,
+  loadQpcrDesign,
+  loadQpcrExperimentStates,
+} from './qpcr_entry.mjs';
+
+const KINDS = ['general', 'rna', 'qpcr'];
+const COLUMNS = [
+  ['group', 'records.rows.group'],
+  ['series', 'records.rows.series'],
+  ['value', 'records.rows.value'],
+  ['unit', 'records.rows.unit'],
+  ['replicate', 'records.rows.replicate'],
+  ['note', 'records.rows.note'],
+];
+
+const state = {
+  kind: '',
+  since: '',
+  until: '',
+  q: '',
+  items: null,
+  detail: null,
+  formOpen: false,
+  editingId: null,
+  formPhotos: [],
+  previewLimit: 20,
+  refMaps: null,
+  refProject: null,
+  /* b-617：录入网格状态（UI 视图，不落库）。 */
+  grid: null,
+  /* b-623：当前网格按哪个实验的设计组建列；换实验时按它回滚下拉。 */
+  gridExperiment: '',
+  /* b-623：实验设计缓存（key = project\0exp_id），避免每次开表单都请求。 */
+  experimentDesigns: new Map(),
+  /* b-631：实验类型（purpose）缓存；RNA 录入入口只对 qPCR 目的实验显示。 */
+  expTypes: new Map(),
+  /* b-631：RNA 批量表格状态（一条记录 = 一批）。 */
+  rnaGrid: null,
+  /* b-638：qPCR 录入面板状态（导入 → compute → 保存为实验记录）。 */
+  qpcr: null,
+  /* b-737：酶标仪读数导入弹层状态（parse 预览 → commit 写入实验记录）。 */
+  instrument: null,
+  /* b-638：编辑 qPCR 记录时保留原长表，元信息修订原样写回（revise 不收 qpcr_results）。 */
+  editingRows: null,
+  /* b-623：refs.samples 界面已去掉；旧记录的值暂存在这里，revise 时原样写回。 */
+  formRefSamples: [],
+  /* b-836：记录级变量 / 派生公式（表单状态；保存进 record.json，不进 data.csv）。 */
+  formVariables: [],
+  formFormulas: [],
+  /* b-851：删表连带移除公式时，清空派生前最后一次预览（旧值不再代表当前结果），
+     只留一句说明「删表带走 N 条公式、预览已清空」。 */
+  droppedFormulaCount: 0,
+  /* b-844：一条记录可有多张表；state.grid 始终指向当前表（兼容既有网格函数）。 */
+  formTables: [],
+  activeTable: 0,
+  preprocessTimer: null,
+  preprocessSeq: 0,
+  seq: 0,
+};
+
+let built = false;
+let searchTimer = null;
+/* b-737：导入弹层的点击 / 输入代理只绑一次（照 pubchem-guide 的 ensureDialog 模式）。 */
+let instrumentDialogBound = false;
+const INSTRUMENT_DIALOG_ID = 'instrument-import-dialog';
+
+function label(host, code, fallback) {
+  return host.term(code, fallback || code);
+}
+
+/** Long-form text (definition) with {name} placeholders filled in. */
+function message(host, code, vars) {
+  const entry = (host.app.state.labels || {})[code] || {};
+  let out = entry.definition || entry.help || code;
+  Object.keys(vars || {}).forEach((key) => {
+    out = out.split(`{${key}}`).join(String(vars[key]));
+  });
+  return out;
+}
+
+function node(tag, cls, textValue) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (textValue !== undefined) el.textContent = textValue;
+  return el;
+}
+
+function kindOptions(host, select, allowRna) {
+  select.innerHTML = '';
+  const blank = node('option');
+  blank.value = '';
+  blank.textContent = label(host, 'records.kind.all');
+  select.appendChild(blank);
+  const allow = allowRna === undefined ? true : Boolean(allowRna);
+  KINDS.forEach((kind) => {
+    /* b-631：RNA 录入入口只对 qPCR 目的实验出现；筛选下拉仍保留 rna。 */
+    if (kind === 'rna' && !allow) return;
+    const option = node('option');
+    option.value = kind;
+    option.textContent = label(host, `records.kind.${kind}`, kind);
+    select.appendChild(option);
+  });
+}
+
+/* 实验下拉（b-583）：记录必填绑定一个 experiment。选项来自 /api/experiments；
+   编辑旧记录时若它的实验已不在列表里，也补一项，避免把归属改掉。 */
+async function experimentOptions(host, select, selected) {
+  select.innerHTML = '';
+  const blank = node('option');
+  blank.value = '';
+  blank.textContent = label(host, 'records.experiment.none');
+  select.appendChild(blank);
+  let experiments = [];
+  try {
+    const body = await host.app.api(
+      host.app.withQuery('/api/experiments', { path: host.app.state.project }),
+    );
+    experiments = body.data || [];
+  } catch (err) {
+    /* 取不到实验列表时仍渲染空下拉，保存会被必填校验挡住。 */
+  }
+  const seen = new Set();
+  experiments.forEach((exp) => {
+    const option = node('option');
+    option.value = exp.exp_id;
+    option.textContent = exp.title || exp.exp_id;
+    select.appendChild(option);
+    seen.add(exp.exp_id);
+    state.expTypes.set(String(exp.exp_id), String(exp.type || exp.purpose || ''));
+  });
+  if (selected && !seen.has(selected)) {
+    const option = node('option');
+    option.value = selected;
+    option.textContent = selected;
+    select.appendChild(option);
+  }
+  select.value = selected || '';
+  return experiments;
+}
+
+/* b-623：读实验设计的组。``/api/experiments`` 只是索引（无 design），
+   组在 ``/api/experiment`` 的 ``design.groups`` 里（DesignGroup{id,label,animals_per_group,...}）。 */
+async function experimentInfo(host, expId) {
+  const project = host.app.state.project || '';
+  const exp = String(expId || '').trim();
+  if (!exp) return { groups: [], biological: null };
+  const key = `${project}\u0000${exp}`;
+  if (state.experimentDesigns.has(key)) return state.experimentDesigns.get(key);
+  let design = null;
+  try {
+    const body = await host.app.api(
+      host.app.withQuery('/api/experiment', { path: project, exp }),
+    );
+    design = (body && body.data && body.data.design) || null;
+  } catch (err) {
+    /* 取不到设计（旧项目 / 网络失败）就退回手工加列，不挡录入。 */
+    design = null;
+  }
+  const bio = design && design.replicates ? Number(design.replicates.biological) : NaN;
+  const info = {
+    groups: design && Array.isArray(design.groups) ? design.groups : [],
+    biological: Number.isFinite(bio) && bio > 0 ? Math.floor(bio) : null,
+  };
+  state.experimentDesigns.set(key, info);
+  return info;
+}
+
+function applyExperimentGrid(host, expId, info) {
+  if (!state.grid) return;
+  const previous = state.grid.value;
+  state.grid.value = gridFromGroups(info.groups, {
+    rows: info.biological || previous.rows.length || 3,
+    unit: previous.unit,
+    series: previous.series,
+  });
+  state.grid.focus = { row: 0, col: 0, sub: 0 };
+  state.grid.anchor = { ...state.grid.focus };
+  state.grid.editing = null;
+  state.grid.popoverRow = null;
+  state.grid.tsvDirty = false;
+  state.gridExperiment = expId;
+  /* b-880：换了实验 = 列 / 组全变，旧禁用标记不再指向有效格，清空。 */
+  state.formTables.forEach((table) => {
+    table.exclusions = [];
+  });
+  if (state.rnaGrid) {
+    state.rnaGrid = Object.assign(emptyRnaGrid(info.groups), {
+      source: state.rnaGrid.source,
+    });
+  }
+  if (state.qpcr) {
+    /* b-638：换实验重算口径；保留参考基因 / 校准组 / 技术聚合偏好。 */
+    const kept = {
+      referenceGenes: state.qpcr.referenceGenes,
+      calibrator: state.qpcr.calibrator,
+      techAgg: state.qpcr.techAgg,
+    };
+    state.qpcr = Object.assign(createEntryState(), kept, { experiment: expId });
+  }
+  syncGridControls(host);
+  renderGrid(host);
+  markGridDirty(host);
+}
+
+async function changeExperiment(host, expId) {
+  if (!state.grid) return;
+  const select = host.$('records-form-experiment');
+  const previous = state.gridExperiment || '';
+  const info = await experimentInfo(host, expId);
+  const apply = () => {
+    if (!state.grid) return;
+    applyExperimentGrid(host, expId, info);
+  };
+  if (!gridHasData(state.grid.value) && !(state.qpcr && state.qpcr.results)) {
+    apply();
+    syncKindOptions(host, expId);
+    syncKindPanels(host);
+    refreshExperimentRefOptions(host, expId).catch(() => {});
+    return;
+  }
+  /* 已有录入内容：先回滚下拉显示，确认后再真正切换，避免「下拉变了、数据没变」。 */
+  if (select) select.value = previous;
+  const ask = host.askConfirm || ((_text, onOk) => onOk());
+  ask(message(host, 'records.grid.confirm_exp_reset'), () => {
+    if (select) select.value = expId;
+    apply();
+    syncKindOptions(host, expId);
+    syncKindPanels(host);
+    refreshExperimentRefOptions(host, expId).catch(() => {});
+  });
+}
+
+/* ── b-631：RNA 批量表格（一条记录 = 一批）────────────────────────── */
+
+function isQpcrExperiment(expId) {
+  return state.expTypes.get(String(expId || '')) === 'qpcr';
+}
+
+function syncKindOptions(host, expId, preferred) {
+  const select = host.$('records-form-kind');
+  if (!select) return;
+  const current = preferred || select.value || 'general';
+  kindOptions(host, select, isQpcrExperiment(expId));
+  if ([...select.options].some((option) => option.value === current)) {
+    select.value = current;
+  } else if (current !== 'rna') {
+    select.value = 'general';
+  }
+}
+
+function syncKindPanels(host) {
+  const kindSelect = host.$('records-form-kind');
+  if (!kindSelect) return;
+  const kind = kindSelect.value;
+  const rna = kind === 'rna';
+  const qpcr = kind === 'qpcr';
+  const grid = !rna && !qpcr;
+  const gridWrap = host.$('records-grid-wrap');
+  const advanced = host.$('records-grid-advanced');
+  const rnaWrap = host.$('records-rna-wrap');
+  const qpcrWrap = host.$('records-qpcr-wrap');
+  const preprocessWrap = host.$('records-preprocess-wrap');
+  if (gridWrap) gridWrap.hidden = !grid;
+  if (advanced) advanced.hidden = !grid;
+  if (preprocessWrap) preprocessWrap.hidden = !grid;
+  if (rnaWrap) rnaWrap.hidden = !rna;
+  if (qpcrWrap) qpcrWrap.hidden = !qpcr;
+  if (rna) renderRnaGrid(host);
+  if (qpcr) {
+    const expSelect = host.$('records-form-experiment');
+    const exp = (expSelect && expSelect.value) || '';
+    if (!state.qpcr) state.qpcr = createEntryState();
+    if (state.qpcr.experiment !== exp) {
+      /* 换实验：旧结果不再成立；保留口径偏好，清空导入与计算结果。 */
+      const kept = {
+        referenceGenes: state.qpcr.referenceGenes,
+        calibrator: state.qpcr.calibrator,
+        techAgg: state.qpcr.techAgg,
+      };
+      state.qpcr = Object.assign(createEntryState(), kept, { experiment: exp });
+    }
+    renderQpcrPanel(host);
+    ensureQpcrPanelData(host);
+  }
+}
+
+function rnaGroupSelect(host, row, rowIndex) {
+  const select = node('select');
+  const names = state.rnaGrid.groups.slice();
+  if (row.group && !names.includes(row.group)) names.push(row.group);
+  const blank = node('option');
+  blank.value = '';
+  blank.textContent = label(host, 'records.rna.group_placeholder', term('records.l368_0'));
+  select.appendChild(blank);
+  names.forEach((name) => {
+    const option = node('option');
+    option.value = name;
+    option.textContent = name;
+    select.appendChild(option);
+  });
+  select.value = row.group || '';
+  select.addEventListener('change', () => {
+    state.rnaGrid = setRnaField(state.rnaGrid, rowIndex, 'group', select.value);
+  });
+  return select;
+}
+
+function renderRnaGrid(host) {
+  const tableHost = host.$('records-rna-table-host');
+  if (!tableHost || !state.rnaGrid) return;
+  tableHost.innerHTML = '';
+  const table = node('table', 'record-rna-table');
+  const thead = node('thead');
+  const head = node('tr');
+  [
+    label(host, 'records.rna.group'),
+    label(host, 'records.rna.instrument'),
+    label(host, 'records.rna.well'),
+  ].forEach((text) => head.appendChild(node('th', null, text)));
+  RNA_METRICS.forEach((metric) => {
+    head.appendChild(node('th', null, `${metric.label}${metric.unit ? ` (${metric.unit})` : ''}`));
+  });
+  head.appendChild(node('th', null, label(host, 'records.rna.blank')));
+  head.appendChild(node('th', null, ''));
+  thead.appendChild(head);
+  table.appendChild(thead);
+  const tbody = node('tbody');
+  state.rnaGrid.rows.forEach((row, rowIndex) => {
+    const tr = node('tr');
+    if (row.blank) tr.className = 'record-rna-blank';
+    const groupCell = node('td');
+    groupCell.appendChild(rnaGroupSelect(host, row, rowIndex));
+    tr.appendChild(groupCell);
+    [['instrument', 'records.rna.instrument'], ['well', 'records.rna.well']].forEach(
+      ([field, code]) => {
+        const td = node('td');
+        const input = node('input', 'record-rna-input');
+        input.type = 'text';
+        input.value = row[field] || '';
+        input.setAttribute('aria-label', label(host, code));
+        input.addEventListener('change', () => {
+          state.rnaGrid = setRnaField(state.rnaGrid, rowIndex, field, input.value);
+        });
+        td.appendChild(input);
+        tr.appendChild(td);
+      },
+    );
+    RNA_METRICS.forEach((metric) => {
+      const td = node('td');
+      const input = node('input', 'record-rna-input');
+      input.type = 'text';
+      input.value = row.values[metric.series] || '';
+      input.setAttribute('aria-label', `${metric.label} ${metric.unit || ''}`.trim());
+      input.addEventListener('change', () => {
+        state.rnaGrid = setRnaField(state.rnaGrid, rowIndex, metric.series, input.value);
+      });
+      td.appendChild(input);
+      tr.appendChild(td);
+    });
+    const blankCell = node('td');
+    const blank = node('input');
+    blank.type = 'checkbox';
+    blank.checked = Boolean(row.blank);
+    blank.setAttribute('aria-label', label(host, 'records.rna.blank'));
+    blank.addEventListener('change', () => {
+      state.rnaGrid = setRnaField(state.rnaGrid, rowIndex, 'blank', blank.checked);
+      renderRnaGrid(host);
+    });
+    blankCell.appendChild(blank);
+    tr.appendChild(blankCell);
+    const actionCell = node('td');
+    const remove = node('button', 'secondary mini-btn', label(host, 'records.rna.delete'));
+    remove.type = 'button';
+    remove.addEventListener('click', () => {
+      state.rnaGrid = deleteRnaRow(state.rnaGrid, rowIndex);
+      renderRnaGrid(host);
+    });
+    actionCell.appendChild(remove);
+    tr.appendChild(actionCell);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  tableHost.appendChild(table);
+}
+
+function setupRnaPanel(host) {
+  const source = host.$('records-rna-source');
+  const addRow = host.$('records-rna-add-row');
+  const kindSelect = host.$('records-form-kind');
+  if (source) {
+    source.value = (state.rnaGrid && state.rnaGrid.source) || '手打';
+    source.addEventListener('change', () => {
+      if (state.rnaGrid) state.rnaGrid.source = source.value;
+    });
+  }
+  if (addRow) {
+    addRow.addEventListener('click', () => {
+      if (!state.rnaGrid) return;
+      state.rnaGrid = addRnaRow(state.rnaGrid);
+      renderRnaGrid(host);
+    });
+  }
+  if (kindSelect) {
+    kindSelect.addEventListener('change', () => syncKindPanels(host));
+  }
+  syncKindPanels(host);
+}
+
+/* ── b-638：qPCR 结果录入面板（导入 → compute → 保存为实验记录）──────
+ * 与 qPCR 分析视图共用 qpcr_entry.mjs 的数据层；这里只做面板与状态。 */
+
+function setQpcrStatus(host, textValue, isError) {
+  const el = host.$('records-qpcr-status');
+  if (!el) return;
+  el.textContent = textValue || '';
+  el.hidden = !textValue;
+  el.className = 'edit-status' + (isError ? ' error' : '');
+}
+
+/* b-752：导入时把本机原始 .xls 落进 assets/raw/<exp>/，返回项目内相对路径。
+   服务端 /api/assets/raw 的 file 分支只收绝对路径；已是相对路径的不代传。 */
+function isAbsoluteFilePath(value) {
+  const text = String(value || '');
+  return text.startsWith('/') || text.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(text);
+}
+
+async function landQpcrRaw(host, entry, file) {
+  if (!entry || !entry.experiment || !file || !isAbsoluteFilePath(file)) return '';
+  try {
+    const body = await host.app.api(
+      '/api/assets/raw',
+      host.app.postOptions({
+        path: host.app.state.project,
+        exp: entry.experiment,
+        file,
+      }),
+    );
+    const asset = (body.data && body.data.asset) || {};
+    return asset.path || '';
+  } catch (err) {
+    /* 落盘失败不挡住计算；记录只是少一个追溯键。 */
+    return '';
+  }
+}
+
+function qpcrGeneOptions() {
+  const set = new Set(DEFAULT_REFERENCE_GENES);
+  (state.qpcr.genePool || []).forEach((gene) => {
+    if (gene) set.add(String(gene));
+  });
+  ((state.qpcr.results && state.qpcr.results.wells) || []).forEach((well) => {
+    if (well && well.gene) set.add(String(well.gene));
+  });
+  return [...set];
+}
+
+function fillSelect(control, options, value) {
+  control.innerHTML = '';
+  Object.keys(options).forEach((key) => {
+    const option = node('option', null, options[key]);
+    option.value = key;
+    control.appendChild(option);
+  });
+  control.value = value || '';
+}
+
+function renderQpcrPanel(host) {
+  if (!state.qpcr) return;
+  const plateSelect = host.$('records-qpcr-plate');
+  if (plateSelect) {
+    const plateOptions = { '': label(host, 'records.qpcr.no_plate') };
+    state.qpcr.plates.forEach((plate) => {
+      plateOptions[plate.id] = plate.name || plate.id;
+    });
+    fillSelect(plateSelect, plateOptions, state.qpcr.plate);
+  }
+
+  const refBox = host.$('records-qpcr-reference');
+  if (refBox) {
+    refBox.innerHTML = '';
+    const list = node('div', null, 'check-list');
+    qpcrGeneOptions().forEach((gene) => {
+      const wrapper = node('label', 'inline-check');
+      const box = node('input');
+      box.type = 'checkbox';
+      box.value = gene;
+      box.checked = state.qpcr.referenceGenes.has(gene);
+      box.addEventListener('change', () => {
+        if (box.checked) state.qpcr.referenceGenes.add(gene);
+        else state.qpcr.referenceGenes.delete(gene);
+        if (state.qpcr.importPath && state.qpcr.results) runQpcrCompute(host);
+      });
+      wrapper.appendChild(box);
+      wrapper.appendChild(document.createTextNode(gene));
+      list.appendChild(wrapper);
+    });
+    refBox.appendChild(list);
+  }
+
+  const calibrator = host.$('records-qpcr-calibrator');
+  if (calibrator) {
+    const options = { '': label(host, 'records.qpcr.calibrator_auto') };
+    (state.qpcr.groups || []).forEach((name) => {
+      options[name] = name;
+    });
+    fillSelect(calibrator, options, state.qpcr.calibrator);
+  }
+
+  const tech = host.$('records-qpcr-tech-agg');
+  if (tech) fillSelect(tech, Object.fromEntries(TECH_AGG_OPTIONS.map((code) => [code, opt('qpcr.tech_agg', code)])), state.qpcr.techAgg);
+
+  const importBtn = host.$('records-qpcr-import');
+  if (importBtn) importBtn.disabled = Boolean(state.qpcr.busy);
+  const importPathInput = host.$('records-qpcr-import-path');
+  if (importPathInput) {
+    const wanted = state.qpcr.importPath || '';
+    if (importPathInput.value !== wanted) importPathInput.value = wanted;
+  }
+  const computeBtn = host.$('records-qpcr-compute');
+  if (computeBtn) {
+    computeBtn.disabled = !state.qpcr.importPath || Boolean(state.qpcr.busy);
+  }
+  const summary = host.$('records-qpcr-summary');
+  if (summary) {
+    summary.textContent = state.qpcr.results
+      ? message(host, 'records.qpcr.computed', {
+        groups: (state.qpcr.results.groups || []).length,
+        wells: (state.qpcr.results.wells || []).length,
+      })
+      : message(host, 'records.qpcr.empty');
+  }
+}
+
+async function ensureQpcrPanelData(host) {
+  const entry = state.qpcr;
+  if (!entry || !entry.experiment) return;
+  if (entry.loadedExp !== entry.experiment) {
+    try {
+      const items = await loadQpcrExperimentStates(host.app, host.app.state.project);
+      const item = items.find((row) => row.exp_id === entry.experiment);
+      entry.plates = (item && item.plates) || [];
+    } catch (err) {
+      entry.plates = [];
+    }
+    if (!entry.plate || !entry.plates.some((plate) => plate.id === entry.plate)) {
+      entry.plate = entry.plates.length ? entry.plates[0].id : '';
+    }
+    entry.loadedExp = entry.experiment;
+    entry.loadedPlate = null;
+  }
+  if (entry.loadedPlate !== entry.plate) {
+    try {
+      const data = await loadQpcrDesign(host.app, {
+        project: host.app.state.project,
+        exp: entry.experiment,
+        plate: entry.plate,
+      });
+      entry.groups = ((data.design && data.design.groups) || [])
+        .map((group) => group.name || group.alias || group.id)
+        .filter(Boolean);
+      entry.genePool = Object.values(data.boardWells || {})
+        .map((well) => well && well.gene)
+        .filter(Boolean);
+    } catch (err) {
+      entry.groups = [];
+      entry.genePool = [];
+    }
+    entry.loadedPlate = entry.plate;
+  }
+  if (state.qpcr === entry) renderQpcrPanel(host);
+}
+
+async function importQpcrResults(host) {
+  const entry = state.qpcr;
+  if (!entry) return;
+  setQpcrStatus(host, '');
+  try {
+    /* b-667：路径框已填就直接用，不再要求原生弹窗。 */
+    const manual = ((host.$('records-qpcr-import-path') || {}).value || '').trim();
+    const file = manual || await chooseQpcrFile(host.app, host.app.state.project);
+    if (!file) return;
+    entry.importPath = file;
+    entry.results = null;
+    entry.fromRecord = false;
+    entry.recomputed = true;
+    renderQpcrPanel(host);
+    setQpcrStatus(host, message(host, 'records.qpcr.selected', { file }));
+    /* b-752：先落盘原始文件，拿到项目内相对路径供保存时写 refs.raw。 */
+    const rawAsset = await landQpcrRaw(host, entry, file);
+    if (state.qpcr === entry) entry.rawAsset = rawAsset;
+    await runQpcrCompute(host);
+  } catch (err) {
+    host.app.handleError(err);
+  }
+}
+
+async function runQpcrCompute(host) {
+  const entry = state.qpcr;
+  if (!entry || !entry.importPath || entry.busy) return;
+  if (!entry.referenceGenes.size) {
+    setQpcrStatus(host, label(host, 'records.msg.qpcr_reference_required'), true);
+    return;
+  }
+  entry.busy = true;
+  setQpcrStatus(host, label(host, 'records.loading'), false);
+  renderQpcrPanel(host);
+  try {
+    const results = await computeQpcr(host.app, {
+      project: host.app.state.project,
+      exp: entry.experiment,
+      plate: entry.plate,
+      file: entry.importPath,
+      state: entry,
+    });
+    if (state.qpcr !== entry) return;
+    entry.results = results;
+    entry.recomputed = true;
+    setQpcrStatus(host, message(host, 'records.qpcr.computed', {
+      groups: (results.groups || []).length,
+      wells: (results.wells || []).length,
+    }));
+  } catch (err) {
+    if (state.qpcr === entry) {
+      entry.results = null;
+      setQpcrStatus(host, '');
+    }
+    host.app.handleError(err);
+  } finally {
+    if (state.qpcr === entry) {
+      entry.busy = false;
+      renderQpcrPanel(host);
+    }
+  }
+}
+
+function setupQpcrPanel(host) {
+  const importBtn = host.$('records-qpcr-import');
+  if (importBtn) importBtn.addEventListener('click', () => importQpcrResults(host));
+  const importPathInput = host.$('records-qpcr-import-path');
+  if (importPathInput) {
+    importPathInput.addEventListener('input', () => {
+      if (!state.qpcr) return;
+      state.qpcr.importPath = importPathInput.value.trim();
+      renderQpcrPanel(host);
+    });
+  }
+  const computeBtn = host.$('records-qpcr-compute');
+  if (computeBtn) computeBtn.addEventListener('click', () => runQpcrCompute(host));
+  const plate = host.$('records-qpcr-plate');
+  if (plate) {
+    plate.addEventListener('change', async () => {
+      if (!state.qpcr) return;
+      state.qpcr.plate = plate.value;
+      state.qpcr.loadedPlate = null;
+      await ensureQpcrPanelData(host);
+      if (state.qpcr && state.qpcr.importPath && state.qpcr.results) runQpcrCompute(host);
+    });
+  }
+  const calibrator = host.$('records-qpcr-calibrator');
+  if (calibrator) {
+    calibrator.addEventListener('change', () => {
+      if (!state.qpcr) return;
+      state.qpcr.calibrator = calibrator.value;
+      if (state.qpcr.importPath && state.qpcr.results) runQpcrCompute(host);
+    });
+  }
+  const tech = host.$('records-qpcr-tech-agg');
+  if (tech) {
+    tech.addEventListener('change', () => {
+      if (!state.qpcr) return;
+      state.qpcr.techAgg = tech.value;
+      if (state.qpcr.importPath && state.qpcr.results) runQpcrCompute(host);
+    });
+  }
+}
+
+function ensure(host) {
+  const section = host.$('view-records');
+  if (!section || built) return section;
+  section.setAttribute('aria-label', label(host, 'shell.view.records'));
+  section.innerHTML = `
+    <div class="view-head">
+      <h2 id="records-title"></h2>
+      <p class="hint" id="records-hint"></p>
+      <div class="row">
+        <button type="button" id="records-create"></button>
+        <button type="button" id="records-import-instrument" class="secondary"></button>
+        <button type="button" id="records-reload" class="secondary"></button>
+      </div>
+    </div>
+    <div class="view-body">
+      <div class="row">
+        <div class="field">
+          <label for="records-filter-kind"></label>
+          <select id="records-filter-kind"></select>
+          <p class="hint"></p>
+        </div>
+        <div class="field">
+          <label for="records-filter-since"></label>
+          <input id="records-filter-since" type="date" />
+          <p class="hint"></p>
+        </div>
+        <div class="field">
+          <label for="records-filter-until"></label>
+          <input id="records-filter-until" type="date" />
+          <p class="hint"></p>
+        </div>
+        <div class="field">
+          <label for="records-filter-q"></label>
+          <input id="records-filter-q" type="text" />
+          <p class="hint"></p>
+        </div>
+      </div>
+      <div id="records-status" class="notice" role="status" hidden></div>
+      <table id="records-table" class="data-table" hidden>
+        <thead><tr>
+          <th id="records-th-date"></th>
+          <th id="records-th-timepoint"></th>
+          <th id="records-th-kind"></th>
+          <th id="records-th-operator"></th>
+          <th id="records-th-purpose"></th>
+          <th id="records-th-summary"></th>
+          <th id="records-th-rows"></th>
+          <th id="records-th-refs"></th>
+        </tr></thead>
+        <tbody id="records-body"></tbody>
+      </table>
+      <div id="records-empty" class="empty-state" hidden>
+        <p id="records-empty-text"></p>
+        <p class="hint" id="records-empty-hint"></p>
+        <button type="button" id="records-empty-create"></button>
+      </div>
+      <section id="records-detail" class="notice" hidden></section>
+      <section id="records-form" class="notice" hidden></section>
+    </div>`;
+  const $ = (id) => host.$(String(id).replace(/^#/, ''));
+  $('#records-title').textContent = label(host, 'shell.view.records');
+  $('#records-hint').textContent = message(host, 'records.hint');
+  $('#records-create').textContent = label(host, 'records.action.create');
+  $('#records-import-instrument').textContent = label(host, 'records.instrument_import.action');
+  $('#records-reload').textContent = label(host, 'records.action.reload');
+  $('#records-th-date').textContent = label(host, 'records.date');
+  $('#records-th-timepoint').textContent = label(host, 'records.timepoint');
+  $('#records-th-kind').textContent = label(host, 'records.kind');
+  $('#records-th-operator').textContent = label(host, 'records.operator');
+  $('#records-th-purpose').textContent = label(host, 'records.purpose');
+  $('#records-th-summary').textContent = label(host, 'records.summary');
+  $('#records-th-rows').textContent = label(host, 'records.row_count');
+  $('#records-th-refs').textContent = label(host, 'records.ref_count');
+  $('#records-filter-kind').previousElementSibling.textContent = label(host, 'records.kind');
+  $('#records-filter-since').previousElementSibling.textContent = label(host, 'records.since');
+  $('#records-filter-until').previousElementSibling.textContent = label(host, 'records.until');
+  $('#records-filter-q').previousElementSibling.textContent = label(host, 'records.search');
+  const hints = section.querySelectorAll('.field .hint');
+  hints[0].textContent = label(host, 'records.kind');
+  hints[1].textContent = label(host, 'records.since');
+  hints[2].textContent = label(host, 'records.until');
+  hints[3].textContent = label(host, 'records.search');
+  $('#records-empty-text').textContent = label(host, 'records.empty');
+  $('#records-empty-hint').textContent = message(host, 'records.empty.hint');
+  $('#records-empty-create').textContent = label(host, 'records.action.create');
+  kindOptions(host, $('#records-filter-kind'));
+  bind(host);
+  built = true;
+  return section;
+}
+
+function bind(host) {
+  const $ = (id) => host.$(String(id).replace(/^#/, ''));
+  $('#records-create').addEventListener('click', () => openForm(host));
+  $('#records-empty-create').addEventListener('click', () => openForm(host));
+  $('#records-import-instrument').addEventListener('click', () => openInstrumentImport(host));
+  $('#records-reload').addEventListener('click', () => loadList(host));
+  $('#records-filter-kind').addEventListener('change', (event) => {
+    state.kind = event.target.value;
+    loadList(host);
+  });
+  $('#records-filter-since').addEventListener('change', (event) => {
+    state.since = event.target.value;
+    loadList(host);
+  });
+  $('#records-filter-until').addEventListener('change', (event) => {
+    state.until = event.target.value;
+    loadList(host);
+  });
+  $('#records-filter-q').addEventListener('input', (event) => {
+    state.q = event.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadList(host), 250);
+  });
+  const body = $('#records-body');
+  const activateRow = (event) => {
+    const row = event.target.closest('tr[data-record-id]');
+    if (row) openDetail(host, row.dataset.recordId);
+  };
+  body.addEventListener('click', activateRow);
+  body.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      activateRow(event);
+    }
+  });
+  $('#records-detail').addEventListener('click', (event) => {
+    if (event.target.closest('#records-detail-close')) closeDetail(host);
+    if (event.target.closest('#records-detail-edit')) openForm(host, state.detail);
+    if (event.target.closest('#records-detail-export')) {
+      const id = state.detail && state.detail.record && state.detail.record.record_id;
+      if (id) exportRecord(host, id);
+    }
+    if (event.target.closest('#records-detail-more')) {
+      state.previewLimit += 50;
+      renderDetail(host, state.refMaps || { plates: {}, reagents: {}, compounds: {}, records: {} });
+    }
+  });
+  $('#records-form').addEventListener('click', (event) => {
+    if (event.target.closest('#records-form-cancel')) closeForm(host);
+    if (event.target.closest('#records-form-save')) saveForm(host);
+    if (event.target.closest('#records-form-photo')) chooseRecordPhoto(host);
+  });
+  bindPhotoDrop(host, $('#records-form'));
+  /* b-645：点浮层外面收起关联引用多选下拉。Escape 由全局 dismiss 命令在
+     shell.js 的 overlay-dismiss 里统一收（含焦点归还），这里只处理点击。 */
+  document.addEventListener('click', (event) => {
+    if (event.target.closest && event.target.closest('.ref-multi')) return;
+    closeRefMenus();
+  });
+}
+
+function setStatus(host, textValue, isError) {
+  const el = host.$('records-status');
+  if (!el) return;
+  el.textContent = textValue || '';
+  el.hidden = !textValue;
+  el.className = 'notice' + (isError ? ' error' : '');
+}
+
+async function loadList(host) {
+  const app = host.app;
+  if (!app.state.project) {
+    state.items = [];
+    showEmpty(host, message(host, 'records.msg.no_project'));
+    setStatus(host, message(host, 'records.msg.no_project'), true);
+    return;
+  }
+  const seq = ++state.seq;
+  setStatus(host, label(host, 'records.loading'), false);
+  const params = {
+    path: app.state.project,
+    /* exp 必填（b-583 补充拍板）：实验节点进入时是该实验的 exp_id；
+       没有当前实验（如命令面板直达）才显式传 all。 */
+    exp: app.state.exp || 'all',
+    kind: state.kind,
+    since: state.since,
+    until: state.until,
+    q: state.q,
+  };
+  try {
+    const body = await app.api(app.withQuery('/api/records', params));
+    if (seq !== state.seq) return;
+    state.items = body.data || [];
+    host.shell.recordsCount = state.items.length;
+    closeDetail(host);
+    renderList(host);
+    setStatus(host, '', false);
+  } catch (err) {
+    if (seq !== state.seq) return;
+    state.items = [];
+    renderList(host);
+    showEmpty(host, message(host, 'records.msg.load_failed', { message: err.message || '' }));
+    setStatus(host, message(host, 'records.msg.load_failed', { message: err.message || '' }), true);
+  }
+}
+
+function showEmpty(host, textValue) {
+  const table = host.$('records-table');
+  const empty = host.$('records-empty');
+  if (table) table.hidden = true;
+  if (!empty) return;
+  empty.hidden = false;
+  const line = host.$('records-empty-text');
+  if (line) line.textContent = textValue || label(host, 'records.empty');
+}
+
+function renderList(host) {
+  const tbody = host.$('records-body');
+  const table = host.$('records-table');
+  const empty = host.$('records-empty');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  const items = state.items || [];
+  items.forEach((item) => {
+    const row = node('tr');
+    row.tabIndex = 0;
+    row.dataset.recordId = item.record_id;
+    const cells = [
+      item.date || '—',
+      item.timepoint == null ? '—' : `D${item.timepoint}`,
+      label(host, `records.kind.${item.kind}`, item.kind || '—'),
+      item.operator || '—',
+      item.purpose || '—',
+      item.summary || '—',
+      String(item.row_count == null ? 0 : item.row_count),
+      String(item.ref_count == null ? 0 : item.ref_count),
+    ];
+    cells.forEach((value) => row.appendChild(node('td', null, value)));
+    tbody.appendChild(row);
+  });
+  const has = items.length > 0;
+  if (table) table.hidden = !has;
+  if (empty) empty.hidden = has;
+}
+
+function closeDetail(host) {
+  const box = host.$('records-detail');
+  state.detail = null;
+  if (box) {
+    box.hidden = true;
+    box.innerHTML = '';
+  }
+}
+
+function closeForm(host) {
+  const box = host.$('records-form');
+  state.formOpen = false;
+  state.editingId = null;
+  state.grid = null;
+  state.formTables = [];
+  state.activeTable = 0;
+  state.rnaGrid = null;
+  state.qpcr = null;
+  state.editingRows = null;
+  state.formVariables = [];
+  state.formFormulas = [];
+  state.droppedFormulaCount = 0;
+  if (state.preprocessTimer) {
+    clearTimeout(state.preprocessTimer);
+    state.preprocessTimer = null;
+  }
+  if (box) {
+    box.hidden = true;
+    box.innerHTML = '';
+  }
+}
+
+async function openDetail(host, recordId) {
+  const app = host.app;
+  const box = host.$('records-detail');
+  if (!box) return;
+  closeForm(host);
+  box.hidden = false;
+  box.innerHTML = '';
+  box.appendChild(node('p', 'hint', label(host, 'records.loading')));
+  try {
+    const body = await app.api(
+      app.withQuery('/api/record', {
+        path: app.state.project,
+        record_id: recordId,
+        preview: state.previewLimit,
+      }),
+    );
+    state.detail = body.data;
+    state.refMaps = await loadRefMaps(host);
+    renderDetail(host, state.refMaps);
+  } catch (err) {
+    box.innerHTML = '';
+    box.appendChild(
+      node('p', 'hint', message(host, 'records.msg.load_failed', { message: err.message || '' })),
+    );
+  }
+}
+
+function addMeta(dl, name, value) {
+  dl.appendChild(node('dt', null, name));
+  dl.appendChild(node('dd', null, value === undefined || value === null || value === '' ? '—' : value));
+}
+
+function refName(maps, field, refId) {
+  if (field === 'plates') return maps.plates[refId] || refId;
+  if (field === 'reagents') return maps.reagents[refId] || refId;
+  if (field === 'records') return (maps.records && maps.records[refId]) || refId;
+  if (field === 'entities') {
+    const name = maps.compounds[refId];
+    if (!name) return refId;
+    if (typeof name === 'object') return name.zh || name.en || refId;
+    return name;
+  }
+  return refId;
+}
+
+/* ── b-643：关联引用改多选下拉 ─────────────────────────────────────
+ * 选项只来自真实数据：关联板 = 该实验已挂的板（/api/plates?exp= 的 plate_ids）、
+ * 关联试剂 = 项目试剂库、关联化合物 = 化合物库。界面因此**没有手打 id 的入口**，
+ * 「打错 id 原样落库」这个洞不存在。老记录里已存、但当前库中找不到的 id 仍作为
+ * 「不在库中」选项保留并回显，修订保存时原样写回，不静默丢。 */
+function refOptionName(value, id) {
+  let name = value;
+  if (name && typeof name === 'object') name = name.zh || name.en || '';
+  name = String(name || '');
+  return name && name !== id ? name : id;
+}
+
+function refOptionText(value, id) {
+  const name = refOptionName(value, id);
+  return name !== id ? `${name}（${id}）` : id;
+}
+
+function refOptionList(map) {
+  return Object.keys(map).map((id) => ({
+    id,
+    text: refOptionText(map[id], id),
+    name: refOptionName(map[id], id),
+  }));
+}
+
+async function loadRefOptions(host, expId) {
+  const maps = await loadRefMaps(host);
+  const plates = [];
+  try {
+    const body = await host.app.api(
+      host.app.withQuery('/api/plates', { path: host.app.state.project, exp: expId || '' }),
+    );
+    const data = body.data || {};
+    const linked = new Set(data.plate_ids || []);
+    (data.plates || []).forEach((item) => {
+      if (linked.has(item.id)) {
+        plates.push({
+          id: item.id,
+          text: refOptionText(item.name, item.id),
+          name: refOptionName(item.name, item.id),
+        });
+      }
+    });
+  } catch (err) {
+    /* 板列表取不到时，已存的 id 仍按「不在库中」选项回显 */
+  }
+  /* b-769 / b-776：关联记录只列**同一实验**的当前版本记录；编辑时排除正在改的这一条。
+     没有当前实验（如命令面板直达记录视图）时候选为空——**不退到 all**，
+     否则下拉会列出全部实验的记录，勾选后能把跨实验关联写进 refs.records。 */
+  const records = [];
+  if (expId) {
+    try {
+      const body = await host.app.api(
+        host.app.withQuery('/api/records', {
+          path: host.app.state.project,
+          exp: expId,
+        }),
+      );
+      (body.data || []).forEach((item) => {
+        if (!item || !item.record_id || item.record_id === state.editingId) return;
+        const name = item.summary || item.date || item.record_id;
+        records.push({
+          id: item.record_id,
+          text: refOptionText(name, item.record_id),
+          name: refOptionName(name, item.record_id),
+        });
+      });
+    } catch (err) {
+      /* 记录列表取不到时，已存的 id 仍按「不在库中」选项回显 */
+    }
+  }
+  return {
+    plates,
+    reagents: refOptionList(maps.reagents),
+    entities: refOptionList(maps.compounds),
+    records,
+  };
+}
+
+/* ── b-645：收起式多选下拉 ─────────────────────────────────────────
+ * 收起态是触发按钮 + 已选摘要；点开是以右键菜单浮层骨架（.context-menu）承载的
+ * 复选框列表。选中态落在 option 的 aria-selected 上，保存仍按 id 数组取。 */
+function refListOf(trigger) {
+  return trigger ? document.getElementById(`${trigger.id}-list`) : null;
+}
+
+function refOptionButtons(list) {
+  return list ? [...list.querySelectorAll('[role="option"]')] : [];
+}
+
+function updateRefSummary(trigger) {
+  if (!trigger) return;
+  const names = refOptionButtons(refListOf(trigger))
+    .filter((option) => option.getAttribute('aria-selected') === 'true')
+    .map((option) => option.dataset.name || option.textContent);
+  const summary = trigger.querySelector('.ref-multi-summary');
+  if (summary) {
+    summary.textContent = names.length ? names.join('、') : trigger.dataset.placeholder || '';
+  }
+  trigger.classList.toggle('is-empty', !names.length);
+  trigger.title = names.join('、');
+}
+
+function closeRefMenus(except) {
+  document.querySelectorAll('.ref-multi-trigger').forEach((trigger) => {
+    if (except && trigger === except) return;
+    const list = refListOf(trigger);
+    if (list) list.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function openRefMenu(trigger) {
+  const list = refListOf(trigger);
+  if (!list) return;
+  closeRefMenus(trigger);
+  list.hidden = false;
+  trigger.setAttribute('aria-expanded', 'true');
+  const rect = trigger.getBoundingClientRect();
+  list.style.minWidth = `${Math.max(Math.round(rect.width), 200)}px`;
+  list.style.left = `${Math.round(Math.max(0, rect.left))}px`;
+  list.style.top = '0px';
+  const height = list.offsetHeight;
+  let top = rect.bottom + 2;
+  if (top + height > window.innerHeight && rect.top - height - 2 >= 0) {
+    top = rect.top - height - 2;
+  }
+  list.style.top = `${Math.round(top)}px`;
+  const options = refOptionButtons(list);
+  const focus = options.find((option) => option.getAttribute('aria-selected') === 'true')
+    || options[0];
+  if (focus) focus.focus();
+}
+
+function toggleRefMenu(trigger) {
+  const list = refListOf(trigger);
+  if (!list) return;
+  if (list.hidden) {
+    openRefMenu(trigger);
+  } else {
+    closeRefMenus();
+    trigger.focus();
+  }
+}
+
+function setupRefControls(host) {
+  ['plates', 'reagents', 'entities', 'records'].forEach((field) => {
+    const trigger = host.$(`records-form-ref-${field}`);
+    if (!trigger) return;
+    const list = refListOf(trigger);
+    trigger.dataset.placeholder = label(host, 'records.ref.placeholder', term('records.l1215_0'));
+    if (list) list.setAttribute('aria-label', label(host, `records.ref.${field}`));
+    trigger.addEventListener('click', () => toggleRefMenu(trigger));
+    trigger.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (list && list.hidden) {
+          openRefMenu(trigger);
+        } else {
+          const first = refOptionButtons(list)[0];
+          if (first) first.focus();
+        }
+      } else if (event.key === 'Escape') {
+        closeRefMenus();
+        trigger.focus();
+      }
+    });
+    if (!list) return;
+    list.addEventListener('click', (event) => {
+      const option = event.target.closest('[role="option"]');
+      if (!option || !list.contains(option)) return;
+      const on = option.getAttribute('aria-selected') === 'true';
+      option.setAttribute('aria-selected', on ? 'false' : 'true');
+      updateRefSummary(trigger);
+      option.focus();
+    });
+    list.addEventListener('keydown', (event) => {
+      const options = refOptionButtons(list);
+      const index = options.indexOf(document.activeElement);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeRefMenus();
+        trigger.focus();
+        return;
+      }
+      if (event.key === 'Tab') {
+        closeRefMenus();
+        return;
+      }
+      if (event.key === 'Home' || event.key === 'End') {
+        event.preventDefault();
+        if (!options.length) return;
+        (event.key === 'Home' ? options[0] : options[options.length - 1]).focus();
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (!options.length) return;
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        const next = Math.min(Math.max(index + step, 0), options.length - 1);
+        options[next].focus();
+      }
+    });
+  });
+}
+
+function fillRefSelect(host, field, options, selected) {
+  const trigger = host.$(`records-form-ref-${field}`);
+  const list = refListOf(trigger);
+  if (!trigger || !list) return;
+  const chosen = Array.isArray(selected) ? selected : [];
+  const present = new Set();
+  list.innerHTML = '';
+  const addOption = (id, text, name, checked) => {
+    const option = node('button', 'ref-multi-option', text);
+    option.type = 'button';
+    option.setAttribute('role', 'option');
+    option.setAttribute('aria-selected', checked ? 'true' : 'false');
+    option.tabIndex = -1;
+    option.dataset.value = id;
+    option.dataset.name = name;
+    list.appendChild(option);
+  };
+  options.forEach((option) => {
+    if (present.has(option.id)) return;
+    present.add(option.id);
+    addOption(option.id, option.text, option.name || option.id, chosen.includes(option.id));
+  });
+  chosen.forEach((id) => {
+    if (present.has(id)) return;
+    present.add(id);
+    const missing = `${id}（${label(host, 'records.ref.missing')}）`;
+    addOption(id, missing, missing, true);
+  });
+  updateRefSummary(trigger);
+}
+
+function selectedRefValues(host, id) {
+  const list = refListOf(host.$(id));
+  if (!list) return [];
+  return refOptionButtons(list)
+    .filter((option) => option.getAttribute('aria-selected') === 'true')
+    .map((option) => option.dataset.value)
+    .filter(Boolean);
+}
+
+/** 切换所属实验后，关联板 / 关联记录的候选只应来自新实验；已选项不静默丢。
+ *
+ * b-776：**关联记录整组清空**——一条记录只属于一个实验，换实验后旧选择一定跨实验，
+ * 不能再按「不在库中」保留（否则保存会写出别的实验的记录）。板 / 试剂 / 实体仍在
+ * 同一实验内保留已选项，那个「不静默丢」的原则不变。 */
+async function refreshExperimentRefOptions(host, expId) {
+  const plateCurrent = selectedRefValues(host, 'records-form-ref-plates');
+  const recordCurrent = selectedRefValues(host, 'records-form-ref-records');
+  const options = await loadRefOptions(host, expId);
+  fillRefSelect(host, 'plates', options.plates, plateCurrent);
+  fillRefSelect(host, 'records', options.records, []);
+  const trigger = host.$('records-form-ref-records');
+  const field = trigger && trigger.closest ? trigger.closest('.field') : null;
+  const hint = field ? field.querySelector('.hint') : null;
+  if (hint) {
+    hint.textContent = recordCurrent.length
+      ? msg('records.l1327_0', { records: label(host, 'records.ref.records') })
+      : label(host, 'records.ref.records');
+  }
+}
+
+function renderDetail(host, maps) {
+  const box = host.$('records-detail');
+  if (!box || !state.detail) return;
+  const data = state.detail;
+  const record = data.record || {};
+  box.innerHTML = '';
+  const head = node('div', 'row');
+  head.appendChild(node('h3', null, label(host, 'records.detail.title')));
+  const edit = node('button', 'secondary mini-btn', label(host, 'records.action.edit'));
+  edit.id = 'records-detail-edit';
+  head.appendChild(edit);
+  const exportBtn = node(
+    'button',
+    'secondary mini-btn',
+    label(host, 'records.action.export'),
+  );
+  exportBtn.id = 'records-detail-export';
+  head.appendChild(exportBtn);
+  const close = node('button', 'secondary mini-btn', label(host, 'records.action.close'));
+  close.id = 'records-detail-close';
+  head.appendChild(close);
+  box.appendChild(head);
+
+  const dl = node('dl', 'meta-list');
+  addMeta(dl, label(host, 'records.experiment'), record.experiment);
+  addMeta(dl, label(host, 'records.kind'), label(host, `records.kind.${record.kind}`, record.kind));
+  addMeta(dl, label(host, 'records.date'), record.date);
+  addMeta(
+    dl,
+    label(host, 'records.timepoint'),
+    record.timepoint == null ? null : `D${record.timepoint}`,
+  );
+  addMeta(dl, label(host, 'records.operator'), record.operator);
+  addMeta(dl, label(host, 'records.purpose'), record.purpose);
+  addMeta(dl, label(host, 'records.summary'), record.summary);
+  addMeta(dl, label(host, 'records.notes'), record.notes);
+  addMeta(dl, label(host, 'records.method'), record.method);
+  addMeta(dl, label(host, 'records.instrument'), record.instrument);
+  addMeta(dl, label(host, 'records.row_count'), String(data.row_count || 0));
+  addMeta(dl, label(host, 'records.created'), record.created_at);
+  const listed = (state.items || []).find((item) => item.record_id === record.record_id);
+  if (listed && listed.supersedes) {
+    addMeta(dl, label(host, 'records.supersedes'), listed.supersedes);
+  }
+  box.appendChild(dl);
+
+  const refs = record.refs || {};
+  const refFields = [
+    ['plates', 'records.ref.plates'],
+    ['reagents', 'records.ref.reagents'],
+    ['entities', 'records.ref.entities'],
+    ['records', 'records.ref.records'],
+  ];
+  const refDl = node('dl', 'meta-list');
+  let refCount = 0;
+  refFields.forEach(([field, code]) => {
+    const values = refs[field] || [];
+    if (!values.length) return;
+    refCount += values.length;
+    addMeta(
+      refDl,
+      label(host, code),
+      values.map((value) => refName(maps, field, value)).join(', '),
+    );
+  });
+  if (refCount) box.appendChild(refDl);
+
+  /* b-773：在实验记录处联系起对应的结果录入——点进去打开那条记录（含它的分析结果）。 */
+  const linked = data.linked_records || [];
+  const linkedBox = node('section', 'linked-records');
+  linkedBox.appendChild(node('h4', null, label(host, 'records.linked.title')));
+  if (!linked.length) {
+    linkedBox.appendChild(node('p', 'hint', label(host, 'records.linked.empty')));
+  } else {
+    const list = node('div', 'row');
+    linked.forEach((item) => {
+      const button = node(
+        'button',
+        'secondary mini-btn',
+        `${item.summary || item.date || item.record_id}（${item.record_id}）`,
+      );
+      button.addEventListener('click', () => openDetail(host, item.record_id));
+      list.appendChild(button);
+    });
+    linkedBox.appendChild(list);
+  }
+  box.appendChild(linkedBox);
+
+  const photos = record.photos || [];
+  if (photos.length) {
+    const photoDl = node('dl', 'meta-list');
+    photos.forEach((photo, index) => {
+      photoDl.appendChild(
+        node('dt', null, `${label(host, 'records.photos')} ${index + 1}`),
+      );
+      const dd = node('dd', null, photo.path);
+      /* b-794：图片引用改成应用内弹窗预览，不打开外部查看器。 */
+      const preview = node('button', 'secondary mini-btn', label(host, 'records.action.preview_photo'));
+      preview.addEventListener('click', () => {
+        if (typeof host.app.openImagePreview === 'function') {
+          host.app.openImagePreview(host.app.state.project, photo.path);
+        }
+      });
+      dd.appendChild(document.createTextNode(' '));
+      dd.appendChild(preview);
+      photoDl.appendChild(dd);
+    });
+    box.appendChild(photoDl);
+  }
+
+  if ((data.damaged || []).length) {
+    box.appendChild(
+      node('p', 'hint', message(host, 'records.msg.damaged', { names: data.damaged.join(', ') })),
+    );
+  }
+
+  /* b-838：坏公式不影响记录打开，但详情页要能看到服务端给的可读原因。
+     与编辑表单（/api/records/preprocess 的 data.error）共用同一术语与措辞。 */
+  if (data.preprocess_error_code === 'E_FORMULA' && data.preprocess_error) {
+    const formulaError = node(
+      'p',
+      'notice error',
+      message(host, 'records.preprocess.invalid', { message: data.preprocess_error }),
+    );
+    formulaError.setAttribute('role', 'status');
+    box.appendChild(formulaError);
+  }
+
+  const rows = data.rows || [];
+  const limit = Math.min(rows.length, state.previewLimit);
+  const table = node('table', 'data-table');
+  const thead = node('thead');
+  const headRow = node('tr');
+  COLUMNS.forEach(([, code]) => headRow.appendChild(node('th', null, label(host, code))));
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = node('tbody');
+  rows.slice(0, limit).forEach((row) => {
+    const tr = node('tr');
+    COLUMNS.forEach(([column]) => {
+      const value = row[column];
+      tr.appendChild(node('td', null, value === undefined || value === null ? '' : String(value)));
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  box.appendChild(table);
+  if (rows.length > limit) {
+    const more = node('button', 'secondary mini-btn', label(host, 'records.action.more'));
+    more.id = 'records-detail-more';
+    box.appendChild(more);
+  }
+  /* b-844：多表记录把表 2 之后也逐张列出（表 1 沿用上面的既有预览）。 */
+  (data.tables || []).forEach((tableData) => {
+    if (Number(tableData.index) <= 1) return;
+    const labelText = msg('records.l1487_0', { index: tableData.index, name: tableData.name ? ` · ${tableData.name}` : '' });
+    box.appendChild(node('h4', null, labelText));
+    const extraRows = tableData.rows || [];
+    const extraTable = node('table', 'data-table');
+    const extraHead = node('thead');
+    const extraHeadRow = node('tr');
+    COLUMNS.forEach(([, code]) => extraHeadRow.appendChild(node('th', null, label(host, code))));
+    extraHead.appendChild(extraHeadRow);
+    extraTable.appendChild(extraHead);
+    const extraBody = node('tbody');
+    extraRows.slice(0, Math.min(extraRows.length, state.previewLimit)).forEach((row) => {
+      const tr = node('tr');
+      COLUMNS.forEach(([column]) => {
+        const value = row[column];
+        tr.appendChild(node('td', null, value === undefined || value === null ? '' : String(value)));
+      });
+      extraBody.appendChild(tr);
+    });
+    extraTable.appendChild(extraBody);
+    box.appendChild(extraTable);
+  });
+}
+
+async function loadRefMaps(host) {
+  const app = host.app;
+  const project = app.state.project;
+  if (state.refMaps && state.refProject === project) return state.refMaps;
+  const maps = { plates: {}, reagents: {}, compounds: {}, records: {} };
+  try {
+    const body = await app.api(app.withQuery('/api/reagents', { path: project, q: '' }));
+    (body.data || []).forEach((item) => {
+      maps.reagents[item.id] = item.name || item.id;
+    });
+  } catch (err) {
+    /* refs still show raw ids when a lookup is unavailable */
+  }
+  /* b-769：关联记录在详情里显示成摘要（取不到就显示 id）。 */
+  try {
+    const body = await app.api(app.withQuery('/api/records', { path: project, exp: 'all' }));
+    (body.data || []).forEach((item) => {
+      if (item && item.record_id) {
+        maps.records[item.record_id] = item.summary || item.date || item.record_id;
+      }
+    });
+  } catch (err) {
+    /* refs still show raw ids when a lookup is unavailable */
+  }
+  try {
+    const body = await app.api(app.withQuery('/api/entities', { path: project, q: '' }));
+    (body.data || []).forEach((item) => {
+      maps.compounds[item.id] = item.name || item.id;
+    });
+  } catch (err) {
+    /* refs still show raw ids when a lookup is unavailable */
+  }
+  try {
+    const body = await app.api(app.withQuery('/api/plates', { path: project }));
+    ((body.data && body.data.plates) || []).forEach((item) => {
+      maps.plates[item.id] = item.name || item.id;
+    });
+  } catch (err) {
+    /* refs still show raw ids when a lookup is unavailable */
+  }
+  state.refMaps = maps;
+  state.refProject = project;
+  return maps;
+}
+
+function todayIso() {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
+}
+
+/* b-844：一张表的网格编辑状态（原有 state.grid 的形状；多变体各自持有）。 */
+function createGridState(value) {
+  return {
+    value: normalizeGrid(value),
+    focus: { row: 0, col: 0, sub: 0 },
+    anchor: { row: 0, col: 0, sub: 0 },
+    editing: null,
+    popoverRow: null,
+    tsvDirty: false,
+    dirty: false,
+  };
+}
+
+async function openForm(host, detail, preferredKind) {
+  const box = host.$('records-form');
+  if (!box) return;
+  closeDetail(host);
+  const editing = detail && detail.record ? detail : null;
+  state.formOpen = true;
+  state.editingId = editing ? editing.record.record_id : null;
+  const headerLine = COLUMNS.map(([, code]) => label(host, code)).join('\t');
+  /* 默认实验：新建用当前实验，编辑沿用记录里的归属。 */
+  const selectedExp = editing ? editing.record.experiment || '' : host.app.state.exp || '';
+  box.hidden = true;
+  box.innerHTML = `
+    <h3 id="records-form-title"></h3>
+    <p class="hint" id="records-form-hint"></p>
+    <div class="row">
+      <div class="field">
+        <label for="records-form-experiment"></label>
+        <select id="records-form-experiment"></select>
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-kind"></label>
+        <select id="records-form-kind"></select>
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-date"></label>
+        <input id="records-form-date" type="date" />
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-timepoint"></label>
+        <input id="records-form-timepoint" type="number" min="0" step="1" />
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-operator"></label>
+        <input id="records-form-operator" type="text" />
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-purpose"></label>
+        <input id="records-form-purpose" type="text" />
+        <p class="hint"></p>
+      </div>
+    </div>
+    <div class="field">
+      <label for="records-form-summary"></label>
+      <input id="records-form-summary" type="text" />
+      <p class="hint"></p>
+    </div>
+    <div class="field">
+      <label for="records-form-notes"></label>
+      <textarea id="records-form-notes" rows="2"></textarea>
+      <p class="hint"></p>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="records-form-method"></label>
+        <input id="records-form-method" type="text" />
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-instrument"></label>
+        <input id="records-form-instrument" type="text" />
+        <p class="hint"></p>
+      </div>
+    </div>
+    <div class="field" id="records-photo-field">
+      <label for="records-form-photo"></label>
+      <div class="row">
+        <button type="button" id="records-form-photo" class="secondary mini-btn"></button>
+        <span id="records-form-photo-list" class="hint"></span>
+      </div>
+      <div id="records-photo-drop" class="records-photo-drop" tabindex="0">
+        <span id="records-photo-drop-hint"></span>
+      </div>
+      <p class="hint" id="records-form-photo-hint"></p>
+      <details class="record-grid-advanced">
+        <summary id="records-form-photo-advanced"></summary>
+        <div class="field">
+          <label for="records-form-photo-path"></label>
+          <input id="records-form-photo-path" type="text" spellcheck="false" />
+          <p class="hint"></p>
+        </div>
+      </details>
+    </div>
+    <div class="row">
+      <div class="field">
+        <label for="records-form-ref-plates"></label>
+        <div class="ref-multi">
+          <button type="button" id="records-form-ref-plates" class="ref-multi-trigger"
+                  aria-haspopup="listbox" aria-expanded="false"
+                  aria-controls="records-form-ref-plates-list">
+            <span class="ref-multi-summary"></span>
+            <span class="ref-multi-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="records-form-ref-plates-list" class="context-menu ref-multi-popover"
+               role="listbox" aria-multiselectable="true" hidden></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-ref-reagents"></label>
+        <div class="ref-multi">
+          <button type="button" id="records-form-ref-reagents" class="ref-multi-trigger"
+                  aria-haspopup="listbox" aria-expanded="false"
+                  aria-controls="records-form-ref-reagents-list">
+            <span class="ref-multi-summary"></span>
+            <span class="ref-multi-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="records-form-ref-reagents-list" class="context-menu ref-multi-popover"
+               role="listbox" aria-multiselectable="true" hidden></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-ref-entities"></label>
+        <div class="ref-multi">
+          <button type="button" id="records-form-ref-entities" class="ref-multi-trigger"
+                  aria-haspopup="listbox" aria-expanded="false"
+                  aria-controls="records-form-ref-entities-list">
+            <span class="ref-multi-summary"></span>
+            <span class="ref-multi-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="records-form-ref-entities-list" class="context-menu ref-multi-popover"
+               role="listbox" aria-multiselectable="true" hidden></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+      <div class="field">
+        <label for="records-form-ref-records"></label>
+        <div class="ref-multi">
+          <button type="button" id="records-form-ref-records" class="ref-multi-trigger"
+                  aria-haspopup="listbox" aria-expanded="false"
+                  aria-controls="records-form-ref-records-list">
+            <span class="ref-multi-summary"></span>
+            <span class="ref-multi-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="records-form-ref-records-list" class="context-menu ref-multi-popover"
+               role="listbox" aria-multiselectable="true" hidden></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+    </div>
+    <div class="field" id="records-grid-wrap">
+      <label for="records-grid"></label>
+      <div id="records-grid" class="record-grid">
+        <div id="records-tables-bar" class="record-tables-bar">
+          <div id="records-tables-tabs" class="record-table-tabs" role="tablist"></div>
+          <button type="button" id="records-table-add" class="secondary mini-btn"></button>
+          <button type="button" id="records-table-del" class="secondary mini-btn"></button>
+        </div>
+        <div class="record-grid-toolbar">
+          <span id="records-grid-shape-label" class="record-grid-toolbar-label"></span>
+          <div id="records-grid-shapes" class="record-grid-shapes" role="radiogroup"></div>
+          <label class="record-grid-inline">
+            <span id="records-grid-unit-label"></span>
+            <input id="records-grid-unit" type="text" />
+          </label>
+          <span id="records-grid-unit-note" class="record-grid-unit-note" hidden></span>
+          <label class="record-grid-inline" id="records-grid-series-wrap">
+            <span id="records-grid-series-label"></span>
+            <input id="records-grid-series" type="text" />
+          </label>
+          <button type="button" id="records-grid-add-col" class="secondary mini-btn"></button>
+          <button type="button" id="records-grid-del-col" class="secondary mini-btn"></button>
+          <button type="button" id="records-grid-add-row" class="secondary mini-btn"></button>
+          <button type="button" id="records-grid-del-row" class="secondary mini-btn"></button>
+          <label class="record-grid-inline" id="records-grid-disable-reason-wrap">
+            <span id="records-grid-disable-reason-label"></span>
+            <input id="records-grid-disable-reason" type="text" />
+          </label>
+          <button type="button" id="records-grid-disable" class="secondary mini-btn"></button>
+          <button type="button" id="records-grid-enable" class="secondary mini-btn"></button>
+          <span id="records-grid-disabled-note" class="record-grid-unit-note" hidden></span>
+        </div>
+        <p class="hint" id="records-grid-hint"></p>
+        <div id="records-grid-table-host" class="record-grid-table-host"></div>
+        <div id="records-grid-popover" class="record-grid-popover" hidden></div>
+      </div>
+      <p class="hint"></p>
+    </div>
+    <div class="field" id="records-preprocess-wrap">
+      <label id="records-preprocess-title"></label>
+      <p class="hint" id="records-preprocess-hint"></p>
+      <div class="record-preprocess-group">
+        <div class="row">
+          <span id="records-preprocess-vars-label" class="record-grid-toolbar-label"></span>
+          <button type="button" id="records-preprocess-add-var" class="secondary mini-btn"></button>
+        </div>
+        <div id="records-preprocess-vars" class="record-preprocess-rows"></div>
+      </div>
+      <div class="record-preprocess-group">
+        <div class="row">
+          <span id="records-preprocess-formulas-label" class="record-grid-toolbar-label"></span>
+          <button type="button" id="records-preprocess-add-formula" class="secondary mini-btn"></button>
+        </div>
+        <div id="records-preprocess-formulas" class="record-preprocess-rows"></div>
+      </div>
+      <div class="record-preprocess-refs" id="records-preprocess-refs"></div>
+      <p class="hint" id="records-preprocess-status"></p>
+      <div id="records-preprocess-preview" class="record-preprocess-preview"></div>
+    </div>
+    <div class="field" id="records-rna-wrap" hidden>
+      <label id="records-rna-title"></label>
+      <div class="row">
+        <label class="record-grid-inline">
+          <span id="records-rna-source-label"></span>
+          <select id="records-rna-source">
+            <option value="手打">${opt('records.source', '手打')}</option>
+            <option value="AI">AI</option>
+            <option value="照片">${opt('records.source', '照片')}</option>
+          </select>
+        </label>
+        <button type="button" id="records-rna-add-row" class="secondary mini-btn"></button>
+      </div>
+      <p class="hint" id="records-rna-hint"></p>
+      <div id="records-rna-table-host" class="record-rna-table-host"></div>
+    </div>
+    <div class="field" id="records-qpcr-wrap" hidden>
+      <label id="records-qpcr-title"></label>
+      <p class="hint" id="records-qpcr-hint"></p>
+      <div class="row">
+        <div class="field">
+          <label for="records-qpcr-plate"></label>
+          <select id="records-qpcr-plate"></select>
+          <p class="hint"></p>
+        </div>
+        <div class="field">
+          <label for="records-qpcr-calibrator"></label>
+          <select id="records-qpcr-calibrator"></select>
+          <p class="hint"></p>
+        </div>
+        <div class="field">
+          <label for="records-qpcr-tech-agg"></label>
+          <select id="records-qpcr-tech-agg"></select>
+          <p class="hint"></p>
+        </div>
+      </div>
+      <div class="field">
+        <label id="records-qpcr-reference-label"></label>
+        <div id="records-qpcr-reference"></div>
+        <p class="hint"></p>
+      </div>
+      <details class="record-grid-advanced">
+        <summary id="records-qpcr-import-advanced"></summary>
+        <div class="field">
+          <label for="records-qpcr-import-path"></label>
+          <input id="records-qpcr-import-path" type="text" spellcheck="false" />
+          <p class="hint"></p>
+        </div>
+      </details>
+      <div class="row">
+        <button type="button" id="records-qpcr-import"></button>
+        <button type="button" id="records-qpcr-compute" class="secondary"></button>
+      </div>
+      <p id="records-qpcr-status" class="edit-status" role="status" hidden></p>
+      <p id="records-qpcr-summary" class="hint"></p>
+    </div>
+    <details id="records-grid-advanced" class="record-grid-advanced">
+      <summary id="records-grid-advanced-title"></summary>
+      <div class="field">
+        <label for="records-form-rows"></label>
+        <textarea id="records-form-rows" rows="8"></textarea>
+        <p class="hint"></p>
+      </div>
+      <button type="button" id="records-grid-import" class="secondary mini-btn"></button>
+    </details>
+    <div class="row">
+      <button type="button" id="records-form-save"></button>
+      <button type="button" id="records-form-cancel" class="secondary"></button>
+    </div>
+    <div id="records-form-status" class="notice" role="status" hidden></div>`;
+  const $ = (id) => host.$(String(id).replace(/^#/, ''));
+  const fields = [
+    ['records-form-experiment', 'records.experiment'],
+    ['records-form-kind', 'records.kind'],
+    ['records-form-date', 'records.date'],
+    ['records-form-timepoint', 'records.timepoint'],
+    ['records-form-operator', 'records.operator'],
+    ['records-form-purpose', 'records.purpose'],
+    ['records-form-summary', 'records.summary'],
+    ['records-form-notes', 'records.notes'],
+    ['records-form-method', 'records.method'],
+    ['records-form-instrument', 'records.instrument'],
+    ['records-form-ref-plates', 'records.ref.plates'],
+    ['records-form-ref-reagents', 'records.ref.reagents'],
+    ['records-form-ref-entities', 'records.ref.entities'],
+    ['records-form-ref-records', 'records.ref.records'],
+    ['records-form-rows', 'records.rows'],
+  ];
+  fields.forEach(([id, code]) => {
+    const control = $(id);
+    const field = control.closest('.field');
+    const labelEl = field ? field.querySelector('label') : control.previousElementSibling;
+    if (labelEl) labelEl.textContent = label(host, code);
+    const hint = field ? field.querySelector('.hint') : control.parentElement.querySelector('.hint');
+    if (hint) {
+      hint.textContent = code === 'records.rows'
+        ? label(host, 'records.rows.hint')
+        : label(host, code);
+    }
+  });
+  setupRefControls(host);
+  /* b-617：录入网格的可见文案。 */
+  $('#records-grid').previousElementSibling.textContent = label(host, 'records.grid.title');
+  $('#records-grid').nextElementSibling.textContent = message(host, 'records.grid.field_hint');
+  $('#records-grid-hint').textContent = message(host, 'records.grid.hint');
+  $('#records-grid-shape-label').textContent = label(host, 'records.grid.shape_label');
+  $('#records-grid-unit-label').textContent = label(host, 'records.grid.unit');
+  $('#records-grid-series-label').textContent = label(host, 'records.grid.series');
+  $('#records-grid-add-col').textContent = label(host, 'records.grid.add_col');
+  $('#records-grid-del-col').textContent = label(host, 'records.grid.del_col');
+  $('#records-grid-add-row').textContent = label(host, 'records.grid.add_row');
+  $('#records-grid-del-row').textContent = label(host, 'records.grid.del_row');
+  $('#records-grid-disable-reason-label').textContent = label(host, 'records.grid.disable_reason');
+  $('#records-grid-disable').textContent = label(host, 'records.grid.disable');
+  $('#records-grid-enable').textContent = label(host, 'records.grid.enable');
+  /* b-844：多表工具条文案。 */
+  const tableAdd = $('#records-table-add');
+  if (tableAdd) tableAdd.textContent = label(host, 'records.table.add');
+  const tableDel = $('#records-table-del');
+  if (tableDel) tableDel.textContent = label(host, 'records.table.remove');
+  $('#records-grid-advanced-title').textContent = label(host, 'records.grid.advanced');
+  $('#records-grid-import').textContent = label(host, 'records.grid.import');
+  /* b-836：变量与预处理区文案。 */
+  $('#records-preprocess-title').textContent = label(host, 'records.preprocess.title');
+  $('#records-preprocess-hint').textContent = message(host, 'records.preprocess.hint');
+  $('#records-preprocess-vars-label').textContent = label(host, 'records.preprocess.variables');
+  $('#records-preprocess-formulas-label').textContent = label(host, 'records.preprocess.formulas');
+  $('#records-preprocess-add-var').textContent = label(host, 'records.preprocess.add_variable');
+  $('#records-preprocess-add-formula').textContent = label(host, 'records.preprocess.add_formula');
+  /* b-631：RNA 批量表格文案。 */
+  $('#records-rna-title').textContent = label(host, 'records.rna.title');
+  $('#records-rna-source-label').textContent = label(host, 'records.rna.source');
+  $('#records-rna-add-row').textContent = label(host, 'records.rna.add_row');
+  $('#records-rna-hint').textContent = message(host, 'records.rna.hint');
+  /* b-638：qPCR 录入面板文案。 */
+  $('#records-qpcr-title').textContent = label(host, 'records.qpcr.title');
+  $('#records-qpcr-hint').textContent = message(host, 'records.qpcr.hint');
+  $('#records-qpcr-plate').previousElementSibling.textContent = label(host, 'records.qpcr.plate');
+  $('#records-qpcr-calibrator').previousElementSibling.textContent = label(host, 'qpcr.calibrator');
+  $('#records-qpcr-tech-agg').previousElementSibling.textContent = label(host, 'qpcr.tech_agg');
+  $('#records-qpcr-reference-label').textContent = label(host, 'qpcr.reference_genes');
+  $('#records-qpcr-reference').nextElementSibling.textContent = message(host, 'qpcr.reference_genes');
+  $('#records-qpcr-calibrator').nextElementSibling.textContent = message(host, 'qpcr.calibrator');
+  $('#records-qpcr-tech-agg').nextElementSibling.textContent = message(host, 'qpcr.tech_agg');
+  $('#records-qpcr-import').textContent = label(host, 'qpcr.import_data');
+  $('#records-qpcr-compute').textContent = label(host, 'qpcr.compute');
+  /* b-667：macOS 上原生弹窗可能不可用；保留可编辑路径兜底。b-794：收进默认收起的「高级」。 */
+  const importPathField = $('#records-qpcr-import-path');
+  if (importPathField) {
+    importPathField.previousElementSibling.textContent = label(host, 'path.manual');
+    importPathField.nextElementSibling.textContent = message(host, 'path.manual');
+  }
+  const importAdvanced = $('#records-qpcr-import-advanced');
+  if (importAdvanced) importAdvanced.textContent = label(host, 'path.advanced');
+  $('#records-form-cancel').textContent = label(host, 'records.action.cancel');
+  $('#records-form-photo').textContent = label(host, 'records.action.photo');
+  const photoPathField = $('#records-form-photo-path');
+  if (photoPathField) {
+    photoPathField.previousElementSibling.textContent = label(host, 'path.manual');
+    photoPathField.nextElementSibling.textContent = message(host, 'path.manual');
+  }
+  const photoAdvanced = $('#records-form-photo-advanced');
+  if (photoAdvanced) photoAdvanced.textContent = label(host, 'path.advanced');
+  const photoField = $('#records-photo-field');
+  if (photoField) {
+    photoField.querySelector('label').textContent = label(host, 'records.photos');
+  }
+  const photoHint = $('#records-form-photo-hint');
+  if (photoHint) photoHint.textContent = message(host, 'records.photos.hint');
+  const dropHint = $('#records-photo-drop-hint');
+  if (dropHint) dropHint.textContent = message(host, 'records.photos.drop');
+  state.formPhotos = [];
+  const editingRefs = (editing && editing.record && editing.record.refs) || {};
+  state.formRefSamples = Array.isArray(editingRefs.samples) ? editingRefs.samples.slice() : [];
+  /* b-880：记录级 exclusions 按表号分到各表；老记录没有该字段 = 空数组。 */
+  const rawExclusions = Array.isArray(editing && editing.record && editing.record.exclusions)
+    ? editing.record.exclusions
+    : [];
+  const exclusionsForTable = (tableIndex) => rawExclusions
+    .filter((item) => Number(item && item.table ? item.table : 1) === tableIndex)
+    .map((item) => ({
+      group: exclusionText(item.group),
+      series: exclusionText(item.series),
+      replicate: exclusionText(item.replicate),
+      /* b-883：同名格序号；老记录缺该字段 = 第 1 个同名项。 */
+      ordinal: Number(item.ordinal) > 0 ? Math.floor(Number(item.ordinal)) : 1,
+      reason: exclusionText(item.reason),
+      disabled_at: exclusionText(item.disabled_at),
+    }));
+  state.formTables = (editing && Array.isArray(editing.tables) && editing.tables.length
+    ? editing.tables
+    : [{
+      index: 1,
+      name: '',
+      rows: (editing && editing.rows) || [],
+    }]
+  ).map((table, position) => {
+    const tableIndex = Number(table.index) > 0 ? Number(table.index) : position + 1;
+    return {
+      index: tableIndex,
+      name: table.name || (Array.isArray(table.series) ? table.series[0] : '') || '',
+      grid: createGridState(gridFromRows(table.rows || [])),
+      exclusions: exclusionsForTable(tableIndex),
+    };
+  });
+  state.activeTable = 0;
+  state.grid = state.formTables[0].grid;
+  state.gridExperiment = selectedExp;
+  /* b-836：变量 / 公式随记录读回；旧记录没有这两项就是空数组。 */
+  state.formVariables = ((editing && editing.record && editing.record.variables) || [])
+    .map((item) => ({
+      name: item.name || '',
+      value: item.value === null || item.value === undefined ? '' : String(item.value),
+      unit: item.unit || '',
+    }));
+  state.formFormulas = ((editing && editing.record && editing.record.formulas) || [])
+    .map((item) => ({
+      name: item.name || '',
+      expression: item.expression || '',
+      unit: item.unit || '',
+      /* b-844：公式所属表号；旧记录没有该字段 → 表 1。 */
+      table: Number(item.table) > 0 ? Number(item.table) : 1,
+    }));
+  await experimentOptions(host, $('#records-form-experiment'), selectedExp);
+  syncKindOptions(host, selectedExp, editing ? editing.record.kind || 'general' : preferredKind || 'general');
+  /* b-643 / b-769：四个关联引用下拉的候选（板 / 记录只列该实验的）。 */
+  const refOptions = await loadRefOptions(host, selectedExp);
+  ['plates', 'reagents', 'entities', 'records'].forEach((field) => {
+    fillRefSelect(host, field, refOptions[field], []);
+  });
+  /* b-623：新建记录按所选实验的设计组带出列（组编号 + 组标签）。编辑旧记录
+     保留它自己的列与数据，不按设计重排。 */
+  const designInfo = await experimentInfo(host, state.gridExperiment);
+  if (!editing) {
+    state.grid.value = gridFromGroups(designInfo.groups, {
+      rows: designInfo.biological,
+      unit: state.grid.value.unit,
+      series: state.grid.value.series,
+    });
+    state.rnaGrid = emptyRnaGrid(designInfo.groups);
+  } else if ((editing.record.kind || '') === 'rna') {
+    state.rnaGrid = rnaGridFromRows(editing.rows || [], designInfo.groups);
+    const names = new Set(state.rnaGrid.groups);
+    state.rnaGrid.rows.forEach((row) => {
+      if (row.group && !names.has(row.group)) {
+        state.rnaGrid.groups.push(row.group);
+        names.add(row.group);
+      }
+    });
+  } else {
+    state.rnaGrid = emptyRnaGrid(designInfo.groups);
+  }
+  /* b-638：qPCR 面板状态。编辑 qPCR 记录时读回结果与板；长表原样留着
+     供元信息修订（/api/records/revise 只收 rows）。 */
+  state.editingRows = editing ? (editing.rows || []) : null;
+  state.qpcr = createEntryState();
+  state.qpcr.experiment = selectedExp;
+  if (editing && (editing.record.kind || '') === 'qpcr') {
+    state.qpcr.results = editing.qpcr_results || null;
+    state.qpcr.fromRecord = Boolean(state.qpcr.results);
+    state.qpcr.plate = ((editing.record.refs || {}).plates || [])[0] || '';
+    const calibrators =
+      (editing.qpcr_results
+        && editing.qpcr_results.spec
+        && editing.qpcr_results.spec.calibrator_groups) || [];
+    state.qpcr.calibrator = calibrators[0] || '';
+  }
+  box.hidden = false;
+  if (editing) {
+    const record = editing.record;
+    $('#records-form-title').textContent = label(host, 'records.form.edit_title');
+    $('#records-form-hint').textContent = message(host, 'records.form.revise_hint');
+    $('#records-form-save').textContent = label(host, 'records.action.revise');
+    $('#records-form-kind').value = record.kind || 'general';
+    $('#records-form-date').value = record.date || '';
+    $('#records-form-timepoint').value =
+      record.timepoint == null ? '' : String(record.timepoint);
+    $('#records-form-operator').value = record.operator || '';
+    $('#records-form-purpose').value = record.purpose || '';
+    $('#records-form-summary').value = record.summary || '';
+    $('#records-form-notes').value = record.notes || '';
+    $('#records-form-method').value = record.method || '';
+    $('#records-form-instrument').value = record.instrument || '';
+    state.formPhotos = (record.photos || []).map((photo) => ({
+      path: photo.path,
+      sha256: photo.sha256,
+    }));
+    const refs = record.refs || {};
+    ['plates', 'reagents', 'entities', 'records'].forEach((field) => {
+      fillRefSelect(host, field, refOptions[field], refs[field] || []);
+    });
+    const rowsText = (editing.rows || [])
+      .map((row) =>
+        COLUMNS.map(([column]) => {
+          const value = row[column];
+          return value === undefined || value === null ? '' : String(value);
+        }).join('\t'),
+      )
+      .join('\n');
+    $('#records-form-rows').value = rowsText ? `${headerLine}\n${rowsText}` : `${headerLine}\n`;
+  } else {
+    $('#records-form-title').textContent = label(host, 'records.form.title');
+    $('#records-form-hint').textContent = message(host, 'records.form.hint');
+    $('#records-form-save').textContent = label(host, 'records.action.save');
+    /* b-639：树子项带 preferredKind 时直接选中对应录入面板；选项里没有就回落通用。 */
+    const kindSelect = $('#records-form-kind');
+    const wanted = preferredKind || 'general';
+    kindSelect.value = [...kindSelect.options].some((option) => option.value === wanted)
+      ? wanted
+      : 'general';
+    $('#records-form-date').value = todayIso();
+    $('#records-form-timepoint').value = '';
+    $('#records-form-rows').value = headerLine + '\n';
+  }
+  renderPhotoList(host);
+  setupGrid(host);
+  setupQpcrPanel(host);
+  setupRnaPanel(host);
+  renderPreprocess(host);
+  schedulePreprocess(host, true);
+}
+
+function trimTrailing(values) {
+  const out = values.slice();
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out;
+}
+
+/* b-830：照片列表带缩略图 / 路径文字 / 移除。缩略图走服务端 ``GET /api/photo``
+ * （与详情页「预览」同一端点），客户端不拼文件系统路径；点击缩略图应用内放大。 */
+function photoPreviewSrc(project, relPath) {
+  return `/api/photo?path=${encodeURIComponent(project)}&rel=${encodeURIComponent(relPath)}`;
+}
+
+function renderPhotoList(host) {
+  const el = host.$('records-form-photo-list');
+  if (!el) return;
+  el.textContent = '';
+  if (!state.formPhotos.length) {
+    el.classList.remove('records-photos');
+    el.textContent = label(host, 'records.photos.none');
+    return;
+  }
+  el.classList.add('records-photos');
+  const project = host.app.state.project;
+  state.formPhotos.forEach((photo, index) => {
+    const item = node('span', 'records-photo');
+    const thumb = node('img', 'records-photo-thumb');
+    thumb.alt = '';
+    thumb.title = photo.path;
+    /* 列表可能很长：懒加载，别一次把每张原图都读进内存。 */
+    thumb.loading = 'lazy';
+    thumb.decoding = 'async';
+    thumb.src = photoPreviewSrc(project, photo.path);
+    thumb.addEventListener('click', () => {
+      if (typeof host.app.openImagePreview === 'function') {
+        host.app.openImagePreview(project, photo.path);
+      }
+    });
+    /* b-830：文件被删 / 格式不支持时不留碎图，换成一行占位提示。 */
+    thumb.addEventListener('error', () => {
+      thumb.replaceWith(
+        node('span', 'records-photo-broken', label(host, 'records.photos.thumb_failed')),
+      );
+    });
+    item.appendChild(thumb);
+    item.appendChild(node('span', 'records-photo-path', photo.path));
+    const remove = node('button', 'records-photo-remove', '×');
+    remove.type = 'button';
+    remove.title = label(host, 'records.action.remove_photo');
+    remove.setAttribute('aria-label', label(host, 'records.action.remove_photo'));
+    remove.addEventListener('click', () => {
+      state.formPhotos.splice(index, 1);
+      renderPhotoList(host);
+    });
+    item.appendChild(remove);
+    el.appendChild(item);
+  });
+}
+
+/* ── b-830：拖入 / 粘贴照片 ──────────────────────────────────────────────
+ * 拖入与粘贴都只有浏览器里的字节（没有本机路径）：字节走 ``data_base64``
+ * （与 ``/api/assets/raw`` 同一种编码），路径文本走既有的 ``file`` 参数。 */
+
+function photoFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result || '');
+      const comma = text.indexOf(',');
+      resolve(comma >= 0 ? text.slice(comma + 1) : text);
+    };
+    reader.onerror = () => reject(reader.error || new Error('read failed'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function addFormPhoto(host, photo) {
+  if (!photo || !photo.path) return false;
+  /* 去重按 sha256（同内容服务端只存一份）；同一路径换内容时替换旧条目，
+     别让列表留着与新文件不匹配的旧 sha。 */
+  if (!state.formPhotos.some((item) => item.sha256 === photo.sha256)) {
+    const reused = state.formPhotos.findIndex((item) => item.path === photo.path);
+    if (reused >= 0) {
+      state.formPhotos[reused] = { path: photo.path, sha256: photo.sha256 };
+    } else {
+      state.formPhotos.push({ path: photo.path, sha256: photo.sha256 });
+    }
+  }
+  renderPhotoList(host);
+  return true;
+}
+
+async function addPhotoFromPath(host, filePath) {
+  const app = host.app;
+  if (!app.state.project) {
+    setFormStatus(host, message(host, 'records.msg.no_project'), true);
+    return false;
+  }
+  const saved = await app.api(
+    '/api/records/photo',
+    app.postOptions({
+      path: app.state.project,
+      file: filePath,
+      sample_id: 'record',
+      measured_date: host.$('records-form-date').value || undefined,
+    }),
+  );
+  return addFormPhoto(host, (saved.data && saved.data.photo) || saved.data);
+}
+
+async function addPhotoBytes(host, file) {
+  const app = host.app;
+  if (!app.state.project) {
+    setFormStatus(host, message(host, 'records.msg.no_project'), true);
+    return false;
+  }
+  const data = await photoFileBase64(file);
+  const saved = await app.api(
+    '/api/records/photo',
+    app.postOptions({
+      path: app.state.project,
+      data_base64: data,
+      sample_id: 'record',
+      measured_date: host.$('records-form-date').value || undefined,
+    }),
+  );
+  return addFormPhoto(host, (saved.data && saved.data.photo) || saved.data);
+}
+
+/** 剪贴板 / 拖拽文本里常见的是图片路径（有的系统给路径而非字节）。 */
+function photoPathFromText(text) {
+  const value = String(text || '').trim().replace(/^["']|["']$/g, '');
+  if (!value || value.length > 4096 || /[\r\n]/.test(value)) return '';
+  let path = value.replace(/^file:\/\//i, '').split(/[?#]/)[0];
+  if (!/\.(png|jpe?g|webp|bmp)$/i.test(path)) return '';
+  try {
+    path = decodeURIComponent(path);
+  } catch (_) {
+    /* 已经不是合法 URI 编码，按原样用。 */
+  }
+  return path;
+}
+
+/** 值不值得交给服务端按文件头判（b-831）。
+ *  macOS 拖入的文件可能没有 MIME（``''``）或给 ``application/octet-stream``；
+ *  这类**放行**，真假由服务端魔数判定。名字看着像图片（白名单后缀）时即使
+ *  type 明确不是 image/* 也放行——最终判定权在服务端。
+ */
+const PHOTO_NAME_RE = /\.(png|jpe?g|webp|bmp)$/i;
+
+function fileMightBePhoto(file, type) {
+  const mime = String(type || (file && file.type) || '').trim().toLowerCase();
+  if (mime.startsWith('image/')) return true;
+  if (!mime || mime === 'application/octet-stream') return true;
+  return PHOTO_NAME_RE.test(String((file && file.name) || ''));
+}
+
+/** 依次加入一批文件；非图片文件友好报错，不静默丢。 */
+async function addPhotoFiles(host, files) {
+  const rejected = [];
+  let added = 0;
+  let serverError = '';
+  for (const file of files) {
+    if (!file || !fileMightBePhoto(file)) {
+      if (file && file.name) rejected.push(file.name);
+      continue;
+    }
+    try {
+      if (await addPhotoBytes(host, file)) added += 1;
+    } catch (err) {
+      /* 服务端的判定原样露出（如「上传内容不是图片…」），不拿前端那句盖住。 */
+      serverError = err.message || '';
+    }
+  }
+  if (serverError) {
+    setFormStatus(
+      host,
+      message(host, 'records.msg.photo_failed', { message: serverError }),
+      true,
+    );
+  } else if (rejected.length) {
+    setFormStatus(
+      host,
+      message(host, 'records.msg.photo_not_image', { names: rejected.join('，') }),
+      true,
+    );
+  } else if (added) {
+    host.app.showStatus(message(host, 'records.msg.photo_added'), false);
+  }
+  return added;
+}
+
+async function addPhotoPathWithStatus(host, filePath) {
+  try {
+    await addPhotoFromPath(host, filePath);
+    host.app.showStatus(message(host, 'records.msg.photo_added'), false);
+  } catch (err) {
+    setFormStatus(
+      host,
+      message(host, 'records.msg.photo_failed', { message: err.message || '' }),
+      true,
+    );
+  }
+}
+
+/** 拖放 / 粘贴只在照片区生效（容器只绑一次；表单 DOM 每次打开都重建）。 */
+function bindPhotoDrop(host, form) {
+  if (!form) return;
+  const inDropZone = (event) => Boolean(event.target.closest('#records-photo-drop'));
+  form.addEventListener('dragover', (event) => {
+    if (!inDropZone(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    event.target.closest('#records-photo-drop').classList.add('is-over');
+  });
+  form.addEventListener('dragleave', (event) => {
+    if (inDropZone(event)) event.target.closest('#records-photo-drop').classList.remove('is-over');
+  });
+  form.addEventListener('drop', (event) => {
+    if (!inDropZone(event)) return;
+    event.preventDefault();
+    event.target.closest('#records-photo-drop').classList.remove('is-over');
+    const dt = event.dataTransfer;
+    const files = dt ? Array.from(dt.files || []) : [];
+    if (files.length) {
+      addPhotoFiles(host, files);
+      return;
+    }
+    const path = photoPathFromText(dt ? dt.getData('text/uri-list') || dt.getData('text/plain') : '');
+    if (path) {
+      addPhotoPathWithStatus(host, path);
+      return;
+    }
+    setFormStatus(
+      host,
+      message(host, 'records.msg.photo_not_image', { names: '—' }),
+      true,
+    );
+  });
+  form.addEventListener('paste', (event) => {
+    if (!inDropZone(event)) return;
+    const data = event.clipboardData;
+    if (!data) return;
+    const files = [];
+    const skipped = [];
+    for (const item of data.items || []) {
+      if (item.kind !== 'file') continue;
+      const file = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+      if (!file) continue;
+      if (fileMightBePhoto(file, item.type)) files.push(file);
+      else if (file.name) skipped.push(file.name);
+    }
+    if (files.length) {
+      event.preventDefault();
+      addPhotoFiles(host, files);
+      return;
+    }
+    const path = photoPathFromText(data.getData('text/plain'));
+    if (path) {
+      event.preventDefault();
+      addPhotoPathWithStatus(host, path);
+      return;
+    }
+    /* 剪贴板里真没有可处理的图片内容：给一句可见提示，不静默。 */
+    setFormStatus(
+      host,
+      message(host, 'records.msg.photo_not_image', { names: skipped.join('，') || '—' }),
+      true,
+    );
+  });
+}
+
+/* ── b-617：记录录入网格（Prism 式表格内录入）────────────────────────
+ *
+ * 列定义：列表 / XY / 分组（shape id：list / xy / grouped），与分析页
+ * project_analysis_table 同口径。网格是录入视图，底层仍是 toxlib 七字段
+ * 长表（record_grid.mjs 做映射）。状态机：focus（当前格）/ anchor（选区
+ * 锚点）/ editing（编辑态）/ tsvDirty（用户改过「高级：批量粘贴」文本框
+ * 时走旧 TSV 路径）。破坏性操作（删列 / 删行）一律走宿主确认框，不用
+ * 浏览器原生 confirm。
+ */
+
+function setGridStatus(host, textValue, isError) {
+  const el = host.$('records-grid-hint');
+  if (!el) return;
+  el.textContent = textValue || '';
+  el.className = 'hint' + (isError ? ' error' : '');
+}
+
+function markGridDirty(host) {
+  if (state.grid) state.grid.dirty = true;
+  setGridStatus(host, message(host, 'records.grid.hint'), false);
+  schedulePreprocess(host);
+}
+
+/* ── b-836：变量与表内公式（F5 一期）────────────────────────────────
+ * 变量 = 记录级常量（同一条记录内跨组共享）；公式按格套用、分析时现算。
+ * 语法：``值`` / ``表1.值`` / 主指标名 = 当前格；``表1.组编号.重复`` = 绝对格；
+ * 变量名直接写。服务端 ``/api/records/preprocess`` 只读预览，不落盘。 */
+
+function setPreprocessStatus(host, textValue, isError) {
+  const el = host.$('records-preprocess-status');
+  if (!el) return;
+  el.textContent = textValue || '';
+  el.className = 'hint' + (isError ? ' error' : '');
+}
+
+function preprocessInput(value, placeholder) {
+  const input = node('input');
+  input.type = 'text';
+  input.value = value === null || value === undefined ? '' : String(value);
+  input.placeholder = placeholder || '';
+  input.spellcheck = false;
+  return input;
+}
+
+function preprocessRemoveButton(host, onRemove) {
+  const remove = node('button', 'secondary mini-btn', label(host, 'records.preprocess.remove'));
+  remove.type = 'button';
+  remove.addEventListener('click', onRemove);
+  return remove;
+}
+
+/** b-867：把一条引用插入到文本的 [start, end) 区间，返回新文本与插入后的光标。
+ *  纯函数，供拖拽落点与单测共用；start/end 越界或非整数时退化为末尾追加。 */
+export function insertReferenceAtCaret(current, token, start, end) {
+  const text = current === null || current === undefined ? '' : String(current);
+  const ref = token === null || token === undefined ? '' : String(token);
+  const length = text.length;
+  const from = Number.isInteger(start)
+    ? Math.max(0, Math.min(start, length))
+    : length;
+  const toRaw = Number.isInteger(end)
+    ? Math.max(0, Math.min(end, length))
+    : from;
+  const to = Math.max(from, toRaw);
+  return {
+    value: text.slice(0, from) + ref + text.slice(to),
+    caret: from + ref.length,
+  };
+}
+
+/** b-867：拖拽卡片会被浏览器记成「拖出复制」；记住每个公式框最近的光标，
+ *  拖卡片时输入框已失焦、selectionStart 不可靠，靠这里兜底「连续拖入」。 */
+const preprocessCarets = new WeakMap();
+
+function rememberCaret(input) {
+  if (typeof input.selectionStart === 'number') {
+    preprocessCarets.set(input, input.selectionStart);
+  }
+}
+
+function refCard(host, token) {
+  const card = node('span', 'record-preprocess-ref', token);
+  card.draggable = true;
+  card.title = label(host, 'records.preprocess.refs_drag_hint');
+  card.addEventListener('dragstart', (event) => {
+    if (!event.dataTransfer) return;
+    event.dataTransfer.setData('text/plain', token);
+    event.dataTransfer.effectAllowed = 'copy';
+    card.classList.add('dragging');
+  });
+  card.addEventListener('dragend', () => card.classList.remove('dragging'));
+  return card;
+}
+
+/** b-867：把公式框绑成拖拽落点。写入后回调与手打相同的落值函数（同一 state 字段 +
+ *  同一次调度），保证拖出来和打出来是同一份内存结构。 */
+function bindReferenceDrop(expression, onInsert) {
+  expression.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  });
+  ['keyup', 'click', 'select', 'blur'].forEach((type) => {
+    expression.addEventListener(type, () => rememberCaret(expression));
+  });
+  expression.addEventListener('drop', (event) => {
+    const token = event.dataTransfer ? event.dataTransfer.getData('text/plain') : '';
+    if (!token) return;
+    event.preventDefault();
+    const active = document.activeElement === expression;
+    const fallback = preprocessCarets.has(expression)
+      ? preprocessCarets.get(expression)
+      : expression.value.length;
+    const start = active ? expression.selectionStart : fallback;
+    const end = active ? expression.selectionEnd : fallback;
+    const inserted = insertReferenceAtCaret(expression.value, token, start, end);
+    expression.value = inserted.value;
+    preprocessCarets.set(expression, inserted.caret);
+    expression.focus();
+    if (typeof expression.setSelectionRange === 'function') {
+      expression.setSelectionRange(inserted.caret, inserted.caret);
+    }
+    if (typeof onInsert === 'function') onInsert(inserted.value);
+  });
+}
+
+/** b-867：变量 / 公式行 → 落盘载荷。拖拽插入与手动键入最终都收敛到这里，
+ *  保证「拖出来」和「打出来」是同一份内存结构（同一字段、同一值）。 */
+export function buildPreprocessPayload(formVariables, formFormulas) {
+  const variables = (formVariables || [])
+    .map((item) => ({
+      name: String(item.name || '').trim(),
+      value: item.value === '' || item.value === null || item.value === undefined
+        ? null
+        : item.value,
+      unit: String(item.unit || '').trim() || null,
+    }))
+    .filter((item) => item.name || item.value !== null || item.unit);
+  const formulas = (formFormulas || [])
+    .map((item) => ({
+      name: String(item.name || '').trim(),
+      expression: String(item.expression || '').trim(),
+      unit: String(item.unit || '').trim() || null,
+      /* b-844：公式所属表号（从 1 起）。 */
+      table: Number(item.table) > 0 ? Number(item.table) : 1,
+    }))
+    .filter((item) => item.name || item.expression || item.unit);
+  return { variables, formulas };
+}
+
+function preprocessSavePayload() {
+  return buildPreprocessPayload(state.formVariables, state.formFormulas);
+}
+
+function renderPreprocess(host) {
+  const varsBox = host.$('records-preprocess-vars');
+  const formulasBox = host.$('records-preprocess-formulas');
+  if (!varsBox || !formulasBox) return;
+  varsBox.textContent = '';
+  formulasBox.textContent = '';
+  state.formVariables.forEach((item, index) => {
+    const row = node('div', 'record-preprocess-row');
+    const name = preprocessInput(item.name, label(host, 'records.preprocess.name'));
+    const value = preprocessInput(item.value, label(host, 'records.preprocess.number'));
+    const unit = preprocessInput(item.unit, label(host, 'records.preprocess.unit'));
+    name.addEventListener('input', () => {
+      state.formVariables[index].name = name.value;
+      schedulePreprocess(host);
+    });
+    value.addEventListener('input', () => {
+      state.formVariables[index].value = value.value;
+      schedulePreprocess(host);
+    });
+    unit.addEventListener('input', () => {
+      state.formVariables[index].unit = unit.value;
+    });
+    row.appendChild(name);
+    row.appendChild(value);
+    row.appendChild(unit);
+    row.appendChild(
+      preprocessRemoveButton(host, () => {
+        state.formVariables.splice(index, 1);
+        renderPreprocess(host);
+        schedulePreprocess(host, true);
+      }),
+    );
+    varsBox.appendChild(row);
+  });
+  state.formFormulas.forEach((item, index) => {
+    const row = node('div', 'record-preprocess-row');
+    const name = preprocessInput(item.name, label(host, 'records.preprocess.name'));
+    const expression = preprocessInput(
+      item.expression,
+      label(host, 'records.preprocess.expression_hint'),
+    );
+    const unit = preprocessInput(item.unit, label(host, 'records.preprocess.unit'));
+    /* b-844：公式属于哪张表（表1、表2…）。 */
+    const tableSelect = node('select');
+    tableSelect.title = label(host, 'records.preprocess.table');
+    tableSelect.setAttribute('aria-label', label(host, 'records.preprocess.table'));
+    state.formTables.forEach((_table, tableIndex) => {
+      const option = node('option', null, msg('records.l2571_0', { tableIndex: tableIndex + 1 }));
+      option.value = String(tableIndex + 1);
+      tableSelect.appendChild(option);
+    });
+    const currentTable = Number(item.table) > 0 ? Number(item.table) : 1;
+    tableSelect.value = String(Math.min(currentTable, state.formTables.length));
+    tableSelect.addEventListener('change', () => {
+      state.formFormulas[index].table = Number(tableSelect.value) || 1;
+      schedulePreprocess(host);
+    });
+    name.addEventListener('input', () => {
+      state.formFormulas[index].name = name.value;
+      schedulePreprocess(host);
+    });
+    /* b-867：手打与拖入共用同一个落值函数，读到的是同一个 expression.value。 */
+    const commitExpression = () => {
+      state.formFormulas[index].expression = expression.value;
+      schedulePreprocess(host);
+    };
+    expression.addEventListener('input', commitExpression);
+    bindReferenceDrop(expression, commitExpression);
+    unit.addEventListener('input', () => {
+      state.formFormulas[index].unit = unit.value;
+    });
+    row.appendChild(tableSelect);
+    row.appendChild(name);
+    row.appendChild(expression);
+    row.appendChild(unit);
+    row.appendChild(
+      preprocessRemoveButton(host, () => {
+        state.formFormulas.splice(index, 1);
+        renderPreprocess(host);
+        schedulePreprocess(host, true);
+      }),
+    );
+    formulasBox.appendChild(row);
+  });
+  const refs = host.$('records-preprocess-refs');
+  if (refs) {
+    refs.textContent = '';
+    const tokens = preprocessReferenceTokens();
+    if (tokens.length) {
+      refs.appendChild(
+        node('span', 'record-preprocess-refs-label', label(host, 'records.preprocess.refs_hint')),
+      );
+      refs.appendChild(
+        node('span', 'record-preprocess-refs-tip', label(host, 'records.preprocess.refs_drag_hint')),
+      );
+      tokens.forEach((token) => refs.appendChild(refCard(host, token)));
+    }
+  }
+}
+
+/* b-877：可拖卡片只留「表N.值」这一条相对引用——表与表按 (组, 重复) 一一对应，
+ *  不必把每个格子都列成卡片。绝对格语法（表N.组.重复）仍可在 core 解析、仍能手打。 */
+function gridReferences(_gridValue, tableNo) {
+  return [msg('records.l2627_0', { tableNo: tableNo })];
+}
+
+/** b-867：把可用引用拆成单条可拖拽卡片；单表时「值」与「表1.值」都是合法写法，
+ *  多表时只列 ``表N.x``（裸「值」在跨表语境下有歧义）。 */
+function preprocessReferenceTokens() {
+  const tokens = [];
+  const seen = new Set();
+  const push = (token) => {
+    const value = String(token || '').trim();
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    tokens.push(value);
+  };
+  if (state.formTables.length === 1) push(term('records.l2641_0'));
+  state.formTables.forEach((table, index) => {
+    gridReferences(table.grid && table.grid.value, index + 1).forEach(push);
+  });
+  state.formVariables.forEach((item) => push(item.name));
+  return tokens;
+}
+
+function preprocessFormRows(host) {
+  if (state.grid && state.grid.tsvDirty) {
+    const tsv = host.$('records-form-rows');
+    const parsed = parseRows(host, (tsv && tsv.value) || '');
+    return parsed && !parsed.error ? parsed.rows : null;
+  }
+  if (state.grid && state.grid.value) {
+    if (validateGrid(state.grid.value).length) return null;
+    return gridToRows(state.grid.value);
+  }
+  return null;
+}
+
+function schedulePreprocess(host, immediate) {
+  if (!state.formOpen) return;
+  if (state.preprocessTimer) {
+    clearTimeout(state.preprocessTimer);
+    state.preprocessTimer = null;
+  }
+  const delay = immediate ? 0 : 350;
+  state.preprocessTimer = setTimeout(() => {
+    state.preprocessTimer = null;
+    refreshPreprocess(host);
+  }, delay);
+}
+
+async function refreshPreprocess(host) {
+  const preview = host.$('records-preprocess-preview');
+  if (!state.formOpen || !preview) return;
+  const seq = ++state.preprocessSeq;
+  const activeRows = preprocessFormRows(host);
+  /* b-844：每张表各送一份 rows；当前表若改过高级文本框，用它解析出的行。 */
+  const tables = state.formTables.map((table, index) => ({
+    name: tableSeriesName(index),
+    rows: index === state.activeTable ? activeRows : gridToRows(table.grid.value),
+  }));
+  const payload = {
+    path: host.app.state.project,
+    tables,
+    variables: state.formVariables.map((item) => ({
+      name: item.name,
+      value: item.value === '' ? null : item.value,
+      unit: item.unit || null,
+    })),
+    formulas: state.formFormulas.map((item) => ({
+      name: item.name,
+      expression: item.expression,
+      unit: item.unit || null,
+      table: Number(item.table) > 0 ? Number(item.table) : 1,
+    })),
+    /* b-880：禁用格在派生预览里视为缺失（服务端剔除后现算）。 */
+    exclusions: collectExclusions(),
+  };
+  if (!payload.formulas.length) {
+    /* b-851：删表连带移除公式后，派生预览**清空**（旧值不是当前结果，留着会误读），
+       只给一句提示说明发生了什么。仅当「公式被删空」时提示——仍有公式保留时
+       预览照常重算，被删公式行从列表消失本身即足够可见，无需额外提示。 */
+    if (state.droppedFormulaCount) {
+      preview.textContent = '';
+      setPreprocessStatus(
+        host,
+        message(host, 'records.preprocess.removed_formula', {
+          n: state.droppedFormulaCount,
+        }),
+        false,
+      );
+      return;
+    }
+    renderPreprocessPreview(host, { derived_rows: [], warnings: [], error: '' });
+    return;
+  }
+  state.droppedFormulaCount = 0;
+  const hasRows = tables.some((table) => table.rows && table.rows.length);
+  if (!hasRows) {
+    setPreprocessStatus(host, message(host, 'records.preprocess.no_rows'), true);
+    preview.textContent = '';
+    return;
+  }
+  try {
+    const body = await host.app.api(
+      '/api/records/preprocess',
+      host.app.postOptions(payload),
+    );
+    if (seq !== state.preprocessSeq) return;
+    renderPreprocessPreview(host, (body && body.data) || {});
+  } catch (err) {
+    if (seq !== state.preprocessSeq) return;
+    setPreprocessStatus(
+      host,
+      message(host, 'records.preprocess.invalid', { message: err.message || '' }),
+      true,
+    );
+    preview.textContent = '';
+  }
+}
+
+function renderPreprocessPreview(host, data) {
+  const preview = host.$('records-preprocess-preview');
+  if (!preview) return;
+  preview.textContent = '';
+  if (data && data.error) {
+    setPreprocessStatus(
+      host,
+      message(host, 'records.preprocess.invalid', { message: data.error }),
+      true,
+    );
+    return;
+  }
+  const warnings = (data && data.warnings) || [];
+  if (warnings.length) {
+    setPreprocessStatus(
+      host,
+      message(host, 'records.preprocess.warn', { message: warnings.join('；') }),
+      false,
+    );
+  } else {
+    setPreprocessStatus(host, message(host, 'records.preprocess.ok'), false);
+  }
+  /* b-880：被禁用格的派生格视为缺失；明确标出哪几组有禁用，避免误读成「数据没了」。 */
+  const disabledGroups = (data && data.disabled_groups) || [];
+  if (disabledGroups.length) {
+    preview.appendChild(node('p', 'hint', message(host, 'records.preprocess.disabled_groups', {
+      groups: disabledGroups.join('、'),
+    })));
+  }
+  const derived = (data && data.derived_rows) || [];
+  if (!derived.length) {
+    preview.appendChild(node('p', 'hint', label(host, 'records.preprocess.empty')));
+    return;
+  }
+  /* b-877：每个派生（公式）各自一张宽表——列 = 组、行 = 重复，不再合成一张长表。 */
+  const formulaInfo = {};
+  ((data && data.formulas) || []).forEach((item) => {
+    const name = String((item && item.name) || '').trim();
+    if (name) {
+      formulaInfo[name] = {
+        table: Number(item.table) > 0 ? Number(item.table) : 1,
+        unit: String(item.unit || ''),
+      };
+    }
+  });
+  const bySeries = new Map();
+  derived.forEach((row) => {
+    const name = String(row.series || '');
+    if (!bySeries.has(name)) bySeries.set(name, []);
+    bySeries.get(name).push(row);
+  });
+  const order = [];
+  Object.keys(formulaInfo).forEach((name) => {
+    if (bySeries.has(name) && !order.includes(name)) order.push(name);
+  });
+  bySeries.forEach((_, name) => {
+    if (!order.includes(name)) order.push(name);
+  });
+  order.forEach((name) => {
+    const rows = bySeries.get(name) || [];
+    const info = formulaInfo[name] || { table: 1, unit: '' };
+    const groups = [];
+    const replicates = [];
+    const seenGroups = new Set();
+    const seenReps = new Set();
+    const byCell = new Map();
+    rows.forEach((row) => {
+      const group = String(row.group === null || row.group === undefined ? '' : row.group);
+      const replicate = String(
+        row.replicate === null || row.replicate === undefined ? '' : row.replicate,
+      );
+      if (!seenGroups.has(group)) {
+        seenGroups.add(group);
+        groups.push(group);
+      }
+      if (!seenReps.has(replicate)) {
+        seenReps.add(replicate);
+        replicates.push(replicate);
+      }
+      byCell.set(`${group}\u0000${replicate}`, row.value);
+    });
+    replicates.sort(compareReplicates);
+    const title = message(host, 'records.preprocess.derived_table', {
+      table: info.table,
+      name,
+      unit: info.unit ? `（${info.unit}）` : '',
+    });
+    preview.appendChild(node('p', 'hint record-preprocess-title', title));
+    const table = node('table', 'data-table record-preprocess-table');
+    const head = node('thead');
+    const headRow = node('tr');
+    headRow.appendChild(node('th', null, label(host, 'records.preprocess.col_rep')));
+    groups.forEach((group) => headRow.appendChild(node('th', null, group)));
+    head.appendChild(headRow);
+    table.appendChild(head);
+    const body = node('tbody');
+    replicates.forEach((replicate) => {
+      const tr = node('tr');
+      tr.appendChild(node('th', null, replicate));
+      groups.forEach((group) => {
+        const value = byCell.get(`${group}\u0000${replicate}`);
+        tr.appendChild(
+          node('td', null, value === null || value === undefined ? '' : String(value)),
+        );
+      });
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    preview.appendChild(table);
+  });
+}
+
+function compareReplicates(a, b) {
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+  return String(a).localeCompare(String(b));
+}
+
+function gridShapeLabel(host, id) {
+  const shape = GRID_SHAPES.find((item) => item.id === id) || {};
+  return label(host, `records.grid.shape_${id}`, shape.label || id);
+}
+
+function gridTitleHead(host, shape) {
+  /* b-623：列表第一列装的是重复序号（1/2/3…），不再承载样本字段。 */
+  if (shape === 'list') return label(host, 'records.grid.repeat_col');
+  if (shape === 'xy') return 'X';
+  return label(host, 'records.grid.group_col');
+}
+
+function renderShapeRadios(host) {
+  const box = host.$('records-grid-shapes');
+  if (!box || !state.grid) return;
+  box.innerHTML = '';
+  GRID_SHAPES.forEach((shape) => {
+    const wrap = node('label', 'record-grid-shape');
+    const input = node('input');
+    input.type = 'radio';
+    input.name = 'records-grid-shape';
+    input.value = shape.id;
+    input.checked = state.grid.value.shape === shape.id;
+    input.addEventListener('change', (event) => {
+      if (event.target.checked) switchGridShape(host, shape.id);
+    });
+    wrap.appendChild(input);
+    wrap.appendChild(document.createTextNode(` ${gridShapeLabel(host, shape.id)}`));
+    box.appendChild(wrap);
+  });
+}
+
+function updateGridUnitNote(host) {
+  const el = host.$('records-grid-unit-note');
+  if (!el || !state.grid) return;
+  const summary = gridUnitSummary(state.grid.value);
+  if (summary.mixed) {
+    el.textContent = message(host, 'records.grid.unit_mixed_note', {
+      n: summary.count,
+      units: summary.units.join(' / '),
+    });
+    el.hidden = false;
+  } else {
+    el.textContent = '';
+    el.hidden = true;
+  }
+}
+
+function updateDisabledNote(host) {
+  const el = host.$('records-grid-disabled-note');
+  if (!el) return;
+  const n = currentExclusions().length;
+  if (n) {
+    el.textContent = message(host, 'records.grid.disabled_note', { n });
+    el.hidden = false;
+  } else {
+    el.textContent = '';
+    el.hidden = true;
+  }
+}
+
+function syncGridControls(host) {
+  if (!state.grid || !state.grid.value) return;
+  const value = state.grid.value;
+  const unit = host.$('records-grid-unit');
+  const series = host.$('records-grid-series');
+  const seriesWrap = host.$('records-grid-series-wrap');
+  /* 工具栏单位框是「批量设置」：整表只有一个单位时回显，多单位时留空。 */
+  const summary = gridUnitSummary(value);
+  if (unit) {
+    unit.value = summary.count === 1
+      ? summary.units[0]
+      : summary.count === 0 ? (value.unit || '') : '';
+  }
+  if (series) series.value = value.series || '';
+  if (seriesWrap) seriesWrap.hidden = value.shape !== 'list';
+  renderShapeRadios(host);
+  updateGridUnitNote(host);
+  updateDisabledNote(host);
+}
+
+/* ── b-880：数据禁用（禁用只影响统计 / 分析，原始值与 data.csv 不动）──────
+ * 持久化用语义坐标 (group, series, replicate)，见 record_grid.mjs 的「数据禁用」
+ * 一节；这里只负责选择、理由、撤销、视觉标记与随结构编辑重定位。 */
+
+function currentTableState() {
+  return state.formTables[state.activeTable] || state.formTables[0] || null;
+}
+
+function currentExclusions() {
+  const table = currentTableState();
+  return table && Array.isArray(table.exclusions) ? table.exclusions : [];
+}
+
+function setCurrentExclusions(list) {
+  const table = currentTableState();
+  if (table) table.exclusions = list;
+}
+
+function exclusionText(value) {
+  return value === null || value === undefined ? '' : String(value).trim();
+}
+
+function exclusionLookupKey(item) {
+  const ordinal = Number(item && item.ordinal) > 0 ? Math.floor(Number(item.ordinal)) : 1;
+  return `${exclusionText(item && item.group)}\u0000${exclusionText(item && item.series)}`
+    + `\u0000${exclusionText(item && item.replicate)}\u0000${ordinal}`;
+}
+
+/** 表单当前所有表的禁用标记 → 落盘数组（带表号；定位不到的陈旧标记丢弃）。 */
+function collectExclusions() {
+  const out = [];
+  state.formTables.forEach((table, index) => {
+    const list = Array.isArray(table.exclusions) ? table.exclusions : [];
+    list.forEach((item) => {
+      /* b-885 follow-up：保存与显示、服务端剔除同一口径——定位不到的标记丢弃。 */
+      if (!exclusionLocatableCell(table.grid.value, item)) return;
+      out.push({
+        table: index + 1,
+        group: exclusionText(item.group),
+        series: exclusionText(item.series),
+        replicate: exclusionText(item.replicate),
+        ordinal: Number(item.ordinal) > 0 ? Math.floor(Number(item.ordinal)) : 1,
+        reason: exclusionText(item.reason),
+        disabled_at: exclusionText(item.disabled_at),
+      });
+    });
+  });
+  return out;
+}
+
+function disableSelection(host) {
+  if (!state.grid || !currentTableState()) return;
+  const reasonInput = host.$('records-grid-disable-reason');
+  const reason = reasonInput ? reasonInput.value.trim() : '';
+  const selection = selectionOf(state.grid.value, state.grid.anchor, state.grid.focus);
+  const cells = selectionCells(state.grid.value, selection);
+  const list = currentExclusions().slice();
+  const seen = new Set(list.map(exclusionLookupKey));
+  let added = 0;
+  let ambiguous = 0;
+  cells.forEach((cell) => {
+    if (cellAt(state.grid.value.rows[cell.row], cell.col, cell.sub) === '') return;
+    const coord = semanticCoordAt(state.grid.value, cell);
+    if (!coord) return;
+    /* b-883：同名组/指标时用「同名格序号」唯一定位，别再落到首个匹配格。 */
+    const ordinal = exclusionOrdinalAt(state.grid.value, cell, coord);
+    if (!ordinal) return;
+    const item = { ...coord, ordinal };
+    /* b-885 follow-up：重复身份定位不到时服务端不会剔除——这里也拒绝新增标记，
+       免得「界面标了禁用、分析里却纳入」。 */
+    if (!exclusionLocatableCell(state.grid.value, item)) {
+      ambiguous += 1;
+      return;
+    }
+    const key = exclusionLookupKey(item);
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({
+      group: coord.group,
+      series: coord.series,
+      replicate: coord.replicate,
+      ordinal,
+      reason,
+      disabled_at: new Date().toISOString(),
+    });
+    added += 1;
+  });
+  if (!added) {
+    setGridStatus(
+      host,
+      message(
+        host,
+        ambiguous ? 'records.msg.grid_disable_ambiguous' : 'records.msg.grid_disable_empty',
+      ),
+      true,
+    );
+    return;
+  }
+  setCurrentExclusions(list);
+  renderGrid(host);
+  markGridDirty(host);
+}
+
+function enableSelection(host) {
+  if (!state.grid) return;
+  const list = currentExclusions();
+  if (!list.length) return;
+  const selection = selectionOf(state.grid.value, state.grid.anchor, state.grid.focus);
+  const cells = selectionCells(state.grid.value, selection);
+  const keys = new Set(cells.map((cell) => statsCellKey(cell.row, cell.col, cell.sub)));
+  const kept = list.filter((item) => {
+    const cell = exclusionCell(state.grid.value, item);
+    return !(cell && keys.has(statsCellKey(cell.row, cell.col, cell.sub)));
+  });
+  if (kept.length === list.length) {
+    setGridStatus(host, message(host, 'records.msg.grid_enable_none'), true);
+    return;
+  }
+  setCurrentExclusions(kept);
+  renderGrid(host);
+  markGridDirty(host);
+}
+
+/* ── b-844：一条记录的多张表 ─────────────────────────────────────────
+ * 每张表有自己的指标名（series）与网格；设计组仍是记录级共享。state.grid 始终
+ * 指向当前表，既有网格函数一行不改。 */
+
+function tableSeriesName(index) {
+  const table = state.formTables[index];
+  if (!table || !table.grid || !table.grid.value) return '';
+  return String(table.grid.value.series || '').trim();
+}
+
+function renderTableBar(host) {
+  const bar = host.$('records-tables-bar');
+  const tabs = host.$('records-tables-tabs');
+  const del = host.$('records-table-del');
+  if (!bar || !tabs) return;
+  /* 工具条常驻（才能「加表」）；只有多张表时才显示表标签，旧单表记录不多出标签。 */
+  bar.hidden = false;
+  tabs.hidden = state.formTables.length < 2;
+  tabs.textContent = '';
+  state.formTables.forEach((table, index) => {
+    const button = node(
+      'button',
+      'secondary mini-btn record-table-tab' + (index === state.activeTable ? ' active' : ''),
+    );
+    button.type = 'button';
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-selected', index === state.activeTable ? 'true' : 'false');
+    const series = tableSeriesName(index);
+    button.textContent = msg('records.l3096_0', { index: index + 1, series: series ? ` · ${series}` : '' });
+    button.addEventListener('click', () => switchFormTable(host, index));
+    tabs.appendChild(button);
+  });
+  if (del) del.disabled = state.formTables.length < 2;
+}
+
+function syncTsvText(host) {
+  const textarea = host.$('records-form-rows');
+  if (!textarea || !state.grid || !state.grid.value) return;
+  const headerLine = COLUMNS.map(([, code]) => label(host, code)).join('\t');
+  const rowsText = gridToRows(state.grid.value).map((row) =>
+    COLUMNS.map(([column]) => {
+      const value = row[column];
+      return value === undefined || value === null ? '' : String(value);
+    }).join('\t'),
+  ).join('\n');
+  textarea.value = rowsText ? `${headerLine}\n${rowsText}` : `${headerLine}\n`;
+  state.grid.tsvDirty = false;
+}
+
+function flushTsv(host) {
+  if (!state.grid || !state.grid.tsvDirty) return true;
+  const textarea = host.$('records-form-rows');
+  const parsed = parseRows(host, (textarea && textarea.value) || '');
+  if (parsed.error) {
+    setGridStatus(host, parsed.error, true);
+    return false;
+  }
+  state.grid.value = gridFromRows(parsed.rows);
+  state.grid.tsvDirty = false;
+  return true;
+}
+
+function switchFormTable(host, index) {
+  if (index === state.activeTable || !state.formTables[index]) return;
+  if (!flushTsv(host)) return;
+  state.activeTable = index;
+  state.grid = state.formTables[index].grid;
+  renderTableBar(host);
+  syncGridControls(host);
+  syncTsvText(host);
+  renderGrid(host);
+  schedulePreprocess(host, true);
+}
+
+async function addFormTable(host) {
+  if (!state.formTables.length) return;
+  if (!flushTsv(host)) return;
+  const designInfo = await experimentInfo(host, state.gridExperiment);
+  const grid = createGridState(
+    gridFromGroups(designInfo.groups, { rows: designInfo.biological }),
+  );
+  state.formTables.push({ name: '', grid, exclusions: [] });
+  state.activeTable = state.formTables.length - 1;
+  state.grid = grid;
+  renderTableBar(host);
+  syncGridControls(host);
+  syncTsvText(host);
+  renderGrid(host);
+  schedulePreprocess(host, true);
+}
+
+function deleteFormTable(host) {
+  if (state.formTables.length < 2) return;
+  if (!flushTsv(host)) return;
+  const removed = state.activeTable;
+  state.formTables.splice(removed, 1);
+  /* 表号按位置连续：删表 N 后，表达式里的表号同步前移（表3.值 → 表2.值），
+     属于被删表或引用了被删表的公式整条移除——绝不留下指向错误的表的公式。 */
+  const formulaCountBefore = state.formFormulas.length;
+  state.formFormulas = retableFormulas(state.formFormulas, removed + 1);
+  state.droppedFormulaCount = formulaCountBefore - state.formFormulas.length;
+  state.activeTable = Math.max(0, Math.min(removed, state.formTables.length - 1));
+  state.grid = state.formTables[state.activeTable].grid;
+  renderTableBar(host);
+  renderPreprocess(host);
+  syncGridControls(host);
+  syncTsvText(host);
+  renderGrid(host);
+  schedulePreprocess(host, true);
+}
+
+function setupGrid(host) {
+  if (!state.grid) return;
+  const unit = host.$('records-grid-unit');
+  const series = host.$('records-grid-series');
+  const addCol = host.$('records-grid-add-col');
+  const delCol = host.$('records-grid-del-col');
+  const addRow = host.$('records-grid-add-row');
+  const delRow = host.$('records-grid-del-row');
+  const importBtn = host.$('records-grid-import');
+  const experiment = host.$('records-form-experiment');
+  const tsv = host.$('records-form-rows');
+  if (experiment) {
+    experiment.addEventListener('change', () => changeExperiment(host, experiment.value));
+  }
+  if (unit) {
+    unit.addEventListener('input', () => {
+      /* 批量：填了就改写所有行的所有格子单位（逐行单位仍可在行详情里单独改）。 */
+      state.grid.value = setAllUnits(state.grid.value, unit.value);
+      markGridDirty(host);
+      updateGridUnitNote(host);
+    });
+  }
+  if (series) {
+    series.addEventListener('input', () => {
+      const prev = state.grid.value;
+      const next = Object.assign({}, prev, { series: series.value });
+      /* b-880：列表形状的语义坐标含整表指标名，改指标名后重定位禁用标记。 */
+      setCurrentExclusions(repinExclusions(prev, next, currentExclusions()));
+      state.grid.value = next;
+      markGridDirty(host);
+      renderTableBar(host);
+    });
+  }
+  if (addCol) addCol.addEventListener('click', () => addGridColumnUI(host));
+  if (delCol) delCol.addEventListener('click', () => deleteGridColumnUI(host));
+  if (addRow) addRow.addEventListener('click', () => addGridRowUI(host));
+  if (delRow) delRow.addEventListener('click', () => deleteGridRowUI(host));
+  /* b-880：选中格 → 禁用 / 取消禁用（理由取旁边输入框）。 */
+  const disableBtn = host.$('records-grid-disable');
+  if (disableBtn) disableBtn.addEventListener('click', () => disableSelection(host));
+  const enableBtn = host.$('records-grid-enable');
+  if (enableBtn) enableBtn.addEventListener('click', () => enableSelection(host));
+  /* b-844：加表 / 删表 / 切表。 */
+  const tableAdd = host.$('records-table-add');
+  if (tableAdd) tableAdd.addEventListener('click', () => addFormTable(host));
+  const tableDel = host.$('records-table-del');
+  if (tableDel) tableDel.addEventListener('click', () => deleteFormTable(host));
+  renderTableBar(host);
+  /* b-836：变量 / 公式增行。 */
+  const addVar = host.$('records-preprocess-add-var');
+  if (addVar) {
+    addVar.addEventListener('click', () => {
+      state.formVariables.push({ name: '', value: '', unit: '' });
+      renderPreprocess(host);
+    });
+  }
+  const addFormula = host.$('records-preprocess-add-formula');
+  if (addFormula) {
+    addFormula.addEventListener('click', () => {
+      state.formFormulas.push({
+        name: '',
+        expression: '',
+        unit: '',
+        table: state.activeTable + 1,
+      });
+      renderPreprocess(host);
+    });
+  }
+  if (importBtn) importBtn.addEventListener('click', () => importTsvIntoGrid(host));
+  if (tsv) {
+    tsv.addEventListener('input', () => {
+      if (state.grid) state.grid.tsvDirty = true;
+    });
+  }
+  const tableHost = host.$('records-grid-table-host');
+  if (tableHost) {
+    tableHost.addEventListener('click', (event) => onGridClick(host, event));
+    tableHost.addEventListener('dblclick', (event) => onGridDblClick(host, event));
+    tableHost.addEventListener('keydown', (event) => onGridKeydown(host, event));
+    tableHost.addEventListener('paste', (event) => onGridPaste(host, event));
+  }
+  syncGridControls(host);
+  renderGrid(host);
+}
+
+function renderGrid(host) {
+  const tableHost = host.$('records-grid-table-host');
+  if (!tableHost || !state.grid) return;
+  const value = normalizeGrid(state.grid.value);
+  state.grid.value = value;
+  updateGridUnitNote(host);
+  tableHost.innerHTML = '';
+  const reps = repsOf(value);
+  /* b-880：语义禁用标记 → 当前网格位置（形状切换 / 删行后仍指向同一逻辑格）。 */
+  const exclusions = currentExclusions();
+  const disabledMap = exclusionCellMap(value, exclusions);
+  if (!value.rows.length) {
+    tableHost.appendChild(node('p', 'hint', message(host, 'records.grid.empty')));
+    return;
+  }
+  const table = node('table', 'record-grid-table');
+  const thead = node('thead');
+  const headRow = node('tr');
+  headRow.appendChild(node('th', 'record-grid-gutter', gridTitleHead(host, value.shape)));
+  value.columns.forEach((column, index) => {
+    const th = node('th', 'record-grid-col', column.name || label(host, 'records.grid.unnamed'));
+    th.dataset.col = index;
+    th.colSpan = reps;
+    th.title = message(host, 'records.grid.rename_hint');
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  if (reps > 1) {
+    const subRow = node('tr');
+    subRow.appendChild(node('th', 'record-grid-gutter'));
+    value.columns.forEach(() => {
+      for (let sub = 0; sub < reps; sub += 1) {
+        subRow.appendChild(node('th', 'record-grid-sub', `Y${sub + 1}`));
+      }
+    });
+    thead.appendChild(subRow);
+  }
+  table.appendChild(thead);
+  const tbody = node('tbody');
+  value.rows.forEach((row, rowIndex) => {
+    const tr = node('tr');
+    const rowHead = node('td', 'record-grid-rowhead');
+    rowHead.dataset.row = rowIndex;
+    const opener = node('button', 'record-grid-rowhead-btn', String(rowIndex + 1));
+    opener.type = 'button';
+    opener.title = label(host, 'records.grid.popover_title');
+    opener.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openRowPopover(host, rowIndex);
+    });
+    rowHead.appendChild(opener);
+    /* b-623：列表的第一列是纯重复序号，不再放行行标题输入框。 */
+    if (value.shape !== 'list') {
+      const titleInput = node('input', 'record-grid-rowhead-input');
+      titleInput.type = 'text';
+      titleInput.value = row.title || '';
+      titleInput.setAttribute('aria-label', gridTitleHead(host, value.shape));
+      titleInput.addEventListener('change', () => {
+        const prev = state.grid.value;
+        const next = setRowField(prev, rowIndex, 'title', titleInput.value);
+        setCurrentExclusions(repinExclusions(prev, next, currentExclusions()));
+        state.grid.value = next;
+        markGridDirty(host);
+      });
+      rowHead.appendChild(titleInput);
+    }
+    tr.appendChild(rowHead);
+    value.columns.forEach((_, columnIndex) => {
+      for (let sub = 0; sub < reps; sub += 1) {
+        const td = node('td', 'record-grid-cell', cellAt(row, columnIndex, sub));
+        td.dataset.row = rowIndex;
+        td.dataset.col = columnIndex;
+        td.dataset.sub = sub;
+        td.tabIndex = -1;
+        const disabled = disabledMap.get(statsCellKey(rowIndex, columnIndex, sub));
+        if (disabled) {
+          /* 原始值保留、只做视觉标记（不删数据）；悬停看理由。 */
+          td.classList.add('record-grid-cell-disabled');
+          td.style.backgroundColor = '#fde2e2';
+          td.style.color = '#b91c1c';
+          td.style.textDecoration = 'line-through';
+          td.title = disabled.reason
+            ? message(host, 'records.grid.disabled_title_reason', { reason: disabled.reason })
+            : label(host, 'records.grid.disabled_title');
+        }
+        tr.appendChild(td);
+      }
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  /* b-877 / b-880：最下面两行现算统计（算术平均 / 样本标准差），随录入即时重算、
+     不落盘；被禁用的格子不进排除集（语义坐标换算成 statsCellKey 的 Set）。
+     O1：只在列表形状（列 = 组、行 = 重复）渲染——XY / 分组形状同一列是 series
+     或时间点，按列聚合会混入不同行 / 因素，不代表组内统计，故不渲染并给说明。 */
+  if (value.shape === 'list') {
+    const stats = columnStats(value, new Set(disabledMap.keys()));
+    const tfoot = node('tfoot');
+    [
+      ['records.grid.stats_mean', 'mean'],
+      ['records.grid.stats_sd', 'sd'],
+    ].forEach(([code, field]) => {
+      const tr = node('tr', 'record-grid-stats');
+      tr.appendChild(node('th', 'record-grid-gutter', label(host, code)));
+      stats.forEach((item) => {
+        const td = node('td', 'record-grid-gutter', formatStatValue(item[field]));
+        if (reps > 1) td.colSpan = reps;
+        tr.appendChild(td);
+      });
+      tfoot.appendChild(tr);
+    });
+    table.appendChild(tfoot);
+    tableHost.appendChild(table);
+    /* O2：百分比按底层数值（5% → 0.05）参与统计，界面明确提示。 */
+    if (percentColumnReport(value).some((column) => column.numeric > 0)) {
+      tableHost.appendChild(node('p', 'hint', message(host, 'records.grid.stats_percent_note')));
+    }
+    if (exclusions.length) {
+      tableHost.appendChild(
+        node('p', 'hint', message(host, 'records.grid.disabled_count', { n: exclusions.length })),
+      );
+      /* b-885：定位不到的禁用标记（典型是重复组名）保存会被丢弃、分析也按未禁用处理；
+         提前让用户看见，避免「以为禁用了、其实没有」。 */
+      const unlocated = exclusions.length - disabledMap.size;
+      if (unlocated > 0) {
+        tableHost.appendChild(
+          node(
+            'p',
+            'hint',
+            message(host, 'records.grid.disabled_unlocated', { n: unlocated }),
+          ),
+        );
+      }
+    }
+  } else {
+    tableHost.appendChild(table);
+    tableHost.appendChild(node('p', 'hint', message(host, 'records.grid.stats_list_only')));
+  }
+  paintGridSelection(host);
+}
+
+function formatStatValue(value) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '';
+  return String(Number(value.toFixed(6)));
+}
+
+function paintGridSelection(host) {
+  const tableHost = host.$('records-grid-table-host');
+  if (!tableHost || !state.grid) return;
+  const selection = selectionOf(state.grid.value, state.grid.anchor, state.grid.focus);
+  const reps = repsOf(state.grid.value);
+  tableHost.querySelectorAll('.record-grid-cell').forEach((td) => {
+    td.classList.remove('selected', 'active');
+    const flat = Number(td.dataset.col) * reps + Number(td.dataset.sub);
+    const row = Number(td.dataset.row);
+    if (row >= selection.r0 && row <= selection.r1 && flat >= selection.k0 && flat <= selection.k1) {
+      td.classList.add('selected');
+    }
+  });
+  const focus = tableHost.querySelector(
+    `.record-grid-cell[data-row="${state.grid.focus.row}"]`
+    + `[data-col="${state.grid.focus.col}"][data-sub="${state.grid.focus.sub}"]`,
+  );
+  if (focus) focus.classList.add('active');
+}
+
+function focusGridCell(host, cell) {
+  const tableHost = host.$('records-grid-table-host');
+  if (!tableHost) return;
+  const target = tableHost.querySelector(
+    `.record-grid-cell[data-row="${cell.row}"][data-col="${cell.col}"][data-sub="${cell.sub}"]`,
+  );
+  if (target) {
+    target.tabIndex = 0;
+    target.focus();
+  }
+}
+
+function setGridFocus(host, cell, extend) {
+  state.grid.focus = cell;
+  if (!extend) state.grid.anchor = cell;
+  paintGridSelection(host);
+  focusGridCell(host, cell);
+}
+
+function onGridClick(host, event) {
+  if (!state.grid) return;
+  const rowHead = event.target.closest('.record-grid-rowhead');
+  if (rowHead && !event.target.closest('.record-grid-rowhead-input')) {
+    /* 点行（行号 / 行首空白）→ 行弹层；点行标题输入框仍按普通输入处理。 */
+    openRowPopover(host, Number(rowHead.dataset.row));
+    return;
+  }
+  const cellEl = event.target.closest('.record-grid-cell');
+  if (!cellEl) return;
+  setGridFocus(host, {
+    row: Number(cellEl.dataset.row),
+    col: Number(cellEl.dataset.col),
+    sub: Number(cellEl.dataset.sub),
+  }, Boolean(event.shiftKey));
+}
+
+function onGridDblClick(host, event) {
+  if (!state.grid) return;
+  const columnHead = event.target.closest('.record-grid-col');
+  if (columnHead) {
+    renameGridColumn(host, Number(columnHead.dataset.col));
+    return;
+  }
+  const cellEl = event.target.closest('.record-grid-cell');
+  if (!cellEl) return;
+  startGridEdit(host, {
+    row: Number(cellEl.dataset.row),
+    col: Number(cellEl.dataset.col),
+    sub: Number(cellEl.dataset.sub),
+  });
+}
+
+function startGridEdit(host, cell, initial) {
+  if (!state.grid || state.grid.editing) return;
+  const tableHost = host.$('records-grid-table-host');
+  if (!tableHost) return;
+  const target = tableHost.querySelector(
+    `.record-grid-cell[data-row="${cell.row}"][data-col="${cell.col}"][data-sub="${cell.sub}"]`,
+  );
+  if (!target) return;
+  const current = initial !== undefined ? initial : cellAt(state.grid.value.rows[cell.row], cell.col, cell.sub);
+  target.textContent = '';
+  const input = node('input', 'record-grid-input');
+  input.type = 'text';
+  input.value = current;
+  target.appendChild(input);
+  state.grid.editing = { cell, input };
+  input.focus();
+  input.select();
+  input.addEventListener('keydown', (event) => onGridEditorKeydown(host, event, cell));
+  input.addEventListener('blur', () => {
+    if (!state.grid || !state.grid.editing || state.grid.editing.input !== input) return;
+    const text = input.value;
+    state.grid.editing = null;
+    state.grid.value = setCellValue(state.grid.value, cell, text);
+    target.textContent = text;
+    paintGridSelection(host);
+    markGridDirty(host);
+  });
+}
+
+function onGridEditorKeydown(host, event, cell) {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    state.grid.editing = null;
+    renderGrid(host);
+    setGridFocus(host, cell, false);
+    return;
+  }
+  if (event.key !== 'Enter' && event.key !== 'Tab') return;
+  event.preventDefault();
+  event.stopPropagation();
+  const input = state.grid.editing && state.grid.editing.input;
+  const text = input ? input.value : '';
+  state.grid.editing = null;
+  state.grid.value = setCellValue(state.grid.value, cell, text);
+  const nav = navigate(state.grid.value, cell, event.key, {
+    shiftKey: event.shiftKey,
+    ctrlKey: event.ctrlKey,
+  });
+  if (nav.addRow) state.grid.value = addGridRow(state.grid.value);
+  renderGrid(host);
+  setGridFocus(host, nav.cell, event.shiftKey);
+}
+
+function onGridKeydown(host, event) {
+  if (!state.grid || state.grid.editing) return;
+  if (event.target && event.target.closest && event.target.closest('input, textarea, select')) return;
+  const cell = state.grid.focus;
+  const mods = { shiftKey: event.shiftKey, ctrlKey: event.ctrlKey || event.metaKey };
+  const key = event.key;
+  if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === 'a') {
+    event.preventDefault();
+    const selection = selectAll(state.grid.value);
+    state.grid.anchor = selection.anchor;
+    state.grid.focus = selection.focus;
+    paintGridSelection(host);
+    focusGridCell(host, selection.focus);
+    return;
+  }
+  if (event.code === 'Space' && event.shiftKey) {
+    event.preventDefault();
+    const selection = selectRow(state.grid.value, cell.row);
+    state.grid.anchor = selection.anchor;
+    state.grid.focus = selection.focus;
+    paintGridSelection(host);
+    focusGridCell(host, selection.focus);
+    return;
+  }
+  if (event.code === 'Space' && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    const selection = selectColumn(state.grid.value, cell.col);
+    state.grid.anchor = selection.anchor;
+    state.grid.focus = selection.focus;
+    paintGridSelection(host);
+    focusGridCell(host, selection.focus);
+    return;
+  }
+  if (key === 'Delete' || key === 'Backspace') {
+    /* Delete 只清当前格 / 选区值，不删行、不碰分析链接。 */
+    event.preventDefault();
+    const selection = selectionOf(state.grid.value, state.grid.anchor, state.grid.focus);
+    state.grid.value = clearSelection(state.grid.value, selection);
+    renderGrid(host);
+    setGridFocus(host, cell, false);
+    markGridDirty(host);
+    return;
+  }
+  if (key === 'Tab' || key === 'Enter' || key.startsWith('Arrow')) {
+    event.preventDefault();
+    const nav = navigate(state.grid.value, cell, key, mods);
+    if (nav.addRow) state.grid.value = addGridRow(state.grid.value);
+    if (nav.addRow) renderGrid(host);
+    setGridFocus(host, nav.cell, event.shiftKey);
+    return;
+  }
+  if (key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    /* 打字直接覆盖（toxlib 自定；Prism 未文档化）。 */
+    event.preventDefault();
+    startGridEdit(host, cell, key);
+  }
+}
+
+function onGridPaste(host, event) {
+  if (!state.grid || state.grid.editing) return;
+  const clipboard = event.clipboardData;
+  const text = clipboard ? clipboard.getData('text/plain') : '';
+  if (!text) return;
+  event.preventDefault();
+  const block = parseClipboard(text);
+  if (!block.length) {
+    setGridStatus(host, message(host, 'records.msg.grid_paste_empty'), true);
+    return;
+  }
+  const start = Object.assign({}, state.grid.focus);
+  const base = state.grid.value;
+  const headerWanted = looksLikeHeader(block, base);
+  state.grid.value = applyPaste(base, block, start, { headerRow: false });
+  markGridDirty(host);
+  renderGrid(host);
+  setGridFocus(host, start, false);
+  if (!headerWanted) return;
+  /* Prism 在 Placement 页显式选「首行作标题」；这里粘贴后问一次，取消就保留为数据。 */
+  const withHeader = applyPaste(base, block, start, { headerRow: true });
+  const ask = host.askConfirm || ((_text, onOk) => onOk());
+  ask(message(host, 'records.grid.paste_header_q'), () => {
+    if (!state.grid) return;
+    state.grid.value = withHeader;
+    renderGrid(host);
+    setGridFocus(host, start, false);
+    markGridDirty(host);
+  });
+}
+
+/* b-623：显式加行。行数只在用户点这个按钮（或末行末格按 Enter）时变。 */
+function addGridRowUI(host) {
+  if (!state.grid) return;
+  state.grid.value = addGridRow(state.grid.value);
+  const row = state.grid.value.rows.length - 1;
+  state.grid.focus = { row, col: 0, sub: 0 };
+  state.grid.anchor = { ...state.grid.focus };
+  renderGrid(host);
+  setGridFocus(host, state.grid.focus, false);
+  markGridDirty(host);
+}
+
+function addGridColumnUI(host) {
+  if (!state.grid) return;
+  const count = state.grid.value.columns.length + 1;
+  const name = `${label(host, 'records.grid.group_prefix')} ${count}`;
+  state.grid.value = addGridColumn(state.grid.value, name);
+  renderGrid(host);
+  markGridDirty(host);
+}
+
+function deleteGridColumnUI(host) {
+  if (!state.grid) return;
+  const index = state.grid.focus.col;
+  const column = state.grid.value.columns[index];
+  if (!column) return;
+  const count = countColumnValues(state.grid.value, index);
+  const ask = host.askConfirm || ((_text, onOk) => onOk());
+  ask(message(host, 'records.grid.confirm_del_col', {
+    name: column.name || String(index + 1),
+    n: count,
+  }), () => {
+    if (!state.grid) return;
+    const prev = state.grid.value;
+    const next = deleteGridColumn(state.grid.value, index);
+    setCurrentExclusions(remapExclusionsAfterDelete(prev, next, currentExclusions(), { column: index }));
+    state.grid.value = next;
+    state.grid.focus = { row: 0, col: 0, sub: 0 };
+    state.grid.anchor = { ...state.grid.focus };
+    renderGrid(host);
+    markGridDirty(host);
+  });
+}
+
+function deleteGridRowUI(host) {
+  if (!state.grid) return;
+  const index = state.grid.focus.row;
+  const count = countRowValues(state.grid.value, index);
+  const ask = host.askConfirm || ((_text, onOk) => onOk());
+  ask(message(host, 'records.grid.confirm_del_row', { row: index + 1, n: count }), () => {
+    if (!state.grid) return;
+    const prev = state.grid.value;
+    const next = deleteGridRow(state.grid.value, index);
+    setCurrentExclusions(remapExclusionsAfterDelete(prev, next, currentExclusions(), { row: index }));
+    state.grid.value = next;
+    state.grid.focus = { row: 0, col: 0, sub: 0 };
+    state.grid.anchor = { ...state.grid.focus };
+    renderGrid(host);
+    markGridDirty(host);
+  });
+}
+
+function switchGridShape(host, shape) {
+  if (!state.grid) return;
+  const result = switchShape(state.grid.value, shape);
+  if (result.error) {
+    setGridStatus(host, message(host, 'records.msg.grid_switch_failed'), true);
+    renderShapeRadios(host);
+    return;
+  }
+  state.grid.value = result.grid;
+  state.grid.focus = { row: 0, col: 0, sub: 0 };
+  state.grid.anchor = { ...state.grid.focus };
+  syncGridControls(host);
+  renderGrid(host);
+  markGridDirty(host);
+}
+
+function importTsvIntoGrid(host) {
+  if (!state.grid) return;
+  const textarea = host.$('records-form-rows');
+  if (!textarea) return;
+  const parsed = parseRows(host, textarea.value);
+  if (parsed.error) {
+    setGridStatus(host, parsed.error, true);
+    return;
+  }
+  state.grid.value = gridFromRows(parsed.rows);
+  state.grid.tsvDirty = false;
+  state.grid.focus = { row: 0, col: 0, sub: 0 };
+  state.grid.anchor = { ...state.grid.focus };
+  syncGridControls(host);
+  renderGrid(host);
+  setGridStatus(host, message(host, 'records.msg.grid_imported'), false);
+}
+
+function renameGridColumn(host, columnIndex) {
+  if (!state.grid) return;
+  const tableHost = host.$('records-grid-table-host');
+  if (!tableHost) return;
+  const th = tableHost.querySelector(`.record-grid-col[data-col="${columnIndex}"]`);
+  const column = state.grid.value.columns[columnIndex];
+  if (!th || !column) return;
+  const input = node('input', 'record-grid-col-input');
+  input.type = 'text';
+  input.value = column.name || '';
+  th.textContent = '';
+  th.appendChild(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const commit = () => {
+    if (done) return;
+    done = true;
+    if (!state.grid) return;
+    const columns = state.grid.value.columns.map((item, index) => (
+      index === columnIndex ? { name: input.value } : item
+    ));
+    const prev = state.grid.value;
+    const next = Object.assign({}, prev, { columns });
+    /* b-880：列名是语义坐标的一部分，改名后把禁用标记重定位到同一格。 */
+    setCurrentExclusions(repinExclusions(prev, next, currentExclusions()));
+    state.grid.value = next;
+    renderGrid(host);
+    markGridDirty(host);
+  };
+  input.addEventListener('blur', commit);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      done = true;
+      renderGrid(host);
+    }
+  });
+}
+
+function closeRowPopover(host) {
+  const popover = host.$('records-grid-popover');
+  if (state.grid) state.grid.popoverRow = null;
+  if (popover) {
+    popover.hidden = true;
+    popover.innerHTML = '';
+  }
+}
+
+function popoverField(host, labelCode, value) {
+  const field = node('label', 'field');
+  field.appendChild(node('span', null, label(host, labelCode)));
+  const input = node('input');
+  input.type = 'text';
+  input.value = value || '';
+  field.appendChild(input);
+  return { field, input };
+}
+
+function openRowPopover(host, rowIndex) {
+  const popover = host.$('records-grid-popover');
+  if (!popover || !state.grid) return;
+  const fields = rowDisplayFields(state.grid.value, rowIndex);
+  if (!fields) return;
+  state.grid.popoverRow = rowIndex;
+  const shape = state.grid.value.shape;
+  popover.innerHTML = '';
+  popover.hidden = false;
+  const head = node('div', 'row record-grid-popover-head');
+  head.appendChild(node('strong', null, label(host, 'records.grid.popover_title')));
+  const close = node('button', 'secondary mini-btn', label(host, 'records.grid.popover_close'));
+  close.type = 'button';
+  close.addEventListener('click', () => closeRowPopover(host));
+  head.appendChild(close);
+  popover.appendChild(head);
+
+  const meta = node('dl', 'meta-list');
+  addMeta(
+    meta,
+    gridTitleHead(host, shape),
+    shape === 'list' ? String(fields.repeat) : fields.title,
+  );
+  addMeta(meta, label(host, 'records.grid.series'), fields.series);
+  popover.appendChild(meta);
+
+  /* 单位（b-618）：unit 是逐条长表行的字段。本行所有格子单位一致时给一个
+   * 行级输入框；不一致时按格子编辑，并在顶部说明有多少种单位（不静默）。 */
+  let rowUnitField = null;
+  if (fields.unitMixed) {
+    popover.appendChild(node(
+      'p',
+      'hint record-grid-popover-unit-note',
+      message(host, 'records.grid.unit_row_mixed', {
+        n: fields.units.length,
+        units: fields.units.join(' / '),
+      }),
+    ));
+  } else {
+    rowUnitField = popoverField(host, 'records.grid.unit_row', fields.unit);
+    rowUnitField.input.classList.add('record-grid-popover-unit');
+    popover.appendChild(rowUnitField.field);
+  }
+
+  const unitInputs = [];
+  if (fields.values.length) {
+    const table = node('table', 'record-grid-popover-table');
+    const thead = node('thead');
+    const headRow = node('tr');
+    headRow.appendChild(node('th', null, label(host, 'records.grid.popover_values')));
+    headRow.appendChild(node('th', null, label(host, 'records.grid.replicate')));
+    headRow.appendChild(node('th', null, label(host, 'records.grid.value')));
+    if (fields.unitMixed) {
+      headRow.appendChild(node('th', null, label(host, 'records.grid.unit')));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    const tbody = node('tbody');
+    fields.values.forEach((item) => {
+      const tr = node('tr');
+      tr.appendChild(node('td', null, item.column));
+      tr.appendChild(node('td', null, String(item.sub)));
+      tr.appendChild(node('td', null, item.value));
+      if (fields.unitMixed) {
+        const td = node('td');
+        const input = node('input', 'record-grid-popover-cell-unit');
+        input.type = 'text';
+        input.value = item.unit || '';
+        input.dataset.col = item.col;
+        input.dataset.sub = item.cellSub;
+        td.appendChild(input);
+        tr.appendChild(td);
+        unitInputs.push({ col: item.col, sub: item.cellSub, input });
+      }
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    popover.appendChild(table);
+  }
+
+  /* b-623：列表第一列是重复序号，没有行标题可编辑；XY/分组才编辑 X / 组。 */
+  let titleField = null;
+  if (shape !== 'list') {
+    titleField = popoverField(host, 'records.grid.popover_title_field', fields.title);
+    popover.appendChild(titleField.field);
+  }
+
+  const noteField = node('label', 'field');
+  noteField.appendChild(node('span', null, label(host, 'records.grid.popover_note')));
+  const note = node('textarea', 'record-grid-popover-note');
+  note.rows = 2;
+  note.value = fields.note || '';
+  noteField.appendChild(note);
+  popover.appendChild(noteField);
+
+  const save = node('button', 'record-grid-popover-save', label(host, 'records.grid.popover_save'));
+  save.type = 'button';
+  save.addEventListener('click', () => {
+    if (!state.grid) return;
+    let next = state.grid.value;
+    if (titleField) next = setRowField(next, rowIndex, 'title', titleField.input.value);
+    next = setRowField(next, rowIndex, 'note', note.value);
+    if (fields.unitMixed) {
+      unitInputs.forEach(({ col, sub, input }) => {
+        next = setCellUnit(next, rowIndex, col, sub, input.value);
+      });
+    } else if (rowUnitField) {
+      next = setRowUnit(next, rowIndex, rowUnitField.input.value);
+    }
+    state.grid.value = next;
+    renderGrid(host);
+    syncGridControls(host);
+    markGridDirty(host);
+    closeRowPopover(host);
+  });
+  popover.appendChild(save);
+
+  popover.onkeydown = (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      closeRowPopover(host);
+    }
+  };
+  if (titleField) titleField.input.focus();
+}
+
+/* b-585：选照片 → 复制进 assets/records/（服务端校验大小 / 扩展名）→ 记进表单。 */
+async function chooseRecordPhoto(host) {
+  const app = host.app;
+  if (!app.state.project) {
+    setFormStatus(host, message(host, 'records.msg.no_project'), true);
+    return;
+  }
+  try {
+    /* b-667：手填路径优先（macOS 上原生弹窗可能不可用）。 */
+    const manual = ((host.$('records-form-photo-path') || {}).value || '').trim();
+    let file = manual;
+    if (!file) {
+      const body = await app.api(
+        '/api/dialog/files',
+        app.postOptions({
+          filetypes: [
+            { label: term('records.l3926_0'), pattern: '*.png *.jpg *.jpeg *.webp *.bmp' },
+            { label: term('records.l3927_0'), pattern: '*.*' },
+          ],
+          initial: app.state.project || undefined,
+        }),
+      );
+      const paths = (body.data && body.data.paths) || [];
+      if (!paths.length) return;
+      file = paths[0];
+    }
+    /* b-623：界面上不再有样本字段；照片命名用固定前缀即可。 */
+    await addPhotoFromPath(host, file);
+    app.showStatus(message(host, 'records.msg.photo_added'), false);
+  } catch (err) {
+    setFormStatus(
+      host,
+      message(host, 'records.msg.photo_failed', { message: err.message || '' }),
+      true,
+    );
+  }
+}
+
+async function exportRecord(host, recordId) {
+  const app = host.app;
+  try {
+    const url = app.withQuery('/api/records/export', {
+      path: app.state.project,
+      record_id: recordId,
+    });
+    await app.downloadFile(url, `${recordId}.xlsx`);
+    app.showStatus(message(host, 'records.msg.exported'), false);
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+export function parseRows(host, raw) {
+  const byName = {};
+  COLUMNS.forEach(([code, labelCode]) => {
+    byName[label(host, labelCode)] = code;
+    byName[code] = code;
+  });
+  const lines = String(raw || '')
+    .replace(/\r/g, '')
+    .split('\n')
+    .filter((line) => line.trim() !== '');
+  if (!lines.length) return { error: message(host, 'records.msg.rows_empty') };
+  const header = trimTrailing(lines[0].split('\t').map((cell) => cell.trim()));
+  const indices = header.map((name) => byName[name] || null);
+  const unknown = header.filter((name, index) => !indices[index]);
+  if (unknown.length) {
+    return {
+      error: message(host, 'records.msg.header_unknown', { names: unknown.join(', ') }),
+    };
+  }
+  const required = COLUMNS.slice(0, 3).map(([code]) => code);
+  const missing = required.filter((code) => !indices.includes(code));
+  if (missing.length) {
+    return {
+      error: message(host, 'records.msg.header_missing', {
+        names: missing.map((code) => byName[code] ? label(host, `records.rows.${code}`) : code).join(', '),
+      }),
+    };
+  }
+  const rows = [];
+  for (let index = 1; index < lines.length; index += 1) {
+    const cells = trimTrailing(lines[index].split('\t').map((cell) => cell.trim()));
+    // 行可以比表头短（默认表头 7 列，用户只填前 3 个必填列）——补空，不算列数不符。
+    if (cells.length > header.length) {
+      return {
+        error: message(host, 'records.msg.row_cols', {
+          row: index + 1,
+          n: cells.length,
+          m: header.length,
+        }),
+      };
+    }
+    while (cells.length < header.length) cells.push('');
+    const row = {};
+    indices.forEach((code, cellIndex) => {
+      if (code) row[code] = cells[cellIndex];
+    });
+    // 必填：group / series 必须有值；value 列可空（core 契约允许空值落成 null）。
+    const blank = ['group', 'series'].find((code) => !row[code]);
+    if (blank) {
+      return {
+        error: message(host, 'records.msg.row_required', {
+          row: index + 1,
+          column: label(host, `records.rows.${blank}`),
+        }),
+      };
+    }
+    rows.push(row);
+  }
+  if (!rows.length) return { error: message(host, 'records.msg.rows_empty') };
+  return { rows };
+}
+
+function setFormStatus(host, textValue, isError) {
+  const el = host.$('records-form-status');
+  if (!el) return;
+  el.textContent = textValue || '';
+  el.hidden = !textValue;
+  el.className = 'notice' + (isError ? ' error' : '');
+}
+
+function gridIssueMessage(host, issue) {
+  const code = String((issue && issue.code) || '');
+  return message(host, `records.msg.${code}`, issue || {});
+}
+
+/* b-623：保存成功后**不关表单**，方便同一实验连续录多条：
+ * 清空网格录入内容与目的 / 摘要 / 备注 / 照片；保留所属实验、测量方法、仪器、
+ * 日期、操作者、类型、关联引用与单位。 */
+function resetFormAfterSave(host) {
+  if (!state.grid) return;
+  if (state.rnaGrid) {
+    state.rnaGrid = Object.assign(emptyRnaGrid(state.rnaGrid.groups), {
+      source: state.rnaGrid.source,
+    });
+  }
+  if (state.qpcr) {
+    /* 保存后保留实验 / 板 / 口径偏好，只清导入文件与计算结果。 */
+    state.qpcr.importPath = '';
+    state.qpcr.rawAsset = '';
+    state.qpcr.results = null;
+    state.qpcr.fromRecord = false;
+    state.qpcr.recomputed = false;
+    setQpcrStatus(host, '', false);
+    renderQpcrPanel(host);
+  }
+  state.formTables.forEach((table) => {
+    const grid = table.grid;
+    grid.value = clearGridData(grid.value);
+    grid.focus = { row: 0, col: 0, sub: 0 };
+    grid.anchor = { ...grid.focus };
+    grid.editing = null;
+    grid.popoverRow = null;
+    grid.tsvDirty = false;
+    grid.dirty = false;
+    /* b-880：保存后继续录入下一条，禁用标记随数据一起清空。 */
+    table.exclusions = [];
+  });
+  state.activeTable = 0;
+  state.grid = state.formTables[0] ? state.formTables[0].grid : state.grid;
+  closeRowPopover(host);
+  ['records-form-purpose', 'records-form-summary', 'records-form-notes'].forEach((id) => {
+    const field = host.$(id);
+    if (field) field.value = '';
+  });
+  state.formPhotos = [];
+  renderPhotoList(host);
+  renderTableBar(host);
+  syncTsvText(host);
+  setFormStatus(host, '', false);
+  syncGridControls(host);
+  renderGrid(host);
+  if (state.rnaGrid) renderRnaGrid(host);
+  setGridStatus(host, message(host, 'records.grid.hint'), false);
+  focusGridCell(host, state.grid.focus);
+}
+
+async function saveForm(host) {
+  const app = host.app;
+  const save = host.$('records-form-save');
+  const editingId = state.editingId;
+  if (!app.state.project) {
+    setFormStatus(host, message(host, 'records.msg.no_project'), true);
+    return;
+  }
+  let rows = null;
+  let tablesPayload = null;
+  const kindValue = host.$('records-form-kind').value || 'general';
+  const isQpcr = kindValue === 'qpcr';
+  if (isQpcr) {
+    /* b-638：qPCR 记录由计算结果生成（服务端把 qpcr_results 转长表）；
+       不给 rows——两者同时给会被服务端拒绝。 */
+    if (!state.qpcr || !state.qpcr.results) {
+      setFormStatus(host, message(host, 'records.msg.qpcr_empty'), true);
+      return;
+    }
+    if (editingId && state.qpcr.recomputed) {
+      /* revise 端点只收长表；重算后的新结果请新建一条记录。 */
+      setFormStatus(host, message(host, 'records.msg.qpcr_revise'), true);
+      return;
+    }
+  } else if (kindValue === 'rna') {
+    if (!state.rnaGrid) {
+      setFormStatus(host, message(host, 'records.msg.rna_empty'), true);
+      return;
+    }
+    const issues = validateRnaGrid(state.rnaGrid);
+    if (issues.length) {
+      setFormStatus(host, gridIssueMessage(host, issues[0]), true);
+      return;
+    }
+    rows = rnaGridToRows(state.rnaGrid);
+    if (!rows.length) {
+      setFormStatus(host, message(host, 'records.msg.rna_empty'), true);
+      return;
+    }
+  } else if (state.formTables.length > 1) {
+    /* b-844：多张表 → 每张各自校验、各自转长表；payload 只给 tables，不给 rows。 */
+    if (!flushTsv(host)) return;
+    const collected = [];
+    for (let index = 0; index < state.formTables.length; index += 1) {
+      const table = state.formTables[index];
+      const issues = validateGrid(table.grid.value);
+      if (issues.length) {
+        state.activeTable = index;
+        state.grid = state.formTables[index].grid;
+        syncGridControls(host);
+        syncTsvText(host);
+        renderGrid(host);
+        setFormStatus(host, gridIssueMessage(host, issues[0]), true);
+        return;
+      }
+      const tableRows = gridToRows(table.grid.value);
+      if (!tableRows.length) {
+        state.activeTable = index;
+        state.grid = state.formTables[index].grid;
+        syncGridControls(host);
+        syncTsvText(host);
+        renderGrid(host);
+        setFormStatus(host, message(host, 'records.msg.rows_empty'), true);
+        return;
+      }
+      collected.push({ name: tableSeriesName(index), rows: tableRows });
+    }
+    tablesPayload = collected;
+  } else if (state.grid && state.grid.tsvDirty) {
+    /* 用户改过「高级：批量粘贴」文本框 → 走旧 TSV 路径（既有行为不变）。 */
+    const parsed = parseRows(host, host.$('records-form-rows').value);
+    if (parsed.error) {
+      setFormStatus(host, parsed.error, true);
+      return;
+    }
+    rows = parsed.rows;
+  } else if (state.grid && state.grid.value) {
+    const issues = validateGrid(state.grid.value);
+    if (issues.length) {
+      setFormStatus(host, gridIssueMessage(host, issues[0]), true);
+      return;
+    }
+    rows = gridToRows(state.grid.value);
+    if (!rows.length) {
+      setFormStatus(host, message(host, 'records.msg.rows_empty'), true);
+      return;
+    }
+  } else {
+    const parsed = parseRows(host, host.$('records-form-rows').value);
+    if (parsed.error) {
+      setFormStatus(host, parsed.error, true);
+      return;
+    }
+    rows = parsed.rows;
+  }
+  const experiment = host.$('records-form-experiment').value.trim();
+  if (!experiment) {
+    setFormStatus(host, message(host, 'records.msg.experiment_required'), true);
+    return;
+  }
+  const notesRaw = host.$('records-form-notes').value.trim();
+  const notesValue = kindValue === 'rna' && state.rnaGrid
+    ? [msg('records.l4190_0', { source: state.rnaGrid.source || term('records.l4190_90') })].concat(notesRaw ? [notesRaw] : []).join('；')
+    : notesRaw;
+  const platesValue = selectedRefValues(host, 'records-form-ref-plates');
+  if (isQpcr && !editingId && !platesValue.length && state.qpcr.plate) {
+    /* 录入时选了板就记进 refs；用户在关联板下拉里的选择优先。 */
+    platesValue.push(state.qpcr.plate);
+  }
+  const payload = {
+    path: app.state.project,
+    experiment,
+    kind: kindValue,
+    date: host.$('records-form-date').value,
+    /* b-812：观察时点（整数天）；留空即不写该字段。 */
+    timepoint: host.$('records-form-timepoint').value === ''
+      ? null
+      : Number(host.$('records-form-timepoint').value),
+    operator: host.$('records-form-operator').value.trim(),
+    purpose: host.$('records-form-purpose').value.trim(),
+    summary: host.$('records-form-summary').value.trim(),
+    notes: notesValue,
+    method: host.$('records-form-method').value.trim(),
+    instrument: host.$('records-form-instrument').value.trim(),
+    photos: state.formPhotos.map((photo) => ({ path: photo.path, sha256: photo.sha256 })),
+    refs: {
+      plates: platesValue,
+      reagents: selectedRefValues(host, 'records-form-ref-reagents'),
+      entities: selectedRefValues(host, 'records-form-ref-entities'),
+      /* b-769：关联的其他实验记录（结果录入 → 所属记录）。 */
+      records: selectedRefValues(host, 'records-form-ref-records'),
+      /* 界面已去除此字段；旧记录的值藏在 state 里原样写回，不静默丢。 */
+      samples: state.formRefSamples.slice(),
+    },
+  };
+  /* b-836：变量 / 公式随记录保存（空行丢弃；空数组表示清空）。 */
+  const preprocess = preprocessSavePayload();
+  payload.variables = preprocess.variables;
+  payload.formulas = preprocess.formulas;
+  /* b-880：数据禁用标记（记录级 exclusions）。修订时即使已清空也要显式给空数组，
+     否则服务端会沿用旧版本的禁用标记、用户撤不掉；新建时空数组不落键。 */
+  const exclusionsPayload = collectExclusions();
+  if (editingId || exclusionsPayload.length) payload.exclusions = exclusionsPayload;
+  if (isQpcr) {
+    /* 新增：qpcr_results（服务端转长表）；修订：原长表原样写回。 */
+    if (editingId) payload.rows = state.editingRows || [];
+    else payload.qpcr_results = state.qpcr.results;
+    /* b-752：qPCR 链路把导入时落盘的原始文件相对路径并入 refs.raw；
+       别的记录类型没有原始文件，payload 里不出现 raw 键。 */
+    if (state.qpcr && state.qpcr.rawAsset) payload.raw = state.qpcr.rawAsset;
+  } else if (tablesPayload) {
+    /* b-844：多表记录只送 tables（服务端按表号落 data.csv / data.N.csv）。 */
+    payload.tables = tablesPayload;
+  } else {
+    payload.rows = rows;
+  }
+  if (save) save.disabled = true;
+  setFormStatus(host, label(host, 'records.loading'), false);
+  try {
+    const body = editingId ? Object.assign({}, payload, { record_id: editingId }) : payload;
+    const result = await app.api(
+      editingId ? '/api/records/revise' : '/api/records/add',
+      app.postOptions(body),
+    );
+    if (editingId) closeForm(host);
+    else resetFormAfterSave(host);
+    state.refMaps = null;
+    await loadList(host);
+    if (editingId) {
+      const newId = result && result.data && result.data.record_id;
+      if (newId) await openDetail(host, newId);
+      app.showStatus(message(host, 'records.msg.revised'), false);
+    } else {
+      app.showStatus(message(host, 'records.msg.saved'), false);
+    }
+  } catch (err) {
+    setFormStatus(
+      host,
+      message(host, editingId ? 'records.msg.revise_failed' : 'records.msg.save_failed', {
+        message: err.message || '',
+      }),
+      true,
+    );
+  } finally {
+    if (save) save.disabled = false;
+  }
+}
+
+/* ── b-737：酶标仪读数导入（parse 预览 → commit 写入记录） ───────────────
+ * 端点契约见 server.py 的 ``/api/records/import-instrument/{parse,commit}``。
+ * 弹层容器在 index.html（照 pubchem-guide 的 <dialog> 先例）；正文与控件由
+ * 本文件动态建，避免 index.html 里出现静态 input 触发标签契约检查。
+ * 服务端重新解析、不信任客户端读数；这里只做选块 / 改指标名 / QC 展示。 */
+
+function instrumentDialog() {
+  return document.getElementById(INSTRUMENT_DIALOG_ID);
+}
+
+function instrumentSeriesName(entry, blockName, index) {
+  const edited = entry.edits && entry.edits[blockName];
+  if (Array.isArray(edited) && edited[index] !== undefined) return edited[index];
+  const block = ((entry.parsed && entry.parsed.blocks) || []).find(
+    (item) => item.name === blockName,
+  );
+  return block && block.series ? block.series[index] || '' : '';
+}
+
+/** 该实验已绑定的板（与记录表单的「关联板」同一来源：/api/plates 的 plate_ids）。 */
+async function loadInstrumentPlates(host, expId) {
+  const body = await host.app.api(
+    host.app.withQuery('/api/plates', {
+      path: host.app.state.project,
+      exp: expId || '',
+    }),
+  );
+  const data = body.data || {};
+  const linked = new Set(data.plate_ids || []);
+  return (data.plates || [])
+    .filter((item) => linked.has(item.id))
+    .map((item) => ({ id: item.id, text: refOptionText(item.name, item.id) }));
+}
+
+function fieldBlock(labelText, forId) {
+  const field = node('div', 'field');
+  if (labelText) {
+    const labelEl = node('label', null, labelText);
+    if (forId) labelEl.setAttribute('for', forId);
+    field.appendChild(labelEl);
+  }
+  return field;
+}
+
+function renderInstrumentBlocks(host, container, entry) {
+  const blocks = (entry.parsed && entry.parsed.blocks) || [];
+  const wrap = node('div', 'instrument-blocks');
+  wrap.appendChild(node('h4', null, label(host, 'records.instrument_import.blocks')));
+  blocks.forEach((block, blockIndex) => {
+    const row = node('div', 'instrument-block');
+    const box = node('input');
+    box.type = 'checkbox';
+    box.id = `instrument-block-${blockIndex}`;
+    box.dataset.blockCheckbox = block.name;
+    box.checked = !block.empty && entry.selected.has(block.name);
+    box.disabled = Boolean(block.empty) || entry.busy || entry.done;
+    row.appendChild(box);
+    row.appendChild(node('span', 'instrument-block-name', block.name));
+    if (block.empty) {
+      row.appendChild(node('span', 'hint', label(host, 'records.instrument_import.no_data')));
+    } else {
+      const series = node('div', 'instrument-series');
+      (block.series || []).forEach((seriesName, index) => {
+        const input = node('input');
+        input.type = 'text';
+        input.id = `instrument-series-${blockIndex}-${index}`;
+        input.value = instrumentSeriesName(entry, block.name, index);
+        input.dataset.seriesBlock = block.name;
+        input.dataset.seriesIndex = String(index);
+        input.disabled = entry.busy || entry.done;
+        input.setAttribute('aria-label', seriesName);
+        series.appendChild(input);
+      });
+      row.appendChild(series);
+      row.appendChild(
+        node(
+          'span',
+          'hint',
+          message(host, 'records.instrument_import.wells', {
+            count: (block.readings || []).length,
+          }),
+        ),
+      );
+    }
+    wrap.appendChild(row);
+  });
+  container.appendChild(wrap);
+}
+
+function renderInstrumentQc(host, container, entry) {
+  const { fileOnly, missing } = partitionQc((entry.parsed && entry.parsed.blocks) || []);
+  if (fileOnly.length) {
+    const box = node('div', 'notice instrument-qc');
+    box.appendChild(node('h4', null, label(host, 'records.instrument_import.file_only')));
+    box.appendChild(
+      node(
+        'p',
+        'hint',
+        message(host, 'records.instrument_import.msg_file_only', {
+          wells: formatQc(fileOnly).join(', '),
+        }),
+      ),
+    );
+    container.appendChild(box);
+  }
+  if (missing.length) {
+    const box = node('div', 'notice instrument-qc');
+    box.appendChild(node('h4', null, label(host, 'records.instrument_import.missing')));
+    box.appendChild(
+      node(
+        'p',
+        'hint',
+        message(host, 'records.instrument_import.msg_missing', {
+          wells: formatQc(missing).join(', '),
+        }),
+      ),
+    );
+    container.appendChild(box);
+  }
+  const warnings = (entry.parsed && entry.parsed.warnings) || [];
+  if (warnings.length) {
+    const box = node('div', 'notice instrument-qc');
+    box.appendChild(node('h4', null, label(host, 'records.instrument_import.warnings')));
+    warnings.forEach((text) => box.appendChild(node('p', 'hint', String(text))));
+    container.appendChild(box);
+  }
+}
+
+function renderInstrumentResult(host, container, entry) {
+  const result = entry.result;
+  if (!result) return;
+  const box = node('div', 'notice instrument-result');
+  box.appendChild(
+    node(
+      'p',
+      null,
+      message(host, 'records.instrument_import.msg_success', {
+        rows: result.imported_rows == null ? 0 : result.imported_rows,
+        record_id: result.record_id || '',
+      }),
+    ),
+  );
+  const skipped = skippedWells(result);
+  if (skipped.length) {
+    box.appendChild(
+      node(
+        'p',
+        'hint',
+        message(host, 'records.instrument_import.msg_skipped', {
+          count: skipped.length,
+          wells: skipped.map((item) => item.well).join(', '),
+        }),
+      ),
+    );
+  }
+  const raw = result.raw_asset || {};
+  box.appendChild(
+    node(
+      'p',
+      'hint',
+      message(host, 'records.instrument_import.msg_raw', {
+        path: raw.path || '',
+        sha256: raw.sha256 || '',
+      }),
+    ),
+  );
+  const view = node('button', null, label(host, 'records.instrument_import.view'));
+  view.type = 'button';
+  view.id = 'instrument-import-view-record';
+  view.dataset.recordId = result.record_id || '';
+  box.appendChild(view);
+  container.appendChild(box);
+}
+
+function renderInstrumentDialog(host) {
+  const dialog = instrumentDialog();
+  const body = document.getElementById('instrument-import-body');
+  const entry = state.instrument;
+  if (!dialog || !body || !entry) return;
+  const title = document.getElementById('instrument-import-title');
+  if (title) title.textContent = label(host, 'records.instrument_import.title');
+  body.innerHTML = '';
+
+  /* 文件路径：文本框 + 浏览（宿主文件选择器；未装则报服务端错误，仍可粘贴路径）。 */
+  const fileField = fieldBlock(
+    label(host, 'records.instrument_import.file'),
+    'instrument-import-file',
+  );
+  const fileRow = node('div', 'row');
+  const fileInput = node('input');
+  fileInput.type = 'text';
+  fileInput.id = 'instrument-import-file';
+  fileInput.value = entry.file || '';
+  fileInput.spellcheck = false;
+  fileInput.disabled = entry.busy || entry.done;
+  const browse = node('button', 'secondary mini-btn', label(host, 'records.instrument_import.browse'));
+  browse.type = 'button';
+  browse.id = 'instrument-import-browse';
+  browse.disabled = entry.busy || entry.done;
+  fileRow.appendChild(fileInput);
+  fileRow.appendChild(browse);
+  fileField.appendChild(fileRow);
+  fileField.appendChild(
+    node('p', 'hint', message(host, 'records.instrument_import.hint_file')),
+  );
+  body.appendChild(fileField);
+
+  /* 板：该实验已绑定的板（commit 用它 join；没板时只能预览解析结果）。 */
+  const plateField = fieldBlock(
+    label(host, 'records.instrument_import.plate'),
+    'instrument-import-plate',
+  );
+  const plateSelect = node('select');
+  plateSelect.id = 'instrument-import-plate';
+  plateSelect.disabled = entry.busy || entry.done || !entry.plates.length;
+  if (!entry.plates.length) {
+    const emptyOption = node('option', null, label(host, 'records.instrument_import.no_plate'));
+    emptyOption.value = '';
+    plateSelect.appendChild(emptyOption);
+  } else {
+    entry.plates.forEach((plate) => {
+      const option = node('option', null, plate.text);
+      option.value = plate.id;
+      if (plate.id === entry.plate) option.selected = true;
+      plateSelect.appendChild(option);
+    });
+  }
+  plateField.appendChild(plateSelect);
+  plateField.appendChild(
+    node(
+      'p',
+      'hint',
+      entry.plates.length
+        ? message(host, 'records.instrument_import.hint_plate')
+        : label(host, 'records.instrument_import.no_plate'),
+    ),
+  );
+  body.appendChild(plateField);
+
+  if (!entry.experiment) {
+    body.appendChild(
+      node('p', 'hint', message(host, 'records.instrument_import.msg_need_exp')),
+    );
+  }
+
+  const preview = node('button', null, label(host, 'records.instrument_import.preview'));
+  preview.type = 'button';
+  preview.id = 'instrument-import-preview';
+  preview.disabled = entry.busy || entry.done || !entry.file;
+  body.appendChild(preview);
+
+  if (entry.busy) {
+    body.appendChild(node('p', 'edit-status', label(host, 'records.instrument_import.loading')));
+  }
+  if (entry.error) {
+    body.appendChild(
+      node(
+        'p',
+        'notice error',
+        message(host, 'records.instrument_import.msg_failed', { message: entry.error }),
+      ),
+    );
+  }
+  if (entry.note) {
+    body.appendChild(node('p', 'hint', entry.note));
+  }
+
+  if (entry.parsed) {
+    const meta = entry.parsed.meta || {};
+    body.appendChild(
+      node(
+        'p',
+        'hint',
+        message(host, 'records.instrument_import.meta', {
+          instrument: meta.instrument || '—',
+          type: meta.type || '—',
+          wavelengths: (meta.wavelengths || []).join(', ') || '—',
+          timestamp: meta.timestamp || '—',
+        }),
+      ),
+    );
+    renderInstrumentBlocks(host, body, entry);
+    renderInstrumentQc(host, body, entry);
+  }
+
+  renderInstrumentResult(host, body, entry);
+
+  const confirm = document.getElementById('instrument-import-confirm');
+  if (confirm) {
+    confirm.disabled =
+      entry.busy || entry.done || !entry.parsed || !selectedBlockNames(
+        (entry.parsed && entry.parsed.blocks) || [],
+        entry.selected,
+      ).length;
+  }
+}
+
+function updateInstrumentConfirm(host) {
+  const confirm = document.getElementById('instrument-import-confirm');
+  const entry = state.instrument;
+  if (!confirm || !entry) return;
+  confirm.disabled =
+    entry.busy || entry.done || !entry.parsed || !selectedBlockNames(
+      (entry.parsed && entry.parsed.blocks) || [],
+      entry.selected,
+    ).length;
+}
+
+function ensureInstrumentDialog(host) {
+  const dialog = instrumentDialog();
+  if (!dialog || instrumentDialogBound) return dialog;
+  instrumentDialogBound = true;
+  const confirm = document.getElementById('instrument-import-confirm');
+  if (confirm) confirm.textContent = label(host, 'records.instrument_import.confirm');
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) {
+      const rect = dialog.getBoundingClientRect();
+      const outside =
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom;
+      if (outside) dialog.close();
+      return;
+    }
+    if (event.target.closest('#instrument-import-preview')) previewInstrumentImport(host);
+    if (event.target.closest('#instrument-import-browse')) browseInstrumentFile(host);
+    if (event.target.closest('#instrument-import-confirm')) commitInstrumentImport(host);
+    const view = event.target.closest('#instrument-import-view-record');
+    if (view) {
+      const recordId = view.dataset.recordId;
+      dialog.close();
+      loadList(host).then(() => {
+        if (recordId) openDetail(host, recordId);
+      });
+    }
+  });
+  dialog.addEventListener('change', (event) => {
+    const entry = state.instrument;
+    if (!entry) return;
+    const target = event.target;
+    if (target.id === 'instrument-import-file') {
+      entry.file = target.value.trim();
+    } else if (target.id === 'instrument-import-plate') {
+      entry.plate = target.value;
+    } else if (target.dataset.blockCheckbox != null) {
+      if (target.checked) entry.selected.add(target.dataset.blockCheckbox);
+      else entry.selected.delete(target.dataset.blockCheckbox);
+      updateInstrumentConfirm(host);
+    } else if (target.dataset.seriesBlock != null) {
+      applyInstrumentSeriesEdit(host, target);
+    }
+  });
+  dialog.addEventListener('input', (event) => {
+    const entry = state.instrument;
+    if (!entry) return;
+    const target = event.target;
+    if (target.id === 'instrument-import-file') {
+      entry.file = target.value.trim();
+      const preview = document.getElementById('instrument-import-preview');
+      if (preview) preview.disabled = entry.busy || entry.done || !entry.file;
+    } else if (target.dataset.seriesBlock != null) {
+      applyInstrumentSeriesEdit(host, target);
+    }
+  });
+  return dialog;
+}
+
+function applyInstrumentSeriesEdit(host, input) {
+  const entry = state.instrument;
+  if (!entry || !entry.parsed) return;
+  const blockName = input.dataset.seriesBlock;
+  const index = Number(input.dataset.seriesIndex);
+  if (!Number.isInteger(index) || index < 0) return;
+  const block = (entry.parsed.blocks || []).find((item) => item.name === blockName);
+  if (!block) return;
+  const base = Array.isArray(entry.edits[blockName])
+    ? entry.edits[blockName].slice()
+    : (block.series || []).slice();
+  base[index] = input.value;
+  entry.edits[blockName] = base;
+}
+
+async function openInstrumentImport(host) {
+  const dialog = ensureInstrumentDialog(host);
+  if (!dialog) return;
+  if (!host.app.state.project) {
+    host.app.showStatus(message(host, 'records.msg.no_project'), true);
+    return;
+  }
+  state.instrument = {
+    experiment: host.app.state.exp || '',
+    file: '',
+    plate: '',
+    plates: [],
+    parsed: null,
+    selected: new Set(),
+    edits: {},
+    busy: false,
+    done: false,
+    result: null,
+    error: '',
+    note: '',
+  };
+  if (!dialog.open) dialog.showModal();
+  renderInstrumentDialog(host);
+  if (!state.instrument.experiment) return;
+  try {
+    state.instrument.plates = await loadInstrumentPlates(host, state.instrument.experiment);
+    if (state.instrument.plates.length) state.instrument.plate = state.instrument.plates[0].id;
+  } catch (err) {
+    state.instrument.note = err.message || '';
+  }
+  renderInstrumentDialog(host);
+}
+
+async function browseInstrumentFile(host) {
+  const entry = state.instrument;
+  if (!entry || entry.busy || entry.done) return;
+  try {
+    const body = await host.app.api(
+      '/api/dialog/files',
+      host.app.postOptions({
+        filetypes: [
+          {
+            label: label(host, 'records.instrument_import.filetype'),
+            pattern: '*.xlsx *.xls *.json',
+          },
+          { label: label(host, 'records.instrument_import.all_files'), pattern: '*.*' },
+        ],
+      }),
+    );
+    const paths = (body.data && body.data.paths) || [];
+    if (paths.length) {
+      entry.file = paths[0];
+      entry.note = '';
+      renderInstrumentDialog(host);
+    }
+  } catch (err) {
+    entry.note = err.message || '';
+    renderInstrumentDialog(host);
+  }
+}
+
+async function previewInstrumentImport(host) {
+  const entry = state.instrument;
+  if (!entry || entry.busy || entry.done) return;
+  if (!entry.file) {
+    entry.note = message(host, 'records.instrument_import.msg_need_file');
+    renderInstrumentDialog(host);
+    return;
+  }
+  entry.busy = true;
+  entry.error = '';
+  entry.note = '';
+  entry.result = null;
+  renderInstrumentDialog(host);
+  try {
+    const body = await host.app.api(
+      '/api/records/import-instrument/parse',
+      host.app.postOptions({
+        file: entry.file,
+        path: host.app.state.project,
+        experiment: entry.experiment,
+        plate: entry.plate || undefined,
+      }),
+    );
+    entry.parsed = body.data || null;
+    entry.selected = new Set(defaultSelectedBlocks((entry.parsed && entry.parsed.blocks) || []));
+    entry.edits = {};
+    const parsedPlate = entry.parsed && entry.parsed.plate_id;
+    if (!entry.plate && parsedPlate) entry.plate = parsedPlate;
+  } catch (err) {
+    entry.parsed = null;
+    entry.selected = new Set();
+    entry.error = err.message || '';
+  } finally {
+    entry.busy = false;
+    renderInstrumentDialog(host);
+  }
+}
+
+async function commitInstrumentImport(host) {
+  const entry = state.instrument;
+  if (!entry || entry.busy || entry.done || !entry.parsed) return;
+  const blocks = selectedBlockNames(entry.parsed.blocks || [], entry.selected);
+  if (!blocks.length) return;
+  if (!entry.plate) {
+    entry.note = label(host, 'records.instrument_import.no_plate');
+    renderInstrumentDialog(host);
+    return;
+  }
+  entry.busy = true;
+  entry.error = '';
+  entry.note = '';
+  renderInstrumentDialog(host);
+  try {
+    const body = await host.app.api(
+      '/api/records/import-instrument/commit',
+      host.app.postOptions({
+        file: entry.file,
+        path: host.app.state.project,
+        experiment: entry.experiment,
+        plate: entry.plate,
+        blocks,
+        series_overrides: buildSeriesOverrides(entry.parsed.blocks || [], entry.edits),
+      }),
+    );
+    entry.result = body.data || null;
+    entry.done = true;
+    await loadList(host);
+  } catch (err) {
+    entry.error = err.message || '';
+  } finally {
+    entry.busy = false;
+    renderInstrumentDialog(host);
+  }
+}
+
+export function renderRecordsView(host, preferredKind) {
+  /* b-908：默认组列名的显示文本由调用方注入（record_grid 是纯函数模块）。 */
+  setDefaultGroupColumnNames([
+    opt('record_grid.group', '1'),
+    opt('record_grid.group', '2'),
+  ]);
+  ensure(host);
+  return loadList(host).then(() => {
+    /* b-639：从「实验记录」的子项进入（RNA 测量录入 / qPCR 结果录入）时，
+       加载列表后直接打开对应录入面板；普通入口保持列表。 */
+    /* b-773：LC50 结果录入复用急性视图的两块宽表面板（probit_entry.mjs 纯变换），
+       提交后可关联一篇实验记录；落盘仍是 kind=general 的普通记录。 */
+    if (preferredKind === 'lc50') {
+      return host.acuteView.openProbitEntry(host, { onDone: () => loadList(host) });
+    }
+    if (preferredKind) return openForm(host, null, preferredKind);
+    return undefined;
+  });
+}

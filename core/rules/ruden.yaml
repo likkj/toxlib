@@ -1,0 +1,197 @@
+id: ruden
+title: Rudén 2016 生态毒理研究监管相关性
+spec: ruden
+description: 从 Rudén 等关于监管决策中生态毒理研究相关性的综述归纳出的 14 条要点，覆盖监管、暴露与生物学三个相关性层面。
+source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, ref: "10.1002/ieam.1846"}
+sections:
+  - title: 监管相关性
+    anchor: regulatory
+    items:
+      - id: ruden_1
+        message: 对照具体保护目标评价相关性
+        description: 相关性应依据相应立法、法规或政策规定的环境保护目标来评价，并把笼统的保护目标转译为可操作的评价目标。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 没有保护目标作锚点，相关性判断会随评价者漂移。
+        check: 是否写明所依据的保护目标及其操作化口径？
+        verbatim_safe: false
+        fix_hint: 在评价开头写清监管框架与保护目标。
+        note: 〔推断〕由 Regulation relevance 一节归纳，原文无编号判据。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+      - id: ruden_2
+        message: 试验类型与区室、生物类群匹配
+        description: 判断试验是否适合保护目标所指的环境区室与生物类群，并考虑通过外推使用其他区室生物的可能。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 区室或类群错配会让数据无法支撑该保护目标。
+        check: 试验的区室与生物类群是否与保护目标一致，外推是否有依据？
+        verbatim_safe: false
+        fix_hint: 补区室与类群对应关系。
+        note: 〔推断〕由 Regulation relevance 一节归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+      - id: ruden_3
+        message: 考虑研究在分层评估中的位置
+        description: 判断研究属于筛选、初始层级还是更高层级，其相关性要与该层级的数据要求与用途匹配。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 同一研究在不同评估层级中的相关性不同。
+        check: 是否说明研究服务的评估层级与用途？
+        verbatim_safe: false
+        fix_hint: 标明研究所处层级。
+        note: 〔推断〕由分层决策方案段落归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+      - id: ruden_4
+        message: 强制性数据要求不应排除相关研究
+        description: 强制数据要求可用于判断文献研究的相关性，但不应据此排除与标准研究不同、却提示低层级方法可能不够保护的相关研究。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 只按标准清单筛选会漏掉有价值的非标准证据。
+        check: 是否说明强制性要求的使用边界，并保留对非标准研究的评价？
+        verbatim_safe: false
+        fix_hint: 补非标准研究的纳入理由。
+        note: 〔推断〕由分层决策方案段落归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+      - id: ruden_5
+        message: 高层级研究应吸收低层级敏感物种信息
+        description: 微型、中型生态系统或野外研究的相关性，会因其包含低层级试验识别出的敏感物种而提高。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 高层级研究若漏掉敏感物种，可能无法细化风险。
+        check: 高层级研究的物种选择是否参考了低层级敏感性结果？
+        verbatim_safe: false
+        fix_hint: 补物种选择与低层级结果的联系。
+        note: 〔推断〕由高层级研究段落归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+      - id: ruden_6
+        message: 统计功效与最小可检测差异可能是相关性条件
+        description: 当特定保护目标要求检测很小效应时，研究的统计功效或最小可检测差异应作为相关性条件评价。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 功效不足的研究无法证明是否符合保护目标。
+        check: 是否报告统计功效或 MDD，并对照保护目标判断？
+        verbatim_safe: false
+        fix_hint: 补功效或 MDD 分析。
+        note: 〔推断〕由统计特性段落归纳，MDD 与 7% 蜂群效应为例。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+      - id: ruden_7
+        message: 透明报告相关性评价的不确定性
+        description: 应披露并描述与研究相关性有关的不确定性来源，说明其对评价结论的影响，必要时采用结构化不确定性评价。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 不确定性不披露会让相关性结论显得比实际更确定。
+        check: 是否列出相关性评价中的不确定性及其影响？
+        verbatim_safe: false
+        fix_hint: 补不确定性说明。
+        note: 〔推断〕由不确定性评价段落归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Regulatory relevance"}
+  - title: 暴露相关性
+    anchor: exposure
+    items:
+      - id: ruden_8
+        message: 受试物应代表被评估物质
+        description: 受试物应代表被评估物质；制剂、盐、代谢物或类似物替代时，要论证等同性或提供 read-across 理由。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 测的不是目标物质时，结果不可直接使用。
+        check: 受试物与被评估物质是否等同，或已给出可比性论证？
+        verbatim_safe: false
+        fix_hint: 补物质等同性或 read-across 论证。
+        note: 〔推断〕由 Exposure relevance 一节归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Exposure relevance"}
+      - id: ruden_9
+        message: 定义生态毒理相关暴露途径与浓度
+        description: 明确需要评价的暴露途径与生态毒理相关浓度或暴露量，并保证暴露评估与效应评估使用同一口径。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: PEC 与 PNEC 口径不一致会让风险比失去意义。
+        check: 是否说明相关暴露途径与浓度口径，并与暴露评估一致？
+        verbatim_safe: false
+        fix_hint: 补暴露途径与浓度口径。
+        note: 〔推断〕由 Exposure relevance 一节归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Exposure relevance"}
+      - id: ruden_10
+        message: 暴露动态应与终点解释匹配
+        description: 判断试验暴露是恒定、脉冲还是随时间变化，以及终点基于标称、峰值、均值还是时间加权浓度，并说明其对监管使用的影响。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 峰值浓度终点不能直接用于以均值为口径的评估。
+        check: 是否说明暴露动态与终点所用浓度口径，并判断能否用于目标评估？
+        verbatim_safe: false
+        fix_hint: 补暴露动态与浓度口径说明。
+        note: 〔推断〕由暴露动态段落归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Exposure relevance"}
+  - title: 生物学相关性
+    anchor: biological
+    items:
+      - id: ruden_11
+        message: 物种、生活史阶段与终点应适当
+        description: 所测物种、生活史阶段与终点应适合该区室、该化合物与所评价的效应。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 物种或阶段不当会错估敏感性。
+        check: 物种、生活史阶段与终点是否与评价目标匹配？
+        verbatim_safe: false
+        fix_hint: 补选择依据。
+        note: 〔推断〕由 Biological relevance 一节归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Biological relevance"}
+      - id: ruden_12
+        message: 效应幅度应具有种群与监管意义
+        description: 评价效应是否具有统计显著性与生物学显著性，并判断其是否能联系到种群水平与保护目标。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 统计显著的小效应不一定是监管关注的效应。
+        check: 是否同时评价统计显著性与种群、保护目标的相关性？
+        verbatim_safe: false
+        fix_hint: 补效应幅度的生物学与监管意义。
+        note: 〔推断〕由 Biological relevance 一节归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Biological relevance"}
+      - id: ruden_13
+        message: 终点应能联系保护目标或论证外推
+        description: 优先选择能直接联系保护目标属性的终点；使用其他生态实体或组织层次的终点时，要说明外推依据与工具。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 不能联系保护目标的终点需要额外外推假设。
+        check: 终点是否直接对应保护目标，或已论证外推路径？
+        verbatim_safe: false
+        fix_hint: 补终点与保护目标的联系或外推论证。
+        note: 〔推断〕由高层级试验与终点段落归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Biological relevance"}
+      - id: ruden_14
+        message: 透明报告相关性论证并区分可靠性与相关性
+        description: 相关性评价应透明报告论证与结论；可靠性与相关性要分开评价后再合并，可靠性较低但相关的研究可在说明不确定性后用于证据权重。
+        spec: ruden
+        applicability: aquatic_ecotox
+        severity: warning
+        kind: judgement
+        rationale: 把可靠与相关混为一谈会误用或误弃数据。
+        check: 是否分别给出可靠性、相关性结论，并说明合并使用方式？
+        verbatim_safe: false
+        fix_hint: 补可靠性与相关性的分别结论。
+        note: 〔推断〕由结论与建议一节归纳。
+        source: {doc: "Rudén 2016 (ARTQM2NW)", synthesis: true, section: "Conclusions and recommendations"}

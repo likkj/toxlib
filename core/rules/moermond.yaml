@@ -1,0 +1,87 @@
+id: moermond
+title: Moermond 2016 生态毒理研究可靠性评价方法要点
+spec: moermond
+description: 从 Moermond 等对现有生态毒理研究可靠性评价方法的比较综述中归纳出的 6 条方法学要点。
+source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, ref: "10.1002/ieam.1870"}
+sections:
+  - title: 评价方法要点
+    anchor: methods
+    items:
+      - id: moermond_1
+        message: 先设排除标准再细致评价
+        description: 可先用排除标准把明显不适用的研究筛掉，以减少详细评价的工作量；排除标准应在评价前定义并记录。
+        spec: moermond
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 先筛后排能提高效率，但排除标准必须透明。
+        check: 是否预先定义并记录排除标准？
+        verbatim_safe: false
+        fix_hint: 补排除标准与筛选流程。
+        note: 〔推断〕由 Exclusion criteria and critical criteria 一节归纳。
+        source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, section: "Exclusion criteria and critical criteria"}
+      - id: moermond_2
+        message: 明确关键判据及其否决作用
+        description: 关键判据用于识别决定可靠性的研究特征；某一关键判据不满足即可判为不可靠，其余判据再满足也不能抵消。
+        spec: moermond
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 不区分关键与一般判据会让严重缺陷被平均掉。
+        check: 是否列出关键判据并说明其否决作用？
+        verbatim_safe: false
+        fix_hint: 补关键判据清单。
+        note: 〔推断〕由 Critical criteria 段落归纳；CRED 也强调多数判据是否关键取决于物质与物种。
+        source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, section: "Exclusion criteria and critical criteria"}
+      - id: moermond_3
+        message: 判据权重应与问题表述一致
+        description: 若对判据赋权，权重应与问题表述和被检验假设一致，并可因化合物或生物不同而调整。
+        spec: moermond
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 固定权重会把不适用的重要性强加给所有研究。
+        check: 是否说明权重依据，并与评价目的匹配？
+        verbatim_safe: false
+        fix_hint: 补权重依据。
+        note: 〔推断〕由 Weighting of criteria 一节归纳。
+        source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, section: "Weighting of criteria"}
+      - id: moermond_4
+        message: 避免评分制造虚假精度
+        description: 评分或分类都可以，但数值评分不应暗示未量化的精度；把分数转成类别时要由专家确认并记录阈值依据。
+        spec: moermond
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 过度精确的分数会让评价显得客观而实际依赖判断。
+        check: 是否说明评分与分类的口径，并避免虚假精度？
+        verbatim_safe: false
+        fix_hint: 补评分口径与阈值说明。
+        note: 〔推断〕由 Categories versus numerical scoring 一节归纳。
+        source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, section: "Categories versus numerical scoring"}
+      - id: moermond_5
+        message: 不因非 GLP 而系统性降级
+        description: 评价方法不应偏向 GLP 研究；GLP 是文档与质量体系要求，不保证设计与实施质量，非 GLP 的同行评审研究也可能科学可靠。
+        spec: moermond
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 系统性偏向 GLP 会排除有价值的非 GLP 证据。
+        check: 评价是否把 GLP 当作加分项而非硬门槛？
+        verbatim_safe: false
+        fix_hint: 调整 GLP 在判据中的权重。
+        note: 〔推断〕由 Bias toward GLP studies 一节归纳。
+        source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, section: "Bias toward GLP studies"}
+      - id: moermond_6
+        message: 标准指南不应排斥非标准研究
+        description: 评价方法可以参考标准指南，但不应因研究未严格遵循指南而排除；判据应覆盖非标准生物、暴露途径与终点，并清楚说明判据数量、类型与使用方法。
+        spec: moermond
+        applicability: aquatic_ecotox
+        severity: advice
+        kind: judgement
+        rationale: 只按指南筛选会漏掉大量有价值的非标准研究。
+        check: 判据是否覆盖非标准研究，并清楚说明方法？
+        verbatim_safe: false
+        fix_hint: 补非标准研究的评价路径。
+        note: 〔推断〕由 Incorporation of standard guidelines、Number of criteria used、Type of criteria considered 三节归纳。
+        source: {doc: "Moermond 2016 (R3ALH5NS)", synthesis: true, section: "Incorporation of standard guidelines"}

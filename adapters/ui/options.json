@@ -1,0 +1,257 @@
+{
+  "exposure.medium": {
+    "water": "水体",
+    "sediment": "沉积物",
+    "pore_water": "孔隙水",
+    "soil": "土壤",
+    "biota": "生物体"
+  },
+  "exposure.basis": {
+    "dry": "干重",
+    "wet": "湿重"
+  },
+  "exposure.doi_status": {
+    "verified": "已核验",
+    "not_registered": "未注册",
+    "unknown": "无法确认",
+    "unchecked": "未校验"
+  },
+  "plugin.source": {
+    "builtin": "内置",
+    "user": "用户",
+    "plugin": "插件",
+    "system": "系统"
+  },
+  "palette.group": {
+    "tool": "功能",
+    "object": "实验与板",
+    "run": "运行记录"
+  },
+  "acute.scale": {
+    "10": "log10",
+    "e": "自然对数 ln"
+  },
+  "analysis.test.t_test": {
+    "student": "Student（等方差）",
+    "welch": "Welch（不等方差）",
+    "paired": "配对"
+  },
+  "analysis.test.rank_test": {
+    "mannwhitney": "Mann-Whitney U",
+    "kruskal": "Kruskal-Wallis"
+  },
+  "analysis.test.variance_homogeneity": {
+    "levene": "Levene",
+    "bartlett": "Bartlett",
+    "fligner": "Fligner-Killeen"
+  },
+  "analysis.test.normality": {
+    "shapiro": "Shapiro-Wilk",
+    "normaltest": "D'Agostino Normaltest",
+    "anderson": "Anderson-Darling"
+  },
+  "analysis.test.multiple_comparison": {
+    "tukey": "Tukey HSD",
+    "dunn": "Dunn（Holm 校正）",
+    "games_howell": "Games-Howell",
+    "dunnett": "Dunnett（vs 对照）"
+  },
+  "analysis.mc.question": {
+    "none": "不比较",
+    "all": "所有两两",
+    "control": "每组 vs 对照",
+    "trend": "线性趋势"
+  },
+  "analysis.purpose.dose": {
+    "dose": "剂量反应"
+  },
+  "analysis.table.group_basic": {
+    "group": "组",
+    "n": "n",
+    "mean": "均值",
+    "sd": "SD"
+  },
+  "analysis.table.variants": {
+    "variant": "变体",
+    "f": "统计量 F",
+    "df1": "df1",
+    "df2": "df2",
+    "p": "p 值",
+    "stars": "星号"
+  },
+  "analysis.table.curves": {
+    "curve": "曲线",
+    "n": "n",
+    "slope": "斜率",
+    "slope_ci": "斜率 95% CI",
+    "intercept": "截距",
+    "intercept_ci": "截距 95% CI",
+    "r2": "R²",
+    "f": "F",
+    "p": "p 值",
+    "stars": "星号"
+  },
+  "analysis.table.inversions": {
+    "curve": "曲线",
+    "given_y": "给定 Y",
+    "x": "反推 X",
+    "x_ci": "95% CI（X）"
+  },
+  "analysis.table.normality": {
+    "group": "组",
+    "n": "n",
+    "statistic": "统计量",
+    "p": "p 值",
+    "stars": "星号"
+  },
+  "analysis.table.ed": {
+    "curve": "曲线",
+    "param": "参数",
+    "estimate": "估计",
+    "se": "SE",
+    "ci": "95% CI"
+  },
+  "analysis.table.relative_potency": {
+    "curve": "曲线",
+    "reference": "参照",
+    "ratio": "相对效价",
+    "log_ratio": "对数比"
+  },
+  "analysis.figure.captions": {
+    "relative_expression": "相对表达量（2^(−ΔΔCt)）",
+    "melt_curves": "熔解曲线（−dF/dT）",
+    "amplification_curves": "扩增曲线（ΔRn 与 Ct 阈值）"
+  },
+  "analysis.subcaliber": {
+    "describe": "分组描述统计",
+    "linear_regression_inverse": "最小二乘直线 + 由 Y 反推 X",
+    "linear_regression": "最小二乘直线"
+  },
+  "palette.alias": {
+    "tool:solution": [
+      "配液",
+      "配溶液",
+      "母液",
+      "稀释"
+    ],
+    "tool:reagent": [
+      "引物",
+      "引物工作液",
+      "计算试剂"
+    ],
+    "tool:board": [
+      "板图",
+      "铺板",
+      "96孔",
+      "96 孔"
+    ],
+    "tool:qpcr": [
+      "标曲",
+      "标准曲线",
+      "扩增",
+      "熔解"
+    ],
+    "tool:acute": [
+      "急性",
+      "急性毒性"
+    ],
+    "tool:exposure": [
+      "暴露",
+      "环境暴露"
+    ],
+    "tool:entities": [
+      "化合物",
+      "实体"
+    ],
+    "tool:reagents": [
+      "试剂列表"
+    ],
+    "tool:runs": [
+      "历史运行",
+      "运行历史"
+    ],
+    "tool:reference": [
+      "规范",
+      "实验设计规范"
+    ],
+    "action:export-csv": [
+      "表格",
+      "7列"
+    ],
+    "action:export-svg": [
+      "矢量图",
+      "图片"
+    ],
+    "action:export-labels": [
+      "标签映射",
+      "标签"
+    ]
+  },
+  "plugin_manager.table.headers": {
+    "plugin": "插件",
+    "version": "版本",
+    "source": "来源",
+    "status": "状态",
+    "actions": "操作"
+  },
+  "qpcr.match_status": {
+    "missing_in_result": "设计有、结果无",
+    "missing_in_design": "结果有、设计无",
+    "duplicate_in_design": "设计内同孔重复"
+  },
+  "qpcr.figure.captions": {
+    "relative_expression": "相对表达量（2^(−ΔΔCt)）",
+    "melt_curves": "熔解曲线（−dF/dT）",
+    "amplification_curves": "扩增曲线（ΔRn 与 Ct 阈值）"
+  },
+  "qpcr.detail": {
+    "baseline": "基线"
+  },
+  "qpcr.tech_agg": {
+    "ct_then_dct": "先聚合 Ct，再算 ΔCt"
+  },
+  "shell.project_block": {
+    "problem": "要解决的问题",
+    "objective": "研究目标",
+    "hypothesis": "假设",
+    "assessment_endpoints": "评价终点"
+  },
+  "shell.section_type": {
+    "text": "自由文本",
+    "structured": "结构化"
+  },
+  "shell.reagent_revision": {
+    "reagent_type": "种类",
+    "target_conc": "浓度",
+    "target_unit": "浓度单位",
+    "solvent": "溶剂",
+    "volume_ml": "体积",
+    "batch": "批号",
+    "prepared_on": "配制日期",
+    "expires_on": "有效期",
+    "entity_id": "关联化合物"
+  },
+  "shell.reagent_field": {
+    "target_conc": "浓度",
+    "target_unit": "单位",
+    "solvent": "溶剂",
+    "batch": "批号"
+  },
+  "shell.toggle": {
+    "explorer": "资源管理器",
+    "panel": "底部面板",
+    "right-panel": "右侧栏"
+  },
+  "records.source": {
+    "手打": "手打",
+    "照片": "照片"
+  },
+  "record_grid.group": {
+    "1": "组 1",
+    "2": "组 2"
+  },
+  "plugin_manager.source": {
+    "user": "用户安装",
+    "builtin": "随软件分发"
+  }
+}

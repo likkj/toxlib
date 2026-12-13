@@ -1,0 +1,17 @@
+{
+  "manifestVersion": 1,
+  "plugin_id": "demo-overview",
+  "name": "示例插件：概览附注",
+  "version": "1.0.0",
+  "host_api_version": "1.0.0",
+  "description": "已随软件分发的示例插件：演示 slot 扩展点与后端 calculator 注册，不改任何内置口径。",
+  "author": "toxlib",
+  "entry": {
+    "backend": "plugin.py",
+    "frontend": "web/plugin.mjs"
+  },
+  "provides": [
+    { "registry": "calculator", "key": "demo-calculator", "replace": false },
+    { "registry": "slot", "key": "demo.plugin.overview", "replace": false }
+  ]
+}

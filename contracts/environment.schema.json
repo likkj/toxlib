@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/environment.schema.json",
+  "title": "environmental baseline",
+  "description": "library/environments/<id>.json：一条环境实测基准（append-only）。见 docs/architecture/08_契约与文件格式.md §7.3。",
+  "type": "object",
+  "required": ["schema_version", "kind", "id", "compound", "medium", "concentration", "unit"],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^\\d+\\.\\d+$" },
+    "kind": { "const": "environmental_baseline" },
+    "id": { "type": "string", "pattern": "^env-[a-z0-9][a-z0-9-]{1,62}$" },
+    "compound": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "medium": {
+      "type": "string",
+      "enum": ["water", "sediment", "pore_water", "soil", "biota"]
+    },
+    "site": { "type": "string" },
+    "sampled_at": { "type": "string" },
+    "concentration": { "type": "number", "minimum": 0 },
+    "unit": { "type": "string", "minLength": 1 },
+    "basis": {
+      "type": ["string", "null"],
+      "enum": ["dry", "wet", null]
+    },
+    "source": {
+      "type": ["object", "null"],
+      "required": ["doi"],
+      "properties": {
+        "doi": { "type": "string", "pattern": "^10\\.\\d{4,9}/\\S+$" },
+        "title": { "type": "string" },
+        "year": { "type": "integer" }
+      }
+    },
+    "doi_check": {
+      "type": ["object", "null"],
+      "required": ["doi", "verdict", "checked_at"],
+      "properties": {
+        "doi": { "type": "string", "pattern": "^10\\.\\d{4,9}/\\S+$" },
+        "verdict": { "type": "string", "enum": ["exists", "not_found", "error"] },
+        "checked_at": { "type": "string" },
+        "source": { "type": ["string", "null"], "enum": ["doi.org", "crossref", null] },
+        "warnings": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "notes": { "type": "string" },
+    "archived": { "type": "boolean" }
+  }
+}

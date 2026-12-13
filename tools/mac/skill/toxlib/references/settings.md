@@ -1,0 +1,74 @@
+# 设置（settings）
+
+`settings` 是**本机设置**，与项目无关；文件路径可由 `TOXLIB_SETTINGS` 覆盖，默认在
+状态根下。不需要 `--project`。
+
+## 命令
+
+```bash
+# 单点覆盖，可重复；值能按 JSON 解析就按 JSON（数字 / 布尔），否则当字符串
+toxlib settings set --set server.port=9000 --set server.open_browser=true --json
+
+# 按节合并（内联 JSON 或文件）
+toxlib settings set --value '{"paths":{"backup_keep":30},"migrate":true}' --json
+toxlib settings set --payload settings.json --json
+```
+
+- `--set SECTION.KEY=VALUE` 与 `--value` / `--payload` 可以组合；`--set` 逐点后应用。
+- 只写你**明确提交**的键；默认值不落盘。
+
+## 可写节
+
+| 节 | 常用键 | 约束 |
+|:--|:--|:--|
+| `general` | `reopen_last_project`(bool)、`default_project`(路径)、`design_undo_limit`(1–10) | |
+| `paths` | `shared_library`、`state_home`、`cache_home`、`backup_keep`(1–200)、`migrate_on_change`(bool) | 路径会归一化 |
+| `server` | `port`(1–65535)、`open_browser`(bool) | 改端口后下次启动生效 |
+| `acute` | `not_applicable_rules`(判据编号数组) | |
+| `keybindings` | `{命令: 快捷键}`；空串表示解绑 | |
+| `registry_choices` | `{注册表: {key: source_id}}` | 多实现时选哪个 |
+
+## 路径迁移
+
+改 `paths.shared_library` / `state_home` / `cache_home` 时加 `"migrate": true`：
+
+- 执行 **copy** 迁移，**旧目录保留**（不是 move）；
+- 只迁**变了的**目录；
+- `--dry-run` 时不迁移、不落盘（`migrate` 被忽略），只返回合并后的结果。
+
+## 更新与重建应用
+
+```bash
+toxlib update --check-only --json   # 只查版，不动任何文件
+toxlib update --json                # 有新版就更新（备份旧版 → 替换 → 重建 venv）
+toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/installer.json）
+```
+
+- `update` 与 GUI 设置 → 关于的「检查更新 / 立即更新」共用 `adapters.updater`
+  （`adapters/cli/app.py:3093`，handler `:4694`）。
+- **GUI 正在运行时 CLI 拒绝就地更新**（`E_UPDATE_APP_RUNNING`）：先退出 app，
+  或在 app 里点「立即更新」。
+- 更新完成后要重启 toxlib / `Toxlib.app` 才生效；旧版本保留一版，失败自动回滚。
+  错误码与手动切回旧版见 `references/troubleshooting.md` 的「怎么更新 toxlib」。
+
+### GUI：设置 → 关于
+
+| 按钮 | 做什么 |
+|:--|:--|
+| 「检查更新」 | 只查版，显示当前 / 最新版本 |
+| 「立即更新」 | 下载并安装；完成后重启 |
+| 「重建应用」 | **只重建 `~/Applications/Toxlib.app`**（b-694），不动源码与 venv；换新图标 / 新 plist 后必须点一次，重启后生效 |
+
+- 「重建应用」走 `POST /api/app/rebuild` → `adapters.updater.rebuild_app`
+  （`adapters/ui/server.py:8129`、`adapters/updater.py:1114`；按钮见
+  `adapters/ui/web/settings.js:699-726`）。
+- **没有 CLI 等价子命令**：`toxlib` 的 17 组命令里没有 rebuild，只能在 GUI 点。
+- 重建需要本机 `swiftc`（Xcode Command Line Tools）；缺了报 `E_APP_REBUILD`，
+  先 `xcode-select --install`。失败保留旧 `.app`（临时 bundle → 原子换入，不会留半成品）。
+
+## 常见坑
+
+- `design_undo_limit=99` → `E_USAGE`（1–10）；`backup_keep=500` → `E_USAGE`（1–200）。
+- `--set server.port=9000` 的 `9000` 按 JSON 解析成数字；写 `"9000"` 也能被校验转成数字。
+- 设置写入是**本机全局**的，不是项目级；换项目不会带过去。
+- 先 `--dry-run` 看合并结果（`written:false`），再真写。

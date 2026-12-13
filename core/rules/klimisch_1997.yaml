@@ -1,0 +1,75 @@
+id: klimisch_1997
+title: Klimisch 1997 数据可靠性分类
+spec: klimisch_1997
+description: 毒理与生态毒理实验数据可靠性评价的 Code 1 到 4，以及原文附带的 Code 5。
+source: {doc: "Klimisch 1997 (6AM8ESWB)", ref: "10.1006/rtph.1996.1076"}
+sections:
+  - title: 可靠性代码
+    anchor: codes
+    items:
+      - id: klimisch_1
+        message: Code 1 无限制可靠
+        description: 研究按普遍有效或国际接受的试验指南开展（最好符合 GLP），或所记录的参数基于特定国家试验指南，或全部参数与指南方法密切可比。
+        spec: klimisch_1997
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 指南级方法加完整记录通常足以直接用于危害与风险评估。
+        check: 研究是否按指南或与指南密切可比的方法开展，并最好符合 GLP？
+        verbatim_safe: true
+        clause_text: "1 Reliable without restriction"
+        fix_hint: 核对原始试验指南与 GLP 声明。
+        source: {doc: "Klimisch 1997 (6AM8ESWB)", section: "Categories of reliability", score: 1}
+      - id: klimisch_2
+        message: Code 2 有限制可靠
+        description: 研究记录的参数未完全符合特定试验指南但足以接受数据，或无法归入某指南、但记录充分且科学上可接受。
+        spec: klimisch_1997
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 偏离指南不等于不可用，需说明可接受的限制。
+        check: 研究偏离指南之处是否已记录且仍足以支持数据使用？
+        verbatim_safe: true
+        clause_text: "2 Reliable with restrictions"
+        fix_hint: 列出偏离指南之处及其影响。
+        source: {doc: "Klimisch 1997 (6AM8ESWB)", section: "Categories of reliability", score: 2}
+      - id: klimisch_3
+        message: Code 3 不可靠
+        description: 测量系统与受试物之间存在干扰，或所用生物与试验系统相对暴露情景不相关，或方法不可接受、记录不足以评估、专家判断不能信服。
+        spec: klimisch_1997
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 方法与暴露系统不成立时数据不能用于风险结论。
+        check: 是否存在测量干扰、无关试验系统或不可接受的方法与记录？
+        verbatim_safe: true
+        clause_text: "3 Not reliable"
+        fix_hint: 说明不可靠的具体原因。
+        source: {doc: "Klimisch 1997 (6AM8ESWB)", section: "Categories of reliability", score: 3}
+      - id: klimisch_4
+        message: Code 4 不可归类
+        description: 研究未给出足够实验细节，只出现在短摘要或二次文献（书、综述等）中。
+        spec: klimisch_1997
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 信息不足时既不能判可靠也不能判不可靠。
+        check: 是否只有摘要或二次文献、缺少可评估的实验细节？
+        verbatim_safe: true
+        clause_text: "4 Not assignable"
+        fix_hint: 尝试获取原始报告或全文。
+        source: {doc: "Klimisch 1997 (6AM8ESWB)", section: "Categories of reliability", score: 4}
+      - id: klimisch_5
+        message: Code 5 未按可靠性评价的信息
+        description: 原文允许附加 Code 5，用于标示未按可靠性评价的信息或数据，例如与危害或风险评估无特别相关性的药理、机制类特殊研究。
+        spec: klimisch_1997
+        applicability: all
+        severity: advice
+        kind: judgement
+        rationale: 这类研究有信息价值，但不能与 1 到 4 的可靠性序列混用。
+        check: 该信息是否属于未按可靠性评价的特殊研究？
+        verbatim_safe: true
+        clause_text: "An additional Code 5 may be added to identify information/data which were not evaluated according to their reliability"
+        fix_hint: 标为 Code 5 并说明研究类型。
+        note: Code 5 确在 Klimisch 1997 原文，不是后续监管扩展。
+        source: {doc: "Klimisch 1997 (6AM8ESWB)", section: "Categories of reliability", score: 5}

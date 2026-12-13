@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/plate.schema.json",
+  "title": "plate",
+  "description": "独立的板对象（plates/<id>.json）。见 docs/architecture/08_契约与文件格式.md §4、09_对象模型与板模型.md §4。实验用 plate_ids 引用多块板。",
+  "type": "object",
+  "required": ["id", "format", "groups", "wells"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$" },
+    "name": { "type": "string", "minLength": 1 },
+    "assay": {
+      "type": "string",
+      "enum": ["BCA", "MDA", "SOD", "GPx", "CAT", "qPCR", "无关"]
+    },
+    "format": { "const": "96" },
+    "segment_count": { "type": "integer", "minimum": 1 },
+    "segment_notes": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "逐位注释，长度 = 前缀位数；最后两位（生物学 / 技术重复）由系统固定，不在此列"
+    },
+    "groups": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/plateGroup" }
+    },
+    "wells": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/plateWell" }
+    }
+  },
+  "$defs": {
+    "plateGroup": {
+      "type": "object",
+      "required": ["id", "name", "type", "replicate_count", "direction", "members"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "enum": ["样品", "NTC", "NRT", "SC"] },
+        "replicate_count": { "type": "integer", "minimum": 1 },
+        "direction": {
+          "type": "string",
+          "enum": ["row", "column", "row_major", "column_major", "row_serpentine", "column_serpentine"]
+        },
+        "alias": { "type": "string", "minLength": 1 },
+        "bio_repeats": { "type": "integer", "minimum": 1 },
+        "tech_repeats": { "type": "integer", "minimum": 1 },
+        "order_within_group": { "type": "string", "enum": ["tech_first", "bio_first"] },
+        "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-H](?:[1-9]|1[0-2])$" }
+        },
+        "calibrator": {
+          "type": "boolean",
+          "description": "校准组标记（qPCR ΔΔCt 的校准组；b-455 起为一等字段，可选，缺省 false）"
+        },
+        "design_group_id": { "type": "string" },
+        "gene": { "type": "string" },
+        "dilution": { "type": "number" },
+        "well_type": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    "plateWell": {
+      "type": "object",
+      "required": ["well", "group_id"],
+      "properties": {
+        "well": { "type": "string", "pattern": "^[A-H](?:[1-9]|1[0-2])$" },
+        "group_id": { "type": "string", "minLength": 1 },
+        "gene": { "type": "string" },
+        "dilution": { "type": "number" },
+        "well_type": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    }
+  }
+}

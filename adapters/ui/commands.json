@@ -1,0 +1,245 @@
+[
+  {
+    "id": "open-folder",
+    "title": "打开文件夹",
+    "category": "文件",
+    "default": "Ctrl+O",
+    "scope": "global",
+    "description": "选择含 study.toxproj 的项目目录",
+    "action": "open-folder"
+  },
+  {
+    "id": "new-project",
+    "title": "新建项目",
+    "category": "文件",
+    "default": null,
+    "scope": "global",
+    "description": "把空目录初始化为项目",
+    "action": "new-project"
+  },
+  {
+    "id": "close-project",
+    "title": "关闭项目",
+    "category": "文件",
+    "default": null,
+    "scope": "global",
+    "description": "回到欢迎页，不删除项目数据",
+    "action": "close-project"
+  },
+  {
+    "id": "new-experiment",
+    "title": "新建实验",
+    "category": "实验",
+    "default": "Ctrl+N",
+    "scope": "global",
+    "description": "在项目里新建实验对象",
+    "action": "new-experiment"
+  },
+  {
+    "id": "open-settings",
+    "title": "打开设置",
+    "category": "设置",
+    "default": "Ctrl+,",
+    "scope": "global",
+    "description": "打开设置面板",
+    "action": "settings"
+  },
+  {
+    "id": "toggle-explorer",
+    "title": "切换资源管理器",
+    "category": "视图",
+    "default": "Ctrl+Shift+E",
+    "scope": "global",
+    "description": "显示或隐藏左侧项目树",
+    "action": "toggle-explorer"
+  },
+  {
+    "id": "focus-tree-filter",
+    "title": "聚焦树筛选",
+    "category": "视图",
+    "default": "Ctrl+F",
+    "scope": "global",
+    "description": "把焦点送到资源管理器筛选框",
+    "action": "tree-filter-focus"
+  },
+  {
+    "id": "open-command-palette",
+    "title": "打开命令面板",
+    "category": "视图",
+    "default": null,
+    "scope": "global",
+    "description": "顶栏搜索浮层：按关键词找功能、实验与板、运行记录；Ctrl+F 在焦点离开资源管理器时也会打开它",
+    "action": "palette-open"
+  },
+  {
+    "id": "toggle-panel",
+    "title": "切换底部面板",
+    "category": "视图",
+    "default": "Ctrl+`",
+    "scope": "global",
+    "description": "展开或收起问题与输出面板",
+    "action": "toggle-panel"
+  },
+  {
+    "id": "toggle-right-panel",
+    "title": "切换右侧栏",
+    "category": "视图",
+    "default": null,
+    "scope": "global",
+    "description": "显示或隐藏右侧栏（运行记录 / 素材 / 名词索引）",
+    "action": "toggle-right-panel"
+  },
+  {
+    "id": "close-tab",
+    "title": "关闭当前标签",
+    "category": "视图",
+    "default": "Ctrl+W",
+    "scope": "global",
+    "description": "关闭当前编辑器标签；关闭最后一页回到空视图",
+    "action": "tab-close"
+  },
+  {
+    "id": "save",
+    "title": "保存",
+    "category": "文件",
+    "default": "Ctrl+S",
+    "scope": "global",
+    "description": "改动已自动落盘；设计编辑器里立即保存一次",
+    "action": "document-save"
+  },
+  {
+    "id": "design-undo",
+    "title": "回退上一快照",
+    "category": "编辑",
+    "default": "Ctrl+Z",
+    "scope": "global",
+    "description": "设计态回退到上一份自动保存的快照；输入框内不拦截原生撤销",
+    "action": "design-snapshot-back"
+  },
+  {
+    "id": "design-redo",
+    "title": "回退撤销",
+    "category": "编辑",
+    "default": "Ctrl+Shift+Z",
+    "scope": "global",
+    "description": "撤销上一次快照回退（redo），同样先确认再写盘",
+    "action": "design-snapshot-forward"
+  },
+  {
+    "id": "dismiss",
+    "title": "关闭菜单",
+    "category": "视图",
+    "default": "Escape",
+    "scope": "global",
+    "description": "关闭打开的下拉菜单与上下文菜单",
+    "action": "overlay-dismiss"
+  },
+  {
+    "id": "board-clear-selection",
+    "title": "清空选区",
+    "category": "板编辑器",
+    "default": "Escape",
+    "scope": "board",
+    "description": "清空当前板的选孔",
+    "action": "board-command"
+  },
+  {
+    "id": "board-toggle-enter",
+    "title": "切换孔选中（回车）",
+    "category": "板编辑器",
+    "default": "Enter",
+    "scope": "board",
+    "description": "切换焦点孔的选中状态",
+    "action": "board-command"
+  },
+  {
+    "id": "board-toggle-space",
+    "title": "切换孔选中（空格）",
+    "category": "板编辑器",
+    "default": "Space",
+    "scope": "board",
+    "description": "切换焦点孔的选中状态",
+    "action": "board-command"
+  },
+  {
+    "id": "board-move-up",
+    "title": "焦点上移",
+    "category": "板编辑器",
+    "default": "ArrowUp",
+    "scope": "board",
+    "description": "焦点孔上移一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-move-down",
+    "title": "焦点下移",
+    "category": "板编辑器",
+    "default": "ArrowDown",
+    "scope": "board",
+    "description": "焦点孔下移一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-move-left",
+    "title": "焦点左移",
+    "category": "板编辑器",
+    "default": "ArrowLeft",
+    "scope": "board",
+    "description": "焦点孔左移一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-move-right",
+    "title": "焦点右移",
+    "category": "板编辑器",
+    "default": "ArrowRight",
+    "scope": "board",
+    "description": "焦点孔右移一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-extend-up",
+    "title": "扩选到上方",
+    "category": "板编辑器",
+    "default": "Shift+ArrowUp",
+    "scope": "board",
+    "description": "从锚点扩选到上方一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-extend-down",
+    "title": "扩选到下方",
+    "category": "板编辑器",
+    "default": "Shift+ArrowDown",
+    "scope": "board",
+    "description": "从锚点扩选到下方一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-extend-left",
+    "title": "扩选到左侧",
+    "category": "板编辑器",
+    "default": "Shift+ArrowLeft",
+    "scope": "board",
+    "description": "从锚点扩选到左侧一格",
+    "action": "board-command"
+  },
+  {
+    "id": "board-extend-right",
+    "title": "扩选到右侧",
+    "category": "板编辑器",
+    "default": "Shift+ArrowRight",
+    "scope": "board",
+    "description": "从锚点扩选到右侧一格",
+    "action": "board-command"
+  },
+  {
+    "id": "dialog-cancel",
+    "title": "关闭对话框",
+    "category": "对话框",
+    "default": "Escape",
+    "scope": "dialog",
+    "description": "取消并关闭当前对话框",
+    "action": "dialog-close"
+  }
+]

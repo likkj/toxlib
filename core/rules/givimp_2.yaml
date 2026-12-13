@@ -1,0 +1,139 @@
+id: givimp_2
+title: GIVIMP 第 2 版
+spec: givimp_2
+description: OECD 良好体外方法规范第 2 版的 10 章要点（角色职责、质量、设施、材料、试验系统、受试物、SOP、方法性能、报告、记录保存）。
+source: {doc: "GIVIMP 2nd ed (AXSB97UK)", ref: "10.1787/5ba6777b-en", version: "2025"}
+sections:
+  - title: 十章要点
+    anchor: chapters
+    items:
+      - id: givimp_ch1
+        message: 明确各角色职责
+        description: 明确体外方法开发者、试验系统提供者、验证机构、供应商、使用者、资助者、GLP 监管机构与接收机构等各方职责与交接。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 职责不清会让方法开发、验证与使用之间出现质量空档。
+        check: 是否按角色写明职责与交接界面？
+        verbatim_safe: false
+        fix_hint: 补角色职责表。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 1}
+      - id: givimp_ch2
+        message: 建立质量保证与质量控制
+        description: 建立 QA 与 QC，包括质量风险评估、质控图、耗材与试剂质量控制、人员培训以及电子数据完整性考虑。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 体外方法的重复性高度依赖日常质量控制。
+        check: 是否有 QA 与 QC 安排，并覆盖试剂、人员与电子数据？
+        verbatim_safe: false
+        fix_hint: 补 QA 与 QC 计划。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 2}
+      - id: givimp_ch3
+        message: 控制设施与交叉污染
+        description: 设施设计要支持无菌与洁净操作，评估生物安全与风险等级，采取措施避免交叉污染，并控制空气、水与环境条件。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 环境污染会直接改变细胞状态与结果。
+        check: 是否说明设施分区、生物安全与交叉污染控制？
+        verbatim_safe: false
+        fix_hint: 补设施与环境控制说明。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 3}
+      - id: givimp_ch4
+        message: 管理仪器、材料与试剂
+        description: 仪器要校准与维护，材料和试剂要验收与记录，培养基、血清、酚红与抗生素的使用要有依据并记录来源。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 血清批次与试剂差异是体外结果波动的主要来源。
+        check: 是否记录仪器、材料与试剂来源、批号与验收？
+        verbatim_safe: false
+        fix_hint: 补材料与试剂台账。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 4}
+      - id: givimp_ch5
+        message: 管理试验系统
+        description: 按良好细胞培养规范管理细胞来源、运输、维持、冻存与复苏、细胞系身份与遗传改变、污染筛查与功能状态确认。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 细胞身份错误或污染会让全部结果失效。
+        check: 是否记录细胞来源、身份鉴定、污染筛查与功能状态？
+        verbatim_safe: false
+        fix_hint: 补细胞管理与鉴定记录。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 5}
+      - id: givimp_ch6
+        message: 管理受试物与对照物
+        description: 记录参考物与对照物，说明方法适用性与局限，准备受试物，确定浓度范围、溶解度、稳定性与溶剂，并评估与培养基或试验系统的干扰。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 溶解度、沉淀与溶剂效应会直接改变暴露浓度。
+        check: 是否说明受试物准备、浓度范围、溶解度、稳定性与干扰检查？
+        verbatim_safe: false
+        fix_hint: 补受试物与对照物记录。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 6}
+      - id: givimp_ch7
+        message: 建立标准操作程序
+        description: 为体外方法开发并维护 SOP，SOP 要写清操作步骤、材料、判定标准与版本控制。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: SOP 是把方法固定为可重复流程的载体。
+        check: 是否有覆盖关键步骤、带版本控制的 SOP？
+        verbatim_safe: false
+        fix_hint: 补或更新方法 SOP。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 7}
+      - id: givimp_ch8
+        message: 规定方法性能与接受标准
+        description: 设定接受标准与实验设计（板布局、数据分析、异常值处理），并做终点方法的内部验证，包括检出限、线性、准确度、精密度、灵敏度与重复性。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 没有接受标准就无法判断一次运行是否可信。
+        check: 是否规定接受标准、实验设计与终点内部验证？
+        verbatim_safe: false
+        fix_hint: 补接受标准与内部验证记录。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 8}
+      - id: givimp_ch9
+        message: 规范报告结果
+        description: 按出版、MAD、IATA 与监管申报要求报告结果，并报告方法验证情况。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 报告不完整会让结果无法被监管接收或复核。
+        check: 是否按目标用途报告结果与方法验证？
+        verbatim_safe: false
+        fix_hint: 补报告清单。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 9}
+      - id: givimp_ch10
+        message: 保存记录与材料并保证数据完整性
+        description: 记录与材料按规定期限保存、归档、可检索并可备份恢复；数据完整性贯穿方法全生命周期，遵循 ALCOA 原则。
+        spec: givimp_2
+        applicability: in_vitro
+        severity: warning
+        kind: judgement
+        rationale: 记录丢失或不可检索等于研究无法复核。
+        check: 是否规定保存期限、归档、检索与备份恢复，并落实数据完整性？
+        verbatim_safe: false
+        fix_hint: 补记录保存与数据完整性安排。
+        note: 章节正文 OCR 不可靠，只给要点摘要。
+        source: {doc: "GIVIMP 2nd ed (AXSB97UK)", chapter: 10}

@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment",
+  "exp_id": "exp-mda-legacy",
+  "type": "mda",
+  "title": "旧版 MDA 实验（v1）",
+  "design": {
+    "groups": [
+      { "id": "G1", "label": "对照", "n": 3, "role": "control" }
+    ],
+    "n_per_group": 3,
+    "replicates": { "biological": 3, "technical": 3 }
+  }
+}

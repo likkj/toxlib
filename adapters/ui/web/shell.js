@@ -1,0 +1,5773 @@
+/* toxlib 工作台外壳（b-379）：标题栏 / 活动栏 / 资源管理器 / 多标签编辑器 /
+ * 底部问题与输出面板 / 状态栏 / 欢迎视图与最近项目。
+ * 只负责导航与挂载；板编辑器的 DOM、手势、渲染都在 app.js 与 selection.mjs。 */
+
+import * as app from './app.js';
+import { term } from './app.js';
+import * as settingsPanel from './settings.js';
+import { downloadPluginGuide } from './plugin_guide.mjs';
+import { openFeedbackDialog } from './feedback.js';
+import * as solutionView from './solution.js';
+import * as exposureView from './exposure.js';
+import * as acuteView from './acute.js';
+import * as qpcrView from './qpcr.js';
+import * as rnaView from './rna.js';
+import { renderRecordsView } from './records.js';
+import { fillUnitOptions, mountUnitField } from './unit_field.js';
+import { buildTree, filterTree, renderTree, defaultExpanded } from './tree.js';
+import {
+  highlightHtml,
+  rankPaletteEntries,
+} from './palette.mjs';
+import {
+  acuteFindingGroups,
+  evaluateContext,
+  hasCalculator,
+  runSummary,
+  designRows,
+  chooseTab,
+  toolGate,
+  glossaryHtml,
+} from './views.mjs';
+import {
+  getView,
+  hasView,
+  registeredViews,
+  viewForTreeKind,
+  viewForAction,
+} from './view_registry.mjs';
+import { BASE_SCOPE, dispatchScopes } from './command_registry.mjs';
+import {
+  itemsFor as contextItemsFor,
+  registerContextMenuItem,
+} from './context_menu_registry.mjs';
+import {
+  declareSlotHost,
+  getRightPanelTab,
+  hasRightPanelTab,
+  hasSlotHost,
+  registerRightPanelTab,
+  registeredRightPanelTabs,
+  setRightPanelTabsListener,
+  setSlotsListener,
+  slotsFor,
+} from './slot_registry.mjs';
+import { configureSlotHost, mountSlotHosts, navigate, readOnlyState } from './slot_host.mjs';
+import { loadPluginFrontends } from './plugin_frontends.mjs';
+
+const $ = (id) => document.getElementById(id);
+
+const DEFAULT_UI_STATE = {
+  last_editor: null,
+  last_board: null,
+  panel_height: 0,
+  sidebar_width: 260,
+  tree_expanded: {},
+  explorer_collapsed: false,
+  right_panel_open: false,
+  right_panel_width: 320,
+  right_panel_tab: 'assets',
+  recent_palette: [],
+};
+
+const shell = {
+  uiState: { ...DEFAULT_UI_STATE },
+  expanded: new Set(),
+  selectedNodeId: null,
+  filter: '',
+  tabs: [], // {id, view, title, closable, exp, plate}
+  tabSeq: 0,
+  activeTabId: null,
+  projectData: null,
+  /* b-817：项目表单脏值检测。基线与路径是「上一次按服务端数据重建后」的快照；
+     组字态与提示开合态决定重建前要不要问用户。 */
+  projectFormPath: null,
+  projectBaseline: null,
+  projectComposing: false,
+  projectDirtyPrompt: false,
+  panelTab: 'problems',
+  saveTimer: null,
+  activeView: 'welcome',
+  glossaryOpen: {}, // b-485：右栏名词索引按视图记住展开态
+  runsContextKey: null, // b-486：右栏运行记录上次加载的 project+exp，用来给切实验去重
+  overviewDetail: null,
+  designDetail: null,
+  /* b-768：设计页本轮的字段显隐（按目的声明）与试剂库快照。 */
+  designColumns: null,
+  designLibrary: [],
+  designExpRefs: [],
+  calcVersion: '',
+  navToken: 0,
+  treeNodes: null, // b-490：树最近一次构建的模型，命令面板复用它列实验与板
+  palette: {
+    open: false,
+    opener: null,
+    index: 0,
+    options: [], // 扁平的可选项 li（不含分组标题）
+    runs: [],
+    runsSeq: 0,
+    runsTimer: null,
+    runsProject: null,
+  },
+};
+
+export function viewTitle(view) {
+  const desc = hasView(view) ? getView(view) : null;
+  const code = desc && desc.titleCode;
+  return term(code, code || view);
+}
+
+/**
+ * 欢迎页工具目录（b-432，用户拍板「工具优先」）：由视图描述符的 ``tool`` 字段派生
+ * （b-522），顺序按 ``tool.order``。``runs`` 不是独立视图，是右栏运行记录页签的入口。
+ */
+const PANEL_TOOLS = [
+  {
+    key: 'runs',
+    order: 8,
+    labelCode: 'shell.tool.runs',
+    panel: 'runs',
+    needsProject: true,
+    needsExperiment: true,
+  },
+];
+
+/** 工具目录按注册表现算（b-522）：运行时注册的新视图也立刻出现在工具卡 / 命令面板。 */
+function toolCatalogEntries() {
+  return [
+    ...registeredViews()
+      .filter((desc) => desc.tool)
+      .map((desc) => ({ key: desc.id, view: desc.id, ...desc.tool })),
+    ...PANEL_TOOLS,
+  ]
+    .sort((a, b) => (a.order || 0) - (b.order || 0))
+    .map(({ order, ...tool }) => tool);
+}
+
+/** 供测试 / 命令面板读取的工具目录（b-522）。 */
+export function toolCatalog() {
+  return toolCatalogEntries().map((tool) => ({ ...tool }));
+}
+
+/* ---------------- 视图与标签 ---------------- */
+export function showView(view) {
+  const desc = hasView(view) ? getView(view) : null;
+  const target = desc ? desc.sectionId : `view-${view}`;
+  document.querySelectorAll('.editor-view').forEach((section) => {
+    section.classList.toggle('active', section.id === target);
+  });
+}
+
+function renderTabs() {
+  const box = $('editor-tabs');
+  box.innerHTML = '';
+  shell.tabs.forEach((tab) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'editor-tab' + (tab.id === shell.activeTabId ? ' active' : '');
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-selected', tab.id === shell.activeTabId ? 'true' : 'false');
+    button.dataset.tabId = tab.id;
+    const label = document.createElement('span');
+    label.textContent = tab.title;
+    button.appendChild(label);
+    if (tab.closable) {
+      const close = document.createElement('span');
+      close.className = 'tab-close';
+      close.setAttribute('role', 'button');
+      close.setAttribute('aria-label', app.msg('shell.l180_0', { title: tab.title }));
+      close.textContent = '×';
+      close.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeTab(tab.id);
+      });
+      button.appendChild(close);
+    }
+    button.addEventListener('click', () => activateTab(tab.id));
+    box.appendChild(button);
+  });
+}
+
+function newTabId(view) {
+  shell.tabSeq += 1;
+  return `${view}#${shell.tabSeq}`;
+}
+
+/**
+ * 标签页策略（b-432，用户拍板）：同类已开 → 切过去；否则替换当前活动页；
+ * Ctrl / 中键 / 右键菜单 → 强制新开。板页额外记 ``exp`` / ``plate``，切换时恢复那块板。
+ * b-485：``options.key`` 是视图内的身份（单次运行详情 = run id），同 key 切过去、不重开。
+ */
+function openTab(view, title, options) {
+  const opts = options || {};
+  const key = opts.key || null;
+  const decision = chooseTab(shell.tabs, shell.activeTabId, view, Boolean(opts.forceNew), key);
+  if (decision.mode === 'switch') {
+    const tab = shell.tabs[decision.index];
+    if (title) tab.title = title;
+    /* 标签携带的上下文（板视图的 exp/plate）按新参数刷新；其它视图不传即不变。 */
+    if (opts.exp) tab.exp = opts.exp;
+    if (opts.plate) tab.plate = opts.plate;
+    /* b-639：实验记录子项带录入面板键（rna / qpcr）；普通入口显式清空。 */
+    tab.recordKind = opts.recordKind || null;
+    /* b-735：结果标签页记住磁盘上的 analysis_id，内存态丢失时据此回读。 */
+    tab.analysisId = opts.analysisId || null;
+    shell.activeTabId = tab.id;
+    return tab;
+  }
+  const tab = {
+    id: newTabId(view),
+    view,
+    key,
+    title: title || viewTitle(view),
+    closable: true,
+    exp: opts.exp || null,
+    plate: opts.plate || null,
+    recordKind: opts.recordKind || null,
+    analysisId: opts.analysisId || null,
+  };
+  if (decision.mode === 'replace') {
+    shell.tabs[decision.index] = tab;
+  } else {
+    const at = shell.tabs.findIndex((item) => item.id === shell.activeTabId);
+    if (at >= 0) shell.tabs.splice(at + 1, 0, tab);
+    else shell.tabs.push(tab);
+  }
+  shell.activeTabId = tab.id;
+  return tab;
+}
+
+/** 带上下文恢复的标签（如板页的 exp/plate）：由描述符声明 needsRestore / restore。 */
+async function restoreTabView(desc, tab) {
+  const token = shell.navToken;
+  if (desc.restore) await desc.restore(tab, viewHost());
+  if (token !== shell.navToken) return;
+  onViewShown(tab.view, tab);
+}
+
+function activateTab(id) {
+  const tab = shell.tabs.find((item) => item.id === id);
+  if (!tab) return;
+  shell.navToken += 1;
+  shell.activeTabId = tab.id;
+  showView(tab.view);
+  renderTabs();
+  const desc = hasView(tab.view) ? getView(tab.view) : null;
+  if (desc && desc.needsRestore && desc.needsRestore(tab, viewHost())) {
+    restoreTabView(desc, tab);
+    return;
+  }
+  onViewShown(tab.view, tab);
+}
+
+export function activateView(view, options) {
+  shell.navToken += 1;
+  const tab = openTab(view, options && options.title, options);
+  showView(view);
+  renderTabs();
+  onViewShown(view, tab);
+}
+
+function closeTab(id) {
+  const index = shell.tabs.findIndex((item) => item.id === id);
+  if (index < 0) return;
+  const wasActive = shell.activeTabId === id;
+  shell.tabs.splice(index, 1);
+  if (wasActive) {
+    const next = shell.tabs[index] || shell.tabs[index - 1];
+    if (next) {
+      activateTab(next.id);
+    } else {
+      shell.activeTabId = null;
+      showView('empty');
+      renderTabs();
+      onViewShown('empty');
+    }
+  } else {
+    renderTabs();
+  }
+}
+
+/**
+ * 右栏「本页信息」（b-611，原名「名词索引」）：上半是当前视图术语，下半是分析视图
+ * 的可用后端清单。后端清单宿主直取 /api/analysis/methods，插件缺席也能显示；
+ * 插件装了就把清单渲染到 #right-info-plugin，宿主兜底清单让位。
+ */
+function rightInfoEscape(value) {
+  const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => map[ch]);
+}
+
+let rightBackendsSeq = 0;
+
+async function fillRightBackends() {
+  const list = $('right-info-backend-list');
+  if (!list) return;
+  const seq = ++rightBackendsSeq;
+  list.innerHTML = app.msg('shell.l309_0');
+  try {
+    const body = await app.api('/api/analysis/methods');
+    if (seq !== rightBackendsSeq) return;
+    const data = (body && body.data) || {};
+    if (!data.available) {
+      list.innerHTML = app.msg('shell.l315_0')
+        + `${rightInfoEscape(data.message || app.term('shell.l316_90'))}</li>`;
+      return;
+    }
+    const methods = data.methods || [];
+    list.innerHTML = methods.length
+      ? methods.map((item) => '<li>'
+          + `<code>${rightInfoEscape(item.key)}</code>`
+          + `${item.version ? ` v${rightInfoEscape(item.version)}` : ''}`
+          + `${item.description ? ` — ${rightInfoEscape(item.description)}` : ''}`
+          + '</li>').join('')
+      : app.msg('shell.l326_0');
+  } catch (error) {
+    if (seq !== rightBackendsSeq) return;
+    list.innerHTML = app.msg('shell.l329_0')
+      + `${rightInfoEscape(error && error.message ? error.message : error)}</li>`;
+  }
+}
+
+function renderRightInfo(view) {
+  const isAnalysis = view === 'analysis';
+  const hostSection = $('right-info-backends');
+  const pluginSection = $('right-info-plugin');
+  const hasPlugin = slotsFor('analysis.content').length > 0;
+  if (pluginSection) pluginSection.hidden = !isAnalysis;
+  if (hostSection) hostSection.hidden = !isAnalysis || hasPlugin;
+  if (isAnalysis && !hasPlugin) fillRightBackends();
+}
+
+/**
+ * 右栏「本页信息」（b-441 / b-485 / b-611）：host 是右栏 terms 页签里的静态节点，
+ * 不在任何会被 innerHTML 清空的容器里；切换视图时只重填 host 的内容。
+ * 展开态按视图记在 shell.glossaryOpen，切走再切回来仍保持（b-710 默认展开）。
+ * 试剂计划页排除 plan-glossary 已列条目；无领域术语的视图显示中文空态。
+ */
+function filterGlossary(host, query) {
+  const details = host.querySelector('details.view-glossary');
+  if (!details) return;
+  const needle = String(query || '').trim().toLowerCase();
+  let shown = 0;
+  details.querySelectorAll('dt[data-glossary-text]').forEach((dt) => {
+    const match = !needle || String(dt.dataset.glossaryText || '').includes(needle);
+    dt.hidden = !match;
+    const dd = dt.nextElementSibling;
+    if (dd && dd.tagName === 'DD') dd.hidden = !match;
+    if (match) shown += 1;
+  });
+  const empty = details.querySelector('[data-glossary-empty]');
+  if (empty) empty.hidden = shown > 0;
+  const clear = details.querySelector('[data-glossary-clear]');
+  if (clear) clear.hidden = !needle;
+}
+
+function bindGlossarySearch(host) {
+  const input = host.querySelector('[data-glossary-search]');
+  if (!input) return;
+  input.addEventListener('input', () => filterGlossary(host, input.value));
+  const clear = host.querySelector('[data-glossary-clear]');
+  if (clear) {
+    clear.addEventListener('click', () => {
+      input.value = '';
+      filterGlossary(host, '');
+      input.focus();
+    });
+  }
+}
+
+function renderRightTerms(view) {
+  const host = $('right-terms-host');
+  if (!host) return;
+  const previousView = host.dataset.glossaryView || '';
+  const previous = host.querySelector('details');
+  if (previousView) shell.glossaryOpen[previousView] = Boolean(previous && previous.open);
+  const desc = hasView(view) ? getView(view) : null;
+  const exclude = desc && desc.glossaryExclude ? desc.glossaryExclude({ app }) : [];
+  const html = glossaryHtml(view, app.state.labels, exclude);
+  host.innerHTML = html;
+  host.dataset.glossaryView = view;
+  const details = host.querySelector('details');
+  const remembered = shell.glossaryOpen[view];
+  if (details && remembered !== undefined) details.open = Boolean(remembered);
+  bindGlossarySearch(host);
+  const empty = $('right-terms-empty');
+  if (empty) empty.hidden = Boolean(html);
+  renderRightInfo(view);
+}
+
+/** 当前活动视图的描述符；未知视图返回 null。 */
+function activeDescriptor() {
+  return hasView(shell.activeView) ? getView(shell.activeView) : null;
+}
+
+/**
+ * 渲染 / 状态上下文（b-522）：视图描述符不 import 宿主模块，只通过这个上下文取
+ * 需要的能力。新增视图若要复用宿主渲染器，就在这里加一项，而不是在 shell 里加分支。
+ */
+function viewHost() {
+  return {
+    app,
+    term,
+    shell,
+    $,
+    designRows,
+    settingsPanel,
+    solutionView,
+    exposureView,
+    acuteView,
+    qpcrView,
+    rnaView,
+    renderOverview,
+    renderProject,
+    renderDesign,
+    renderRunDetail,
+    renderReagentList,
+    renderAssetList,
+    renderTrashList,
+    renderRecordList: (recordKind) => renderRecordsView(viewHost(), recordKind),
+    /* b-617：记录录入网格的删列 / 删行 / 粘贴标题确认复用宿主确认面板。 */
+    askConfirm: app.askConfirm,
+    renderRecent,
+    refreshRunsIfContextChanged,
+    updateBoardTitle,
+    openBoard,
+    selectExperiment,
+    /* b-613：分析页把运行结果开成新标签页，复用外壳既有的标签机制。 */
+    activateView,
+  };
+}
+
+export function onViewShown(view, tab) {
+  shell.activeView = view;
+  const desc = hasView(view) ? getView(view) : null;
+  if (desc && desc.onShow) desc.onShow(tab, viewHost());
+  const persistEditor = desc
+    ? desc.persistEditor !== false
+    : view !== 'welcome' && view !== 'empty';
+  if (persistEditor) persist({ last_editor: view });
+  renderRightTerms(view);
+  updateStatus();
+  applyMenuContext();
+}
+
+/* ---------------- 欢迎 / 最近项目 ---------------- */
+async function renderRecent() {
+  const list = $('recent-list');
+  const empty = $('recent-empty');
+  try {
+    const body = await app.api('/api/recent');
+    const items = body.data || [];
+    list.innerHTML = '';
+    if (!items.length) {
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    items.forEach((item) => {
+      const li = document.createElement('li');
+      const button = document.createElement('button');
+      button.type = 'button';
+      const name = document.createElement('span');
+      name.textContent = item.name;
+      const path = document.createElement('span');
+      path.className = 'recent-path';
+      const when = item.last_opened_at || '—';
+      path.textContent = app.msg('shell.l479_0', { path: item.path, when: when, exists: item.exists ? '' : app.term('shell.l479_90') });
+      button.appendChild(name);
+      button.appendChild(path);
+      button.addEventListener('click', () => openProjectFlow(item.path));
+      li.appendChild(button);
+      list.appendChild(li);
+    });
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+async function showWelcome() {
+  shell.tabs = shell.tabs.filter((tab) => tab.view === 'welcome');
+  shell.treeNodes = [];
+  shell.palette.runs = [];
+  activateView('welcome');
+  $('title-project').textContent = app.term('shell.l496_0');
+  $('explorer-empty').hidden = false;
+  $('tree-empty').hidden = true;
+  $('tree').innerHTML = '';
+  updateStatus();
+}
+
+/* ---------------- 欢迎页工具卡片（b-432） ---------------- */
+function openExperimentPicker(tool) {
+  const list = $('tool-experiment-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const exps = app.state.exps || [];
+  $('tool-experiment-empty').hidden = exps.length > 0;
+  exps.forEach((exp) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tool-exp-item';
+    button.textContent = exp.title || exp.exp_id;
+    button.addEventListener('click', async () => {
+      $('tool-experiment-dialog').close();
+      selectExperiment(exp.exp_id);
+      await app.loadPlates();
+      openTool(tool.key);
+    });
+    list.appendChild(button);
+  });
+  $('tool-experiment-dialog').showModal();
+}
+
+function openTool(key, forceNew) {
+  const tool = toolCatalogEntries().find((item) => item.key === key);
+  if (!tool) return;
+  const gate = toolGate(tool, {
+    project: Boolean(app.state.project),
+    exp: Boolean(app.state.exp),
+  });
+  if (gate === 'project') {
+    openOpenDialog();
+    return;
+  }
+  if (gate === 'experiment') {
+    openExperimentPicker(tool);
+    return;
+  }
+  /* b-485：运行记录不再是独立视图，工具卡改为展开右栏并切到运行记录页签。 */
+  if (tool.panel === 'runs') {
+    openRightPanelRuns();
+    return;
+  }
+  activateView(tool.view, forceNew ? { forceNew: true } : undefined);
+}
+
+/* ---------------- 打开 / 关闭项目 ---------------- */
+async function openProjectFlow(path) {
+  const value = String(path || '').trim();
+  if (!value) {
+    app.notify(app.msg('shell.l553_0'));
+    return false;
+  }
+  try {
+    const body = await app.api('/api/project/open', app.postOptions({ path: value }));
+    shell.tabs = shell.tabs.filter((tab) => tab.view !== 'welcome');
+    await applyProject(body.data);
+    app.resetProblems();
+    app.showStatus(app.msg('shell.l561_0'));
+    return true;
+  } catch (err) {
+    if (!app.state.project) {
+      await showWelcome();
+    }
+    app.showErrorSummary(err.message);
+    app.showStatus(err.message, true);
+    app.pushProblem(err.message);
+    return false;
+  }
+}
+
+async function closeProject() {
+  try {
+    await app.api('/api/project/close', app.postOptions({}));
+  } catch (err) {
+    app.handleError(err);
+    return;
+  }
+  app.state.project = null;
+  app.state.exp = null;
+  app.state.plate = null;
+  app.state.exps = [];
+  app.state.plates = [];
+  app.state.selections = {};
+  app.state.anchors = {};
+  app.state.groups = [];
+  app.state.reagentPlanExp = null;
+  app.resetCopiedGroup();
+  shell.projectData = null;
+  /* b-817：关闭项目 = 表单上下文失效；下次打开按「首次」处理，不触发脏值询问。 */
+  shell.projectFormPath = null;
+  shell.projectBaseline = null;
+  shell.selectedNodeId = null;
+  shell.overviewDetail = null;
+  shell.designDetail = null;
+  renderRightAssets();
+  setLocked(false);
+  refreshRunsList();
+  app.showErrorSummary('');
+  await showWelcome();
+  app.notify(app.msg('shell.l603_0'));
+}
+
+async function applyProject(data) {
+  shell.projectData = data;
+  app.state.project = data.root;
+  app.state.exp = null;
+  app.state.plate = null;
+  app.state.selections = {};
+  app.state.anchors = {};
+  app.state.groups = [];
+  app.state.reagentPlanExp = null;
+  app.resetCopiedGroup();
+  shell.selectedNodeId = null;
+  shell.overviewDetail = null;
+  shell.designDetail = null;
+  $('title-project').textContent = data.study_id || data.root;
+  setLocked(Boolean(data.locked));
+  if (data.locked) showLockBanner(data);
+  else app.showErrorSummary('');
+
+  await app.loadExperiments();
+  await app.loadPlates();
+  shell.expanded = new Set([
+    ...defaultExpanded(app.state.exp),
+    ...Object.keys(shell.uiState.tree_expanded || {}),
+  ]);
+  await refreshTree();
+  await restoreEditor();
+  refreshRunsList();
+  markSaved();
+  updateStatus();
+  applyMenuContext();
+}
+
+async function restoreEditor() {
+  const last = shell.uiState.last_editor;
+  const board = shell.uiState.last_board;
+  /* 需要额外上下文才能恢复的视图（板页）由描述符自己处理。 */
+  for (const desc of registeredViews()) {
+    if (desc.restoreEditor && (await desc.restoreEditor({ last, board }, viewHost()))) {
+      return;
+    }
+  }
+  /* 其余可直接按 last_editor 重开的视图：restorable 由描述符声明。 */
+  const direct = registeredViews().find((desc) => desc.restorable && desc.id === last);
+  if (direct) {
+    activateView(direct.id);
+    return;
+  }
+  activateView('overview');
+}
+
+function showLockBanner(data) {
+  const el = $('error-summary');
+  el.className = 'error-summary';
+  el.innerHTML = '';
+  const text = document.createElement('span');
+  text.textContent = app.msg('shell.l661_0');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.textContent = app.term('shell.l665_0');
+  button.addEventListener('click', () => openProjectFlow(data.root));
+  el.appendChild(text);
+  el.appendChild(button);
+  el.hidden = false;
+}
+
+function setLocked(locked) {
+  const badge = $('title-badge');
+  const status = $('status-lock');
+  if (badge) badge.hidden = !locked;
+  if (status) status.textContent = locked ? app.term('shell.l676_0') : app.term('shell.l676_1');
+}
+
+/* ---------------- 资源管理器树 ---------------- */
+async function collectTreeData() {
+  const exps = app.state.exps || [];
+  const platesByExp = {};
+  let latestCalc = null;
+  await Promise.all(
+    exps.map(async (exp) => {
+      const [plateBody, runBody] = await Promise.all([
+        app
+          .api(app.withQuery('/api/plates', { path: app.state.project, exp: exp.exp_id }))
+          .catch(() => null),
+        app
+          .api(app.withQuery('/api/runs', { path: app.state.project, exp: exp.exp_id }))
+          .catch(() => null),
+      ]);
+      const linked = plateBody
+        ? (plateBody.data.plates || []).filter((plate) => plate.linked)
+        : [];
+      platesByExp[exp.exp_id] = linked;
+      const runs = runBody ? runBody.data || [] : [];
+      if (!latestCalc && runs.length) {
+        const calc = runs[0].calc_version || {};
+        const label = Object.values(calc).filter(Boolean).join(' / ');
+        if (label) latestCalc = label;
+      }
+    }),
+  );
+  return { platesByExp, latestCalc };
+}
+
+async function refreshTree() {
+  const tree = $('tree');
+  const empty = $('explorer-empty');
+  const treeEmpty = $('tree-empty');
+  renderRightAssets();
+  if (!app.state.project) {
+    tree.innerHTML = '';
+    shell.treeNodes = [];
+    empty.hidden = false;
+    treeEmpty.hidden = true;
+    return;
+  }
+  empty.hidden = true;
+  if (!app.state.exps.length) {
+    tree.innerHTML = '';
+    shell.treeNodes = [];
+    treeEmpty.hidden = false;
+    return;
+  }
+  treeEmpty.hidden = true;
+  const { platesByExp, latestCalc } = await collectTreeData();
+  if (latestCalc) $('status-calc').textContent = `calc_version ${latestCalc}`;
+  const project = {
+    study_id: shell.projectData ? shell.projectData.study_id : '',
+    root: app.state.project,
+    reagents: shell.projectData ? shell.projectData.reagents : [],
+    assets: shell.projectData ? shell.projectData.assets : [],
+  };
+  const nodes = buildTree({
+    project,
+    experiments: app.state.exps,
+    platesByExp,
+    experimentTypes: app.state.experimentTypes,
+    labels: app.state.labels,
+  });
+  shell.treeNodes = nodes;
+  const visible = filterTree(nodes, shell.filter);
+  renderTree($('tree'), visible, {
+    expanded: shell.expanded,
+    selectedId: shell.selectedNodeId,
+    onActivate: handleNodeActivate,
+    onToggle: handleNodeToggle,
+    onContext: showContextMenu,
+  });
+}
+
+function handleNodeToggle(node) {
+  if (shell.expanded.has(node.id)) shell.expanded.delete(node.id);
+  else shell.expanded.add(node.id);
+  refreshTree();
+  persistTree();
+}
+
+/** 当前上下文：菜单、工具条、右键菜单共用同一判据。 */
+function buildContext(overrides) {
+  const extra = overrides || {};
+  const expId = extra.exp !== undefined ? extra.exp : app.state.exp;
+  const exps = app.state.exps || [];
+  const plate = extra.plate !== undefined ? extra.plate : app.state.plate;
+  const currentPlate = plate && plate === app.state.plate;
+  return {
+    project: Boolean(app.state.project),
+    exp: expId,
+    hasCalculator: hasCalculator(exps, expId),
+    planReady: Boolean(expId && app.state.reagentPlanExp === expId),
+    plate,
+    plateHasGroups: Boolean(currentPlate && (app.state.groups || []).length),
+    selected: Boolean(expId || plate),
+  };
+}
+
+function disabledReason(reason) {
+  return term(`shell.disabled.${reason}`, '当前不可用');
+}
+
+/** 按上下文刷新菜单 / 工具条的禁用态；切换视图时立即调用。 */
+export function applyMenuContext() {
+  const items = document.querySelectorAll('[data-context]');
+  if (!items.length) return;
+  const ctx = buildContext();
+  items.forEach((el) => {
+    if (el.dataset.baseTitle === undefined) el.dataset.baseTitle = el.getAttribute('title') || '';
+    const result = evaluateContext(el.dataset.context, ctx);
+    el.disabled = !result.enabled;
+    el.setAttribute('aria-disabled', result.enabled ? 'false' : 'true');
+    if (result.enabled) {
+      delete el.dataset.contextReason;
+      el.title = el.dataset.baseTitle;
+    } else {
+      el.dataset.contextReason = result.reason;
+      el.title = disabledReason(result.reason);
+    }
+  });
+}
+
+/** 树里只是「分组展开」的节点 kind，不打开视图。 */
+const TREE_GROUP_KINDS = new Set(['project', 'experiments', 'plates', 'reagents', 'assets']);
+
+/** 树节点激活的宿主上下文（b-522）：节点 → 视图的分派来自描述符。 */
+function treeHost(desc, forceNew) {
+  return {
+    app,
+    shell,
+    forceNew,
+    viewId: desc ? desc.id : null,
+    navToken: () => shell.navToken,
+    selectExperiment,
+    openBoard,
+    activateSelf: (options) => activateView(desc.id, options),
+  };
+}
+
+async function handleNodeActivate(node, event) {
+  shell.selectedNodeId = node.id;
+  const forceNew = Boolean(event && (event.ctrlKey || event.metaKey || event.button === 1));
+  if (node.disabled) {
+    app.notify(app.msg('shell.l825_0', { label: node.label }));
+    return;
+  }
+  if (TREE_GROUP_KINDS.has(node.kind)) {
+    handleNodeToggle(node);
+    return;
+  }
+  if (node.kind === 'empty') {
+    activateView(hasView(node.emptyFor) ? node.emptyFor : 'reagents', { forceNew });
+    return;
+  }
+  const desc = viewForTreeKind(node.kind);
+  if (desc && desc.tree && desc.tree.activate) {
+    await desc.tree.activate(node, treeHost(desc, forceNew));
+  }
+}
+
+/** 切换当前实验：清掉与该实验绑定的设计 / 计划 / 板组缓存。 */
+function selectExperiment(expId) {
+  if (app.state.exp !== expId) {
+    app.state.reagentPlanExp = null;
+    app.state.groups = [];
+    shell.overviewDetail = null;
+    shell.designDetail = null;
+  }
+  app.state.exp = expId;
+  const select = $('board-exp');
+  if (select) select.value = expId;
+  /* 切实验后右栏若正停在运行记录就刷新；面板收起 / 别的页签由打开时再拉。 */
+  refreshRunsOnExperimentChange();
+  updateStatus();
+  applyMenuContext();
+}
+
+async function openBoard(expId, plateId, options) {
+  const token = shell.navToken;
+  const forceNew = Boolean(options && options.forceNew);
+  shell.selectedNodeId = `exp:${expId}:plate:${plateId}`;
+  if (app.state.exp !== expId) {
+    app.state.reagentPlanExp = null;
+    shell.overviewDetail = null;
+    shell.designDetail = null;
+  }
+  await app.activateExperiment(expId, plateId);
+  if (shell.navToken !== token) return;
+  activateView('board', { forceNew, exp: expId, plate: plateId });
+  persist({ last_editor: 'board', last_board: { exp: expId, plate: plateId } });
+  await refreshTree();
+}
+
+/* ---------------- 树节点上下文菜单 ---------------- */
+function closeContextMenu() {
+  const menu = $('tree-menu');
+  menu.hidden = true;
+  menu.innerHTML = '';
+}
+
+function setExperiment(expId) {
+  selectExperiment(expId);
+  app.loadPlates();
+}
+
+/* 内置右键菜单项（b-545 / P7b）：菜单来源是注册表，插件经 plugin_api 注册同一张表。
+ * run 收 node（菜单打开时就确定节点，点击时宿主再传回来）；label 是术语 code，
+ * fallback 是术语缺失时的兜底。 */
+function collapseTree() {
+  shell.expanded = new Set(['project', 'group:experiments']);
+  refreshTree();
+  persistTree();
+}
+
+registerContextMenuItem({
+  id: 'tree.project.new_experiment',
+  kind: 'project',
+  label: 'shell.action.new_experiment',
+  fallback: '新建实验',
+  token: 'project',
+  run: () => app.openExperimentDialog(),
+});
+registerContextMenuItem({
+  id: 'tree.project.open_folder',
+  kind: 'project',
+  label: 'shell.action.open_folder',
+  fallback: '打开文件夹',
+  token: 'always',
+  run: () => openOpenDialog(),
+});
+registerContextMenuItem({
+  id: 'tree.project.close',
+  kind: 'project',
+  label: 'shell.action.close_project',
+  fallback: '关闭项目',
+  token: 'project',
+  run: () => closeProject(),
+});
+registerContextMenuItem({
+  id: 'tree.project.reveal',
+  kind: 'project',
+  label: 'shell.action.reveal',
+  fallback: '在文件夹中显示',
+  token: 'project',
+  run: () => app.revealInFileManager(''),
+});
+registerContextMenuItem({
+  id: 'tree.project.collapse',
+  kind: 'project',
+  label: 'shell.action.collapse_all',
+  fallback: '折叠全部',
+  token: 'project',
+  run: () => collapseTree(),
+});
+registerContextMenuItem({
+  id: 'tree.experiments.new_experiment',
+  kind: 'experiments',
+  label: 'shell.action.new_experiment',
+  fallback: '新建实验',
+  token: 'project',
+  run: () => app.openExperimentDialog(),
+});
+registerContextMenuItem({
+  id: 'tree.experiment.new_plate',
+  kind: 'experiment',
+  label: 'shell.action.new_plate',
+  fallback: '新建板',
+  token: 'project',
+  run: (node) => {
+    setExperiment(node.expId);
+    app.openPlateDialog();
+  },
+});
+registerContextMenuItem({
+  id: 'tree.experiment.attach_plate',
+  kind: 'experiment',
+  label: 'shell.action.attach_plate',
+  fallback: '挂接已有板',
+  token: 'project',
+  run: (node) => app.openAttachDialog(node.expId),
+});
+registerContextMenuItem({
+  id: 'tree.experiment.reagent',
+  kind: 'experiment',
+  label: 'shell.action.reagent',
+  fallback: '计算试剂',
+  token: 'calculator',
+  run: (node) => {
+    setExperiment(node.expId);
+    activateView('reagent', { forceNew: true });
+  },
+});
+registerContextMenuItem({
+  id: 'tree.experiment.run',
+  kind: 'experiment',
+  label: 'shell.action.run',
+  fallback: '运行',
+  token: 'experiment',
+  run: (node) => app.runExperiment(node.expId),
+});
+registerContextMenuItem({
+  id: 'tree.experiment.rename',
+  kind: 'experiment',
+  label: 'shell.action.rename',
+  fallback: '重命名',
+  token: 'selected',
+  run: (node) => app.openRenameDialog('experiment', node.expId, node.label),
+});
+registerContextMenuItem({
+  id: 'tree.experiment.delete',
+  kind: 'experiment',
+  label: 'shell.action.delete_experiment',
+  fallback: '删除实验…',
+  token: 'experiment',
+  run: (node) => app.openDeleteExperimentDialog(node.expId),
+});
+registerContextMenuItem({
+  id: 'tree.experiment.reveal',
+  kind: 'experiment',
+  label: 'shell.action.reveal',
+  fallback: '在文件夹中显示',
+  token: 'project',
+  run: (node) => app.revealInFileManager(node.file || ''),
+});
+registerContextMenuItem({
+  id: 'tree.plate.new_plate',
+  kind: 'plate',
+  label: 'shell.action.new_plate',
+  fallback: '新建板',
+  token: 'project',
+  run: (node) => {
+    /* b-643：作用于板所属实验（不是当前选中实验）。 */
+    setExperiment(node.expId);
+    app.openPlateDialog();
+  },
+});
+registerContextMenuItem({
+  id: 'tree.plate.open_board',
+  kind: 'plate',
+  label: 'shell.action.open_board',
+  fallback: '打开板编辑器',
+  token: 'project',
+  run: (node) => openBoard(node.expId, node.plateId, { forceNew: true }),
+});
+registerContextMenuItem({
+  id: 'tree.plate.rename',
+  kind: 'plate',
+  label: 'shell.action.rename',
+  fallback: '重命名',
+  token: 'selected',
+  run: (node) => app.openRenameDialog('plate', node.plateId, node.label),
+});
+registerContextMenuItem({
+  id: 'tree.plate.export_csv',
+  kind: 'plate',
+  label: 'shell.action.export_csv',
+  fallback: '导出7列CSV',
+  token: 'plate_groups',
+  run: (node) => app.exportPlateCsv(node.expId, node.plateId),
+});
+registerContextMenuItem({
+  id: 'tree.plate.export_svg',
+  kind: 'plate',
+  label: 'shell.action.export_svg',
+  fallback: '导出 SVG',
+  token: 'plate',
+  run: (node) => app.exportPlateSvg(node.expId, node.plateId),
+});
+registerContextMenuItem({
+  id: 'tree.plate.export_labels',
+  kind: 'plate',
+  label: 'shell.action.export_labels',
+  fallback: '导出标签映射',
+  token: 'plate',
+  run: (node) => app.exportPlateLabels(node.expId, node.plateId),
+});
+registerContextMenuItem({
+  id: 'tree.plate.detach',
+  kind: 'plate',
+  label: 'shell.action.detach',
+  fallback: '从实验移出',
+  token: 'plate',
+  run: (node) => app.detachPlateFromExperiment(node.expId, node.plateId),
+});
+
+function showContextMenu(node, event) {
+  const actions = contextItemsFor(node.kind);
+  const menu = $('tree-menu');
+  menu.innerHTML = '';
+  if (!actions.length) {
+    closeContextMenu();
+    return;
+  }
+  const ctx = buildContext({
+    exp: node.expId || app.state.exp,
+    plate: node.plateId || app.state.plate,
+  });
+  actions.forEach((action) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.textContent = term(action.label, action.fallback || action.label);
+    const state = evaluateContext(action.token || 'always', ctx);
+    if (!state.enabled) {
+      button.disabled = true;
+      button.setAttribute('aria-disabled', 'true');
+      button.title = disabledReason(state.reason);
+    }
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      closeContextMenu();
+      await action.run(node);
+    });
+    menu.appendChild(button);
+  });
+  menu.style.left = `${event.clientX}px`;
+  menu.style.top = `${event.clientY}px`;
+  menu.hidden = false;
+}
+
+/* ---------------- 概览 / 项目信息 / 实验设计 / 运行记录 ---------------- */
+function metaRows(target, rows) {
+  target.innerHTML = '';
+  rows.forEach(([key, value]) => {
+    const dt = document.createElement('dt');
+    dt.textContent = key;
+    const dd = document.createElement('dd');
+    dd.textContent = value == null || value === '' ? '—' : String(value);
+    target.appendChild(dt);
+    target.appendChild(dd);
+  });
+}
+
+function shortTime(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function humanValue(value) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'object') {
+    if (value.name) return String(value.name);
+    const parts = Object.entries(value).map(([key, item]) => `${key}: ${item}`);
+    return parts.length ? parts.join(' · ') : '—';
+  }
+  return String(value);
+}
+
+function expName(expId) {
+  const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
+  return exp ? exp.title || exp.exp_id : expId || '';
+}
+
+function setTabTitle(view, text) {
+  const tab =
+    shell.tabs.find((item) => item.id === shell.activeTabId && item.view === view) ||
+    shell.tabs.find((item) => item.view === view);
+  if (tab) {
+    tab.title = text;
+    renderTabs();
+  }
+}
+
+async function renderOverview() {
+  const empty = $('overview-empty');
+  const content = $('overview-content');
+  const expId = app.state.exp;
+  const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
+  const title = viewTitle('overview');
+  $('overview-title').textContent = expId ? `${title} · ${expName(expId)}` : title;
+  setTabTitle('overview', $('overview-title').textContent);
+  if (!app.state.project || !exp) {
+    empty.hidden = false;
+    content.hidden = true;
+    shell.overviewDetail = null;
+    return;
+  }
+  empty.hidden = true;
+  content.hidden = false;
+  const summary = $('overview-summary');
+  if (!summary) return;
+  try {
+    const [detailBody, runsBody] = await Promise.all([
+      app.api(app.withQuery('/api/experiment', { path: app.state.project, exp: expId })),
+      app.api(app.withQuery('/api/runs', { path: app.state.project, exp: expId })).catch(() => null),
+    ]);
+    const detail = detailBody.data;
+    shell.overviewDetail = detail;
+    const plates = (detail.plates || []).map((plate) => plate.name || plate.id);
+    metaRows(summary, [
+      [term('shell.overview.goal', '实验目的'), app.experimentTypeLabel(detail.goal)],
+      [term('shell.overview.title', '标题'), detail.title],
+      [term('shell.overview.units', '实验单元数'), detail.units],
+      [term('shell.overview.technical', '技术重复数'), detail.technical],
+      [term('shell.overview.biological', '生物学重复数'), detail.biological],
+      [term('shell.overview.indicators', '检测指标'), (detail.selected || []).join(' / ')],
+      [term('shell.overview.plates', '板列表'), plates.join('、')],
+    ]);
+    appendRunRow(summary, expId, runsBody ? runsBody.data || [] : []);
+  } catch (err) {
+    app.handleError(err);
+  }
+  updateStatus();
+  applyMenuContext();
+}
+
+/** 运行记录收成信息表的一行：摘要 + 可点入口（b-388）。 */
+function appendRunRow(summary, expId, runs) {
+  const dt = document.createElement('dt');
+  dt.textContent = term('shell.overview.runs', '运行记录');
+  const dd = document.createElement('dd');
+  dd.id = 'overview-runs-line';
+  const info = runSummary(runs);
+  if (info) {
+    const text = document.createElement('span');
+    text.textContent = app.msg('shell.l1200_0', { count: info.count, latest: shortTime(info.latest), calc: info.calc });
+    dd.appendChild(text);
+  } else {
+    const text = document.createElement('span');
+    text.textContent = term('shell.overview.runs_none', '暂无');
+    dd.appendChild(text);
+  }
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'link-btn';
+  if (info) {
+    action.textContent = term('shell.overview.runs_open', '查看明细');
+    /* b-485：不再跳独立的运行记录视图，改为展开右栏并切到运行记录页签。 */
+    action.addEventListener('click', () => openRightPanelRuns());
+  } else {
+    action.textContent = term('shell.overview.runs_start', '运行');
+    action.addEventListener('click', () => app.runExperiment(expId));
+  }
+  dd.appendChild(action);
+  summary.appendChild(dt);
+  summary.appendChild(dd);
+}
+
+/* b-759：背景 / 立足点的结构化四子项（各自可选；选型只记在界面层）。 */
+const PROJECT_BACKGROUND_KEYS = [
+  'problem',
+  'objective',
+  'hypothesis',
+  'assessment_endpoints',
+];
+
+const PROJECT_BLOCKS = {
+  background: {
+    get label() { return term('shell.project.background'); },
+    get hint() { return app.msg('shell.project.background_hint'); },
+  },
+  rationale: {
+    get label() { return term('shell.project.stance'); },
+    get hint() { return app.msg('shell.project.stance_hint'); },
+  },
+};
+
+/** 从契约值 + extras 暂存槽还原两种形态；当前形态按契约里实际存的类型判别。
+ *  主字段为空（None / ''）但 alt 是字符串时也回显 alt——否则前端显示空，
+ *  下一次保存会把那段自由文本清掉（b-766 甲2）。 */
+export function projectBlockState(value, alt) {
+  if (value && typeof value === 'object') {
+    return {
+      mode: 'structured',
+      structured: { ...value },
+      text: typeof alt === 'string' ? alt : '',
+    };
+  }
+  let text = typeof value === 'string' ? value : '';
+  if (!text && typeof alt === 'string') text = alt;
+  return {
+    mode: 'text',
+    text,
+    structured: alt && typeof alt === 'object' ? { ...alt } : {},
+  };
+}
+
+function projectField(labelText, control, hintText) {
+  const field = document.createElement('div');
+  field.className = 'field';
+  const label = document.createElement('label');
+  if (control.id) label.htmlFor = control.id;
+  label.textContent = labelText;
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent = hintText || '';
+  field.appendChild(label);
+  field.appendChild(control);
+  field.appendChild(hint);
+  return field;
+}
+
+function captureProjectBlock(key) {
+  const state = shell.projectEdit && shell.projectEdit[key];
+  if (!state) return;
+  if (state.mode === 'structured') {
+    const values = {};
+    document.querySelectorAll(`#project-${key}-body [data-bg-key]`).forEach((input) => {
+      const value = input.value.trim();
+      if (value) values[input.dataset.bgKey] = value;
+    });
+    state.structured = values;
+  } else {
+    const area = $(`project-${key}-text`);
+    state.text = area ? area.value : '';
+  }
+}
+
+function renderProjectBlockBody(key) {
+  const state = shell.projectEdit && shell.projectEdit[key];
+  const body = $(`project-${key}-body`);
+  if (!state || !body) return;
+  body.innerHTML = '';
+  if (state.mode === 'structured') {
+    PROJECT_BACKGROUND_KEYS.forEach((sub) => {
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.id = `project-${key}-${sub}`;
+      input.dataset.bgKey = sub;
+      input.value = state.structured[sub] || '';
+      body.appendChild(projectField(app.opt('shell.project_block', sub), input, app.term('shell.l1305_0')));
+    });
+  } else {
+    const area = document.createElement('textarea');
+    area.id = `project-${key}-text`;
+    area.rows = 3;
+    area.value = state.text || '';
+    body.appendChild(projectField(app.term('shell.l1312_0'), area, app.term('shell.l1312_1')));
+  }
+}
+
+function buildProjectBlock(key) {
+  const meta = PROJECT_BLOCKS[key];
+  const wrap = document.createElement('div');
+  wrap.className = 'field';
+  const label = document.createElement('label');
+  label.htmlFor = `project-${key}-mode`;
+  label.textContent = meta.label;
+  const mode = document.createElement('select');
+  mode.id = `project-${key}-mode`;
+  ['text', 'structured'].forEach((value) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = app.opt('shell.section_type', value);
+    mode.appendChild(option);
+  });
+  mode.value = shell.projectEdit[key].mode;
+  mode.addEventListener('change', () => {
+    captureProjectBlock(key);
+    shell.projectEdit[key].mode = mode.value;
+    renderProjectBlockBody(key);
+  });
+  const body = document.createElement('div');
+  body.id = `project-${key}-body`;
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent = meta.hint;
+  wrap.appendChild(label);
+  wrap.appendChild(mode);
+  wrap.appendChild(body);
+  wrap.appendChild(hint);
+  return wrap;
+}
+
+async function fillProjectEntities(selectedId) {
+  const select = $('project-field-compound-entity');
+  if (!select) return;
+  select.innerHTML = '';
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = app.term('shell.l1358_0');
+  select.appendChild(blank);
+  if (app.state.project) {
+    try {
+      const body = await app.api(
+        app.withQuery('/api/entities', { path: app.state.project, q: '' }),
+      );
+      (body.data || []).forEach((item) => {
+        const option = document.createElement('option');
+        option.value = item.id;
+        const name = item.name || {};
+        option.textContent = name.zh || name.en || item.id;
+        select.appendChild(option);
+      });
+    } catch (err) {
+      /* 化合物库不可用时仍可保存项目，只是不能重新关联。 */
+    }
+  }
+  /* 已关联但当前库里没有（如已归档）时保留该值，避免保存时被静默清掉。 */
+  if (selectedId) {
+    const known = Array.from(select.options).some((option) => option.value === selectedId);
+    if (!known) {
+      const option = document.createElement('option');
+      option.value = selectedId;
+      option.textContent = selectedId;
+      select.appendChild(option);
+    }
+  }
+  select.value = selectedId || '';
+}
+
+/** b-817：项目页脏值判定用的规范化快照。
+ *
+ *  服务端可能缺字段、给 `null` / `undefined`，而表单里显示的是空串 `''`；保存时
+ *  又统一 `trim()`（`collectProjectPayload`）。这里把两条路径规整成同一形状：
+ *  文本一律 `String(value ?? '')`，标量再 `trim()`；结构化块只保留非空子项并按
+ *  键名排序。这样「什么都没改」时表单值必定等于按同一规则得到的基线，不产生假阳性。
+ */
+export function normalizeProjectFields(fields) {
+  const source = fields || {};
+  const text = (value) => String(value == null ? '' : value).trim();
+  const block = (value) => {
+    const state = value || {};
+    const raw = state.structured || {};
+    const structured = {};
+    Object.keys(raw)
+      .sort()
+      .forEach((key) => {
+        const item = text(raw[key]);
+        if (item) structured[key] = item;
+      });
+    return {
+      mode: state.mode === 'structured' ? 'structured' : 'text',
+      /* 自由文本按保存口径保留原文（不 trim），只把缺值归一成 ''。 */
+      text: String(state.text == null ? '' : state.text),
+      structured,
+    };
+  };
+  return {
+    study_id: text(source.study_id),
+    title: text(source.title),
+    purpose: text(source.purpose),
+    compound_name: text(source.compound_name),
+    compound_entity: text(source.compound_entity),
+    ethics: text(source.ethics),
+    site: text(source.site),
+    period_start: text(source.period_start),
+    period_end: text(source.period_end),
+    background: block(source.background),
+    rationale: block(source.rationale),
+  };
+}
+
+/** b-817：两次规范化快照是否有差异（即是否有未保存修改）。 */
+export function projectFieldsDirty(baseline, current) {
+  return (
+    JSON.stringify(normalizeProjectFields(baseline))
+    !== JSON.stringify(normalizeProjectFields(current))
+  );
+}
+
+/** 表单当前值的快照；与 `buildProjectForm` 建立基线时走同一条路径。 */
+function projectFormSnapshot() {
+  /* 结构化块的值只存在 DOM 里，先按保存时的同一函数收回 `shell.projectEdit`。 */
+  captureProjectBlock('background');
+  captureProjectBlock('rationale');
+  const value = (id) => {
+    const el = $(id);
+    return el ? el.value : '';
+  };
+  const blockState = (key) => (shell.projectEdit && shell.projectEdit[key]) || {};
+  return normalizeProjectFields({
+    study_id: value('project-field-study-id'),
+    title: value('project-field-title'),
+    purpose: value('project-field-purpose'),
+    compound_name: value('project-field-compound-name'),
+    compound_entity: value('project-field-compound-entity'),
+    ethics: value('project-field-ethics'),
+    site: value('project-field-site'),
+    period_start: value('project-field-period-start'),
+    period_end: value('project-field-period-end'),
+    background: blockState('background'),
+    rationale: blockState('rationale'),
+  });
+}
+
+/** b-817：切回本页发现未保存修改 → 先问；不静默覆盖。 */
+function askProjectDirtyPrompt() {
+  shell.projectDirtyPrompt = true;
+  app.askConfirm(
+    app.msg('shell.l1468_0')
+      + app.msg('shell.l1469_0'),
+    () => {
+      shell.projectDirtyPrompt = false;
+      app.closeConfirm();
+      renderProject({ force: true });
+    },
+    {
+      okText: app.msg('shell.l1476_0'),
+      cancelText: app.msg('shell.l1477_0'),
+      focusCancel: true,
+      onCancel: () => {
+        shell.projectDirtyPrompt = false;
+      },
+    },
+  );
+}
+
+function buildProjectForm(data) {
+  const form = $('project-form');
+  if (!form) return;
+  form.innerHTML = '';
+  shell.projectEdit = {
+    background: projectBlockState(data.background, data.background_alt),
+    rationale: projectBlockState(data.rationale, data.rationale_alt),
+  };
+  const addText = (key, label, value, hint) => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = `project-field-${key}`;
+    input.value = value == null ? '' : String(value);
+    form.appendChild(projectField(label, input, hint));
+    return input;
+  };
+  addText('study-id', term('shell.project.study_id', '研究编号'), data.study_id, '小写字母 / 数字 / 连字符，3–64 字符');
+  addText('title', term('shell.project.title', '研究标题'), data.title, '一句话标题');
+  const purpose = document.createElement('textarea');
+  purpose.id = 'project-field-purpose';
+  purpose.rows = 2;
+  purpose.value = data.purpose || '';
+  form.appendChild(projectField(term('shell.project.purpose', '研究目的'), purpose, '研究要回答的问题'));
+  addText('compound-name', app.term('shell.l1509_0'), (data.compound || {}).name, app.term('shell.l1509_1'));
+  const entity = document.createElement('select');
+  entity.id = 'project-field-compound-entity';
+  const compoundField = projectField(app.msg('shell.l1512_0'), entity, app.msg('shell.l1512_1'));
+  /* b-863：与暴露基准同款蓝色跳转链接，入口直达化合物库；下拉本身不变。 */
+  compoundField.appendChild(
+    projectJumpLink('shell.project.entities_link', app.term('shell.l1515_0'), () => openTool('entities')),
+  );
+  form.appendChild(compoundField);
+  addText('ethics', app.msg('shell.l1518_0'), data.ethics_approval, app.msg('shell.l1518_1'));
+  addText('site', app.msg('shell.l1519_0'), data.site, app.msg('shell.l1519_1'));
+  addText('period-start', app.msg('shell.l1520_0'), (data.period || {}).start, app.msg('shell.l1520_1'));
+  addText('period-end', app.msg('shell.l1521_0'), (data.period || {}).end, app.msg('shell.l1521_1'));
+  form.appendChild(buildProjectBlock('background'));
+  form.appendChild(buildProjectBlock('rationale'));
+  renderProjectBlockBody('background');
+  renderProjectBlockBody('rationale');
+}
+
+function showProjectStatus(text, isError) {
+  const el = $('project-edit-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+  el.classList.toggle('is-error', Boolean(isError));
+  el.classList.toggle('is-ok', Boolean(text && !isError));
+}
+
+function renderProjectWarnings(data) {
+  const box = $('project-warnings');
+  if (!box) return;
+  const messages = [];
+  if (!(data.compound || {}).entity_id) {
+    messages.push(app.msg('shell.l1542_0'));
+  }
+  box.textContent = messages.join('；');
+  box.hidden = !messages.length;
+}
+
+/** 项目页关联区的蓝色跳转链接（b-863）：与暴露基准同一 class 与点击语义。 */
+function projectJumpLink(code, fallback, onClick) {
+  const jump = document.createElement('button');
+  jump.type = 'button';
+  jump.className = 'link-btn';
+  jump.textContent = term(code, fallback);
+  jump.addEventListener('click', onClick);
+  return jump;
+}
+
+/** 暴露基准只给引用与入口，不复制浓度数字（A7：叙述与定量分开）。 */
+function renderProjectBaselines(data) {
+  const host = $('project-baselines');
+  if (!host) return;
+  host.innerHTML = '';
+  const baselines = data.exposure_baselines || [];
+  const text = document.createElement('span');
+  text.textContent = baselines.length
+    ? app.msg('shell.l1566_0', { length: baselines.length })
+    : app.term('shell.l1567_0');
+  host.appendChild(text);
+  const jump = document.createElement('button');
+  jump.type = 'button';
+  jump.className = 'link-btn';
+  jump.textContent = baselines.length ? app.term('shell.l1572_0') : app.term('shell.l1572_1');
+  jump.addEventListener('click', () => openTool('exposure'));
+  host.appendChild(jump);
+  if (baselines.length) {
+    const names = document.createElement('span');
+    names.textContent = `：${baselines.map((item) => item.name || item.id).join('、')}`;
+    host.appendChild(names);
+  }
+}
+
+/** 试剂与素材区的蓝色跳转链接（b-863）：直达试剂列表，与暴露基准同款。 */
+function renderProjectAssetsLink() {
+  const host = $('project-assets-link');
+  if (!host) return;
+  host.innerHTML = '';
+  host.appendChild(
+    projectJumpLink('shell.project.reagents_link', app.term('shell.l1588_0'), () => openTool('reagents')),
+  );
+}
+
+function collectProjectPayload() {
+  const value = (id) => {
+    const el = $(id);
+    return el ? el.value.trim() : '';
+  };
+  captureProjectBlock('background');
+  captureProjectBlock('rationale');
+  const payload = {
+    path: app.state.project,
+    study_id: value('project-field-study-id'),
+    title: value('project-field-title'),
+    purpose: value('project-field-purpose'),
+    ethics_approval: value('project-field-ethics'),
+    site: value('project-field-site'),
+    period: {
+      start: value('project-field-period-start'),
+      end: value('project-field-period-end'),
+    },
+    compound: {
+      name: value('project-field-compound-name'),
+      entity_id: value('project-field-compound-entity'),
+    },
+  };
+  const attach = (key) => {
+    const state = shell.projectEdit[key];
+    if (state.mode === 'structured') {
+      payload[key] = { ...state.structured };
+      payload[`${key}_alt`] = state.text;
+    } else {
+      payload[key] = state.text;
+      payload[`${key}_alt`] = { ...state.structured };
+    }
+  };
+  attach('background');
+  attach('rationale');
+  return payload;
+}
+
+async function saveProject() {
+  if (!app.state.project) return;
+  try {
+    await app.api('/api/project/update', app.postOptions(collectProjectPayload()));
+    shell.projectData = null;
+    /* b-817：保存是显式用户意图，且此刻表单值已落盘——必须重建，不问。 */
+    await renderProject({ force: true });
+    showProjectStatus(app.msg('shell.l1637_0'), false);
+    app.notify(app.msg('shell.l1638_0'));
+  } catch (err) {
+    showProjectStatus(err && err.message ? err.message : app.msg('shell.l1640_0'), true);
+    app.handleError(err);
+  }
+}
+
+/**
+ * 渲染项目信息页。b-817：每次 onShow 仍会拉 `/api/project`（外部改动要能反映），
+ * 但重建表单前先判脏——
+ *
+ * - `force`（保存后 / 用户点「重新载入」→ 显式意图）直接重建；
+ * - 首次打开、换项目（表单属于别的 path）直接重建；
+ * - 同一项目且表单值与基线一致 → 重建（静默刷新服务端数据）；
+ * - 同一项目且值有差异 → 弹确认：保留修改（不重建）或放弃修改并刷新（`force` 重建）；
+ * - 输入法组字中（composition）→ 不判定、不弹窗、不重建，避免冲掉中间态。
+ */
+async function renderProject(options) {
+  const force = Boolean(options && options.force);
+  const empty = $('project-empty');
+  const content = $('project-content');
+  const studyId = shell.projectData ? shell.projectData.study_id : '';
+  $('project-title').textContent = studyId
+    ? `${viewTitle('project')} · ${studyId}`
+    : viewTitle('project');
+  setTabTitle('project', $('project-title').textContent);
+  if (!app.state.project) {
+    shell.projectFormPath = null;
+    shell.projectBaseline = null;
+    empty.hidden = false;
+    content.hidden = true;
+    updateStatus();
+    applyMenuContext();
+    return;
+  }
+  empty.hidden = true;
+  content.hidden = false;
+  let data = {};
+  try {
+    const body = await app.api(app.withQuery('/api/project', { path: app.state.project }));
+    if (body.data) data = body.data;
+  } catch (err) {
+    app.handleError(err);
+  }
+  const sameProject =
+    shell.projectBaseline !== null && shell.projectFormPath === app.state.project;
+  if (!force && sameProject) {
+    if (shell.projectComposing) return;
+    if (projectFieldsDirty(shell.projectBaseline, projectFormSnapshot())) {
+      askProjectDirtyPrompt();
+      return;
+    }
+  }
+  /* 走到这里必定重建；若上一轮的脏值提示还开着（例如用户直接换了项目），先收起。 */
+  if (shell.projectDirtyPrompt) {
+    shell.projectDirtyPrompt = false;
+    app.closeConfirm();
+  }
+  shell.projectData = data;
+  buildProjectForm(data);
+  await fillProjectEntities((data.compound || {}).entity_id);
+  shell.projectFormPath = app.state.project;
+  shell.projectBaseline = projectFormSnapshot();
+  renderProjectWarnings(data);
+  renderProjectBaselines(data);
+  const reagents = data.reagents || [];
+  const assets = data.assets || [];
+  metaRows($('project-assets'), [
+    [
+      term('shell.project.reagents', '试剂'),
+      reagents.length ? app.msg('shell.l1708_0', { length: reagents.length, join: reagents.map(humanValue).join('、') }) : app.msg('shell.l1708_1'),
+    ],
+    [
+      term('shell.project.assets', '素材'),
+      assets.length ? app.msg('shell.l1712_0', { length: assets.length, join: assets.join('、') }) : app.msg('shell.l1712_1'),
+    ],
+  ]);
+  renderProjectAssetsLink();
+  updateStatus();
+  applyMenuContext();
+}
+
+/* ---------------- 试剂 / 素材列表视图（b-390） ---------------- */
+async function loadProjectListData() {
+  let data = shell.projectData || {};
+  if (app.state.project) {
+    try {
+      const body = await app.api(app.withQuery('/api/project', { path: app.state.project }));
+      if (body.data) {
+        data = body.data;
+        shell.projectData = data;
+      }
+    } catch (err) {
+      app.handleError(err);
+    }
+  }
+  return data;
+}
+
+function setListViewTitle(view, id) {
+  const title = $(id);
+  if (!title) return;
+  title.textContent = viewTitle(view);
+  setTabTitle(view, title.textContent);
+}
+
+const REAGENT_UNIT_TEXT = {
+  l: 'L',
+  ml: 'mL',
+  ul: 'μL',
+  g: 'g',
+  mg: 'mg',
+  'μg': 'μg',
+  M: 'M',
+  mM: 'mM',
+  uM: 'μM',
+  nM: 'nM',
+  pM: 'pM',
+  'g/l': 'g/L',
+  'mg/ml': 'mg/mL',
+  'mg/l': 'mg/L',
+  'ug/ml': 'μg/mL',
+  'ug/l': 'μg/L',
+  'ng/ml': 'ng/mL',
+  'ng/l': 'ng/L',
+  'w/v%': 'w/v%',
+  'wt%': 'wt%',
+  'vol%': 'vol%',
+};
+
+function reagentUnitText(unit) {
+  return REAGENT_UNIT_TEXT[unit] || unit || '—';
+}
+
+function reagentKindText(kind) {
+  return kind ? term(`shell.reagents.kind.${kind}`, kind) : '—';
+}
+
+function reagentSourceText(source) {
+  return source ? term(`shell.reagents.source.${source}`, source) : '—';
+}
+
+function reagentName(item) {
+  return (item && (item.name || item.id)) || '—';
+}
+
+function reagentCell(value) {
+  return value === null || value === undefined || value === '' ? '—' : String(value);
+}
+
+function reagentConcText(item) {
+  if (item.target_conc === null || item.target_conc === undefined) return '—';
+  return `${item.target_conc} ${reagentUnitText(item.target_unit)}`;
+}
+
+function reagentSolventText(item) {
+  const solvent = item && item.solvent;
+  if (!solvent) return '—';
+  if (typeof solvent === 'string') return solvent;
+  return solvent.name || '—';
+}
+
+/** 详情用：溶剂名称 + 可选的助溶剂浓度（b-885）；表单回填仍只用名称。 */
+function reagentSolventDetailText(item) {
+  const name = reagentSolventText(item);
+  const solvent = item && item.solvent;
+  if (!solvent || typeof solvent !== 'object') return name;
+  if (solvent.concentration === null || solvent.concentration === undefined) return name;
+  const unit = solvent.unit ? ` ${solvent.unit}` : '';
+  return app.msg('shell.l1807_0', { name: name, concentration: solvent.concentration, unit: unit });
+}
+
+/** 试剂详情：13 字段 + 来源层级（b-408）；修订记录与编辑入口（b-693）。 */
+let reagentDetailItem = null;
+
+function reagentRevisionValue(value) {
+  if (value === null || value === undefined || value === '') return app.term('shell.l1814_0');
+  if (typeof value === 'object') return value.name || JSON.stringify(value);
+  return String(value);
+}
+
+const REAGENT_REVISION_FIELDS = [
+  'reagent_type',
+  'target_conc',
+  'target_unit',
+  'solvent',
+  'volume_ml',
+  'batch',
+  'prepared_on',
+  'expires_on',
+  'entity_id',
+];
+
+function renderReagentRevisions(revisions) {
+  const list = $('reagent-revisions-list');
+  const title = $('reagent-revisions-title');
+  if (!list) return;
+  list.innerHTML = '';
+  const rows = Array.isArray(revisions) ? revisions : [];
+  if (!rows.length) {
+    list.hidden = true;
+    if (title) title.hidden = true;
+    return;
+  }
+  [...rows].reverse().forEach((revision) => {
+    const changes = (revision && revision.changes) || {};
+    const dt = document.createElement('dt');
+    dt.textContent = `${reagentCell(revision && revision.revised_at)} · ${reagentCell(
+      revision && revision.reason,
+    )}`;
+    const dd = document.createElement('dd');
+    const parts = Object.keys(changes).map((key) => {
+      const label = app.opt('shell.reagent_revision', key, key);
+      const change = changes[key] || {};
+      return `${label}：${reagentRevisionValue(change.old)} → ${reagentRevisionValue(change.new)}`;
+    });
+    dd.textContent = parts.join('；') || app.term('shell.l1854_0');
+    list.appendChild(dt);
+    list.appendChild(dd);
+  });
+  list.hidden = false;
+  if (title) title.hidden = false;
+}
+
+function openReagentDetail(item) {
+  const list = $('reagent-detail-list');
+  if (!list) return;
+  reagentDetailItem = item || null;
+  const revisions = (item && Array.isArray(item.revisions)) ? item.revisions : [];
+  list.innerHTML = '';
+  const rows = [
+    [term('shell.reagents.id', '试剂编号'), reagentName(item)],
+    [term('shell.reagents.kind', '种类'), reagentKindText(item.reagent_type)],
+    [term('shell.reagents.conc', '浓度'), reagentConcText(item)],
+    [term('shell.reagents.solvent', '溶剂'), reagentSolventDetailText(item)],
+    [
+      term('shell.reagents.volume', '体积'),
+      item.volume_ml === null || item.volume_ml === undefined
+        ? '—'
+        : `${item.volume_ml} ${reagentUnitText('ml')}`,
+    ],
+    [term('shell.reagents.batch', '批号'), reagentCell(item.batch)],
+    [term('shell.reagents.prepared_on', '配制日期'), reagentCell(item.prepared_on)],
+    [term('shell.reagents.expires_on', '有效期'), reagentCell(item.expires_on)],
+    [
+      term('shell.reagents.entity', '关联化合物'),
+      item.entity_name || item.entity_id || '—',
+    ],
+    [term('shell.reagents.source', '来源'), reagentSourceText(item.source)],
+    [term('shell.reagents.notes', '备注'), reagentCell(item.notes)],
+    [term('shell.reagents.revision_count', '修订次数'), String(revisions.length)],
+  ];
+  if (item && item.source_record_id) {
+    rows.push([
+      term('shell.reagents.source_record', '来源产物'),
+      `baselines/${item.source_record_id}`,
+    ]);
+  }
+  rows.forEach(([label, value]) => {
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    list.appendChild(dt);
+    list.appendChild(dd);
+  });
+  renderReagentRevisions(revisions);
+  $('reagent-detail-dialog').showModal();
+}
+
+async function loadReagentsForList() {
+  if (!app.state.project) return [];
+  try {
+    const body = await app.api(
+      app.withQuery('/api/reagents', { path: app.state.project, q: '' }),
+    );
+    return body.data || [];
+  } catch (err) {
+    app.handleError(err);
+    return [];
+  }
+}
+
+async function renderReagentList() {
+  setListViewTitle('reagents', 'reagents-title');
+  const reagents = await loadReagentsForList();
+  const tbody = $('reagents-body');
+  if (tbody) {
+    tbody.innerHTML = '';
+    reagents.forEach((item) => {
+      const row = document.createElement('tr');
+      row.tabIndex = 0;
+      row.dataset.reagentId = item.id;
+      [
+        reagentName(item),
+        reagentKindText(item.reagent_type),
+        reagentConcText(item),
+        reagentSolventText(item),
+        item.volume_ml === null || item.volume_ml === undefined
+          ? '—'
+          : `${item.volume_ml} ${reagentUnitText('ml')}`,
+        reagentCell(item.batch),
+        reagentCell(item.expires_on),
+      ].forEach((value) => {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.appendChild(cell);
+      });
+      row.addEventListener('click', () => openReagentDetail(item));
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          openReagentDetail(item);
+        }
+      });
+      tbody.appendChild(row);
+    });
+  }
+  $('reagents-table').hidden = reagents.length === 0;
+  $('reagents-empty').hidden = reagents.length > 0;
+  updateStatus();
+  applyMenuContext();
+}
+
+/* ---------------- 新增试剂（b-408） ---------------- */
+let reagentFieldsMounted = false;
+
+function mountReagentFields() {
+  if (reagentFieldsMounted) return;
+  reagentFieldsMounted = true;
+  mountUnitField($('reagent-conc-host'), {
+    fieldCode: 'shell.reagents.conc',
+    inputId: 'reagent-conc',
+    unitId: 'reagent-conc-unit',
+    unitLabelCode: 'solution.conc_unit',
+    optionsCode: 'solution.units.concentration',
+    placeholder: '10',
+    defaultUnit: 'mg/ml',
+  });
+  mountUnitField($('reagent-volume-host'), {
+    fieldCode: 'shell.reagents.volume',
+    inputId: 'reagent-volume',
+    unitId: 'reagent-volume-unit',
+    unitLabelCode: 'solution.volume_unit',
+    optionsCode: 'solution.units.volume',
+    placeholder: '50',
+    defaultUnit: 'ml',
+  });
+  /* b-885：助溶剂浓度（可选）；留空表示不记录，服务端不补 concentration / unit 键。 */
+  mountUnitField($('reagent-solvent-conc-host'), {
+    fieldCode: 'shell.reagents.solvent_conc',
+    inputId: 'reagent-solvent-conc',
+    unitId: 'reagent-solvent-conc-unit',
+    unitLabelCode: 'solution.conc_unit',
+    optionsCode: 'solution.units.concentration',
+    placeholder: app.term('shell.l1993_0'),
+    defaultUnit: 'mM',
+  });
+}
+
+function fillReagentKinds() {
+  const select = $('reagent-kind');
+  if (!select) return;
+  select.innerHTML = '';
+  ['stock', 'working', 'kit', 'buffer'].forEach((kind) => {
+    const option = document.createElement('option');
+    option.value = kind;
+    option.textContent = reagentKindText(kind);
+    select.appendChild(option);
+  });
+}
+
+async function fillReagentEntities(selectedId) {
+  const select = $('reagent-entity');
+  if (!select) return;
+  select.innerHTML = '';
+  const blank = document.createElement('option');
+  blank.value = '';
+  blank.textContent = app.term('shell.l2016_0');
+  select.appendChild(blank);
+  if (!app.state.project) return;
+  try {
+    const body = await app.api(
+      app.withQuery('/api/entities', { path: app.state.project, q: '' }),
+    );
+    (body.data || []).forEach((item) => {
+      const option = document.createElement('option');
+      option.value = item.id;
+      const name = item.name || {};
+      option.textContent = name.zh || name.en || item.id;
+      select.appendChild(option);
+    });
+  } catch (err) {
+    /* 化合物库不可用时仍可保存试剂，只是不能关联化合物。 */
+  }
+  /* b-693：编辑回填时把已关联的化合物选回去。 */
+  select.value = selectedId || '';
+}
+
+function todayIso() {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
+}
+
+/* b-693：编辑态保存原试剂 id；null 表示新增。 */
+let reagentEditingId = null;
+/* b-867：从溶液配制产物导入时暂存来源记录 id；null 表示不是导入。 */
+let pendingSolutionRecordId = null;
+
+function openReagentDialog() {
+  pendingSolutionRecordId = null;
+  const note = $('reagent-source-note');
+  if (note) {
+    note.textContent = '';
+    note.hidden = true;
+  }
+  openReagentForm(null);
+}
+
+function openReagentEditDialog(item) {
+  openReagentForm(item || null);
+}
+
+function openReagentForm(item) {
+  if (!app.state.project) {
+    app.handleError(new Error(app.msg('shell.l2064_0')));
+    return;
+  }
+  const editing = Boolean(item);
+  reagentEditingId = editing ? item.id : null;
+  mountReagentFields();
+  const title = $('reagent-dialog-title');
+  if (title) {
+    title.textContent = editing
+      ? term('shell.reagents.edit_title', '编辑试剂')
+      : term('shell.reagents.add', '新增试剂');
+  }
+  $('reagent-id').value = editing ? item.id : '';
+  $('reagent-id').readOnly = editing;
+  $('reagent-conc').value =
+    item && item.target_conc !== null && item.target_conc !== undefined
+      ? String(item.target_conc)
+      : '';
+  $('reagent-conc-unit').value = (item && item.target_unit) || 'mg/ml';
+  $('reagent-volume').value =
+    item && item.volume_ml !== null && item.volume_ml !== undefined
+      ? String(item.volume_ml)
+      : '';
+  $('reagent-volume-unit').value = 'ml';
+  const solvent = item ? reagentSolventText(item) : '—';
+  $('reagent-solvent').value = solvent === '—' ? '' : solvent;
+  /* b-885：回填助溶剂浓度 / 单位；老试剂没有该字段时留空，保存也不会长出新键。 */
+  const solventPart = item && item.solvent && typeof item.solvent === 'object' ? item.solvent : {};
+  $('reagent-solvent-conc').value =
+    solventPart.concentration === null || solventPart.concentration === undefined
+      ? ''
+      : String(solventPart.concentration);
+  $('reagent-solvent-conc-unit').value = solventPart.unit || 'mM';
+  $('reagent-batch').value = item && item.batch ? item.batch : '';
+  $('reagent-prepared').value = item && item.prepared_on ? item.prepared_on : todayIso();
+  $('reagent-expires').value = item && item.expires_on ? item.expires_on : '';
+  $('reagent-reason').value = '';
+  $('reagent-reason-field').hidden = !editing;
+  const error = $('reagent-error');
+  if (error) {
+    error.textContent = '';
+    error.hidden = true;
+  }
+  fillReagentKinds();
+  if (item && item.reagent_type) $('reagent-kind').value = item.reagent_type;
+  fillReagentEntities(item ? item.entity_id : null);
+  $('reagent-dialog').showModal();
+  if (editing) {
+    $('reagent-solvent').focus();
+  } else {
+    $('reagent-id').focus();
+  }
+}
+
+/* ---------------- 从溶液配制产物导入（b-867） ---------------- */
+function solutionImportSummary(record) {
+  const p = record.reagent_prefill || {};
+  const conc =
+    p.conc === null || p.conc === undefined
+      ? '—'
+      : `${p.conc} ${p.unit || ''}`.trim();
+  const vol =
+    p.volume_ml === null || p.volume_ml === undefined ? '—' : `${p.volume_ml} mL`;
+  const solvent = p.solvent || app.term('shell.l2127_0');
+  // b-872：带上记录 id，同秒同参数的两次配制才分得清（record_id 自带 sol- 前缀）。
+  const rid = record.record_id || '—';
+  return `${rid} · ${conc} × ${vol} · ${solvent} · ${record.created_at || ''}`;
+}
+
+function prefillReagentFromSolution(record) {
+  if (!app.state.project) return;
+  pendingSolutionRecordId = record.record_id || null;
+  openReagentForm(null);
+  const p = record.reagent_prefill || {};
+  $('reagent-id').value = `sol-${record.record_id}`;
+  $('reagent-kind').value = p.kind || 'stock';
+  $('reagent-conc').value =
+    p.conc === null || p.conc === undefined ? '' : String(p.conc);
+  $('reagent-conc-unit').value = p.unit || 'mg/ml';
+  $('reagent-volume').value =
+    p.volume_ml === null || p.volume_ml === undefined ? '' : String(p.volume_ml);
+  $('reagent-volume-unit').value = 'ml';
+  $('reagent-solvent').value = p.solvent || '';
+  /* b-885：从溶液产物导入只带溶剂名称，助溶剂浓度留空（不猜）。 */
+  if ($('reagent-solvent-conc')) $('reagent-solvent-conc').value = '';
+  if ($('reagent-solvent-conc-unit')) $('reagent-solvent-conc-unit').value = 'mM';
+  $('reagent-batch').value = p.batch || '';
+  $('reagent-prepared').value = p.prepared_on || todayIso();
+  $('reagent-expires').value = p.expires_on || '';
+  if (p.entity_id) $('reagent-entity').value = p.entity_id;
+  const note = $('reagent-source-note');
+  if (note) {
+    note.textContent = `${term('shell.reagents.source_note', '来源')}：baselines/${
+      record.record_id
+    }`;
+    note.hidden = false;
+  }
+  $('reagent-id').focus();
+}
+
+async function openSolutionImport() {
+  if (!app.state.project) {
+    app.handleError(new Error(app.msg('shell.l2166_0')));
+    return;
+  }
+  const dialog = $('solution-import-dialog');
+  const list = $('solution-import-list');
+  const empty = $('solution-import-empty');
+  if (!dialog || !list) return;
+  list.innerHTML = '';
+  let records = [];
+  try {
+    const body = await app.api(
+      app.withQuery('/api/solution/records', { path: app.state.project }),
+    );
+    records = (body.data && body.data.records) || [];
+  } catch (err) {
+    app.handleError(err);
+    return;
+  }
+  if (empty) {
+    empty.textContent = records.length
+      ? ''
+      : term('shell.reagents.import_empty', '暂无可导入的溶液配制产物');
+    empty.hidden = records.length > 0;
+  }
+  records.forEach((record) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'solution-import-item';
+    item.textContent = solutionImportSummary(record);
+    item.addEventListener('click', () => {
+      dialog.close();
+      prefillReagentFromSolution(record);
+    });
+    list.appendChild(item);
+  });
+  dialog.showModal();
+}
+
+function reagentDialogError(text) {
+  const error = $('reagent-error');
+  if (!error) return;
+  error.textContent = text || '';
+  error.hidden = !text;
+}
+
+async function saveReagent() {
+  const editing = Boolean(reagentEditingId);
+  const id = $('reagent-id').value.trim();
+  if (!id) {
+    reagentDialogError(app.msg('shell.l2215_0'));
+    $('reagent-id').focus();
+    return;
+  }
+  const conc = Number($('reagent-conc').value);
+  if (!Number.isFinite(conc) || conc <= 0) {
+    reagentDialogError(app.msg('shell.l2221_0'));
+    $('reagent-conc').focus();
+    return;
+  }
+  const volumeInput = Number($('reagent-volume').value);
+  if (!Number.isFinite(volumeInput) || volumeInput <= 0) {
+    reagentDialogError(app.msg('shell.l2227_0'));
+    $('reagent-volume').focus();
+    return;
+  }
+  const volumeUnit = $('reagent-volume-unit').value || 'ml';
+  const factor = { ul: 1e-3, ml: 1, l: 1e3 }[volumeUnit] || 1;
+  const payload = {
+    path: app.state.project,
+    id,
+    kind: $('reagent-kind').value,
+    conc,
+    unit: $('reagent-conc-unit').value,
+    solvent: $('reagent-solvent').value.trim(),
+    volume_ml: volumeInput * factor,
+    batch: $('reagent-batch').value.trim(),
+    prepared_on: $('reagent-prepared').value,
+    expires_on: $('reagent-expires').value,
+    entity_id: $('reagent-entity').value || undefined,
+  };
+  if (!editing && pendingSolutionRecordId) {
+    payload.source_record_id = pendingSolutionRecordId;
+  }
+  if (!payload.solvent) {
+    reagentDialogError(app.msg('shell.l2250_0'));
+    $('reagent-solvent').focus();
+    return;
+  }
+  /* b-885：助溶剂浓度可选；填了就必须是正数并带单位，非法值先在前端挡一下。 */
+  const solventConcInput = $('reagent-solvent-conc');
+  const solventConcRaw = solventConcInput ? solventConcInput.value.trim() : '';
+  if (solventConcRaw) {
+    const solventConc = Number(solventConcRaw);
+    if (!Number.isFinite(solventConc) || solventConc <= 0) {
+      reagentDialogError(app.msg('shell.l2260_0'));
+      solventConcInput.focus();
+      return;
+    }
+    payload.solvent_conc = solventConc;
+    payload.solvent_unit = $('reagent-solvent-conc-unit').value;
+  }
+  if (editing) {
+    payload.reason = $('reagent-reason').value.trim();
+    if (!payload.reason) {
+      reagentDialogError(app.msg('shell.l2270_0'));
+      $('reagent-reason').focus();
+      return;
+    }
+  }
+  try {
+    await app.api(
+      editing ? '/api/reagent/update' : '/api/reagent/add',
+      app.postOptions(payload),
+    );
+    $('reagent-dialog').close();
+    pendingSolutionRecordId = null;
+    const sourceNote = $('reagent-source-note');
+    if (sourceNote) {
+      sourceNote.textContent = '';
+      sourceNote.hidden = true;
+    }
+    app.showStatus(
+      term(
+        editing ? 'shell.reagents.saved_edit' : 'shell.reagents.saved',
+        editing ? app.msg('shell.l2290_0') : app.msg('shell.l2290_1'),
+      ),
+    );
+    await renderReagentList();
+    await loadProjectListData();
+    await refreshTree();
+    if (editing) {
+      /* 修改成功后重新打开详情，让修订记录立即可见。 */
+      const fresh = await loadReagentsForList();
+      const updated = fresh.find((row) => row.id === id);
+      if (updated) openReagentDetail(updated);
+    }
+  } catch (err) {
+    reagentDialogError(err.message || app.msg('shell.l2303_0'));
+  }
+}
+
+function initReagentViews() {
+  if ($('reagents-add')) $('reagents-add').addEventListener('click', openReagentDialog);
+  if ($('reagents-import-solution')) {
+    $('reagents-import-solution').addEventListener('click', openSolutionImport);
+  }
+  if ($('solution-import-close')) {
+    $('solution-import-close').addEventListener('click', () => {
+      const dialog = $('solution-import-dialog');
+      if (dialog) dialog.close();
+    });
+  }
+  if ($('reagent-save')) $('reagent-save').addEventListener('click', saveReagent);
+  if ($('reagent-detail-edit')) {
+    $('reagent-detail-edit').addEventListener('click', () => {
+      if (!reagentDetailItem) return;
+      $('reagent-detail-dialog').close();
+      openReagentEditDialog(reagentDetailItem);
+    });
+  }
+}
+
+async function renderAssetList() {
+  setListViewTitle('assets', 'assets-title');
+  const data = await loadProjectListData();
+  const assets = data.assets || [];
+  const tbody = $('assets-body');
+  if (tbody) {
+    tbody.innerHTML = '';
+    assets.forEach((value) => {
+      const path = String(value);
+      const row = document.createElement('tr');
+      const nameCell = document.createElement('td');
+      nameCell.textContent = path;
+      row.appendChild(nameCell);
+      const actionCell = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'secondary mini-btn';
+      button.textContent = term('shell.action.reveal', '在文件夹中显示');
+      button.addEventListener('click', () => app.revealInFileManager(path));
+      actionCell.appendChild(button);
+      row.appendChild(actionCell);
+      tbody.appendChild(row);
+    });
+  }
+  $('assets-table').hidden = assets.length === 0;
+  $('assets-empty').hidden = assets.length > 0;
+  updateStatus();
+  applyMenuContext();
+}
+
+/* ---------------- 回收站（b-799） ---------------- */
+function trashSizeText(bytes) {
+  const size = Number(bytes) || 0;
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${size} B`;
+}
+
+function trashStatusText(status) {
+  return status === 'partial' ? app.term('shell.l2367_0') : app.term('shell.l2367_1');
+}
+
+async function renderTrashList() {
+  setListViewTitle('trash', 'trash-title');
+  const tbody = $('trash-body');
+  let entries = [];
+  if (app.state.project) {
+    try {
+      const body = await app.api(app.withQuery('/api/trash', { path: app.state.project }));
+      entries = (body.data && body.data.entries) || [];
+    } catch (err) {
+      app.handleError(err);
+    }
+  }
+  if (tbody) {
+    tbody.innerHTML = '';
+    entries.forEach((entry) => {
+      const row = document.createElement('tr');
+      const pick = document.createElement('td');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.className = 'trash-check';
+      box.value = entry.trash_id;
+      pick.appendChild(box);
+      row.appendChild(pick);
+      const cells = [
+        entry.exp_title || entry.exp_id || '—',
+        entry.exp_id || '—',
+        entry.deleted_at || '—',
+        String(entry.item_count || 0),
+        trashSizeText(entry.size),
+        trashStatusText(entry.status),
+      ];
+      cells.forEach((value) => {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.appendChild(cell);
+      });
+      tbody.appendChild(row);
+    });
+  }
+  if ($('trash-table')) $('trash-table').hidden = entries.length === 0;
+  if ($('trash-empty')) $('trash-empty').hidden = entries.length > 0;
+  updateStatus();
+  applyMenuContext();
+}
+
+function selectedTrashIds() {
+  return Array.from(document.querySelectorAll('#trash-body input.trash-check'))
+    .filter((box) => box.checked)
+    .map((box) => box.value);
+}
+
+async function restoreSelectedTrash() {
+  const ids = selectedTrashIds();
+  if (!ids.length) {
+    app.notify(app.msg('shell.l2424_0'));
+    return;
+  }
+  try {
+    const body = await app.api(
+      '/api/trash/restore',
+      app.postOptions({ path: app.state.project, trash_ids: ids }),
+    );
+    const restored = ((body.data && body.data.restored) || []).length;
+    app.notify(restored ? app.msg('shell.l2433_0', { restored: restored }) : app.msg('shell.l2433_1'));
+    await app.loadExperiments();
+    await app.loadPlates();
+    if (app.state.onDataChanged) await app.state.onDataChanged();
+    await renderTrashList();
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+function purgeSelectedTrash() {
+  const ids = selectedTrashIds();
+  if (!ids.length) {
+    app.notify(app.msg('shell.l2446_0'));
+    return;
+  }
+  app.askConfirm(
+    app.msg('shell.l2450_0', { length: ids.length }),
+    async () => {
+      try {
+        await app.api(
+          '/api/trash/purge',
+          app.postOptions({ path: app.state.project, trash_ids: ids }),
+        );
+        app.notify(app.msg('shell.l2457_0'));
+        await renderTrashList();
+      } catch (err) {
+        app.handleError(err);
+      }
+    },
+  );
+}
+
+/** 右栏「素材」页签（b-481）：只列路径 + 「在文件夹中显示」。
+ *  /api/project 的 assets 投影目前只回 path 字符串（不含 kind / sha256），
+ *  所以这里不显示类型与摘要——契约下一轮再改。 */
+function renderRightAssets() {
+  const list = $('right-assets-list');
+  if (!list) return;
+  const assets = (shell.projectData && shell.projectData.assets) || [];
+  list.innerHTML = '';
+  assets.forEach((value) => {
+    const path = String(value);
+    const item = document.createElement('li');
+    item.className = 'right-asset-item';
+    const label = document.createElement('span');
+    label.className = 'right-asset-path';
+    label.textContent = path;
+    label.title = path;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary mini-btn';
+    button.textContent = term('shell.action.reveal', '在文件夹中显示');
+    button.addEventListener('click', () => app.revealInFileManager(path));
+    item.appendChild(label);
+    item.appendChild(button);
+    list.appendChild(item);
+  });
+  $('right-assets-empty').hidden = assets.length > 0;
+}
+
+/* ---------------- 实验设计编辑器（b-390） ---------------- */
+/* ── b-768：设计页按目的声明显隐 + 两层试剂引用（A5 / A6 / B-2） ──────── */
+
+/* — 急性设计区块的字段键（b-773）：只有声明了其中任一项的目的才显示急性区块。
+ *   这里只做「声明 → 显隐」映射，不判断实验目的字面串。 — */
+const ACUTE_DESIGN_KEYS = [
+  'phase', 'observation_hours', 'observation', 'exposure_mode',
+  'renewal_frequency', 'animals_per_unit', 'acute_enabled_rules', 'vehicle',
+];
+
+/* — 慢性设计区块的字段键（b-812）：只有声明了其中任一项的目的才显示慢性区块。
+ *   **刻意不复用 `observation`**：它在 ACUTE_DESIGN_KEYS 里，复用会整块点亮急性 UI。
+ *   这里只做「声明 → 显隐」映射，不判断实验目的字面串。 — */
+const CHRONIC_DESIGN_KEYS = [
+  'period', 'dosing_frequency', 'observation_timepoints', 'endpoints',
+  'duration_days', 'protocol',
+];
+
+/**
+ * 设计页各块是否可见（B-2）。真源是 `/api/experiment-types` 的
+ * ``design_fields`` 声明——前端**不判断 purpose 字面串**，也不自带「哪个目的
+ * 有哪些字段」的第二套映射。
+ *
+ * 兜底：声明缺失 / 接口不可用 / 空清单 → 退回既有那套列（分组 / 组内动物数 /
+ * 角色 / 剂量 / 重复），试剂选择器不出现，避免界面开天窗。
+ * ``route`` 不在这里：本轮无论声明与否都无条件显示（见 ``#design-route``）。
+ */
+export function designFieldVisibility(designFields) {
+  const declared =
+    Array.isArray(designFields) && designFields.length
+      ? new Set(designFields)
+      : null;
+  if (!declared) {
+    return {
+      declared: false,
+      groups: true,
+      animals_per_group: true,
+      role: true,
+      dose: true,
+      replicates: true,
+      reagent_refs: false,
+      acute: false,
+      chronic: false,
+      control_type: false,
+      uses_vehicle: false,
+      vehicle_concentration: false,
+    };
+  }
+  return {
+    declared: true,
+    groups: declared.has('groups'),
+    animals_per_group: declared.has('animals_per_group'),
+    role: declared.has('role'),
+    dose: declared.has('dose'),
+    replicates: declared.has('replicates'),
+    reagent_refs: declared.has('reagent_refs'),
+    acute: ACUTE_DESIGN_KEYS.some((key) => declared.has(key)),
+    chronic: CHRONIC_DESIGN_KEYS.some((key) => declared.has(key)),
+    control_type: declared.has('control_type'),
+    uses_vehicle: declared.has('uses_vehicle'),
+    /* 浓度与单位是一个「数值 + 单位」控件：任一声明就显示。 */
+    vehicle_concentration:
+      declared.has('vehicle_concentration') || declared.has('vehicle_unit'),
+  };
+}
+
+function refValueText(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  if (typeof value === 'object') {
+    return value.name === null || value.name === undefined ? '—' : String(value.name);
+  }
+  return String(value);
+}
+
+/**
+ * 引用快照（A5）：**选择那一刻**从试剂库投影，之后库改不回流——这是可复现性的
+ * 代价，不是 bug；界面靠 ``reagentRefDiffs`` 让人看得见差异。
+ */
+export function reagentRefSnapshot(item) {
+  if (!item) return null;
+  const solvent = item.solvent;
+  let solventSnapshot;
+  if (solvent && typeof solvent === 'object') {
+    solventSnapshot = { name: solvent.name === undefined ? null : solvent.name };
+    /* b-881：助溶剂浓度是工作液快照的一部分；老数据没有就保持 {name} 原形状。 */
+    if (solvent.concentration !== undefined) {
+      solventSnapshot.concentration = solvent.concentration;
+    }
+    if (solvent.unit !== undefined) solventSnapshot.unit = solvent.unit;
+  } else {
+    solventSnapshot = solvent === undefined ? null : solvent;
+  }
+  return {
+    id: item.id,
+    name: item.name || item.id,
+    target_conc: item.target_conc === undefined ? null : item.target_conc,
+    target_unit: item.target_unit === undefined ? null : item.target_unit,
+    solvent: solventSnapshot,
+    batch: item.batch === undefined ? null : item.batch,
+  };
+}
+
+/** 快照与库当前值比较的字段（名称顺序即展示顺序）。 */
+const REF_DIFF_FIELDS = ['target_conc', 'target_unit', 'solvent', 'batch'];
+
+/**
+ * 快照与库当前值的差异（A5「库中已改为 X」提示）。
+ * 不比较 ``name``：`/api/reagents` 的名称投影就是 id，拿它比会把 CLI 写入的旧
+ * 引用全部误报成「库中变了」；名称不同由触发按钮的摘要体现。
+ */
+export function reagentRefDiffs(snapshot, current) {
+  if (!snapshot || !current) return [];
+  const rows = [];
+  REF_DIFF_FIELDS.forEach((field) => {
+    const label = app.opt('shell.reagent_field', field);
+    const before = refValueText(snapshot[field]);
+    const after = refValueText(current[field]);
+    if (before !== after) rows.push({ field, label, before, after });
+  });
+  return rows;
+}
+
+/** 「库中已改为 X」的摘要值：浓度（含单位）优先，否则取第一处差异的库值。 */
+export function reagentRefChangedText(current, diffs) {
+  if (!current || !diffs || !diffs.length) return '';
+  const touchConc = diffs.some(
+    (row) => row.field === 'target_conc' || row.field === 'target_unit',
+  );
+  if (touchConc && current.target_conc !== null && current.target_conc !== undefined) {
+    const unit = refValueText(current.target_unit);
+    return `${current.target_conc}${unit === '—' ? '' : ` ${unit}`}`;
+  }
+  return diffs[0].after;
+}
+
+function designEditorValues() {
+  return {
+    treatnum: parseInt($('design-treatnum').value, 10),
+    biological: parseInt($('design-biological').value, 10),
+    technical: parseInt($('design-technical').value, 10),
+  };
+}
+
+/**
+ * 设计页保存的公共 payload（b-768）：route 从可写控件取；试剂引用只在当前目的
+ * 声明了 ``reagent_refs`` 时提交——**没声明就整个不带键**，让服务端按旧值回落，
+ * 免得设计页保存把另一个入口（急性视图）写过的引用或 route 抹掉。
+ */
+function designWritePayload(values, rows) {
+  const payload = {
+    path: app.state.project,
+    exp: app.state.exp,
+    treatnum: values.treatnum,
+    biological: values.biological,
+    technical: values.technical,
+    groups: rows,
+    route: designRouteValue(),
+  };
+  if (shell.designColumns && shell.designColumns.reagent_refs) {
+    payload.reagent_refs = designExpReagentRefs();
+  }
+  /* b-773：急性区块与通用区块同页一次保存——声明了急性字段的目的才带这些键；
+     没声明就**整个不带**，让服务端按旧值回落（与 reagent_refs / route 同口径）。 */
+  if (shell.designColumns && shell.designColumns.acute) {
+    const hours = designAcuteText('design-acute-hours');
+    const perUnit = designAcuteText('design-acute-animals-per-unit');
+    payload.phase = designAcuteText('design-acute-phase') || null;
+    payload.observation_hours = hours === '' ? null : Number(hours);
+    payload.observation = designAcuteText('design-acute-observation');
+    payload.exposure_mode = designAcuteText('design-acute-exposure-mode') || null;
+    payload.renewal_frequency = designAcuteText('design-acute-renewal');
+    payload.animals_per_unit = perUnit === '' ? null : Number(perUnit);
+    payload.acute_enabled_rules = designAcuteEnabledRules();
+    payload.vehicle = designAcuteVehiclePayload();
+    /* b-777：覆盖理由随同一次保存提交；控件还没渲染时**整键不带**，
+       让服务端按旧值回落（与 reagent_refs / route 同口径）。 */
+    const overrides = designAcuteOverridesPayload();
+    if (overrides !== null) payload.acute_overrides = overrides;
+  }
+  /* b-812：慢性区块同样「声明了才带键」——否则整键不带，服务端按旧值回落。 */
+  if (shell.designColumns && shell.designColumns.chronic) {
+    const duration = designAcuteText('design-chronic-duration');
+    payload.period = designAcuteText('design-chronic-period') || null;
+    payload.duration_days = duration === '' ? null : Number(duration);
+    payload.dosing_frequency = designAcuteText('design-chronic-frequency');
+    payload.observation_timepoints = designAcuteText('design-chronic-timepoints');
+    payload.protocol = designAcuteText('design-chronic-protocol');
+    payload.endpoints = designChronicEndpointsPayload();
+  }
+  return payload;
+}
+
+function designRouteValue() {
+  const el = $('design-route');
+  const value = el && el.value ? el.value.trim() : '';
+  return value || null;
+}
+
+function designExpReagentRefs() {
+  const selector = document.querySelector(
+    '#design-reagents-host [data-role="exp-reagents"]',
+  );
+  return selector ? selectorRefs(selector, 'exp') : [];
+}
+
+/* ── 两层试剂选择器（b-768）：折叠式多选，快照在选择时取 ─────────────── */
+
+/** 选择器里存的是 ``Map<试剂 id, 引用快照>``；保存时按它序列化。 */
+function selectorRefs(selector, level) {
+  if (!selector || !selector._refs) return [];
+  return [...selector._refs.values()].map((ref) => {
+    const out = {
+      id: ref.id,
+      name: ref.name || ref.id,
+      target_conc: ref.target_conc === undefined ? null : ref.target_conc,
+      target_unit: ref.target_unit === undefined ? null : ref.target_unit,
+      solvent: ref.solvent === undefined ? null : ref.solvent,
+      batch: ref.batch === undefined ? null : ref.batch,
+    };
+    if (level === 'group' && ref.parent_id) out.parent_id = ref.parent_id;
+    return out;
+  });
+}
+
+/** 实验级当前已选引用（组级「母液来源」下拉的候选之一）。 */
+function currentExpRefs() {
+  const selector = document.querySelector(
+    '#design-reagents-host [data-role="exp-reagents"]',
+  );
+  if (selector && selector._refs) return [...selector._refs.values()];
+  return shell.designExpRefs || [];
+}
+
+/**
+ * 组级「母液来源」候选（b-881）：实验级引用 ∪ 试剂库里的母液（``reagent_type=stock``），
+ * 按 id 去重、排除当前引用自身。这样实验级只放了工作液时，仍能选出「这瓶工作液由哪瓶
+ * 母液配来」——候选范围变宽，不改变 ``parent_id`` 的语义。
+ */
+function parentCandidates(ref) {
+  const seen = new Set();
+  const out = [];
+  const push = (item) => {
+    if (!item || !item.id || item.id === ref.id || seen.has(item.id)) return;
+    seen.add(item.id);
+    out.push(item);
+  };
+  currentExpRefs().forEach(push);
+  (shell.designLibrary || [])
+    .filter((item) => item && item.reagent_type === 'stock')
+    .forEach(push);
+  return out;
+}
+
+/** 术语名称 + 一句帮助（帮助补足「该放什么 / 放错会怎样」；只提示，不拦）。 */
+function reagentTipText(code, fallback) {
+  const entry = app.state.labels[code];
+  const name = term(code, fallback);
+  const help = entry && entry.help ? entry.help : '';
+  return help ? `${name}：${help}` : name;
+}
+
+/**
+ * 层级提示：``reagent_type`` 与层级**不硬绑**（A6）——放错层只提示、不禁止。
+ */
+function reagentLevelTip(level, kind) {
+  if (!kind) return '';
+  if (level === 'exp' && kind !== 'stock') {
+    return reagentTipText('shell.design.reagents_belongs_group', app.msg('shell.l2765_0'));
+  }
+  if (level === 'group' && kind === 'stock') {
+    return reagentTipText('shell.design.reagents_belongs_exp', app.msg('shell.l2768_0'));
+  }
+  return '';
+}
+
+/** 单位下拉补一个选项（库里的单位可能不在既定选项表中，如 mg/ml），再选中。 */
+function selectUnitValue(select, unit) {
+  if (!select || !unit) return;
+  const exists = Array.prototype.some.call(
+    select.options,
+    (option) => option.value === unit,
+  );
+  if (!exists) {
+    const option = document.createElement('option');
+    option.value = unit;
+    option.textContent = unit;
+    select.appendChild(option);
+  }
+  select.value = unit;
+}
+
+/**
+ * b-881：勾选组级工作液时同步一次——目标浓度 → 该组剂量，助溶剂浓度 →
+ * 该组助溶剂浓度。只管「刚勾选」这一刻；缺字段（老试剂 / 列未声明）就跳过，
+ * 不清空、不填 0。重渲染不调用，所以用户手改过的值不会被覆盖。
+ */
+function syncGroupFromReagent(item, fields) {
+  if (!item || item.reagent_type !== 'working') return;
+  if (fields.dose && item.target_conc !== null && item.target_conc !== undefined) {
+    fields.dose.value = String(item.target_conc);
+  }
+  if (fields.doseUnit && item.target_unit) {
+    selectUnitValue(fields.doseUnit, item.target_unit);
+  }
+  const solvent = item.solvent;
+  if (!solvent || typeof solvent !== 'object') return;
+  if (
+    fields.vehicle &&
+    solvent.concentration !== null &&
+    solvent.concentration !== undefined &&
+    solvent.concentration !== ''
+  ) {
+    fields.vehicle.value = String(solvent.concentration);
+  }
+  if (fields.vehicleUnit && solvent.unit) {
+    selectUnitValue(fields.vehicleUnit, solvent.unit);
+  }
+}
+
+function reagentOptionLabel(item) {
+  const conc =
+    item.target_conc === null || item.target_conc === undefined
+      ? ''
+      : ` · ${item.target_conc} ${reagentUnitText(item.target_unit)}`;
+  return `${reagentName(item)} · ${reagentKindText(item.reagent_type)}${conc}`;
+}
+
+function buildReagentOption(id, text, checked) {
+  const li = document.createElement('li');
+  const label = document.createElement('label');
+  label.className = 'design-reagent-option';
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.dataset.reagentId = id;
+  input.checked = Boolean(checked);
+  label.appendChild(input);
+  label.appendChild(document.createTextNode(text));
+  li.appendChild(label);
+  return li;
+}
+
+function buildRefDiffNote(ref, current, diffs) {
+  const box = document.createElement('details');
+  box.className = 'design-reagent-diff';
+  const summary = document.createElement('summary');
+  summary.textContent = `${term('shell.design.reagents_changed', '库中已改为')} ${reagentRefChangedText(
+    current,
+    diffs,
+  )}`;
+  box.appendChild(summary);
+  const ul = document.createElement('ul');
+  diffs.forEach((row) => {
+    const li = document.createElement('li');
+    li.textContent = `${row.label}：${row.before} → ${row.after}`;
+    ul.appendChild(li);
+  });
+  box.appendChild(ul);
+  return box;
+}
+
+function buildParentSelect(ref, onChange) {
+  const wrap = document.createElement('label');
+  wrap.className = 'design-reagent-parent';
+  wrap.appendChild(
+    document.createTextNode(`${term('shell.design.reagents_parent', '母液来源')}：`),
+  );
+  const select = document.createElement('select');
+  select.dataset.parentFor = ref.id;
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = term('shell.design.reagents_parent_none', '不指定');
+  select.appendChild(none);
+  const parents = parentCandidates(ref);
+  parents.forEach((parent) => {
+    const option = document.createElement('option');
+    option.value = parent.id;
+    option.textContent = parent.name || parent.id;
+    select.appendChild(option);
+  });
+  select.value = ref.parent_id || '';
+  select.disabled = parents.length === 0;
+  select.addEventListener('change', () => {
+    ref.parent_id = select.value || null;
+    if (onChange) onChange();
+  });
+  wrap.appendChild(select);
+  return wrap;
+}
+
+/**
+ * 折叠式多选（无浮层，``<details>`` 原生展开）：
+ * - 选项来自试剂库；已选项即使不在库里也回显（标注「不在库中」）。
+ * - 勾选那一刻取快照（``reagentRefSnapshot``）；库改不回流，差异另行提示。
+ * - 组级每个已选项带「母液来源」下拉，写 ``parent_id``（A6）。
+ */
+function buildReagentSelector(level, refs, options) {
+  const library = (options && options.library) || [];
+  const byId = new Map(library.map((item) => [item.id, item]));
+  const chosen = new Map();
+  (refs || []).forEach((ref) => {
+    if (!ref || !ref.id) return;
+    const copy = {
+      id: ref.id,
+      name: ref.name || ref.id,
+      target_conc: ref.target_conc === undefined ? null : ref.target_conc,
+      target_unit: ref.target_unit === undefined ? null : ref.target_unit,
+      solvent: ref.solvent === undefined ? null : ref.solvent,
+      batch: ref.batch === undefined ? null : ref.batch,
+    };
+    if (level === 'group') copy.parent_id = ref.parent_id || null;
+    chosen.set(copy.id, copy);
+  });
+
+  const root = document.createElement('details');
+  root.className = `design-reagent design-reagent--${level}`;
+  root.dataset.role = level === 'group' ? 'group-reagents' : 'exp-reagents';
+  root._refs = chosen;
+
+  const summary = document.createElement('summary');
+  summary.className = 'design-reagent-summary';
+  root.appendChild(summary);
+
+  const body = document.createElement('div');
+  body.className = 'design-reagent-body';
+  root.appendChild(body);
+
+  const optionList = document.createElement('ul');
+  optionList.className = 'design-reagent-options';
+  body.appendChild(optionList);
+
+  const empty = document.createElement('p');
+  empty.className = 'hint design-reagent-empty';
+  empty.textContent = term(
+    'shell.design.reagents_empty',
+    app.msg('shell.l2932_0'),
+  );
+  empty.hidden = library.length > 0;
+  body.appendChild(empty);
+
+  const chips = document.createElement('ul');
+  chips.className = 'design-reagent-chips';
+  body.appendChild(chips);
+
+  const updateSummary = () => {
+    const names = [...chosen.values()].map((ref) => ref.name || ref.id);
+    summary.textContent = names.length
+      ? names.join('、')
+      : (options && options.placeholder) || term('shell.design.reagents_none', '未选择');
+    root.classList.toggle('is-empty', names.length === 0);
+  };
+
+  const rebuildChips = () => {
+    chips.innerHTML = '';
+    [...chosen.values()].forEach((ref) => {
+      const current = byId.get(ref.id);
+      const li = document.createElement('li');
+      li.className = 'design-reagent-chip';
+      const text = document.createElement('span');
+      const conc =
+        ref.target_conc === null || ref.target_conc === undefined
+          ? ''
+          : ` ${ref.target_conc}${ref.target_unit ? ` ${ref.target_unit}` : ''}`;
+      text.textContent = `${ref.name || ref.id}${conc}`;
+      li.appendChild(text);
+      if (level === 'group') {
+        li.appendChild(buildParentSelect(ref));
+      }
+      if (current) {
+        const diffs = reagentRefDiffs(ref, current);
+        if (diffs.length) li.appendChild(buildRefDiffNote(ref, current, diffs));
+        const tip = reagentLevelTip(level, current.reagent_type);
+        if (tip) {
+          const tipEl = document.createElement('span');
+          tipEl.className = 'design-reagent-tip';
+          tipEl.textContent = tip;
+          li.appendChild(tipEl);
+        }
+      }
+      chips.appendChild(li);
+    });
+  };
+
+  const refresh = () => {
+    updateSummary();
+    rebuildChips();
+  };
+
+  library.forEach((item) => {
+    optionList.appendChild(
+      buildReagentOption(item.id, reagentOptionLabel(item), chosen.has(item.id)),
+    );
+  });
+  [...chosen.values()].forEach((ref) => {
+    if (byId.has(ref.id)) return;
+    optionList.appendChild(
+      buildReagentOption(ref.id, app.msg('shell.l2993_0', { id: ref.name || ref.id }), true),
+    );
+  });
+
+  optionList.addEventListener('change', (event) => {
+    const input = event.target.closest && event.target.closest('input[data-reagent-id]');
+    if (!input) return;
+    const id = input.dataset.reagentId;
+    if (input.checked) {
+      const item = byId.get(id);
+      const snapshot = item ? reagentRefSnapshot(item) : { id, name: id };
+      if (level === 'group') {
+        snapshot.parent_id = (chosen.get(id) || {}).parent_id || null;
+      }
+      chosen.set(id, snapshot);
+      /* b-881：只在「用户刚勾选」这一刻通知一次，重渲染不回调（不覆盖手改值）。 */
+      if (item && options && typeof options.onPick === 'function') {
+        options.onPick(item);
+      }
+    } else {
+      chosen.delete(id);
+    }
+    refresh();
+  });
+
+  root._refresh = refresh;
+  refresh();
+  return root;
+}
+
+/** 实验级选择变了：组级「母液来源」候选要跟着变（已存 parent_id 不静默丢）。 */
+function refreshGroupParentSelects() {
+  document
+    .querySelectorAll('#design-groups-body [data-role="group-reagents"]')
+    .forEach((node) => {
+      if (typeof node._refresh === 'function') node._refresh();
+    });
+}
+
+/**
+ * 按目的声明显隐组表列 / 重复设置。``columns`` 为 ``null``（还没渲染完）时
+ * 视为既有那套列。
+ */
+function applyDesignColumns(columns) {
+  const visible = (col) => {
+    if (!columns) return col !== 'reagent_refs';
+    if (col === 'id' || col === 'label' || col === 'actions') return Boolean(columns.groups);
+    if (col === 'reagent_refs') return Boolean(columns.reagent_refs);
+    return Boolean(columns[col]);
+  };
+  document
+    .querySelectorAll('#design-groups-table [data-col]')
+    .forEach((node) => {
+      node.hidden = !visible(node.dataset.col);
+    });
+  const groupsOn = !columns || columns.groups !== false;
+  ['design-groups-title', 'design-groups-table', 'design-groups-hint'].forEach((id) => {
+    const node = $(id);
+    if (node) node.hidden = !groupsOn;
+  });
+  const addRow = $('design-add-group-row');
+  if (addRow) addRow.hidden = !groupsOn;
+  if (!groupsOn) {
+    const empty = $('design-groups-empty');
+    if (empty) empty.hidden = true;
+  }
+  const replicatesOn = !columns || columns.replicates !== false;
+  ['design-replicates-title', 'design-replicates'].forEach((id) => {
+    const node = $(id);
+    if (node) node.hidden = !replicatesOn;
+  });
+}
+
+/** 渲染实验级母液块（只在目的声明了 reagent_refs 时出现）。 */
+function renderDesignReagents(design, library, columns) {
+  const block = $('design-reagents-block');
+  const host = $('design-reagents-host');
+  if (!block || !host) return;
+  host.innerHTML = '';
+  const show = Boolean(columns && columns.reagent_refs);
+  block.hidden = !show;
+  shell.designExpRefs = show ? (design.reagent_refs || []) : [];
+  if (!show) return;
+  const selector = buildReagentSelector('exp', shell.designExpRefs, {
+    library,
+    placeholder: term('shell.design.reagents_none', '未选择'),
+  });
+  selector.addEventListener('change', () => {
+    shell.designExpRefs = selectorRefs(selector, 'exp');
+    refreshGroupParentSelects();
+  });
+  host.appendChild(selector);
+  /* b-881：只说清这一栏该放什么、放错会怎样；不报错、不禁止选择。 */
+  const scope = document.createElement('p');
+  scope.className = 'hint design-reagent-scope';
+  scope.textContent = reagentTipText('shell.design.reagents_scope_hint', app.msg('shell.l3088_0'));
+  host.appendChild(scope);
+}
+
+async function loadDesignReagentLibrary() {
+  if (!app.state.project) return [];
+  try {
+    const body = await app.api(
+      app.withQuery('/api/reagents', { path: app.state.project, q: '' }),
+    );
+    return Array.isArray(body.data) ? body.data : [];
+  } catch (err) {
+    /* 试剂库取不到时按空库处理：选择器显示可读提示，设计页其余部分照常可编辑。 */
+    return [];
+  }
+}
+
+/* ── 设计页的急性区块（b-773 · 6-2） ─────────────────────────────────
+ * 用户 2026-12-08 拍板：急性专属字段进「设计」子树，与通用设计区块**同页一次保存**。
+ * 字段显隐仍由 `design_fields` 声明驱动；判据检查与浓度列表留在急性视图，这里只放
+ * 一个打开它的按钮（单一入口）。b-777：判据**覆盖理由**的编辑入口也在这个区块
+ * （急性视图只读后不能把写覆盖的能力丢掉）。 */
+let designAcuteState = { enabledRules: [], vehicle: null, overrides: {} };
+
+function labelValues(code) {
+  const entry = app.state.labels[code];
+  return entry && entry.values ? entry.values : {};
+}
+
+function designAcuteWrap(labelText, control, hintText) {
+  const wrap = document.createElement('div');
+  wrap.className = 'field';
+  const label = document.createElement('label');
+  label.textContent = labelText;
+  if (control.id) label.htmlFor = control.id;
+  wrap.appendChild(label);
+  wrap.appendChild(control);
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent = hintText || '';
+  wrap.appendChild(hint);
+  return wrap;
+}
+
+function designAcuteInput(id, type, value, extra) {
+  const input = document.createElement('input');
+  input.id = id;
+  input.type = type || 'text';
+  Object.assign(input, extra || {});
+  input.value = value === null || value === undefined ? '' : String(value);
+  return input;
+}
+
+function designAcuteSelect(id, options, selected) {
+  const select = document.createElement('select');
+  select.id = id;
+  Object.keys(options).forEach((value) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = options[value];
+    select.appendChild(option);
+  });
+  select.value = selected === null || selected === undefined ? '' : String(selected);
+  return select;
+}
+
+/** 实验级急性字段 + 组级助溶剂（组级列在组表里，见 addDesignGroupRow）。 */
+function renderDesignAcute(design, columns) {
+  const block = $('design-acute-block');
+  const fields = $('design-acute-fields');
+  const vehicleHost = $('design-acute-vehicle');
+  const rulesHost = $('design-acute-rules');
+  if (!block || !fields || !vehicleHost || !rulesHost) return;
+  const show = Boolean(columns && columns.acute);
+  block.hidden = !show;
+  designAcuteState = {
+    enabledRules: Array.isArray(design.acute_enabled_rules)
+      ? design.acute_enabled_rules.slice()
+      : [],
+    vehicle: design.vehicle || null,
+    overrides: design.acute_overrides || {},
+  };
+  fields.innerHTML = '';
+  vehicleHost.innerHTML = '';
+  rulesHost.innerHTML = '';
+  if (!show) return;
+
+  const phaseOptions = Object.assign({ '': app.term('shell.l3175_0') }, labelValues('shell.design.phase_values'));
+  fields.appendChild(designAcuteWrap(
+    term('acute.phase', '阶段'),
+    designAcuteSelect('design-acute-phase', phaseOptions, design.phase || ''),
+    app.msg('shell.l3179_0'),
+  ));
+  fields.appendChild(designAcuteWrap(
+    term('acute.observation_hours', '观察期'),
+    designAcuteInput('design-acute-hours', 'number', design.observation_hours, {
+      inputMode: 'decimal',
+      min: '0',
+      step: 'any',
+    }),
+    app.msg('shell.l3188_0'),
+  ));
+  fields.appendChild(designAcuteWrap(
+    term('acute.exposure_mode', '暴露方式'),
+    designAcuteSelect(
+      'design-acute-exposure-mode',
+      labelValues('acute.exposure_mode_values'),
+      design.exposure_mode || '',
+    ),
+    app.msg('shell.l3197_0'),
+  ));
+  fields.appendChild(designAcuteWrap(
+    term('acute.renewal_frequency', '换液频率'),
+    designAcuteInput('design-acute-renewal', 'text', design.renewal_frequency, {
+      placeholder: app.term('shell.l3202_0'),
+    }),
+    app.msg('shell.l3204_0'),
+  ));
+  fields.appendChild(designAcuteWrap(
+    term('acute.animals_per_unit', '每皿只数'),
+    designAcuteInput('design-acute-animals-per-unit', 'number', design.animals_per_unit, {
+      inputMode: 'numeric',
+      min: '1',
+      step: '1',
+    }),
+    app.msg('shell.l3213_0'),
+  ));
+  fields.appendChild(designAcuteWrap(
+    term('acute.observation', '观察指标'),
+    designAcuteInput('design-acute-observation', 'text', (design.observation || []).join('、'), {
+      placeholder: app.msg('shell.l3218_0'),
+    }),
+    app.msg('shell.l3220_0'),
+  ));
+
+  const vehicle = design.vehicle || {};
+  vehicleHost.appendChild(designAcuteWrap(
+    app.term('shell.l3225_0'),
+    designAcuteInput('design-acute-vehicle-name', 'text', vehicle.name || ''),
+    app.term('shell.l3227_0'),
+  ));
+  const concWrap = document.createElement('div');
+  concWrap.className = 'unit-field';
+  concWrap.appendChild(designAcuteInput(
+    'design-acute-vehicle-concentration', 'number', vehicle.concentration,
+    { min: '0', step: 'any' },
+  ));
+  const unitSelect = document.createElement('select');
+  unitSelect.id = 'design-acute-vehicle-unit';
+  unitSelect.className = 'unit-field-unit';
+  fillUnitOptions(unitSelect, 'acute.vehicle_units', vehicle.unit || 'vol%');
+  concWrap.appendChild(unitSelect);
+  vehicleHost.appendChild(designAcuteWrap(app.msg('shell.l3240_0'), concWrap, app.msg('shell.l3240_1')));
+  vehicleHost.appendChild(designAcuteWrap(
+    app.term('shell.l3242_0'),
+    designAcuteSelect('design-acute-vehicle-source', labelValues('acute.vehicle_source'), vehicle.source || 'manual'),
+    app.msg('shell.l3244_0'),
+  ));
+
+  loadDesignAcuteRules(rulesHost);
+}
+
+/** 慢性设计区块（b-812）：周期档位 / 周期天数 / 给药频率 / 观察时点 / 终点 / 流程。 */
+function renderDesignChronic(design, columns) {
+  const block = $('design-chronic-block');
+  const fields = $('design-chronic-fields');
+  const endpointsBody = $('design-chronic-endpoints-body');
+  if (!block || !fields || !endpointsBody) return;
+  const show = Boolean(columns && columns.chronic);
+  block.hidden = !show;
+  fields.innerHTML = '';
+  endpointsBody.innerHTML = '';
+  if (!show) return;
+
+  const periodOptions = Object.assign(
+    { '': term('chronic.period_empty', '不填') },
+    labelValues('chronic.period'),
+  );
+  fields.appendChild(designAcuteWrap(
+    term('chronic.period', '周期档位'),
+    designAcuteSelect('design-chronic-period', periodOptions, design.period || ''),
+    app.msg('shell.l3269_0'),
+  ));
+  fields.appendChild(designAcuteWrap(
+    term('chronic.duration_days', '周期（天）'),
+    designAcuteInput('design-chronic-duration', 'number', design.duration_days, {
+      inputMode: 'numeric', min: '0', step: 'any',
+    }),
+    app.msg('shell.l3276_0'),
+  ));
+
+  /* 给药频率：预设（datalist）+ 自定义文本 */
+  const freqInput = designAcuteInput(
+    'design-chronic-frequency', 'text', design.dosing_frequency,
+    { placeholder: app.msg('shell.l3282_0') },
+  );
+  freqInput.setAttribute('list', 'design-chronic-frequency-presets');
+  const freqWrap = designAcuteWrap(
+    term('chronic.dosing_frequency', '给药频率'), freqInput, '可选预设，也可自定义',
+  );
+  const datalist = document.createElement('datalist');
+  datalist.id = 'design-chronic-frequency-presets';
+  Object.keys(labelValues('chronic.dosing_frequency')).forEach((value) => {
+    const option = document.createElement('option');
+    option.value = value;
+    datalist.appendChild(option);
+  });
+  freqWrap.appendChild(datalist);
+  fields.appendChild(freqWrap);
+
+  fields.appendChild(designAcuteWrap(
+    term('chronic.observation_timepoints', '观察时点'),
+    designAcuteInput(
+      'design-chronic-timepoints', 'text',
+      (design.observation_timepoints || []).join('、'),
+      { placeholder: app.msg('shell.l3303_0') },
+    ),
+    app.msg('shell.l3305_0')
+      + app.msg('shell.l3306_0'),
+  ));
+
+  /* 实验流程（本批把 protocol 的写路径打通）：每行一步 */
+  const protocol = document.createElement('textarea');
+  protocol.id = 'design-chronic-protocol';
+  protocol.rows = 4;
+  protocol.value = (design.protocol || []).join('\n');
+  fields.appendChild(designAcuteWrap(
+    term('shell.design.protocol', '实验流程'), protocol, '每行一步，可留空',
+  ));
+
+  const endpoints = Array.isArray(design.endpoints) ? design.endpoints : [];
+  if (!endpoints.length) {
+    addDesignEndpointRow({});
+  } else {
+    endpoints.forEach((endpoint) => addDesignEndpointRow(endpoint));
+  }
+  const addBtn = $('design-chronic-endpoint-add');
+  if (addBtn) addBtn.onclick = () => addDesignEndpointRow({});
+}
+
+/** 终点表的一行：名称（与记录 series 对齐）/ 单位 / 该终点自己的观察时点。 */
+function addDesignEndpointRow(endpoint) {
+  const tbody = $('design-chronic-endpoints-body');
+  if (!tbody) return;
+  const values = endpoint || {};
+  const row = document.createElement('tr');
+  const makeCell = (field, placeholder) => {
+    const cell = document.createElement('td');
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.dataset.endpointField = field;
+    input.placeholder = placeholder;
+    input.value = field === 'timepoints'
+      ? (values.timepoints || []).join('、')
+      : (values[field] == null ? '' : String(values[field]));
+    cell.appendChild(input);
+    return cell;
+  };
+  row.appendChild(makeCell('name', app.term('shell.l3346_0')));
+  row.appendChild(makeCell('unit', app.term('shell.l3347_0')));
+  row.appendChild(makeCell('timepoints', app.term('shell.l3348_0')));
+  const action = document.createElement('td');
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'secondary mini-btn';
+  remove.textContent = term('chronic.endpoint_remove', '删除');
+  remove.onclick = () => row.remove();
+  action.appendChild(remove);
+  row.appendChild(action);
+  tbody.appendChild(row);
+}
+
+/** 终点表的提交值：名称为空的行丢弃（与 validation 的必填口径一致）。 */
+function designChronicEndpointsPayload() {
+  const tbody = $('design-chronic-endpoints-body');
+  if (!tbody) return [];
+  const value = (row, field) => {
+    const input = row.querySelector(`[data-endpoint-field="${field}"]`);
+    return input ? String(input.value || '').trim() : '';
+  };
+  return [...tbody.querySelectorAll('tr')]
+    .map((row) => ({
+      name: value(row, 'name'),
+      unit: value(row, 'unit') || null,
+      timepoints: value(row, 'timepoints'),
+    }))
+    .filter((item) => item.name);
+}
+
+async function loadDesignAcuteRules(rulesHost) {
+  const expId = app.state.exp;
+  if (!app.state.project || !expId) return;
+  try {
+    const body = await app.api(
+      app.withQuery('/api/acute/check', { path: app.state.project, exp: expId }),
+    );
+    /* 切实验后迟到的响应不覆盖新实验的勾选。 */
+    if (app.state.exp !== expId) return;
+    const data = body.data || {};
+    const defaults = data.not_applicable_default || [];
+    const enabled = new Set(data.enabled_rules || designAcuteState.enabledRules);
+    designAcuteState.enabledRules = [...enabled];
+    rulesHost.innerHTML = '';
+    if (!defaults.length) {
+      const empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.textContent = term('shell.app.no_criteria_enabled');
+      rulesHost.appendChild(empty);
+      renderDesignAcuteOverrides(rulesHost, data);
+      return;
+    }
+    defaults.forEach((ruleId) => {
+      const row = document.createElement('div');
+      row.className = 'applicability-row';
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.dataset.enableRule = ruleId;
+      box.checked = enabled.has(ruleId);
+      label.appendChild(box);
+      label.appendChild(document.createTextNode(
+        `${ruleId}（${box.checked ? app.term('shell.l3409_90') : app.term('shell.l3409_91')}）`,
+      ));
+      row.appendChild(label);
+      rulesHost.appendChild(row);
+    });
+    renderDesignAcuteOverrides(rulesHost, data);
+  } catch (err) {
+    /* 判据取不到时保留已存值：保存仍带上 design.acute_enabled_rules，不清空。 */
+  }
+}
+
+/**
+ * b-777：判据覆盖理由的编辑控件（形状照搬急性视图只读化前的那一块：
+ * ``.override-row`` + 勾选 ``data-override-rule`` + 理由框 ``data-override-reason``）。
+ * 只给「本轮判据真触发」的规则，以及已存覆盖的规则（让旧覆盖仍可改 / 清）。
+ */
+function renderDesignAcuteOverrides(host, data) {
+  const overrides = data.overrides || designAcuteState.overrides || {};
+  designAcuteState.overrides = { ...overrides };
+  const groups = acuteFindingGroups(data.findings || []).filter(
+    (group) => !group.deferred && !group.notApplicable,
+  );
+  const ruleIds = groups.map((group) => group.ruleId);
+  Object.keys(overrides).forEach((ruleId) => {
+    if (!ruleIds.includes(ruleId)) ruleIds.push(ruleId);
+  });
+  if (!ruleIds.length) return;
+  const heading = document.createElement('h4');
+  heading.textContent = term('acute.override', '覆盖');
+  host.appendChild(heading);
+  ruleIds.forEach((ruleId) => {
+    const row = document.createElement('div');
+    row.className = 'override-row';
+    const label = document.createElement('label');
+    label.className = 'inline-check';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.dataset.overrideRule = ruleId;
+    checkbox.checked = Object.prototype.hasOwnProperty.call(overrides, ruleId);
+    label.appendChild(checkbox);
+    label.appendChild(document.createTextNode(`${ruleId} · ${term('acute.override', '覆盖')}`));
+    row.appendChild(label);
+    const reason = document.createElement('input');
+    reason.type = 'text';
+    reason.placeholder = term('acute.override_reason', '覆盖理由');
+    reason.dataset.overrideReason = ruleId;
+    reason.value = typeof overrides[ruleId] === 'string' ? overrides[ruleId] : '';
+    row.appendChild(reason);
+    host.appendChild(row);
+  });
+}
+
+function designAcuteText(id) {
+  const node = $(id);
+  return node ? String(node.value || '').trim() : '';
+}
+
+function designAcuteEnabledRules() {
+  const boxes = document.querySelectorAll('#design-acute-rules [data-enable-rule]');
+  if (!boxes.length) return designAcuteState.enabledRules.slice();
+  return [...boxes].filter((box) => box.checked).map((box) => box.dataset.enableRule);
+}
+
+/* b-777：勾选中的覆盖 → ``{rule_id: 理由}``；没有控件时返回 null（=不提交该键）。 */
+function designAcuteOverridesPayload() {
+  const boxes = document.querySelectorAll('#design-acute-rules [data-override-rule]');
+  if (!boxes.length) return null;
+  const result = {};
+  boxes.forEach((box) => {
+    const ruleId = box.dataset.overrideRule;
+    const reasonInput = document.querySelector(
+      `#design-acute-rules [data-override-reason="${ruleId}"]`,
+    );
+    if (box.checked) {
+      result[ruleId] = (reasonInput && reasonInput.value.trim()) || '';
+    }
+  });
+  return result;
+}
+
+function designAcuteVehiclePayload() {
+  const name = designAcuteText('design-acute-vehicle-name');
+  if (!name) return null;
+  const saved = designAcuteState.vehicle || {};
+  const concNode = $('design-acute-vehicle-concentration');
+  const raw = concNode && concNode.value !== '' ? parseFloat(concNode.value) : null;
+  return {
+    entity_id: saved.name === name ? saved.entity_id || null : null,
+    name,
+    concentration: Number.isFinite(raw) ? raw : null,
+    unit: ($('design-acute-vehicle-unit') || {}).value || null,
+    source: ($('design-acute-vehicle-source') || {}).value || 'manual',
+  };
+}
+
+function currentDesignRows() {
+  const rows = [];
+  const priorGroups =
+    shell.designDetail && shell.designDetail.design && shell.designDetail.exp_id === app.state.exp
+      ? shell.designDetail.design.groups || []
+      : [];
+  document.querySelectorAll('#design-groups-body tr').forEach((tr) => {
+    const get = (name) => tr.querySelector(`[data-group="${name}"]`);
+    const doseEl = get('dose');
+    const unitEl = get('dose_unit');
+    const animalsEl = get('animals_per_group');
+    const roleEl = get('role');
+    const id = (get('id') || {}).value || '';
+    /* b-768：列可能按目的声明隐藏——没显示的列不改值，原样带回旧组的对应字段，
+       别让「隐藏」等于「静默清空」。 */
+    const prior = priorGroups.find((group) => group.id === id) || null;
+    /* b-429：本轮界面只编辑剂量与单位；组级助溶剂 / 对照细分先原样带着走，
+       避免保存设计时静默丢字段。b-773：声明了急性组级列时优先读控件，
+       没声明的目的仍按 groupExtra 原样带回旧值。 */
+    const extra = tr.dataset.groupExtra ? JSON.parse(tr.dataset.groupExtra) : {};
+    const controlEl = get('control_type');
+    const usesEl = get('uses_vehicle');
+    const concEl = get('vehicle_concentration');
+    const concUnitEl = get('vehicle_unit');
+    const row = {
+      id,
+      label: (get('label') || {}).value || '',
+      animals_per_group: animalsEl
+        ? parseInt(animalsEl.value, 10)
+        : prior && prior.animals_per_group != null
+          ? prior.animals_per_group
+          : NaN,
+      role: (roleEl && roleEl.value) || (prior && prior.role) || 'test',
+      dose: doseEl
+        ? doseEl.value !== ''
+          ? parseFloat(doseEl.value)
+          : null
+        : prior && prior.dose != null
+          ? prior.dose
+          : null,
+      dose_unit: doseEl
+        ? unitEl && unitEl.value
+          ? unitEl.value
+          : null
+        : (prior && prior.dose_unit) || null,
+      control_type: controlEl ? controlEl.value || null : extra.control_type || null,
+      uses_vehicle: usesEl ? Boolean(usesEl.checked) : Boolean(extra.uses_vehicle),
+      vehicle_concentration: concEl
+        ? concEl.value === ''
+          ? null
+          : parseFloat(concEl.value)
+        : extra.vehicle_concentration == null
+          ? null
+          : extra.vehicle_concentration,
+      vehicle_unit: concUnitEl ? concUnitEl.value || null : extra.vehicle_unit || null,
+    };
+    /* b-768：组级试剂引用只在目的声明了 reagent_refs 时提交；没声明就不带键，
+       服务端按组 id 回落旧值，避免设计页保存抹掉别的入口写过的引用。 */
+    if (shell.designColumns && shell.designColumns.reagent_refs) {
+      const selector = tr.querySelector('[data-role="group-reagents"]');
+      row.reagent_refs = selector ? selectorRefs(selector, 'group') : [];
+    }
+    rows.push(row);
+  });
+  return rows;
+}
+
+function syncDesignTreatnumFromRows() {
+  const el = $('design-treatnum');
+  if (el) el.value = String(document.querySelectorAll('#design-groups-body tr').length);
+}
+
+/* b-627：组内动物数与生物学重复数各自独立，不再随它联动。 */
+
+function addDesignGroupRow(showDose, group) {
+  const tbody = $('design-groups-body');
+  if (!tbody) return;
+  tbody.dataset.showDose = showDose ? '1' : '0';
+  const used = new Set(currentDesignRows().map((row) => row.id));
+  let id = group && group.id;
+  if (!id) {
+    let index = 1;
+    while (used.has(`G${index}`)) index += 1;
+    id = `G${index}`;
+  }
+  const values = {
+    id,
+    /* b-825：组标签可留空——已有组保留原标签（含空串），新行也给空，靠 placeholder 提示。 */
+    label: (group && group.label) || '',
+    animals_per_group:
+      group && group.animals_per_group != null
+        ? group.animals_per_group
+        : designEditorValues().biological || 3,
+    role: (group && group.role) || 'test',
+    dose: group && group.dose != null ? group.dose : null,
+    dose_unit: (group && group.dose_unit) || null,
+  };
+
+  const row = document.createElement('tr');
+  row.dataset.groupExtra = JSON.stringify({
+    control_type: (group && group.control_type) || null,
+    uses_vehicle: Boolean(group && group.uses_vehicle),
+    vehicle_concentration:
+      group && group.vehicle_concentration != null ? group.vehicle_concentration : null,
+    vehicle_unit: (group && group.vehicle_unit) || null,
+  });
+  const textCell = (name, value) => {
+    const td = document.createElement('td');
+    td.dataset.col = name;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.dataset.group = name;
+    input.value = value == null ? '' : String(value);
+    if (name === 'id') input.setAttribute('aria-label', term('shell.design.group_id', '组编号'));
+    if (name === 'label') {
+      input.setAttribute('aria-label', term('shell.design.group_label', '组标签'));
+      input.placeholder = app.term('shell.l3620_0'); /* b-825 */
+    }
+    td.appendChild(input);
+    row.appendChild(td);
+  };
+  textCell('id', values.id);
+  textCell('label', values.label);
+
+  const animalsCell = document.createElement('td');
+  animalsCell.dataset.col = 'animals_per_group';
+  const animalsInput = document.createElement('input');
+  animalsInput.type = 'number';
+  animalsInput.min = '1';
+  animalsInput.dataset.group = 'animals_per_group';
+  animalsInput.setAttribute(
+    'aria-label',
+    term('shell.design.group_animals', '组内动物数'),
+  );
+  animalsInput.value = values.animals_per_group == null ? '' : String(values.animals_per_group);
+  animalsCell.appendChild(animalsInput);
+  row.appendChild(animalsCell);
+
+  const roleCell = document.createElement('td');
+  roleCell.dataset.col = 'role';
+  const roleSelect = document.createElement('select');
+  roleSelect.dataset.group = 'role';
+  roleSelect.setAttribute('aria-label', term('shell.design.group_role', '角色'));
+  ['control', 'test'].forEach((role) => {
+    const option = document.createElement('option');
+    option.value = role;
+    option.textContent = roleLabel(role);
+    roleSelect.appendChild(option);
+  });
+  roleSelect.value = values.role === 'control' ? 'control' : 'test';
+  roleCell.appendChild(roleSelect);
+  row.appendChild(roleCell);
+
+  /* b-881：组级选择器勾选工作液时要同步的输入框；列未声明时为 null（跳过同步）。 */
+  const syncFields = { dose: null, doseUnit: null, vehicle: null, vehicleUnit: null };
+
+  /* b-773：急性组级字段（对照类型 / 用助溶剂 / 组助溶剂浓度）。只在目的声明时出现；
+     未声明时不渲染控件，currentDesignRows 按 groupExtra 原样带回旧值。 */
+  if (shell.designColumns && shell.designColumns.control_type) {
+    const controlCell = document.createElement('td');
+    controlCell.dataset.col = 'control_type';
+    const controlSelect = document.createElement('select');
+    controlSelect.dataset.group = 'control_type';
+    controlSelect.setAttribute('aria-label', term('acute.control_type', '对照类型'));
+    const controlValues = labelValues('acute.control_type');
+    Object.keys(controlValues).forEach((value) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = controlValues[value];
+      controlSelect.appendChild(option);
+    });
+    controlSelect.value = group && group.control_type ? group.control_type : '';
+    const syncControlType = (clear) => {
+      const isControl = roleSelect.value === 'control';
+      controlSelect.disabled = !isControl;
+      if (clear && !isControl) controlSelect.value = '';
+    };
+    roleSelect.addEventListener('change', () => syncControlType(true));
+    /* 首次渲染不清已有值（b-764 口径）：只禁用，用户改角色时才清空。 */
+    syncControlType(false);
+    controlCell.appendChild(controlSelect);
+    row.appendChild(controlCell);
+  }
+
+  if (shell.designColumns && shell.designColumns.uses_vehicle) {
+    const vehicleCell = document.createElement('td');
+    vehicleCell.dataset.col = 'uses_vehicle';
+    const labelEl = document.createElement('label');
+    labelEl.className = 'inline-check';
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.dataset.group = 'uses_vehicle';
+    check.setAttribute('aria-label', term('acute.uses_vehicle', '用助溶剂'));
+    check.checked = Boolean(group && group.uses_vehicle);
+    labelEl.appendChild(check);
+    labelEl.appendChild(document.createTextNode(term('acute.uses_vehicle', '用助溶剂')));
+    vehicleCell.appendChild(labelEl);
+    row.appendChild(vehicleCell);
+  }
+
+  if (shell.designColumns && shell.designColumns.vehicle_concentration) {
+    const concCell = document.createElement('td');
+    concCell.dataset.col = 'vehicle_concentration';
+    const concWrap = document.createElement('div');
+    concWrap.className = 'unit-field';
+    const concInput = document.createElement('input');
+    concInput.type = 'number';
+    concInput.min = '0';
+    concInput.step = 'any';
+    concInput.dataset.group = 'vehicle_concentration';
+    concInput.setAttribute('aria-label', term('acute.vehicle_concentration', '助溶剂浓度'));
+    concInput.value = group && group.vehicle_concentration != null
+      ? String(group.vehicle_concentration)
+      : '';
+    concWrap.appendChild(concInput);
+    const concUnit = document.createElement('select');
+    concUnit.dataset.group = 'vehicle_unit';
+    concUnit.className = 'unit-field-unit';
+    concUnit.setAttribute('aria-label', term('acute.vehicle_units'));
+    fillUnitOptions(concUnit, 'acute.vehicle_units', (group && group.vehicle_unit) || 'vol%');
+    concWrap.appendChild(concUnit);
+    concCell.appendChild(concWrap);
+    row.appendChild(concCell);
+    syncFields.vehicle = concInput;
+    syncFields.vehicleUnit = concUnit;
+  }
+
+  if (showDose) {
+    const doseCell = document.createElement('td');
+    doseCell.dataset.col = 'dose';
+    const doseWrap = document.createElement('div');
+    doseWrap.className = 'unit-field';
+    const doseInput = document.createElement('input');
+    doseInput.type = 'number';
+    doseInput.step = '0.01';
+    doseInput.min = '0';
+    doseInput.dataset.group = 'dose';
+    doseInput.setAttribute('aria-label', term('shell.design.group_dose', '剂量'));
+    doseInput.value = values.dose == null ? '' : String(values.dose);
+    doseWrap.appendChild(doseInput);
+    const unitSelect = document.createElement('select');
+    unitSelect.dataset.group = 'dose_unit';
+    unitSelect.setAttribute(
+      'aria-label',
+      term('shell.design.group_dose_unit', '剂量单位'),
+    );
+    fillUnitOptions(unitSelect, 'shell.design.dose_units', values.dose_unit || 'mg/l');
+    doseWrap.appendChild(unitSelect);
+    doseCell.appendChild(doseWrap);
+    row.appendChild(doseCell);
+    syncFields.dose = doseInput;
+    syncFields.doseUnit = unitSelect;
+  }
+
+  /* b-768：组级试剂引用（工作液 / 试剂盒 / 缓冲液）——补充实验级母液，不覆盖。 */
+  if (shell.designColumns && shell.designColumns.reagent_refs) {
+    const reagentCell = document.createElement('td');
+    reagentCell.dataset.col = 'reagent_refs';
+    const selector = buildReagentSelector('group', group && group.reagent_refs, {
+      library: shell.designLibrary || [],
+      placeholder: term('shell.design.reagents_none', '未选择'),
+      onPick: (item) => syncGroupFromReagent(item, syncFields),
+    });
+    reagentCell.appendChild(selector);
+    row.appendChild(reagentCell);
+  }
+
+  const actionCell = document.createElement('td');
+  actionCell.dataset.col = 'actions';
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'secondary mini-btn';
+  remove.textContent = term('shell.design.remove_group', '删除本组');
+  remove.addEventListener('click', () => {
+    row.remove();
+    syncDesignTreatnumFromRows();
+  });
+  actionCell.appendChild(remove);
+  row.appendChild(actionCell);
+
+  tbody.appendChild(row);
+  syncDesignTreatnumFromRows();
+}
+
+function syncDesignRowsToTreatnum() {
+  const rowCount = document.querySelectorAll('#design-groups-body tr').length;
+  const target = designEditorValues().treatnum;
+  if (!Number.isInteger(target) || target < 1) return;
+  const showDose = $('design-groups-body').dataset.showDose === '1';
+  while (document.querySelectorAll('#design-groups-body tr').length < target) {
+    addDesignGroupRow(showDose);
+  }
+  while (document.querySelectorAll('#design-groups-body tr').length > target) {
+    const rows = document.querySelectorAll('#design-groups-body tr');
+    rows[rows.length - 1].remove();
+  }
+  if (rowCount !== target) syncDesignTreatnumFromRows();
+}
+
+function showDesignStatus(text, isError) {
+  const el = $('design-edit-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+  el.classList.toggle('is-error', Boolean(isError));
+  el.classList.toggle('is-ok', Boolean(text && !isError));
+}
+
+/** b-434：设计与输入的完整性校验；返回问题、字段级红字目标与提交所需的值。 */
+function collectDesignProblems() {
+  const values = designEditorValues();
+  const rows = currentDesignRows();
+  const rowEls = Array.from(document.querySelectorAll('#design-groups-body tr'));
+  const problems = [];
+  const invalid = [];
+  const mark = (selector) => {
+    const node = $(selector);
+    if (node) invalid.push(node);
+  };
+  if (!Number.isInteger(values.treatnum) || values.treatnum < 1) {
+    problems.push(`${term('shell.design.treatnum', '处理数')}必须是正整数`);
+    mark('design-treatnum');
+  }
+  if (!Number.isInteger(values.biological) || values.biological < 1) {
+    problems.push(`${term('shell.design.biological', '生物学重复数')}必须是正整数`);
+    mark('design-biological');
+  }
+  if (!Number.isInteger(values.technical) || values.technical < 1) {
+    problems.push(`${term('shell.design.technical', '技术重复数')}必须是正整数`);
+    mark('design-technical');
+  }
+  rows.forEach((row, index) => {
+    const tr = rowEls[index];
+    const field = (name) => (tr ? tr.querySelector(`[data-group="${name}"]`) : null);
+    if (!row.id) {
+      problems.push(app.msg('shell.l3839_0', { index: index + 1 }));
+      invalid.push(field('id'));
+    }
+    /* b-825：组标签可留空——不再拦空 label（记录列会退回只用组编号）。 */
+    if (!Number.isInteger(row.animals_per_group) || row.animals_per_group < 1) {
+      problems.push(app.msg('shell.l3844_0', { index: index + 1 }));
+      invalid.push(field('animals_per_group'));
+    }
+  });
+  if (Number.isInteger(values.treatnum) && values.treatnum !== rows.length) {
+    problems.push(app.msg('shell.l3849_0', { treatnum: values.treatnum, length: rows.length }));
+    mark('design-treatnum');
+  }
+  if (!rows.length) problems.push(app.msg('shell.l3852_0'));
+  /* b-627：组内动物数与生物学重复数各自独立，不做相等校验。 */
+  return { values, rows, problems, invalid: invalid.filter(Boolean) };
+}
+
+function markDesignInvalid(elements) {
+  document
+    .querySelectorAll('#design-content .is-error')
+    .forEach((node) => node.classList.remove('is-error'));
+  elements.forEach((node) => node.classList.add('is-error'));
+}
+
+async function saveDesign() {
+  const expId = app.state.exp;
+  if (!app.state.project || !expId) {
+    showDesignStatus(term('shell.disabled.no_experiment', '先选实验'), true);
+    return;
+  }
+  /* 显式保存立即执行；取消排队的自动保存，避免同一状态写两次。 */
+  clearTimeout(designAutosaveTimer);
+  designAutosaveTimer = null;
+  const { values, rows, problems, invalid } = collectDesignProblems();
+  if (problems.length) {
+    markDesignInvalid(invalid);
+    showDesignStatus(problems.join('；'), true);
+    return;
+  }
+  const summary =
+    app.msg('shell.l3880_0', { length: rows.length, biological: values.biological, technical: values.technical });
+  app.askConfirm(
+    app.msg('shell.l3882_0', { summary: summary, expId: expId }),
+    async () => {
+      app.closeConfirm();
+      try {
+        const body = await app.api(
+          '/api/experiment/design',
+          app.postOptions(designWritePayload(values, rows)),
+        );
+        app.notify(`${term('shell.design.saved', '设计已保存')}：${body.data.treatnum} 组`);
+        markSaved();
+        markDesignInvalid([]);
+        shell.designDetail = null;
+        if (app.state.onContextChanged) app.state.onContextChanged();
+        await renderDesign();
+        showDesignStatus(term('shell.design.saved', '设计已保存'), false);
+      } catch (err) {
+        app.handleError(err);
+        const details = err && err.body && err.body.error && err.body.error.details;
+        const issues = details && details.issues;
+        if (issues && issues.length) {
+          showDesignStatus(
+            issues.map((issue) => `${issue.path}：${issue.message}`).join('；'),
+            true,
+          );
+        }
+      }
+    },
+  );
+}
+
+/* ---------------- 设计态自动保存 + 撤销快照（b-434） ---------------- */
+const DESIGN_AUTOSAVE_MS = 500;
+let designAutosaveTimer = null;
+let designSaveInFlight = false;
+let designSaveQueued = false;
+
+function scheduleDesignAutosave() {
+  if (!app.state.project || !app.state.exp) return;
+  clearTimeout(designAutosaveTimer);
+  designAutosaveTimer = setTimeout(() => {
+    designAutosaveTimer = null;
+    autoSaveDesign();
+  }, DESIGN_AUTOSAVE_MS);
+}
+
+/** b-775：设计落盘后重取一次判据，刷新覆盖候选（改浓度组 → 新触发的判据不必重开页面）。
+ * 只重建判据区（``loadDesignAcuteRules``），不动其它 DOM；正在判据区里输入或还有
+ * 排队的保存时跳过——留到下一次保存后的重取，避免输入态被清掉。
+ */
+async function refreshDesignAcuteRules() {
+  if (designSaveQueued) return;
+  const block = $('design-acute-block');
+  const rulesHost = $('design-acute-rules');
+  if (!block || block.hidden || !rulesHost) return;
+  const active = document.activeElement;
+  if (active && rulesHost.contains(active)) return;
+  await loadDesignAcuteRules(rulesHost);
+}
+
+/** 校验通过才落盘；失败保留用户输入并标红，不重渲染。 */
+async function autoSaveDesign() {
+  const expId = app.state.exp;
+  if (!app.state.project || !expId) return;
+  if (designSaveInFlight) {
+    designSaveQueued = true;
+    return;
+  }
+  const { values, rows, problems, invalid } = collectDesignProblems();
+  if (problems.length) {
+    markDesignInvalid(invalid);
+    showDesignStatus(
+      `${term('shell.design.save_failed', '保存失败')}（校验未通过）：${problems.join('；')}`,
+      true,
+    );
+    return;
+  }
+  markDesignInvalid([]);
+  designSaveInFlight = true;
+  showDesignStatus(term('shell.design.autosaving', '保存中…'), false);
+  try {
+    await app.api(
+      '/api/experiment/design',
+      app.postOptions(designWritePayload(values, rows)),
+    );
+    markSaved();
+    showDesignStatus(
+      `${term('shell.design.autosaved', '已保存')} ${new Date().toLocaleTimeString()}`,
+      false,
+    );
+    if (app.state.onContextChanged) app.state.onContextChanged();
+    refreshDesignAcuteRules();
+  } catch (err) {
+    const body = err && err.body ? err.body : null;
+    const error = body && body.error ? body.error : null;
+    const details = error && error.details;
+    const issues = details && details.issues;
+    const message = issues && issues.length
+      ? issues.map((issue) => `${issue.path}：${issue.message}`).join('；')
+      : (error && error.message) || (err && err.message) || app.msg('shell.l3980_0');
+    showDesignStatus(
+      `${term('shell.design.save_failed', '保存失败')}（校验未通过）：${message}`,
+      true,
+    );
+    app.pushProblem({
+      code: error ? error.code : '',
+      message,
+      action: error ? error.action : app.msg('shell.l3988_0'),
+      severity: 'error',
+    });
+  } finally {
+    designSaveInFlight = false;
+    if (designSaveQueued) {
+      designSaveQueued = false;
+      scheduleDesignAutosave();
+    }
+  }
+}
+
+/** 输入框内的 Ctrl+Z 不拦截（保留原生撤销）；只在设计面板聚焦时接管。 */
+function designShortcutBlocked() {
+  const active = document.activeElement;
+  if (active) {
+    if (active.isContentEditable) return true;
+    const tag = (active.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+  }
+  if ($('confirm-panel') && !$('confirm-panel').hidden) return true;
+  if ($('copy-alias-panel') && !$('copy-alias-panel').hidden) return true;
+  if ($('copy-alias-input') && active === $('copy-alias-input')) return true;
+  return !(activeDescriptor() && activeDescriptor().designEditor);
+}
+
+function snapshotClock(savedAt) {
+  if (!savedAt) return app.term('shell.l4015_0');
+  const moment = new Date(savedAt);
+  return Number.isNaN(moment.getTime()) ? savedAt : moment.toLocaleTimeString();
+}
+
+async function applyDesignSnapshot(mode, payload) {
+  try {
+    const body = await app.api(
+      '/api/experiment/design/undo',
+      app.postOptions({ ...payload, mode, apply: true }),
+    );
+    markSaved();
+    const verb = mode === 'redo' ? app.term('shell.l4027_0') : app.term('shell.l4027_1');
+    app.notify(app.msg('shell.l4028_0', { verb: verb, saved_at: snapshotClock(body.data.saved_at) }));
+    shell.designDetail = null;
+    await renderDesign();
+    showDesignStatus(
+      app.msg('shell.l4032_0', { verb: verb, saved_at: snapshotClock(body.data.saved_at) }),
+      false,
+    );
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+async function undoDesign() {
+  const expId = app.state.exp;
+  if (!app.state.project || !expId) return;
+  if (designSaveInFlight) {
+    showDesignStatus(app.msg('shell.l4044_0'), true);
+    return;
+  }
+  try {
+    const body = await app.api(
+      '/api/experiment/design/undo',
+      app.postOptions({ path: app.state.project, exp: expId, mode: 'undo', apply: false }),
+    );
+    if (!body.data.can_undo) {
+      showDesignStatus(term('shell.design.undo_none', '没有可回退的快照'), true);
+      return;
+    }
+    const target = body.data.target || {};
+    clearTimeout(designAutosaveTimer);
+    designAutosaveTimer = null;
+    app.askConfirm(
+      app.msg('shell.l4060_0', { expId: expId, saved_at: snapshotClock(target.saved_at) }) +
+        app.msg('shell.l4061_0', { groups: target.groups || 0 }),
+      () => {
+        app.closeConfirm();
+        applyDesignSnapshot('undo', { path: app.state.project, exp: expId });
+      },
+    );
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+async function redoDesign() {
+  const expId = app.state.exp;
+  if (!app.state.project || !expId) return;
+  if (designSaveInFlight) {
+    showDesignStatus(app.msg('shell.l4076_0'), true);
+    return;
+  }
+  try {
+    const body = await app.api(
+      '/api/experiment/design/undo',
+      app.postOptions({ path: app.state.project, exp: expId, mode: 'redo', apply: false }),
+    );
+    if (!body.data.can_redo) {
+      showDesignStatus(term('shell.design.redo_none', '没有可回退撤销的快照'), true);
+      return;
+    }
+    const target = body.data.target || {};
+    app.askConfirm(
+      app.msg('shell.l4090_0', { expId: expId, saved_at: snapshotClock(target.saved_at) }) +
+        app.msg('shell.l4091_0', { groups: target.groups || 0 }),
+      () => {
+        app.closeConfirm();
+        applyDesignSnapshot('redo', { path: app.state.project, exp: expId });
+      },
+    );
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+async function renderDesign() {
+  const empty = $('design-empty');
+  const content = $('design-content');
+  if (content) content.dataset.designPending = '1';
+  shell.designColumns = null;
+  shell.designLibrary = [];
+  shell.designExpRefs = [];
+  const expId = app.state.exp;
+  $('design-title').textContent = expId
+    ? `${viewTitle('design')} · ${expName(expId)}`
+    : viewTitle('design');
+  setTabTitle('design', $('design-title').textContent);
+  const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
+  if (!app.state.project || !exp) {
+    empty.hidden = false;
+    content.hidden = true;
+    if (content) content.dataset.designPending = '0';
+    shell.designDetail = null;
+    return;
+  }
+  empty.hidden = true;
+  content.hidden = false;
+  try {
+    const body = await app.api(
+      app.withQuery('/api/experiment', { path: app.state.project, exp: expId }),
+    );
+    const detail = body.data;
+    shell.designDetail = detail;
+    const design = detail.design || {};
+    const groups = Array.isArray(design.groups) ? design.groups : [];
+    const replicates = design.replicates || {};
+    const biological = replicates.biological == null ? 3 : replicates.biological;
+    const technical = replicates.technical == null ? 3 : replicates.technical;
+    /* b-768（B-2）：设计字段显隐按目的声明走——真源是 /api/experiment-types
+       的 design_fields，前端不判断 purpose 字面串；声明缺失/不可用时兜底既有列。 */
+    const typeKey = detail.purpose || detail.type || (exp && exp.type);
+    const typeInfo = app.state.experimentTypes
+      ? app.state.experimentTypes[typeKey]
+      : null;
+    const columns = designFieldVisibility(typeInfo && typeInfo.design_fields);
+    shell.designColumns = columns;
+    shell.designLibrary = columns.reagent_refs
+      ? await loadDesignReagentLibrary()
+      : [];
+    /* b-768：route 改成可写控件（实验级），与「其它设计」不再有第二处只读展示。
+       本轮无条件显示——目前没有目的声明 route，按声明显隐会让它永远写不进去。 */
+    const routeInput = $('design-route');
+    if (routeInput) routeInput.value = design.route == null ? '' : String(design.route);
+    renderDesignReagents(design, shell.designLibrary, columns);
+    /* b-773：急性区块（声明了急性字段的目的才有）；与通用区块共用同一次保存。 */
+    renderDesignAcute(design, columns);
+    /* b-812：慢性区块（声明了慢性字段的目的才有）；同一页、同一次保存。 */
+    renderDesignChronic(design, columns);
+    /* b-762：剂量列默认显示（用户 2026-12-08 拍板）——没填 dose 的组留空即可；
+       不再按「有没有组填了剂量」决定是否显示，否则默认新建设计里根本没有剂量入口。 */
+    const showDose = columns.dose !== false;
+    $('design-treatnum').value = String(groups.length || 1);
+    $('design-biological').value = String(biological);
+    $('design-technical').value = String(technical);
+    const tbody = $('design-groups-body');
+    tbody.innerHTML = '';
+    if (groups.length) {
+      groups.forEach((group) =>
+        addDesignGroupRow(showDose, {
+          id: group.id,
+          label: group.label,
+          animals_per_group:
+            group.animals_per_group == null ? biological : group.animals_per_group,
+          role: group.role,
+          dose: group.dose,
+          dose_unit: group.dose_unit,
+          control_type: group.control_type,
+          uses_vehicle: group.uses_vehicle,
+          vehicle_concentration: group.vehicle_concentration,
+          vehicle_unit: group.vehicle_unit,
+          reagent_refs: group.reagent_refs,
+        }),
+      );
+    } else {
+      addDesignGroupRow(showDose, {
+        id: 'G1',
+        label: app.term('shell.l4183_0'),
+        animals_per_group: biological,
+        role: 'test',
+      });
+    }
+    applyDesignColumns(columns);
+    /* b-773：从设计子树的「急性设计」节点进来时，滚到急性区块（同一页，不是新页面）。 */
+    if (shell.designFocus === 'acute' && !$('design-acute-block').hidden) {
+      $('design-acute-block').scrollIntoView({ block: 'start' });
+      const first = $('design-acute-phase');
+      if (first) first.focus();
+    }
+    /* b-812：从「慢性设计」节点进来时滚到慢性区块。 */
+    if (shell.designFocus === 'chronic' && !$('design-chronic-block').hidden) {
+      $('design-chronic-block').scrollIntoView({ block: 'start' });
+      const first = $('design-chronic-period');
+      if (first) first.focus();
+    }
+    shell.designFocus = null;
+    const view = designRows(detail.design);
+    const phaseEntry = app.state.labels['shell.design.phase_values'];
+    const phaseValue = view.phase || 'definitive';
+    const phaseText =
+      (phaseEntry && phaseEntry.values && phaseEntry.values[phaseValue]) || '—';
+    const hoursText =
+      view.observationHours == null ? '—' : app.msg('shell.l4208_0', { observationHours: view.observationHours });
+    const vehicleText = view.vehicle && view.vehicle.name
+      ? `${view.vehicle.name}${
+          view.vehicle.concentration == null
+            ? ''
+            : ` ${view.vehicle.concentration}${view.vehicle.unit || ''}`
+        }`
+      : '—';
+    metaRows($('design-details'), [
+      [term('shell.design.n_per_group', '每组数量'), view.nPerGroup],
+      [term('shell.design.duration', '实验周期'), view.duration],
+      [term('shell.design.phase', '阶段'), phaseText],
+      [term('shell.design.observation_hours', '观察期（小时）'), hoursText],
+      [term('shell.design.vehicle', '助溶剂'), vehicleText],
+      [term('shell.design.observation', '观察指标'), view.observation.join('、')],
+      [term('shell.design.protocol', '实验流程'), view.protocol.join('；')],
+    ]);
+    showDesignStatus('');
+  } catch (err) {
+    app.handleError(err);
+  }
+  if (content) {
+    content.dataset.designPending = '0';
+    content.dataset.designReady = String(Date.now());
+  }
+  updateStatus();
+  applyMenuContext();
+}
+
+function roleLabel(role) {
+  const entry = app.state.labels['shell.design.role_values'];
+  if (entry && entry.values && role && entry.values[role]) return entry.values[role];
+  return role || '—';
+}
+
+/** 单次运行详情视图（b-485）：标题「时间 · 摘要」，内容由 app.loadRunDetail 填充。 */
+function renderRunDetail(tab) {
+  $('run-title').textContent = (tab && tab.title) || viewTitle('run');
+  updateStatus();
+  applyMenuContext();
+  if (tab && tab.key) app.loadRunDetail(tab.key);
+}
+
+/** 右栏点一条运行记录：按 run id 开标签页；已开则切过去（身份 = run id）。 */
+function openRunTab(run, forceNew) {
+  const title = `${shortTime(run.created_at)} · ${
+    run.summary || app.runStatusLabel(run.status)
+  }`;
+  activateView('run', { key: run.run_id, title, forceNew: Boolean(forceNew) });
+}
+
+/** 右栏运行记录当前上下文（project + exp）；同一实验的板切换不应重复请求。 */
+function runsContextKey() {
+  return `${app.state.project || ''}\u0000${app.state.exp || ''}`;
+}
+
+/** 显式刷新右栏运行记录，并记住这次加载的上下文。 */
+function refreshRunsList() {
+  shell.runsContextKey = runsContextKey();
+  app.refreshRuns();
+}
+
+/** 当前实验的列表已加载过就跳过（例如 selectExperiment 刚刷过，概览不再重复请求）。 */
+function refreshRunsIfContextChanged() {
+  if (shell.runsContextKey === runsContextKey()) return;
+  refreshRunsList();
+}
+
+/**
+ * 切实验的汇聚点（b-486）：onDataChanged 与 activateExperiment 都会调用。
+ * 只在右栏打开且停在「运行记录」页签、且 project/exp 真的变了时才请求，
+ * 避免板切换 / 保存运行等同一实验动作重复打 /api/runs。
+ */
+function refreshRunsOnExperimentChange() {
+  const panel = $('right-panel');
+  if (!panel || panel.classList.contains('hidden')) return;
+  const active = document.querySelector('.right-panel-tab.active');
+  if (!active || active.dataset.rightTab !== 'runs') return;
+  if (shell.runsContextKey === runsContextKey()) return;
+  refreshRunsList();
+}
+
+/** 概览「查看明细」/ 欢迎页运行记录卡：展开右栏并切到运行记录页签。 */
+function openRightPanelRuns() {
+  /* setRightPanelTab('runs') 已经会刷新列表，这里不再重复请求。 */
+  setRightPanelTab('runs');
+  if ($('right-panel').classList.contains('hidden')) toggleRightPanel(true);
+}
+
+/* ---------------- 底部面板 ---------------- */
+function setPanelTab(name) {
+  shell.panelTab = name;
+  document.querySelectorAll('.panel-tab').forEach((tab) => {
+    const active = tab.dataset.panelTab === name;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  $('problems-list').hidden = name !== 'problems';
+  $('problems-empty').hidden =
+    name !== 'problems' || ($('problems-list').children.length > 0);
+  $('output-log').hidden = name !== 'output';
+  $('output-empty').hidden = name !== 'output' || Boolean($('output-log').textContent.trim());
+}
+
+function togglePanel(force) {
+  const panel = $('panel');
+  const collapsed = force === undefined ? !panel.classList.contains('collapsed') : force;
+  panel.classList.toggle('collapsed', collapsed);
+  $('panel-toggle').setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  $('panel-toggle').setAttribute('aria-label', collapsed ? app.term('shell.l4317_0') : app.term('shell.l4317_1'));
+  if (collapsed) {
+    panel.style.height = '';
+    persist({ panel_height: 0 });
+  } else {
+    const height = shell.uiState.panel_height || 220;
+    panel.style.height = `${height}px`;
+    persist({ panel_height: height });
+  }
+  syncMenuChecks();
+}
+
+function toggleExplorer(force) {
+  const explorer = $('explorer');
+  const hidden = force === undefined ? !explorer.classList.contains('hidden') : !force;
+  explorer.classList.toggle('hidden', hidden);
+  document
+    .querySelector('[data-activity="explorer"]')
+    .classList.toggle('active', !hidden);
+  syncMenuChecks();
+  persist({ explorer_collapsed: hidden });
+}
+
+/** 视图菜单勾选态 + 顶栏布局按钮（b-493）：两者都显示当前开合，共用一次计算。 */
+function syncMenuChecks() {
+  const explorer = $('explorer');
+  const panel = $('panel');
+  const rightPanel = $('right-panel');
+  const states = [
+    ['explorer', !explorer.classList.contains('hidden')],
+    ['panel', !panel.classList.contains('collapsed')],
+    ['right-panel', Boolean(rightPanel && !rightPanel.classList.contains('hidden'))],
+  ];
+  const menuSelectors = {
+    explorer: '[data-action="toggle-explorer"]',
+    panel: '[data-action="toggle-panel"]',
+    'right-panel': '[data-action="toggle-right-panel"]',
+  };
+  states.forEach(([key, checked]) => {
+    const button = document.querySelector(menuSelectors[key]);
+    if (!button) return;
+    button.setAttribute('aria-checked', checked ? 'true' : 'false');
+    button.dataset.checked = checked ? 'true' : 'false';
+  });
+  syncLayoutButtons(states);
+}
+
+/** 顶栏布局按钮：复用三个现有 toggle 的显隐状态，不新造状态。 */
+const LAYOUT_BUTTONS = [
+  ['explorer', 'toggle-explorer'],
+  ['panel', 'toggle-panel'],
+  ['right-panel', 'toggle-right-panel'],
+];
+
+function syncLayoutButtons(states) {
+  const pressed = Object.fromEntries(states);
+  LAYOUT_BUTTONS.forEach(([layout, commandId]) => {
+    const button = document.querySelector(`.layout-btn[data-layout="${layout}"]`);
+    if (!button) return;
+    button.setAttribute('aria-pressed', pressed[layout] ? 'true' : 'false');
+    const chord = settingsPanel.effectiveChord(commandId);
+    const name = app.opt('shell.toggle', layout);
+    const label = chord ? `${name}（${chord}）` : name;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  });
+}
+
+/* ---------------- 右侧栏（b-481 / b-526） ----------------
+ * 页签集合由 slot_registry 的右栏页签注册表派生；index.html 里的三个内置页签骨架保持
+ * 不变，syncRightPanelTabs 只补齐后注册的页签（按钮 + section），并给新 section 声明
+ * 静态 slot 挂载点。setRightPanelTab 对未知页签仍回退 assets（b-485 行为保留）。
+ */
+const RIGHT_PANEL_MIN_WIDTH = 220;
+const RIGHT_PANEL_MAX_WIDTH = 640;
+
+function clampRightPanelWidth(width) {
+  const value = Number.isFinite(Number(width)) ? Number(width) : 320;
+  return Math.round(Math.min(RIGHT_PANEL_MAX_WIDTH, Math.max(RIGHT_PANEL_MIN_WIDTH, value)));
+}
+
+function applyRightPanelWidth(width) {
+  const panel = $('right-panel');
+  if (!panel) return;
+  panel.style.width = `${clampRightPanelWidth(width)}px`;
+}
+
+/** 注册的右栏页签 → DOM：内置的按钮 / section 已在 index.html，缺的由宿主补建。 */
+const wiredRightTabs = new WeakSet();
+
+function syncRightPanelTabs() {
+  if (typeof document === 'undefined') return;
+  const list = document.querySelector('.right-panel-tabs');
+  const body = document.querySelector('.right-panel-body');
+  if (!list || !body) return;
+  registeredRightPanelTabs().forEach((tab, index) => {
+    let button = list.querySelector(`[data-right-tab="${tab.id}"]`);
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'right-panel-tab';
+      button.dataset.rightTab = tab.id;
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-selected', 'false');
+      button.textContent = app.term(tab.label, tab.label);
+      const anchor = list.children[index] || null;
+      if (anchor) list.insertBefore(button, anchor);
+      else list.appendChild(button);
+    } else {
+      /* 运行期 registerRightPanelTab(..., {replace:true})：文字跟着新描述符走，
+       * 不留旧标签（b-537 ③）。 */
+      button.textContent = app.term(tab.label, tab.label);
+    }
+    if (!wiredRightTabs.has(button)) {
+      button.addEventListener('click', () => setRightPanelTab(tab.id));
+      wiredRightTabs.add(button);
+    }
+    if (!body.querySelector(`[data-right-view="${tab.id}"]`)) {
+      const section = document.createElement('section');
+      section.id = `right-tab-${tab.id}`;
+      section.className = 'right-panel-view';
+      section.dataset.rightView = tab.id;
+      section.setAttribute('role', 'tabpanel');
+      section.hidden = true;
+      body.appendChild(section);
+    }
+    /* 每个页签 section 都是 refill 挂载点（b-528）：页签若同时定义了 render，
+     * setRightPanelTab 会 section.innerHTML 重填，静态区域会被抹掉；refill 让
+     * MutationObserver 在清空后把宿主自有的 slot 区域挂回，插件内容不丢。 */
+    const hostId = `right.${tab.id}`;
+    if (!hasSlotHost(hostId)) {
+      declareSlotHost({
+        id: hostId,
+        kind: 'refill',
+        view: null,
+        selector: `#right-tab-${tab.id}`,
+      });
+    }
+    /* 当前正显示的页签被 replace：立刻按新 render 重填，不留旧 DOM（b-537 ③）。 */
+    if (button.classList.contains('active')) {
+      setRightPanelTab(tab.id, { silent: true });
+    }
+  });
+  mountSlotHosts();
+}
+
+/* b-529：导出给行为测试用——「未注册页签名回退 assets」的 DOM 断言要真的调它。
+ * 这是宿主内部操作，不进插件 API（P6 收窄导出面时一并评估）。 */
+export function setRightPanelTab(name, options) {
+  const tabId = hasRightPanelTab(name) ? name : 'assets';
+  document.querySelectorAll('.right-panel-tab').forEach((button) => {
+    const active = button.dataset.rightTab === tabId;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.right-panel-view').forEach((view) => {
+    view.hidden = view.dataset.rightView !== tabId;
+  });
+  if (hasRightPanelTab(tabId)) {
+    const tab = getRightPanelTab(tabId);
+    if (typeof tab.render === 'function') {
+      const section = document.querySelector(`[data-right-view="${tabId}"]`);
+      if (section) {
+        section.innerHTML = String(
+          tab.render(
+            Object.freeze({
+              view: null,
+              host: section,
+              term,
+              state: readOnlyState(),
+              navigate,
+            }),
+          ) || '',
+        );
+      }
+    }
+    /* b-485：切到运行记录页签就重新拉一次，避免停在上一个实验的列表。 */
+    if (typeof tab.onActivate === 'function') tab.onActivate();
+  }
+  if (!(options && options.silent)) persist({ right_panel_tab: tabId });
+}
+
+/* 内置页签在模块加载时登记（P6 运行期插件走同一个 registerRightPanelTab）。
+ * 注册后监听器立即补齐 DOM，所以运行期注册的新页签会出现在页签栏。 */
+setRightPanelTabsListener(() => syncRightPanelTabs());
+setSlotsListener(() => {
+  mountSlotHosts();
+  /* 插件在 boot 之后才注册 slot（b-611）：分析视图下让插件清单顶替宿主兜底清单。 */
+  if (shell.activeView === 'analysis') renderRightInfo('analysis');
+});
+registerRightPanelTab({
+  id: 'runs',
+  label: 'shell.l4508_0',
+  order: 0,
+  onActivate: () => refreshRunsList(),
+});
+registerRightPanelTab({ id: 'assets', label: 'shell.l4512_0', order: 1 });
+registerRightPanelTab({ id: 'terms', label: 'shell.l4513_0', order: 2 });
+
+/* 受控导航注入（b-526）：复用宿主既有流程，不给插件裸写 state。 */
+configureSlotHost({
+  view: (viewId, options) => activateView(viewId, options),
+  experiment: async (expId) => {
+    selectExperiment(expId);
+    await app.loadPlates();
+  },
+  plate: (expId, plateId) => openBoard(expId, plateId, {}),
+  project: () => openOpenDialog(),
+});
+
+function toggleRightPanel(force) {
+  const panel = $('right-panel');
+  const open = force === undefined ? panel.classList.contains('hidden') : Boolean(force);
+  panel.classList.toggle('hidden', !open);
+  const button = document.querySelector('[data-activity="right-panel"]');
+  if (button) button.classList.toggle('active', open);
+  if (open) {
+    const active = document.querySelector('.right-panel-tab.active');
+    if (active && active.dataset.rightTab === 'runs') refreshRunsList();
+  }
+  syncMenuChecks();
+  persist({ right_panel_open: open });
+}
+
+/** 左边缘拖宽：拖动中只改样式，松手才落盘（不每帧写盘）。 */
+function bindRightPanelResizer() {
+  const resizer = $('right-panel-resizer');
+  const panel = $('right-panel');
+  if (!resizer || !panel) return;
+  let dragging = false;
+  let startX = 0;
+  let startWidth = 0;
+  resizer.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    startX = event.clientX;
+    startWidth = panel.getBoundingClientRect().width;
+    resizer.setPointerCapture(event.pointerId);
+    document.body.classList.add('right-panel-resizing');
+    event.preventDefault();
+  });
+  resizer.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    applyRightPanelWidth(startWidth + (startX - event.clientX));
+  });
+  const finish = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    if (resizer.hasPointerCapture(event.pointerId)) {
+      resizer.releasePointerCapture(event.pointerId);
+    }
+    document.body.classList.remove('right-panel-resizing');
+    persist({ right_panel_width: clampRightPanelWidth(panel.getBoundingClientRect().width) });
+  };
+  resizer.addEventListener('pointerup', finish);
+  resizer.addEventListener('pointercancel', finish);
+}
+
+/* ---------------- 菜单 ---------------- */
+function closeMenus() {
+  document.querySelectorAll('.menu-trigger').forEach((trigger) => {
+    trigger.setAttribute('aria-expanded', 'false');
+    const list = trigger.parentElement.querySelector('.menu-list');
+    if (list) list.hidden = true;
+  });
+}
+
+function toggleMenu(trigger) {
+  const expanded = trigger.getAttribute('aria-expanded') === 'true';
+  closeMenus();
+  syncMenuChecks();
+  applyMenuContext();
+  trigger.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+  const list = trigger.parentElement.querySelector('.menu-list');
+  if (list) list.hidden = expanded;
+}
+
+function openOpenDialog() {
+  $('project-path').value = app.state.project || '';
+  $('open-dialog').showModal();
+  $('project-path').focus();
+}
+
+function openNewProjectDialog() {
+  $('new-project-path').value = '';
+  $('new-study-id').value = '';
+  $('new-project-dialog').showModal();
+  $('new-project-path').focus();
+}
+
+async function browseInto(inputId) {
+  const input = $(inputId);
+  try {
+    const body = await app.api(
+      '/api/dialog/folder',
+      app.postOptions({ initial: input.value.trim() }),
+    );
+    if (body.data && body.data.path) {
+      input.value = body.data.path;
+      app.showStatus(app.msg('shell.l4614_0'));
+    } else {
+      app.showStatus(app.msg('shell.l4616_0'));
+    }
+  } catch (err) {
+    app.handleError(err);
+    input.focus();
+  }
+}
+
+async function initProjectFlow() {
+  const path = $('new-project-path').value.trim();
+  if (!path) {
+    app.showStatus(app.msg('shell.l4627_0'), true);
+    $('new-project-path').focus();
+    return;
+  }
+  const payload = { path };
+  const studyId = $('new-study-id').value.trim();
+  if (studyId) payload.study_id = studyId;
+  try {
+    await app.api('/api/project/init', app.postOptions(payload));
+    $('new-project-dialog').close();
+    await openProjectFlow(path);
+  } catch (err) {
+    app.handleError(err);
+  }
+}
+
+/** 当前选中对象（重命名 / 导出用）：优先看树里选中的节点，其次看板编辑器状态。 */
+function selectedObject() {
+  const nodeId = shell.selectedNodeId || '';
+  const parts = nodeId.split(':');
+  if (parts[0] === 'exp' && parts.length >= 4 && parts[2] === 'plate') {
+    const plateId = parts.slice(3).join(':');
+    const plate = (app.state.plates || []).find((item) => item.id === plateId);
+    return { kind: 'plate', id: plateId, label: plate ? plate.name || plate.id : plateId };
+  }
+  const expId = parts[0] === 'exp' ? parts[1] : app.state.exp;
+  const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
+  if (exp) return { kind: 'experiment', id: exp.exp_id, label: exp.title || exp.exp_id };
+  if (app.state.plate) {
+    const plate = (app.state.plates || []).find((item) => item.id === app.state.plate);
+    return {
+      kind: 'plate',
+      id: app.state.plate,
+      label: plate ? plate.name || plate.id : app.state.plate,
+    };
+  }
+  return null;
+}
+
+function renameSelected() {
+  const target = selectedObject();
+  if (!target) return;
+  app.openRenameDialog(target.kind, target.id, target.label);
+}
+
+function revealSelected() {
+  const nodeId = shell.selectedNodeId || '';
+  const expId = nodeId.split(':')[0] === 'exp' ? nodeId.split(':')[1] : app.state.exp;
+  const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
+  app.revealInFileManager(exp ? exp.file || '' : '');
+}
+
+/**
+ * 反馈上下文（b-647）：当前项目 / 实验 / 视图只活在前端内存，服务端不知道，
+ * 必须由外壳在这里组装后随反馈一起提交。无项目时各字段留空即可。
+ */
+function feedbackContext() {
+  const exp = (app.state.exps || []).find((item) => item.exp_id === app.state.exp);
+  const active = document.querySelector('.editor-view.active');
+  return {
+    project: app.state.project || '',
+    project_name: (shell.projectData && shell.projectData.study_id) || '',
+    exp: app.state.exp || '',
+    exp_name: (exp && (exp.title || exp.exp_id)) || '',
+    view: (active && active.id) || shell.activeView || '',
+  };
+}
+
+/**
+ * 非视图动作表（b-522 / P5b）：键是**动作名**，不是命令 id——命令描述符
+ * （commands.json 的 ``action`` 字段）按动作名路由到这里。视图动作由
+ * view_registry 的 ``viewForAction`` 处理，因此新增命令不必再写 handler 分支。
+ * 菜单 data-action 与本表共用同一套动作词汇。
+ */
+const NON_VIEW_ACTIONS = {
+  'open-folder': () => openOpenDialog(),
+  'new-project': () => openNewProjectDialog(),
+  'close-project': () => closeProject(),
+  'clear-selection': () => app.clearSelection(),
+  unassign: () => app.unassignViaMenu(),
+  'toggle-explorer': () => toggleExplorer(),
+  'toggle-panel': () => togglePanel(),
+  'toggle-right-panel': () => toggleRightPanel(),
+  'new-experiment': () => app.openExperimentDialog(),
+  /* b-799：删除实验必须走弹窗（选关联项），不直接删。 */
+  'delete-experiment': () => app.openDeleteExperimentDialog(app.state.exp),
+  'open-trash': () => activateView('trash'),
+  'new-plate': () => app.openPlateDialog(),
+  run: () => app.runExperiment(app.state.exp),
+  rename: () => renameSelected(),
+  'export-csv': () => app.exportPlateCsv(app.state.exp, app.state.plate),
+  'export-svg': () => app.exportPlateSvg(app.state.exp, app.state.plate),
+  'export-labels': () => app.exportPlateLabels(app.state.exp, app.state.plate),
+  detach: () => app.detachPlateFromExperiment(app.state.exp, app.state.plate),
+  reveal: () => revealSelected(),
+  /* b-647：「帮助 → 使用体验反馈…」对话框入口；上下文由外壳组装。 */
+  feedback: () => openFeedbackDialog(feedbackContext()),
+  /* b-610：「参考」菜单的对外规范下载，与参考视图 / 设置插件页同一端点。 */
+  'plugin-guide': () => downloadPluginGuide(),
+  /* 只由快捷键触发的动作（b-524）：命令描述符引用这些动作名。 */
+  'tree-filter-focus': () => {
+    const active = document.activeElement;
+    /* b-490：对话框与输入框内一律不劫持，把 Ctrl+F 留给浏览器原生查找。 */
+    if (document.querySelector('dialog[open]')) return false;
+    if (isEditableElement(active)) return false;
+    if (active && active.closest && active.closest('#explorer')) {
+      toggleExplorer(true);
+      $('tree-filter-field').hidden = false;
+      $('tree-filter').focus();
+      return undefined;
+    }
+    openCommandPalette();
+  },
+  'palette-open': () => openCommandPalette(),
+  'tab-close': () => closeActiveTab(),
+  'document-save': () => {
+    if (activeDescriptor() && activeDescriptor().designEditor && app.state.project && app.state.exp) {
+      saveDesign();
+      return;
+    }
+    markSaved();
+    app.notify(app.msg('shell.l4748_0'));
+  },
+  'design-snapshot-back': () => (designShortcutBlocked() ? false : undoDesign()),
+  'design-snapshot-forward': () => (designShortcutBlocked() ? false : redoDesign()),
+  'overlay-dismiss': () => {
+    closeMenus();
+    closeContextMenu();
+    /* b-817：确认面板也是浮层——Esc 等同点「取消」（保留未保存内容）。
+       键盘事件在 document 捕获阶段已被命令分发接管，这里跟着全局 Esc 一起收。 */
+    if ($('confirm-panel') && !$('confirm-panel').hidden) app.cancelConfirm();
+    /* b-645：记录表单的关联引用多选下拉也是浮层，Esc 一起收；焦点原本在浮层里才还给触发器。 */
+    document.querySelectorAll('.ref-multi-trigger[aria-expanded="true"]').forEach((trigger) => {
+      const inside = trigger.parentElement && trigger.parentElement.contains(document.activeElement);
+      trigger.setAttribute('aria-expanded', 'false');
+      const list = document.getElementById(`${trigger.id}-list`);
+      if (list) list.hidden = true;
+      if (inside) trigger.focus();
+    });
+  },
+  'dialog-close': () => {
+    // b-860：Esc 与右上角 X 走同一入口——只关最上层，脏值弹窗先给内联确认。
+    app.requestDialogClose();
+  },
+  'board-command': (event, command) => app.handleBoardCommand(command.id),
+};
+
+function runAction(action, forceNew) {
+  const opts = forceNew ? { forceNew: true } : undefined;
+  const match = viewForAction(action);
+  if (match) {
+    if (match.action.tab) settingsPanel.panel.tab = match.action.tab;
+    const actionOpts = match.action.ignoreForceNew ? undefined : opts;
+    activateView(match.view.id, actionOpts);
+    if (match.action.after && typeof app[match.action.after] === 'function') {
+      app[match.action.after]();
+    }
+    return;
+  }
+  const handler = NON_VIEW_ACTIONS[action];
+  if (handler) handler();
+}
+
+/** 执行一条命令描述符（b-524）：视图动作走 runAction，其余按 action 查表。 */
+function runCommand(command, event) {
+  if (!command || !command.action) return undefined;
+  const match = viewForAction(command.action);
+  if (match) {
+    runAction(command.action);
+    return undefined;
+  }
+  const handler = NON_VIEW_ACTIONS[command.action];
+  return handler ? handler(event, command) : undefined;
+}
+
+/** 打开设置视图；``tab`` 指定页签（general / shortcuts / storage / run / about）。 */
+function openSettings(tab, forceNew) {
+  if (tab) settingsPanel.panel.tab = tab;
+  activateView('settings', forceNew ? { forceNew: true } : undefined);
+}
+
+/* ---------------- 状态栏 ---------------- */
+function updateStatus() {
+  const project = app.state.project
+    ? (shell.projectData && shell.projectData.study_id) || app.state.project
+    : app.term('shell.l4812_0');
+  $('status-project').textContent = project;
+  $('title-project').textContent = project;
+  const crumbs = [];
+  if (app.state.exp) crumbs.push(expName(app.state.exp));
+  if (app.state.plate) crumbs.push(app.state.plate);
+  $('status-crumbs').textContent = crumbs.join(' › ');
+  updateStatusCenter();
+}
+
+/** 状态栏中间只显示当前视图相关的内容（b-388 / b-522：文案由视图描述符提供）。 */
+function updateStatusCenter() {
+  const el = $('status-selection');
+  if (!el) return;
+  const desc = hasView(shell.activeView) ? getView(shell.activeView) : null;
+  const text = desc && desc.statusText ? desc.statusText(viewHost()) : '';
+  el.hidden = !text;
+  el.textContent = text;
+}
+
+function markSaved() {
+  $('status-saved').textContent = app.msg('shell.l4833_0', { toLocaleTimeString: new Date().toLocaleTimeString() });
+}
+
+function updateBoardTitle() {
+  const base = term('shell.view.board', '板编辑器');
+  const plate = (app.state.plates || []).find((item) => item.id === app.state.plate);
+  const plateName = plate ? plate.name || plate.id : app.state.plate;
+  const parts = [base];
+  if (plateName) parts.push(plateName);
+  if (app.state.exp) parts.push(app.state.exp);
+  $('board-view-title').textContent = parts.join(' · ');
+  const tab =
+    shell.tabs.find((item) => item.id === shell.activeTabId && item.view === shell.activeView) ||
+    shell.tabs.find((item) => item.view === shell.activeView);
+  if (tab) {
+    tab.title = $('board-view-title').textContent;
+    renderTabs();
+  }
+}
+
+/* ---------------- UI 态持久化 ---------------- */
+function persist(patch) {
+  Object.assign(shell.uiState, patch);
+  clearTimeout(shell.saveTimer);
+  shell.saveTimer = setTimeout(async () => {
+    try {
+      await app.api('/api/ui-state', app.postOptions(shell.uiState));
+    } catch (err) {
+      /* 本机态写失败不阻断操作 */
+    }
+  }, 300);
+}
+
+function persistTree() {
+  const map = {};
+  shell.expanded.forEach((id) => {
+    map[id] = true;
+  });
+  persist({ tree_expanded: map });
+}
+
+/* ---------------- 顶栏命令面板（b-490） ----------------
+ * 条目：功能（TOOL_CATALOG + index.html 的 data-action）→ 实验与板 → 运行记录（跨实验）。
+ * Ctrl+F 按焦点分派：焦点在资源管理器内仍聚焦树筛选；在可编辑控件 / 对话框内不劫持；
+ * 其它位置打开本面板。面板自己处理 ↑/↓/Enter/Esc。 */
+
+function isEditableElement(el) {
+  if (!el) return false;
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+    return true;
+  }
+  if (el.isContentEditable) return true;
+  return Boolean(el.closest && el.closest('[contenteditable="true"]'));
+}
+
+function menuLabelFor(action) {
+  const button = document.querySelector(`.menu-list button[data-action="${action}"]`);
+  if (!button) return '';
+  return String(button.textContent || '')
+    .replace(/[…\.…]+$/, '')
+    .trim();
+}
+
+export function paletteFunctionItems() {
+  const items = [];
+  const catalog = toolCatalogEntries();
+  const toolKeys = new Set(catalog.map((tool) => tool.key));
+  catalog.forEach((tool) => {
+    const entry = app.state.labels[tool.labelCode] || {};
+    const id = `tool:${tool.key}`;
+    const menuLabel = menuLabelFor(tool.key);
+    items.push({
+      id,
+      group: 'tool',
+      name: entry.zh || tool.key,
+      desc: entry.help || '',
+      aliases: [...(app.opt('palette.alias', id, []) || []), ...(entry.aliases || []), menuLabel],
+      commandId: null,
+      run: (forceNew) => openTool(tool.key, forceNew),
+    });
+  });
+  const seen = new Set();
+  document.querySelectorAll('.menu-list button[data-action]').forEach((button) => {
+    const action = button.dataset.action;
+    if (!action || seen.has(action)) return;
+    seen.add(action);
+    /* 与工具卡重复的动作（计算试剂 / 急性设计 / qPCR / 参考）由工具条目承担，
+       菜单里的字面已作为工具条目的别名，不重复列两行。 */
+    if (toolKeys.has(action)) return;
+    const command = settingsPanel.panel.commands.find((item) => item.id === action);
+    const label = menuLabelFor(action) || action;
+    const menu = button.closest('.menu');
+    const trigger = menu ? menu.querySelector('.menu-trigger') : null;
+    items.push({
+      id: `action:${action}`,
+      group: 'tool',
+      name: label,
+      desc: trigger ? app.msg('shell.l4930_0', { trim: trigger.textContent.trim() }) : '',
+      aliases: [
+        ...(app.opt('palette.alias', `action:${action}`, []) || []),
+        ...(command && command.title ? [command.title] : []),
+      ],
+      commandId: action,
+      run: (forceNew) => runAction(action, forceNew),
+    });
+  });
+  return items;
+}
+
+function paletteObjectItems() {
+  const nodes = shell.treeNodes || [];
+  const expLabels = new Map();
+  const walk = (list) => {
+    (list || []).forEach((node) => {
+      if (node.kind === 'experiment') {
+        expLabels.set(node.expId, node.label);
+        walk(node.children);
+      } else if (node.kind === 'plate') {
+        /* 板节点的实验名在第二遍里由 expLabels 补。 */
+      } else {
+        walk(node.children);
+      }
+    });
+  };
+  walk(nodes);
+  const items = [];
+  const emit = (list) => {
+    (list || []).forEach((node) => {
+      if (node.kind === 'experiment') {
+        items.push({
+          id: node.id,
+          group: 'object',
+          name: node.label,
+          desc: node.tooltip || term('shell.tree.experiments', '实验'),
+          aliases: [node.expId],
+          commandId: null,
+          run: (forceNew) => handleNodeActivate(node, { ctrlKey: forceNew }),
+        });
+        emit(node.children);
+      } else if (node.kind === 'plate') {
+        const expLabel = expLabels.get(node.expId) || node.expId;
+        items.push({
+          id: node.id,
+          group: 'object',
+          name: node.label,
+          desc: `${term('shell.tree.experiments', '实验')}：${expLabel}`,
+          aliases: [node.plateId, expLabel],
+          commandId: null,
+          run: (forceNew) => handleNodeActivate(node, { ctrlKey: forceNew }),
+        });
+      } else {
+        emit(node.children);
+      }
+    });
+  };
+  emit(nodes);
+  return items;
+}
+
+function paletteRunItems() {
+  const exps = app.state.exps || [];
+  const titles = new Map(exps.map((exp) => [exp.exp_id, exp.title || exp.exp_id]));
+  return (shell.palette.runs || []).map((run) => {
+    const expTitle = titles.get(run.exp_id) || run.exp_id;
+    const status = app.runStatusLabel(run.status);
+    return {
+      id: `run:${run.run_id}`,
+      group: 'run',
+      name: `${shortTime(run.created_at)} · ${run.summary || status}`,
+      desc: `${term('shell.tree.experiments', '实验')}：${expTitle} · ${status}`,
+      aliases: [run.run_id, run.summary || '', expTitle, status],
+      expId: run.exp_id,
+      commandId: null,
+      run: (forceNew) => openRunTab(run, forceNew),
+    };
+  });
+}
+
+function paletteAllItems() {
+  return [...paletteFunctionItems(), ...paletteObjectItems(), ...paletteRunItems()];
+}
+
+function recentPaletteItems(all) {
+  const byId = new Map(all.map((item) => [item.id, item]));
+  return (shell.uiState.recent_palette || [])
+    .map((id) => byId.get(id))
+    .filter(Boolean)
+    .slice(0, 8);
+}
+
+/** 把条目切成「分组小节」：无输入时最近使用置顶，有输入时按相关度分组。 */
+function paletteSections(query) {
+  const all = paletteAllItems();
+  if (!query) {
+    const recent = recentPaletteItems(all);
+    const recentIds = new Set(recent.map((item) => item.id));
+    const sections = [];
+    if (recent.length) {
+      sections.push({ label: app.term('shell.l5031_0'), items: recent.map((item) => ({ item, match: null })) });
+    }
+    ['tool', 'object', 'run'].forEach((group) => {
+      const items = all
+        .filter((item) => item.group === group && !recentIds.has(item.id))
+        .map((item) => ({ item, match: null }));
+      if (items.length) sections.push({ label: app.opt('palette.group', group), items });
+    });
+    return sections;
+  }
+  const ranked = rankPaletteEntries(all, query);
+  const sections = [];
+  ['tool', 'object', 'run'].forEach((group) => {
+    const items = ranked.filter((entry) => entry.item.group === group);
+    if (items.length) sections.push({ label: app.opt('palette.group', group), items });
+  });
+  return sections;
+}
+
+function setPaletteIndex(index) {
+  const input = $('command-palette-input');
+  const options = shell.palette.options;
+  if (!input) return;
+  if (!options.length) {
+    shell.palette.index = 0;
+    input.setAttribute('aria-activedescendant', '');
+    return;
+  }
+  const next = Math.max(0, Math.min(index, options.length - 1));
+  shell.palette.index = next;
+  options.forEach((li, i) => {
+    const selected = i === next;
+    li.classList.toggle('selected', selected);
+    li.setAttribute('aria-selected', selected ? 'true' : 'false');
+  });
+  const active = options[next];
+  input.setAttribute('aria-activedescendant', active.id);
+  active.scrollIntoView({ block: 'nearest' });
+}
+
+function renderPalette(options) {
+  if (!shell.palette.open) return;
+  const opts = options || {};
+  const input = $('command-palette-input');
+  const list = $('command-palette-list');
+  const empty = $('command-palette-empty');
+  if (!input || !list || !empty) return;
+  const previous =
+    !opts.reset && shell.palette.options[shell.palette.index]
+      ? shell.palette.options[shell.palette.index].dataset.paletteId
+      : '';
+  const query = input.value.trim();
+  const sections = paletteSections(query);
+  list.innerHTML = '';
+  shell.palette.options = [];
+  sections.forEach((section) => {
+    const header = document.createElement('li');
+    header.className = 'palette-section';
+    header.setAttribute('role', 'presentation');
+    header.textContent = section.label;
+    list.appendChild(header);
+    section.items.forEach((entry) => {
+      const item = entry.item;
+      const index = shell.palette.options.length;
+      const li = document.createElement('li');
+      li.id = `palette-opt-${index}`;
+      li.className = 'palette-option';
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', 'false');
+      li.dataset.paletteGroup = item.group;
+      li.dataset.paletteId = item.id;
+      if (item.expId) li.dataset.exp = item.expId;
+      li._paletteItem = item;
+
+      const name = document.createElement('span');
+      name.className = 'palette-name';
+      name.title = item.name;
+      const hit = entry.match && entry.match.field === 'name' ? entry.match.positions : null;
+      name.innerHTML = highlightHtml(item.name, hit);
+      li.appendChild(name);
+
+      if (entry.match && entry.match.field === 'alias') {
+        const alias = document.createElement('span');
+        alias.className = 'palette-alias';
+        alias.innerHTML = app.msg('shell.l5115_0', { positions: highlightHtml(entry.match.alias, entry.match.positions) });
+        li.appendChild(alias);
+      }
+      if (item.desc) {
+        const desc = document.createElement('span');
+        desc.className = 'palette-desc';
+        desc.textContent = item.desc;
+        desc.title = item.desc;
+        li.appendChild(desc);
+      }
+      const chord = item.commandId ? settingsPanel.effectiveChord(item.commandId) : '';
+      if (chord) {
+        const hint = document.createElement('span');
+        hint.className = 'palette-hint';
+        hint.textContent = chord;
+        li.appendChild(hint);
+      }
+      /* 鼠标悬停不改变选中项：指针停在列表上时仍可用 ↑/↓ 连续移动，
+         不让 hover 把键盘刚选中的行抢回去（点击仍按行执行）。 */
+      li.addEventListener('click', (event) => {
+        shell.palette.index = index;
+        paletteExecute(Boolean(event.ctrlKey || event.metaKey));
+      });
+      list.appendChild(li);
+      shell.palette.options.push(li);
+    });
+  });
+  const hasOptions = shell.palette.options.length > 0;
+  empty.hidden = hasOptions;
+  if (!hasOptions) {
+    empty.textContent = query
+      ? app.msg('shell.l5146_0', { query: query })
+      : app.msg('shell.l5147_0');
+  }
+  input.setAttribute('aria-expanded', 'true');
+  if (previous) {
+    const at = shell.palette.options.findIndex((li) => li.dataset.paletteId === previous);
+    setPaletteIndex(at >= 0 ? at : 0);
+  } else {
+    setPaletteIndex(0);
+  }
+}
+
+function schedulePaletteRuns(immediate) {
+  clearTimeout(shell.palette.runsTimer);
+  const load = () => {
+    shell.palette.runsTimer = null;
+    if (!shell.palette.open) return;
+    const project = app.state.project;
+    if (!project) {
+      shell.palette.runs = [];
+      shell.palette.runsProject = null;
+      renderPalette();
+      return;
+    }
+    /* 序号守卫照抄右栏：晚到的旧项目响应不能盖掉新结果。 */
+    const seq = (shell.palette.runsSeq || 0) + 1;
+    shell.palette.runsSeq = seq;
+    app
+      .api(app.withQuery('/api/runs', { path: project }))
+      .then((body) => {
+        if (seq !== shell.palette.runsSeq) return;
+        if (app.state.project !== project) return;
+        const runs = (body.data || []).slice().sort((a, b) =>
+          String(b.created_at || '').localeCompare(String(a.created_at || '')),
+        );
+        shell.palette.runs = runs;
+        shell.palette.runsProject = project;
+        renderPalette();
+      })
+      .catch(() => {
+        /* 运行记录取不到不影响功能 / 实验条目。 */
+      });
+  };
+  if (immediate) load();
+  else shell.palette.runsTimer = setTimeout(load, 180);
+}
+
+function rememberPaletteItem(id) {
+  const recent = [id, ...(shell.uiState.recent_palette || []).filter((item) => item !== id)].slice(
+    0,
+    8,
+  );
+  persist({ recent_palette: recent });
+}
+
+function paletteExecute(forceNew) {
+  const selected = shell.palette.options[shell.palette.index];
+  const item = selected && selected._paletteItem;
+  if (!item) return;
+  rememberPaletteItem(item.id);
+  closePalette();
+  item.run(forceNew);
+}
+
+function openCommandPalette() {
+  const box = $('command-palette');
+  const input = $('command-palette-input');
+  if (!box || !input) return;
+  if (shell.palette.open) {
+    input.focus();
+    return;
+  }
+  shell.palette.open = true;
+  shell.palette.opener = document.activeElement;
+  box.classList.add('open');
+  input.value = '';
+  input.setAttribute('aria-expanded', 'true');
+  input.setAttribute('aria-controls', 'command-palette-list');
+  input.setAttribute('aria-activedescendant', '');
+  renderPalette({ reset: true });
+  input.focus();
+  schedulePaletteRuns(true);
+}
+
+function closePalette() {
+  if (!shell.palette.open) return;
+  shell.palette.open = false;
+  clearTimeout(shell.palette.runsTimer);
+  shell.palette.runsTimer = null;
+  const box = $('command-palette');
+  const input = $('command-palette-input');
+  if (box) box.classList.remove('open');
+  if (input) {
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-controls');
+    input.setAttribute('aria-activedescendant', '');
+  }
+  const opener = shell.palette.opener;
+  shell.palette.opener = null;
+  shell.palette.options = [];
+  if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus();
+}
+
+/** 面板打开时接管 ↑/↓/Enter/Esc；其余按键（含 Ctrl+F）放行。 */
+function paletteHandleKey(event) {
+  if (!shell.palette.open) return false;
+  /* b-493：中文输入法组合态（isComposing / keyCode 229）不接管，
+     否则用 Enter 选词 / 上屏会误执行当前选中项。 */
+  if (event.isComposing || event.keyCode === 229) return false;
+  if (event.key === 'ArrowDown') {
+    setPaletteIndex(shell.palette.index + 1);
+    return true;
+  }
+  if (event.key === 'ArrowUp') {
+    setPaletteIndex(shell.palette.index - 1);
+    return true;
+  }
+  if (event.key === 'Enter') {
+    paletteExecute(Boolean(event.ctrlKey || event.metaKey));
+    return true;
+  }
+  if (event.key === 'Escape') {
+    closePalette();
+    return true;
+  }
+  return false;
+}
+
+
+/* ---------------- 事件绑定 ---------------- */
+function closeActiveTab() {
+  if (shell.activeTabId) closeTab(shell.activeTabId);
+}
+
+/**
+ * 快捷键上下文（b-524）：最内层优先，未命中落到 BASE_SCOPE（global）。
+ * 这些是「哪种 UI 上下文正在焦点里」的判定，不是 scope 白名单——scope 集合
+ * 从命令注册表派生（command_registry.dispatchScopes）。
+ */
+const KEY_CONTEXTS = [
+  ['dialog', () => Boolean(document.querySelector('dialog[open]'))],
+  [
+    'board',
+    () => {
+      const active = document.activeElement;
+      return Boolean(active && active.closest && active.closest('#board-svg'));
+    },
+  ],
+];
+
+function activeScope() {
+  for (const [scope, isActive] of KEY_CONTEXTS) {
+    if (isActive()) return scope;
+  }
+  return BASE_SCOPE;
+}
+
+/** 该命令的 action 是否真的有人接管（没人接管就继续找外层 scope，保持旧语义）。 */
+function hasCommandHandler(command) {
+  return Boolean(
+    command &&
+      command.action &&
+      (viewForAction(command.action) || NON_VIEW_ACTIONS[command.action]),
+  );
+}
+
+/** 按注册表派生的 scope 优先级（dialog→global / board→global / global）查命令。 */
+function commandForChord(scope, chord) {
+  for (const candidate of dispatchScopes(scope)) {
+    const command = settingsPanel.commandForChord(candidate, chord);
+    if (hasCommandHandler(command)) return command;
+  }
+  return null;
+}
+
+/** keydown 单点分发：dialog → board → global（注册表与用户覆盖都来自设置）。 */
+function dispatchKey(event) {
+  if (settingsPanel.isRecording()) return;
+  /* b-490：面板打开时先由它接管 ↑/↓/Enter/Esc；Ctrl+F 等仍走下面的命令注册表。 */
+  if (paletteHandleKey(event)) {
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  const chord = settingsPanel.chordFromEvent(event);
+  if (!chord) return;
+  const command = commandForChord(activeScope(), chord);
+  if (!command) return;
+  /* b-434：handler 返回 false = 这次不接管（例如输入框内的 Ctrl+Z），
+     保留浏览器原生行为，不能 preventDefault。 */
+  const result = runCommand(command, event);
+  if (result === false) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+/** 对话框打开后把焦点送到第一个输入框（b-386 缺陷 ③）。 */
+function focusFirstField(dialog) {
+  if (!dialog) return;
+  const target = dialog.querySelector(
+    'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled])',
+  );
+  if (target) target.focus();
+}
+
+function bindShellEvents() {
+  document.querySelectorAll('.activity-btn').forEach((button) => {
+    button.addEventListener('click', (event) => {
+      const activity = button.dataset.activity;
+      const forceNew = Boolean(event.ctrlKey || event.metaKey);
+      const wasActive = button.classList.contains('active');
+      document
+        .querySelectorAll('.activity-btn')
+        .forEach((item) => item.classList.toggle('active', item === button));
+      if (activity === 'explorer') {
+        /* b-482：左栏图标无条件切换——可见就收起、收起就展开，不看是否为活动项。 */
+        toggleExplorer();
+      } else if (activity === 'right-panel') {
+        if (wasActive) toggleRightPanel();
+        else toggleRightPanel(true);
+      } else if (activity === 'search') {
+        toggleExplorer(true);
+        $('tree-filter-field').hidden = false;
+        $('tree-filter').focus();
+      } else if (activity === 'entities') {
+        activateView('entities', { forceNew });
+      } else if (activity === 'settings') {
+        openSettings(null, forceNew);
+      }
+    });
+  });
+
+  /* b-493：顶栏布局按钮复用现有三个 toggle；状态由 syncMenuChecks 统一刷新。 */
+  document.querySelectorAll('.layout-btn').forEach((button) => {
+    button.addEventListener('click', () => {
+      const layout = button.dataset.layout;
+      if (layout === 'explorer') toggleExplorer();
+      else if (layout === 'panel') togglePanel();
+      else if (layout === 'right-panel') toggleRightPanel();
+    });
+  });
+
+  document.querySelectorAll('.menu-trigger').forEach((trigger) => {
+    trigger.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleMenu(trigger);
+    });
+  });
+  document.querySelectorAll('.menu-list button').forEach((item) => {
+    item.addEventListener('click', (event) => {
+      if (item.disabled) return;
+      closeMenus();
+      runAction(item.dataset.action, event.ctrlKey || event.metaKey);
+    });
+  });
+
+  document.addEventListener('click', (event) => {
+    if (!event.target.closest('.menu')) closeMenus();
+    if (!event.target.closest('#tree-menu')) closeContextMenu();
+    /* b-490：点面板外面收起；点顶栏搜索按钮本身不算外面。 */
+    if (
+      shell.palette.open &&
+      !event.target.closest('#command-palette') &&
+      !event.target.closest('#palette-open')
+    ) {
+      closePalette();
+    }
+  });
+  const paletteButton = $('palette-open');
+  if (paletteButton) paletteButton.addEventListener('click', () => openCommandPalette());
+  const paletteInput = $('command-palette-input');
+  if (paletteInput) {
+    paletteInput.addEventListener('input', () => {
+      renderPalette({ reset: true });
+      schedulePaletteRuns(false);
+    });
+  }
+  const paletteList = $('command-palette-list');
+  if (paletteList) {
+    /* 点选项时不要先 blur 输入框：焦点始终留在 combobox 上（WAI-ARIA APG）。 */
+    paletteList.addEventListener('mousedown', (event) => event.preventDefault());
+  }
+  document.addEventListener('keydown', dispatchKey, true);
+  document.addEventListener(
+    'toggle',
+    (event) => {
+      const dialog = event.target;
+      if (dialog && dialog.tagName === 'DIALOG' && dialog.open) {
+        setTimeout(() => focusFirstField(dialog), 0);
+      }
+    },
+    true,
+  );
+  syncMenuChecks();
+
+  $('tree-filter').addEventListener('input', (event) => {
+    shell.filter = event.target.value;
+    refreshTree();
+  });
+  $('tree-empty-new').addEventListener('click', () => app.openExperimentDialog());
+
+  $('welcome-open').addEventListener('click', openOpenDialog);
+  $('welcome-new').addEventListener('click', openNewProjectDialog);
+  $('recent-open').addEventListener('click', openOpenDialog);
+  document.querySelectorAll('[data-tool]').forEach((button) => {
+    button.addEventListener('click', (event) => {
+      openTool(button.dataset.tool, event.ctrlKey || event.metaKey);
+    });
+  });
+  if ($('tool-experiment-new')) {
+    $('tool-experiment-new').addEventListener('click', () => {
+      $('tool-experiment-dialog').close();
+      app.openExperimentDialog();
+    });
+  }
+  $('explorer-open').addEventListener('click', openOpenDialog);
+  $('empty-open').addEventListener('click', openOpenDialog);
+  $('empty-welcome').addEventListener('click', () => activateView('welcome'));
+  $('overview-new-exp').addEventListener('click', () => app.openExperimentDialog());
+
+  /* b-799：回收站视图的两个动作（静态按钮，只接一次）。 */
+  if ($('trash-restore')) $('trash-restore').addEventListener('click', restoreSelectedTrash);
+  if ($('trash-purge')) $('trash-purge').addEventListener('click', purgeSelectedTrash);
+
+  $('browse-project').addEventListener('click', () => browseInto('project-path'));
+  $('open-project').addEventListener('click', async () => {
+    const ok = await openProjectFlow($('project-path').value.trim());
+    if (ok) $('open-dialog').close();
+  });
+  $('browse-new-project').addEventListener('click', () => browseInto('new-project-path'));
+  $('init-project').addEventListener('click', initProjectFlow);
+
+  document.querySelectorAll('.panel-tab').forEach((tab) => {
+    tab.addEventListener('click', () => setPanelTab(tab.dataset.panelTab));
+  });
+  $('panel-toggle').addEventListener('click', () => togglePanel());
+  /* 右栏页签的点击由 syncRightPanelTabs 统一接线（b-526）：内置与运行期注册的页签同一入口。 */
+  if ($('right-panel-close')) {
+    $('right-panel-close').addEventListener('click', () => toggleRightPanel(false));
+  }
+  bindRightPanelResizer();
+
+  const selection = $('selection-count');
+  if (selection) {
+    new MutationObserver(() => {
+      if (hasView(shell.activeView)) updateStatusCenter();
+    }).observe(selection, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  }
+  if ($('design-reveal')) {
+    $('design-reveal').addEventListener('click', revealSelected);
+  }
+  if ($('design-save')) {
+    $('design-save').addEventListener('click', saveDesign);
+  }
+  /* b-773：判据检查与浓度列表留在急性视图；这里只给一个入口（菜单 / 工具卡已删）。 */
+  if ($('design-acute-check')) {
+    $('design-acute-check').addEventListener('click', () => activateView('acute'));
+  }
+  /* b-434：字段 change / blur 后防抖自动保存；按钮增删行也触发。 */
+  const designContent = $('design-content');
+  if (designContent) {
+    const onEdit = (event) => {
+      const target = event.target;
+      if (!target || target.closest('#design-save, #design-reload, #design-reveal, #design-acute-check')) return;
+      scheduleDesignAutosave();
+    };
+    designContent.addEventListener('input', onEdit);
+    designContent.addEventListener('change', onEdit);
+    designContent.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (button && !button.closest('#design-save, #design-reload, #design-reveal, #design-acute-check')) {
+        scheduleDesignAutosave();
+      }
+    });
+  }
+  if ($('design-reload')) {
+    $('design-reload').addEventListener('click', () => {
+      clearTimeout(designAutosaveTimer);
+      designAutosaveTimer = null;
+      renderDesign();
+    });
+  }
+  if ($('design-add-group')) {
+    $('design-add-group').addEventListener('click', () => {
+      const showDose = $('design-groups-body').dataset.showDose === '1';
+      addDesignGroupRow(showDose);
+    });
+  }
+  if ($('design-treatnum')) {
+    $('design-treatnum').addEventListener('input', syncDesignRowsToTreatnum);
+  }
+  /* b-627：改生物学重复数不再联动各组「组内动物数」。 */
+  if ($('design-new-exp')) {
+    $('design-new-exp').addEventListener('click', () => app.openExperimentDialog());
+  }
+  if ($('project-open')) {
+    $('project-open').addEventListener('click', openOpenDialog);
+  }
+  if ($('project-save')) {
+    $('project-save').addEventListener('click', saveProject);
+  }
+  if ($('project-reload')) {
+    $('project-reload').addEventListener('click', () => {
+      shell.projectData = null;
+      /* b-817：「重新载入」是用户显式要求取服务端数据——直接重建，不再二次确认。 */
+      renderProject({ force: true });
+    });
+  }
+  /* b-817：输入法组字期间切走再切回不判定脏值、不弹窗，也不重建（会打断 composition）。 */
+  if ($('project-form')) {
+    $('project-form').addEventListener('compositionstart', () => {
+      shell.projectComposing = true;
+    });
+    $('project-form').addEventListener('compositionend', () => {
+      shell.projectComposing = false;
+    });
+  }
+}
+
+/* ---------------- 版本标识 ---------------- */
+async function loadUiVersion() {
+  try {
+    const body = await app.api('/api/ui-version');
+    const display = body.data && body.data.display;
+    const el = $('status-version');
+    if (el && display) el.textContent = app.msg('shell.l5575_0', { display: display });
+  } catch (err) {
+    /* 旧服务没有此接口时不阻断；静态页已由服务端注入版本戳 */
+  }
+}
+
+async function loadHealth() {
+  try {
+    const body = await app.api('/api/health');
+    const version = body.data && body.data.calc_version;
+    if (version) {
+      shell.calcVersion = String(version);
+      const el = $('status-calc');
+      if (el) el.textContent = `calc_version ${version}`;
+    }
+  } catch (err) {
+    /* 旧服务没有 calc_version 时状态栏显示破折号 */
+  }
+}
+
+/* ---------------- 启动 ---------------- */
+async function boot() {
+  await loadHealth();
+  try {
+    await app.loadLabels();
+  } catch (err) {
+    app.handleError(err);
+  }
+  /* b-910：版本号文案走 messages（shell.l5575_0），必须在 loadLabels 之后渲染，
+     否则 msg() 缺条目会显示原始 code。 */
+  await loadUiVersion();
+  /* b-667：窗口模式里导出靠 <a download>，WKWebView 存到系统下载文件夹；
+     状态栏说明落点，避免用户以为没反应。 */
+  const downloadHint = $('status-download');
+  if (downloadHint) downloadHint.textContent = term('shell.download.hint', '存到下载文件夹');
+  app.initBoardEditor();
+  app.initDataViews();
+  initReagentViews();
+  settingsPanel.initSettings({
+    onSaved: () => {
+      updateStatus();
+      syncMenuChecks();
+    },
+  });
+  /* b-397：快捷键冷启动可用——命令注册表与用户覆盖必须在 __toxready 前就位。 */
+  await settingsPanel.ensureLoaded();
+  app.state.onDataChanged = async () => {
+    app.state.reagentPlanExp = null;
+    shell.overviewDetail = null;
+    shell.designDetail = null;
+    if (app.state.exp && app.state.plate) {
+      shell.selectedNodeId = `exp:${app.state.exp}:plate:${app.state.plate}`;
+    } else if (app.state.exp) {
+      shell.selectedNodeId = `exp:${app.state.exp}`;
+    }
+    await refreshTree();
+    markSaved();
+    updateStatus();
+    applyMenuContext();
+    /* b-486：板顶部实验下拉 / 新建实验等改 state.exp 的路径都会走到这里；
+       右栏停在运行记录时按新实验刷新（同实验的板切换由 key 去重跳过）。 */
+    refreshRunsOnExperimentChange();
+  };
+  app.state.onDesignChanged = async () => {
+    shell.designDetail = null;
+    shell.overviewDetail = null;
+    if (activeDescriptor() && activeDescriptor().designEditor) await renderDesign();
+    await refreshTree();
+    markSaved();
+    updateStatus();
+    applyMenuContext();
+  };
+  app.state.onRequestOpenProject = openOpenDialog;
+  app.state.onRequestInitProject = openNewProjectDialog;
+  app.state.onRequestView = (view) => activateView(view);
+  app.state.onOpenRun = (run) => openRunTab(run);
+  app.state.onExperimentChanged = () => refreshRunsOnExperimentChange();
+  app.state.onRequestSettings = (tab) => openSettings(tab);
+  app.state.onProblem = (severity) => {
+    if (severity === 'error') {
+      togglePanel(false);
+      setPanelTab('problems');
+    }
+    updateStatus();
+  };
+  app.state.onProblemAction = (code) => {
+    if (code === 'E_PROJECT_NOT_FOUND' || code === 'E_PROJECT_EXISTS') openOpenDialog();
+    else if (code === 'E_PROJECT_LOCKED') openOpenDialog();
+    else if (code === 'E_EXP_NOT_FOUND' || code === 'E_EXP_EXISTS') app.openExperimentDialog();
+    else if (code === 'E_PLATE_NOT_FOUND' || code === 'E_PLATE_EXISTS') app.openPlateDialog();
+    else if (code === 'W_RULES_EMPTY') activateView('reference');
+    else togglePanel(false);
+  };
+  app.state.onContextChanged = () => {
+    updateStatus();
+    applyMenuContext();
+  };
+  bindShellEvents();
+  applyMenuContext();
+
+  try {
+    const body = await app.api('/api/ui-state');
+    shell.uiState = { ...DEFAULT_UI_STATE, ...body.data };
+  } catch (err) {
+    shell.uiState = { ...DEFAULT_UI_STATE };
+  }
+  if (shell.uiState.panel_height) {
+    $('panel').classList.remove('collapsed');
+    $('panel').style.height = `${shell.uiState.panel_height}px`;
+    $('panel-toggle').setAttribute('aria-expanded', 'true');
+    $('panel-toggle').setAttribute('aria-label', app.term('shell.l5683_0'));
+  }
+  if (shell.uiState.sidebar_width) $('explorer').style.width = `${shell.uiState.sidebar_width}px`;
+  /* b-481：右侧栏开合 / 宽度 / 页签与左栏收起态按 ui-state 恢复。 */
+  applyRightPanelWidth(shell.uiState.right_panel_width || 320);
+  /* b-536：运行期插件前端（注册 slot / 右栏页签 / 命令）。放在 syncRightPanelTabs /
+   * mountSlotHosts 之前：插件注册在首轮挂载时就位；失败已由加载器隔离。 */
+  await loadPluginFrontends();
+  /* b-603（2c）：有未决实现冲突时弹窗让用户选；无冲突不弹。不阻塞启动。 */
+  app.openRegistryConflicts().catch(() => {});
+  /* b-526：右栏页签按注册表现算（运行期注册的新页签也补齐），再挂载插件 slot。 */
+  syncRightPanelTabs();
+  mountSlotHosts();
+  setRightPanelTab(shell.uiState.right_panel_tab || 'assets', { silent: true });
+  if (shell.uiState.right_panel_open) {
+    $('right-panel').classList.remove('hidden');
+    const rightButton = document.querySelector('[data-activity="right-panel"]');
+    if (rightButton) rightButton.classList.add('active');
+    /* b-482：活动栏同一时刻只有一个高亮；右栏恢复为活动项时清掉 explorer 的初始高亮。 */
+    document.querySelector('[data-activity="explorer"]').classList.remove('active');
+  }
+  if (shell.uiState.explorer_collapsed) {
+    $('explorer').classList.add('hidden');
+    document.querySelector('[data-activity="explorer"]').classList.remove('active');
+  }
+  syncMenuChecks();
+  shell.expanded = new Set(Object.keys(shell.uiState.tree_expanded || {}));
+  setPanelTab('problems');
+  renderRightAssets();
+  refreshRunsList();
+
+  let bootSettings = null;
+  try {
+    const body = await app.api('/api/settings');
+    bootSettings = body.data.settings;
+  } catch (err) {
+    bootSettings = null;
+  }
+
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get('project');
+  let opened = false;
+  if (requested) {
+    opened = await openProjectFlow(requested);
+  } else {
+    try {
+      const current = await app.api('/api/project');
+      if (current.data && current.data.root) {
+        await applyProject(current.data);
+        opened = true;
+      }
+    } catch (err) {
+      opened = false;
+    }
+    if (!opened) {
+      if (bootSettings && bootSettings.general.reopen_last_project === false) {
+        const fallback = bootSettings.general.default_project;
+        if (fallback) opened = await openProjectFlow(fallback);
+      } else {
+        let recent = [];
+        try {
+          const body = await app.api('/api/recent');
+          recent = body.data || [];
+        } catch (err) {
+          recent = [];
+        }
+        const first = recent.find((item) => item.exists);
+        if (first) opened = await openProjectFlow(first.path);
+      }
+    }
+  }
+  if (!opened) await showWelcome();
+  /* b-670：设置页签角标（启动检查在服务端延迟几秒跑，这里补拉一次状态）。 */
+  settingsPanel.loadUpdateBadge();
+  window.__toxready = true;
+}
+
+/* 测试专用入口（b-536）：b-531 Q6 实测这些符号零生产消费者，本阶段从导出面收窄成
+ * 模块内部函数；node 检查脚本（command_registry_check / view_registry_check）仍需
+ * 真断言它们的行为，所以设置 __TOXLIB_NO_BOOT__ 时挂到 globalThis。生产不设该标志，
+ * 全局不出现这组入口。plugin_api.mjs 也不导出它们。 */
+if (globalThis.__TOXLIB_NO_BOOT__) {
+  globalThis.__TOXLIB_TEST_HOOKS__ = Object.freeze({
+    runAction,
+    runCommand,
+    handleNodeActivate,
+    renderRightTerms,
+    updateStatusCenter,
+    showContextMenu,
+    closeContextMenu,
+  });
+}
+
+/* 浏览器里启动；node 侧测试用 __TOXLIB_NO_BOOT__ 跳过（只导入函数做行为断言）。 */
+if (typeof window !== 'undefined' && typeof document !== 'undefined' && !globalThis.__TOXLIB_NO_BOOT__) {
+  boot();
+}

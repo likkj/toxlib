@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "kind": "run",
+  "run_id": "2026-12-03T06-31-05Z-exp-bca-01-a3f9",
+  "created_at": "2026-12-03T06:31:05Z",
+  "exp_id": "exp-bca-01",
+  "study_id": "study-mvg-2026",
+  "command": "toxlib plate export seven-column --exp exp-bca-01",
+  "tool_version": "toxlib 0.1.0",
+  "calc_version": { "bca": "1.0.0", "core": "0.1.0" },
+  "inputs": [
+    {
+      "path": "experiments/exp-bca-01.toxj",
+      "sha256": "5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e"
+    },
+    {
+      "path": "assets/qpcr/2026-11-19_Mesostoma.xls",
+      "sha256": "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c"
+    }
+  ],
+  "outputs": [
+    {
+      "path": "板位映射.csv",
+      "sha256": "c07dc07dc07dc07dc07dc07dc07dc07dc07dc07dc07dc07dc07dc07dc07dc07d",
+      "kind": "seven_column_csv"
+    }
+  ],
+  "status": "complete"
+}

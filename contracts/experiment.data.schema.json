@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/experiment.data.schema.json",
+  "title": "experiment.data",
+  "description": "实验记录长表（records/<record_id>/data.csv 的逻辑形态）：数组每一项是一行「组别 × 指标 × 数值」。列名是数据契约不是文件格式；前 3 列 group,series,value 与 toxfig 的 series_long 形态对齐（b-554 Q7），列不按指标分表。",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["group", "series", "value"],
+    "additionalProperties": false,
+    "properties": {
+      "group": {
+        "type": "string",
+        "minLength": 1,
+        "description": "组别 / 处理（必填，非空）。"
+      },
+      "series": {
+        "type": "string",
+        "minLength": 1,
+        "description": "指标名（必填，非空）。"
+      },
+      "value": {
+        "type": ["number", "null"],
+        "description": "数值（必填键）；空值写 null（CSV 中为空单元格），必须可解析为数字。"
+      },
+      "unit": {
+        "type": ["string", "null"],
+        "description": "单位（可空）；同一 series 内应保持一致。"
+      },
+      "replicate": {
+        "type": ["string", "null"],
+        "description": "生物学重复号（可空，文本以兼容非数字编号）。"
+      },
+      "sample": {
+        "type": ["string", "null"],
+        "description": "样本标识（可空）。"
+      },
+      "note": {
+        "type": ["string", "null"],
+        "description": "行备注（可空）。"
+      }
+    }
+  }
+}

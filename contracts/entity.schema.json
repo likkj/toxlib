@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/entity.schema.json",
+  "title": "entity (compound)",
+  "description": "library/compounds/<id>.json。见 docs/architecture/08_契约与文件格式.md §7.1；archived 见 14 §8。",
+  "type": "object",
+  "required": ["schema_version", "kind", "id", "name", "provenance"],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^\\d+\\.\\d+$" },
+    "kind": { "const": "compound" },
+    "id": {
+      "type": "string",
+      "pattern": "^cmp-(?:\\d+|[0-9a-f]{8})$"
+    },
+    "name": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "zh": { "type": "string" },
+        "en": { "type": "string" }
+      }
+    },
+    "iupac_name": { "type": ["string", "null"] },
+    "cas": { "type": ["string", "null"] },
+    "formula": { "type": ["string", "null"] },
+    "mw": { "type": ["number", "null"] },
+    "pubchem": {
+      "type": "object",
+      "properties": {
+        "cid": { "type": ["integer", "null"] },
+        "inchikey": { "type": ["string", "null"] },
+        "smiles": { "type": ["string", "null"] }
+      }
+    },
+    "properties": {
+      "type": "object",
+      "properties": {
+        "xlogp3": { "type": ["number", "null"] },
+        "density": { "type": ["number", "null"] },
+        "melting_point": { "type": ["number", "null"] },
+        "boiling_point": { "type": ["number", "null"] },
+        "solubility": {
+          "description": "溶解度：{value, unit}，unit 取 PubChem 原文单位（如 mg/L），不换算（14 §5.1）。历史实体为纯 number——旧口径只存数值、单位不可信，不自动换算。",
+          "type": ["object", "number", "null"],
+          "required": ["value"],
+          "properties": {
+            "value": { "type": "number" },
+            "unit": { "type": ["string", "null"] }
+          },
+          "additionalProperties": false
+        },
+        "hbd": { "type": ["integer", "null"] },
+        "hba": { "type": ["integer", "null"] }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["source_file", "sha256", "parsed_at"],
+      "properties": {
+        "source_file": { "type": "string", "minLength": 1 },
+        "source_path": {
+          "description": "导入时复制进共享库的源文件副本路径，相对**共享库根**（不是项目根；见 08 §1.4）。b-794 起写入；旧实体没有此字段，读侧须兼容缺失。",
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "parsed_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "archived": { "type": "boolean", "default": false }
+  }
+}

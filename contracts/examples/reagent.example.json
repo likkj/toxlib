@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "kind": "reagent",
+  "id": "STOCK-DRUGX-1",
+  "reagent_type": "stock",
+  "entity_id": "cmp-6781",
+  "target_conc": 10,
+  "target_unit": "mg/ml",
+  "solvent": { "name": "DMSO" },
+  "volume_ml": 50,
+  "batch": "B20261120",
+  "prepared_on": "2026-11-20",
+  "expires_on": "2026-12-20",
+  "revisions": [
+    {
+      "revised_at": "2026-12-05T09:30:00Z",
+      "reason": "批号录错，按标签更正",
+      "changes": {
+        "batch": { "old": "B20261119", "new": "B20261120" }
+      }
+    }
+  ]
+}

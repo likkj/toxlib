@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/plugin.manifest.schema.json",
+  "title": "plugin manifest (plugin.json)",
+  "description": "插件包根目录的 plugin.json。产品侧真源是 core/plugins/manifest.py 的 validate_manifest（未知字段一律拒绝，错误带字段路径）；本 schema 供 AI / 人写包时参考，draft 2020-12。entry 是包内相对 POSIX 路径（不得绝对 / .. / 反斜杠），provides[].registry 只能是扩展点（core/plugins/catalog.py）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifestVersion",
+    "plugin_id",
+    "name",
+    "version",
+    "host_api_version",
+    "entry"
+  ],
+  "properties": {
+    "manifestVersion": { "const": 1 },
+    "plugin_id": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "description": "小写字母 / 数字 / _ / -，以字母或数字开头；同时是安装目录名。"
+    },
+    "name": { "type": "string", "minLength": 1 },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "description": "SemVer。"
+    },
+    "host_api_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "description": "声明兼容的宿主接口版本；MAJOR 必须与宿主一致（当前宿主为 1.0.0，见 core/version.py 的 HOST_API_VERSION）。"
+    },
+    "description": { "type": "string" },
+    "author": { "type": "string" },
+    "requires": {
+      "type": "array",
+      "description": "声明式依赖（其他插件 id）；P6a 只校验形状，不做拓扑加载。",
+      "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "backend": { "$ref": "#/$defs/entryPath" },
+        "frontend": { "$ref": "#/$defs/entryPath" }
+      }
+    },
+    "provides": {
+      "type": "array",
+      "description": "声明注册 / 替换哪些扩展点。空数组 = 纯副作用插件。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["registry", "key"],
+        "properties": {
+          "registry": {
+            "enum": [
+              "assay",
+              "experiment_type",
+              "calculator",
+              "exporter",
+              "koc_method",
+              "run_artifact",
+              "record_channel",
+              "doi_checker",
+              "external_tool",
+              "analysis",
+              "command",
+              "slot",
+              "context_menu"
+            ]
+          },
+          "key": { "type": "string", "minLength": 1 },
+          "replace": { "type": "boolean", "default": false }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "entryPath": {
+      "type": "string",
+      "minLength": 1,
+      "description": "包内相对 POSIX 路径（如 plugin.py / web/plugin.js）；不得绝对路径、.. 或反斜杠。"
+    }
+  }
+}

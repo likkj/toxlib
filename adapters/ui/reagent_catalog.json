@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "source_note": "b-517：比色法 assay 的试剂静态元数据已移入 core/calculators/assays/*.py 描述符，本文件只保留不属于 assay 注册表的裂解试剂（量由管数派生，不是逐孔试剂）。kind=take|prepare；role=working|component|standalone；measure=per_well|per_tube|fixed。",
+  "reagents": [
+    {
+      "name": "Western及IP细胞裂解液",
+      "assay": "裂解",
+      "kind": "take",
+      "role": "standalone",
+      "measure": "per_tube",
+      "recipe": "每管 100µl；管数 = 实验单元数 × 每管折叠",
+      "prepare_note": "临用前按 50X 加 PMSF 与蛋白酶磷酸酶抑制剂",
+      "source": "docx 裂解块；P0013；count.py 裂解量"
+    },
+    {
+      "name": "PMSF（蛋白酶磷酸酶抑制剂混合物）",
+      "assay": "裂解",
+      "kind": "take",
+      "role": "component",
+      "measure": "per_tube",
+      "recipe": "按 50X 加入裂解液（1ml 裂解液 + 20µl PMSF）",
+      "prepare_note": "使用前数分钟内加入",
+      "source": "docx 裂解块；P0013"
+    }
+  ]
+}

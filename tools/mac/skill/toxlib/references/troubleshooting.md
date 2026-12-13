@@ -1,0 +1,131 @@
+# 排障（troubleshooting）
+
+## 先读信封，再猜原因
+
+```bash
+toxlib <命令> ... --json
+```
+
+stdout 只有一个对象：
+
+```json
+{"ok": false, "data": null, "error": {"code": "E_...", "message": "...", "hint": "...", "details": {}}, "warnings": []}
+```
+
+- `error.code` **稳定**，按它分支；`message` 只给人看，不承诺措辞。
+- `error.hint` 是下一步；`error.details` 是字段级信息（`holder` / `issues` / `registered` / `wells`…）。
+- 不要拿人类视图排版做判断。
+
+## 退出码
+
+| 码 | 含义 | 典型 |
+|---:|---|---|
+| 0 | 成功（可能有 warnings） | 正常 |
+| 1 | 用户 / 参数 / 内容错误 | `E_USAGE`、`E_SCHEMA_INVALID`、`E_PROJECT_NOT_FOUND` |
+| 2 | 环境错误：锁、IO、权限 | `E_PROJECT_LOCKED`、`E_IO` |
+| 3 | 降级 / 部分完成 | `plate assign --on-conflict skip` 跳过了孔 |
+
+「警告多」不等于失败；降级由命令显式定义。
+
+## 高频错误码
+
+| code | 怎么办 |
+|:--|:--|
+| `E_PROJECT_NOT_FOUND` | 没给 `--project` 或路径不对（必须有 `study.toxproj`）。显式给路径；不要从 cwd 猜 |
+| `E_USAGE` | 未知动词 / 缺必填 / 互斥旗标。`toxlib <组> <动词> --help` |
+| `E_SCHEMA_INVALID` | JSON 不合法或字段不合法；看 `details.issues`，先 `--dry-run` |
+| `E_PROJECT_LOCKED` | **有别的进程在写**。看 `details.holder`；不要重试轰炸；改用只读命令或等人关 GUI。`--dry-run` 也会撞锁 |
+| `E_IO` | 权限 / 磁盘满 / rename 失败；退 2 |
+| `E_OUTPUT_EXISTS` | `--out` 目标已存在；确认后加 `--force` |
+| `E_EXP_NOT_FOUND` / `E_PLATE_NOT_FOUND` | id 写错；先 `experiment list` / `plate list` |
+| `E_GROUP_OVERLAP` | 目标孔已被占；看 `details.wells/groups`，或 `plate assign --on-conflict skip/overwrite` |
+| `E_STALE_REVISION` | `record revise` 的目标不是当前版本；先 `record show` 拿当前 id 再修订 |
+| `E_RUN_IMMUTABLE` | run 发布后不能改；要改结果发新 run 或修订 record |
+| `E_NOT_FOUND`（plugin action） | 动作 id 未注册；看 `details.registered` |
+
+## 锁（E_PROJECT_LOCKED）
+
+- **写命令**（含 `record add/revise`、`design set`、`plate assign` 等）先取写锁。
+- **`--dry-run` 也取写锁**：它要读-校验-报告，锁被占照样退 2。
+- 锁信息在 `error.details.holder`（哪个进程 / 主机 / 时间）。先确认是不是自己之前的
+  GUI 或后台进程；对方释放后重跑即可。**不要写重试循环**。
+- 只读命令（`list` / `show` / `info` / `export`）不取写锁，可用来继续调查。
+
+## R / drc（剂量效应）
+
+表现与处理：
+
+| 现象 | 含义 | 处理 |
+|:--|:--|:--|
+| `E_ANALYSIS_UNAVAILABLE`，消息「未找到 Rscript」 | 这台机器没装 R 或 PATH / 候选路径都找不到 | 装 R（macOS：`brew install r`；或官方 pkg）；或设 `TOXLIB_RSCRIPT` / `TOXLIB_R_HOME` |
+| `E_ANALYSIS_UNAVAILABLE`，消息「找到 Rscript（…）但 drc 不可用」 | R 在，但这个 R 的 library 里没有 drc | 给这个 R 装 drc（见安装文档 R 段），或指到带 drc 的 R |
+| `E_ANALYSIS_FAILED` | R 起来了、drc 也在，但**分析本身**失败（输入 / 拟合 / 输出） | 看 `details` 与 R stderr；先检查长表（≥4 个有限浓度点、模型合法） |
+
+自查命令（注意 R 4.6 里 `cat(packageVersion("drc"))` 会报错，要套 `as.character`）：
+
+```bash
+Rscript --vanilla -e 'suppressPackageStartupMessages(library(drc)); cat(as.character(packageVersion("drc")))'
+```
+
+macOS 私有 library 形态：`<状态根>/r_portable/bin/Rscript` 是一个 sh shim（导出
+`R_LIBS=<状态根>/r_portable/library` 后 exec 真 Rscript）。**可执行位丢了**
+`locate_rscript` 会直接判不可用——`chmod +x` 后重试。
+
+## 图里中文是方框
+
+症状：终端/日志出现 `Glyph 25968 (\N{...}) missing from font(s) DejaVu Sans.`，
+SVG 里中文是方框。
+
+- 内建字体栈已含 Windows（微软雅黑 / 黑体）与 macOS（苹方 / 冬青黑体），
+  正常安装的系统都能命中。
+- 自查：
+
+  ```bash
+  python3 -c "from matplotlib import font_manager as f; print(f.findfont(f.FontProperties(family=['PingFang SC','Hiragino Sans GB','Microsoft YaHei']), fallback_to_default=False))"
+  ```
+
+- 全都不命中 → 装一个中文字体（或把已装字体名加进字体栈），不要忽略 warning。
+- 剂量效应图由 R 的 `svg()` 画（cairo 转 path），不受 matplotlib 字体影响。
+
+## 怎么更新 toxlib（b-663）
+
+更新内置在主体 app 里，只有一份 Python 实现（`adapters/updater.py`）。
+
+| 入口 | 用法 |
+|:--|:--|
+| GUI | `Toxlib.app` → 设置 → 关于 → 「检查更新」→「立即更新」 |
+| CLI | `toxlib update`（有新版就更新）；`toxlib update --check-only` 只查版 |
+| 换源 | `toxlib update --source URL`（默认读 `~/.toxlib/installer.json`） |
+
+- **更新会重启才生效**：更新完成后退出并重新打开 `Toxlib.app`。
+- **旧版本保留整份、上限一版**：当前版本在 `<install-dir>`，旧版本在
+  `<install-dir>-versions/<旧版本号>/`（含 `.venv` / `.python`）。
+- **更新失败会自动回滚**到旧版，报 `E_UPDATE_INSTALL`。只有回滚也失败才报
+  `E_UPDATE_ROLLBACK`——此时手动把 `-versions/<旧版本号>` 移回 `<install-dir>`。
+- **手动切回旧版**：
+
+  ```sh
+  mv ~/toxlib ~/toxlib.failed
+  mv ~/toxlib-versions/<旧版本号> ~/toxlib
+  ```
+
+- 安装器的 `update` 子命令已停用（只打印提示）；它仍负责首次安装 / doctor / uninstall。
+
+与更新相关的错误码：
+
+| code | 怎么办 |
+|:--|:--|
+| `E_UPDATE_MANIFEST` | 取不到 `versions.json`：检查网络与 `--source` |
+| `E_UPDATE_ASSET` | 清单没有 mac/arm64 包：联系发布者 |
+| `E_UPDATE_DOWNLOAD` | 下载失败：检查网络后重试 |
+| `E_UPDATE_CHECKSUM` | 包损坏：删除 `<状态根>/cache` 里同名文件后重试 |
+| `E_UPDATE_ARCHIVE` | 安装包不是合法 tar / 含不安全路径 |
+| `E_UPDATE_INSTALL` | 解包 / venv / 依赖失败，**已回滚**；看 `details` 后重试 |
+| `E_UPDATE_ROLLBACK` | 回滚失败：按上面「手动切回旧版」处理 |
+| `E_UPDATE_NOT_INSTALLED` | 还没首次安装：先跑安装器 |
+
+## 不要做的三件事
+
+1. 不要手改项目里的 JSON 来「修数据」——会绕过校验、锁、备份与撤销快照。
+2. 不要在锁冲突时循环重试；也不要删锁文件（可能删掉别人正在用的锁）。
+3. 不要解析 `message` 文本做分支；用 `code` 与退出码。

@@ -1,0 +1,140 @@
+id: syrcle
+title: SYRCLE 动物实验偏倚风险工具
+spec: syrcle
+description: SYRCLE RoB tool 的 10 个条目，覆盖选择、实施、检测、失访、报告与其他六类偏倚；仅供动物在体实验。
+source: {doc: "SYRCLE RoB tool (LN4YRSDX)", ref: "10.1186/1471-2288-14-43"}
+sections:
+  - title: Table 2 偏倚条目
+    anchor: items
+    items:
+      - id: syrcle_1
+        message: 分配序列是否被充分生成并应用
+        description: 描述生成分配序列的方法，并判断该序列是否被充分生成且在实验中按计划应用；动物实验还要看随机化时点是否合适。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 分配序列可预测会破坏组间可比性。
+        check: 分配序列的生成方法与应用时点是否得到充分描述且合理？
+        verbatim_safe: true
+        clause_text: "Was the allocation sequence adequately generated and applied?"
+        fix_hint: 补随机序列生成方法与随机化时点。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 1}
+      - id: syrcle_2
+        message: 基线特征是否可比
+        description: 描述比较的所有可能预后因素或动物特征，判断干预组与对照组在实验开始时是否相似，或在分析中是否校正了混杂。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 小样本动物实验容易出现基线不平衡。
+        check: 是否报告并比较基线特征，或在分析中校正混杂？
+        verbatim_safe: true
+        clause_text: "Were the groups similar at baseline or were they adjusted for confounders in the analysis?"
+        fix_hint: 补基线表或说明校正方法。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 2}
+      - id: syrcle_3
+        message: 分配是否被充分隐藏
+        description: 描述隐藏分配序列的方法，判断干预分配在入组前或入组中是否可能被预先知晓。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 分配不隐藏会让实施者按预期挑选动物。
+        check: 是否说明分配隐藏方法并能排除预先知晓？
+        verbatim_safe: true
+        clause_text: "Was the allocation adequately concealed?"
+        fix_hint: 补分配隐藏的具体做法。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 3}
+      - id: syrcle_4
+        message: 动物是否被随机分笼
+        description: 描述动物在饲养室内随机安置的措施，判断实验期间动物是否被随机饲养。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 笼位、光照、湿度等饲养条件会影响结局。
+        check: 是否说明动物随机分笼的方法与结果？
+        verbatim_safe: true
+        clause_text: "Were the animals randomly housed during the experiment?"
+        fix_hint: 补随机分笼方法。
+        note: 06 文档 §5(b)：本工具为动物实验专用，条目 1 到 4 同样不适用于 qPCR 或体外对象，故 applicability 统一写 animal_study。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 4}
+      - id: syrcle_5
+        message: 照料者与研究者是否被盲
+        description: 描述使饲养照料者与研究者不知晓每只动物接受何种干预的措施，并说明预期盲法是否有效。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 实施者知情会通过照料与操作影响结果。
+        check: 是否说明照料者与研究者的盲法及有效性？
+        verbatim_safe: true
+        clause_text: "Were the caregivers and/or investigators blinded from knowledge which intervention each animal received during the experiment?"
+        fix_hint: 补实施盲法细节。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 5}
+      - id: syrcle_6
+        message: 结果评估动物是否随机选取
+        description: 说明是否随机选取动物做结果评估以及选取方法。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 非随机选取评估对象会与昼夜节律等因素混杂。
+        check: 是否说明结果评估动物的随机选取方法？
+        verbatim_safe: true
+        clause_text: "Were animals selected at random for outcome assessment?"
+        fix_hint: 补评估对象随机选取方法。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 6}
+      - id: syrcle_7
+        message: 结果评估者是否被盲
+        description: 描述使结果评估者不知晓每只动物接受何种干预的措施，并说明预期盲法是否有效。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 评估者知情会偏向预期方向读数。
+        check: 是否说明结果评估者的盲法及有效性？
+        verbatim_safe: true
+        clause_text: "Was the outcome assessor blinded?"
+        fix_hint: 补评估盲法细节。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 7}
+      - id: syrcle_8
+        message: 不完整结局数据是否被妥善处理
+        description: 描述每个主要结局数据的完整性，包括失访与排除；报告各组数量、原因与再纳入情况，判断是否妥善处理。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 失访与排除若与分组相关会引入失访偏倚。
+        check: 是否报告失访与排除的数量、原因及处理方式？
+        verbatim_safe: true
+        clause_text: "Were incomplete outcome data adequately addressed?"
+        fix_hint: 补失访与排除流程。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 8}
+      - id: syrcle_9
+        message: 是否避免选择性报告结局
+        description: 说明如何检查选择性结局报告以及发现了什么，判断研究报告是否免于选择性报告。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 只报告显著结局会夸大效应。
+        check: 是否说明选择性报告检查方法与结论？
+        verbatim_safe: true
+        clause_text: "Are reports of the study free of selective outcome reporting?"
+        fix_hint: 对照方案或注册记录核查结局报告完整性。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 9}
+      - id: syrcle_10
+        message: 是否存在其他偏倚来源
+        description: 列出工具其他领域未覆盖、但可能导致高偏倚风险的重要问题。
+        spec: syrcle
+        applicability: animal_study
+        severity: warning
+        kind: judgement
+        rationale: 工具不能穷尽所有偏倚，需保留专家判断入口。
+        check: 是否检查并说明其他潜在偏倚来源？
+        verbatim_safe: true
+        clause_text: "Was the study apparently free of other problems that could result in high risk of bias?"
+        fix_hint: 补其他偏倚来源的检查与结论。
+        source: {doc: "SYRCLE RoB tool (LN4YRSDX)", table: "Table 2", item: 10}

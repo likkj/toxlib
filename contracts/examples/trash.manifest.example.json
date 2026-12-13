@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "kind": "trash_entry",
+  "trash_id": "2026-12-08T09-31-05Z-exp-abc-3f9c1a",
+  "deleted_at": "2026-12-08T09:31:05Z",
+  "deleted_by": "toxlib 0.5.1",
+  "exp_id": "exp-abc",
+  "exp_title": "急性毒性实验",
+  "exp_index": {
+    "exp_id": "exp-abc",
+    "type": "acute_toxicity",
+    "file": "experiments/exp-abc.toxj",
+    "title": "急性毒性实验",
+    "latest_run_id": "2026-12-08T09-30-00Z-exp-abc-abcdef"
+  },
+  "exp_position": 2,
+  "study_latest_run_id_before": "2026-12-08T09-30-00Z-exp-abc-abcdef",
+  "items": [
+    {
+      "type": "experiment",
+      "path": "experiments/exp-abc.toxj",
+      "trashed": "trash/2026-12-08T09-31-05Z-exp-abc-3f9c1a/experiments/exp-abc.toxj",
+      "is_dir": false,
+      "sha256": "5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e5a1e"
+    },
+    {
+      "type": "record",
+      "path": "records/2026-12-08T09-00-00Z-abc123",
+      "trashed": "trash/2026-12-08T09-31-05Z-exp-abc-3f9c1a/records/2026-12-08T09-00-00Z-abc123",
+      "is_dir": true
+    },
+    {
+      "type": "run",
+      "path": "runs/2026-12-08T09-30-00Z-exp-abc-abcdef",
+      "trashed": "trash/2026-12-08T09-31-05Z-exp-abc-3f9c1a/runs/2026-12-08T09-30-00Z-exp-abc-abcdef",
+      "is_dir": true
+    },
+    {
+      "type": "undo",
+      "path": ".toxlocal/undo/exp-abc.json",
+      "trashed": "trash/2026-12-08T09-31-05Z-exp-abc-3f9c1a/.toxlocal/undo/exp-abc.json",
+      "is_dir": false
+    }
+  ],
+  "assets_removed": [
+    {
+      "path": "assets/raw/exp-abc/plate_reader.xlsx",
+      "sha256": "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c",
+      "kind": "raw_instrument",
+      "added_at": "2026-12-08T08:00:00Z"
+    }
+  ],
+  "status": "complete",
+  "pending_moves": [],
+  "restored_at": null
+}

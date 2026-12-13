@@ -1,0 +1,276 @@
+/* 急性 probit / LC50 的两块宽表录入（b-746）。
+ *
+ * 用户 2026-12-07 拍板：急性 probit 用「专用两块宽表」——受试数表 + 死亡数表，
+ * 行 = 重复 / 受试（每行一个受试者或一个计数），列 = 剂量组。本模块只做**纯变换**：
+ * 宽表 → 7 列长表、提交前校验、params 组装；不碰 document（node 直接 import）。
+ *
+ * 为什么走长表：GUI 的 ``/api/analysis/run`` 会把 rows 经 ``build_stats_input``
+ * 规范成 7 列长表，三元组行只能走直接 run_analysis / CLI（b-745 实测）。所以
+ * 两块宽表要**按列求和聚合**后展开成「每个剂量档 两行（受试数 / 死亡数）」的长表，
+ * 再带 params 调 run_analysis。后端 ``triplets_from_long_rows`` 要求每个剂量档在
+ * 两个 series 各出现一次，聚合后天然满足。
+ *
+ * 剂量放哪一列：默认 ``dose_column='group'``（group 放剂量数值本身）。理由：
+ * ``_probit_triplets`` 默认从 group 取 dose，且分析页 XY 表也把 X（剂量）放 group，
+ * 与仓里既有口径一致；sample 留空。
+ */
+import { term } from './app.js';
+
+const DEFAULT_NTESTED_SERIES = 'shell.acute.series_ntested';
+const DEFAULT_NDEAD_SERIES = 'shell.acute.series_ndead';
+const DEFAULT_DOSE_COLUMN = 'group';
+const DEFAULT_LOG_BASE = 10;
+const DEFAULT_LEVEL = 0.5;
+
+/** 把 design.groups 里「剂量为正数」的组映射成宽表列（剂量 / 单位 / 标签）。 */
+export function positiveDoseGroups(groups) {
+  return (groups || [])
+    .map((group) => ({
+      dose: Number(group && group.dose),
+      unit: (group && group.dose_unit) || '',
+      label: (group && (group.label || group.id)) || '',
+    }))
+    .filter((group) => Number.isFinite(group.dose) && group.dose > 0);
+}
+
+/**
+ * 按设计组造默认宽表：列 = 正数剂量组；行数默认取组内受试数（可改）。
+ * 单元格一律留空，UI 用「按列求和预览」消除歧义（每个剂量组的总受试数 / 总死亡数）。
+ */
+export function defaultWideTable(groups, options = {}) {
+  const columns = positiveDoseGroups(groups);
+  const requested = Number(options.rowCount);
+  const rowCount = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : 1;
+  const rows = Array.from({ length: rowCount }, () => ({
+    ntested: columns.map(() => ''),
+    ndead: columns.map(() => ''),
+  }));
+  return { columns, rows };
+}
+
+/** 追加一行（与现有列等宽）。返回新对象，不改入参。 */
+export function addWideRow(wide) {
+  const model = wide || { columns: [], rows: [] };
+  const width = (model.columns || []).length;
+  return {
+    columns: (model.columns || []).slice(),
+    rows: [
+      ...(model.rows || []),
+      { ntested: Array.from({ length: width }, () => ''), ndead: Array.from({ length: width }, () => '') },
+    ],
+  };
+}
+
+/** 删掉最后一行；只剩一行时不再删。返回新对象，不改入参。 */
+export function removeWideRow(wide) {
+  const model = wide || { columns: [], rows: [] };
+  const rows = (model.rows || []).slice();
+  if (rows.length > 1) rows.pop();
+  return { columns: (model.columns || []).slice(), rows };
+}
+
+function cellText(raw) {
+  return raw === null || raw === undefined ? '' : String(raw).trim();
+}
+
+/** 空串 → null；非数字 → NaN；否则数字。死亡数 / 受试数都应是计数。 */
+function countOf(raw) {
+  const text = cellText(raw);
+  if (text === '') return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : NaN;
+}
+
+/** 每个剂量列按列求和：受试数合计 / 死亡数合计，并记录各列填了几格。 */
+export function collectWideTable(wide) {
+  const model = wide || { columns: [], rows: [] };
+  const columns = model.columns || [];
+  const rows = model.rows || [];
+  return columns.map((column, colIndex) => {
+    let ntested = 0;
+    let ndead = 0;
+    let testedFilled = 0;
+    let deadFilled = 0;
+    rows.forEach((row) => {
+      const tested = countOf(row && row.ntested && row.ntested[colIndex]);
+      const dead = countOf(row && row.ndead && row.ndead[colIndex]);
+      if (typeof tested === 'number' && !Number.isNaN(tested)) {
+        ntested += tested;
+        testedFilled += 1;
+      }
+      if (typeof dead === 'number' && !Number.isNaN(dead)) {
+        ndead += dead;
+        deadFilled += 1;
+      }
+    });
+    return {
+      dose: column.dose,
+      unit: column.unit || '',
+      label: column.label || '',
+      ntested,
+      ndead,
+      testedFilled,
+      deadFilled,
+    };
+  });
+}
+
+function makeLongRow({ doseColumn, dose, groupLabel, series, value, unit }) {
+  const row = {
+    group: '',
+    series,
+    value,
+    unit: unit || '',
+    replicate: '1',
+    sample: '',
+    note: '',
+  };
+  if (doseColumn === 'sample') {
+    row.sample = dose;
+    row.group = groupLabel || String(dose);
+  } else {
+    row.group = dose;
+  }
+  return row;
+}
+
+/**
+ * 两块宽表 → 7 列长表。每列先按列求和（受试数 / 死亡数），再为每个剂量档出两行：
+ * series=受试数名 → value=合计受试数；series=死亡数名 → value=合计死亡数。
+ * 两个 series 都填的剂量档才出；只有一处填的也出（另一处按 0 计，交由校验兜底）。
+ * 完全空白的列跳过（该设计组不做）。
+ */
+export function expandToLongRows(wide, options = {}) {
+  const ntestedSeries = options.ntestedSeries || term(DEFAULT_NTESTED_SERIES);
+  const ndeadSeries = options.ndeadSeries || term(DEFAULT_NDEAD_SERIES);
+  const doseColumn = options.doseColumn || DEFAULT_DOSE_COLUMN;
+  const out = [];
+  collectWideTable(wide).forEach((cell) => {
+    if (cell.testedFilled === 0 && cell.deadFilled === 0) return;
+    out.push(makeLongRow({
+      doseColumn,
+      dose: cell.dose,
+      groupLabel: cell.label,
+      series: ntestedSeries,
+      value: cell.ntested,
+      unit: cell.unit,
+    }));
+    out.push(makeLongRow({
+      doseColumn,
+      dose: cell.dose,
+      groupLabel: cell.label,
+      series: ndeadSeries,
+      value: cell.ndead,
+      unit: cell.unit,
+    }));
+  });
+  return out;
+}
+
+function isCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && Number.isInteger(value);
+}
+
+/**
+ * 提交前校验（UI 在提交前拦）。返回 ``[{code, dose?, column?}]``，由 UI 转中文。
+ * 覆盖：档位数 ≥3、剂量唯一且为正、series 名非空且不同、每档受试数为正、
+ * 每格是非负整数、死亡数 ≤ 受试数。空列（两个表都不填）视为该组不做，跳过。
+ */
+export function validateProbitInput(wide, options = {}) {
+  const ntestedSeries = (options.ntestedSeries || term(DEFAULT_NTESTED_SERIES)).trim();
+  const ndeadSeries = (options.ndeadSeries || term(DEFAULT_NDEAD_SERIES)).trim();
+  const issues = [];
+  if (!ntestedSeries || !ndeadSeries) {
+    issues.push({ code: 'probit_series_required' });
+  } else if (ntestedSeries === ndeadSeries) {
+    issues.push({ code: 'probit_series_same' });
+  }
+
+  const model = wide || { columns: [], rows: [] };
+  const columns = model.columns || [];
+  const rows = model.rows || [];
+
+  // 剂量必须唯一且为正（后端要对数转换，log(0) 无定义）。
+  const seenDoses = new Set();
+  columns.forEach((column) => {
+    const dose = Number(column && column.dose);
+    if (!Number.isFinite(dose) || dose <= 0) {
+      issues.push({ code: 'probit_dose_invalid', dose: column && column.dose });
+    } else if (seenDoses.has(dose)) {
+      issues.push({ code: 'probit_dose_duplicate', dose });
+    } else {
+      seenDoses.add(dose);
+    }
+  });
+
+  // 每格必须是非负整数（受试数 / 死亡数都是计数）。
+  rows.forEach((row, rowIndex) => {
+    columns.forEach((column, colIndex) => {
+      ['ntested', 'ndead'].forEach((kind) => {
+        const raw = cellText(row && row[kind] && row[kind][colIndex]);
+        if (raw === '') return;
+        if (!isCount(countOf(raw))) {
+          issues.push({
+            code: 'probit_cell_not_count',
+            dose: column && column.dose,
+            row: rowIndex + 1,
+          });
+        }
+      });
+    });
+  });
+
+  const aggregates = collectWideTable(model);
+  let active = 0;
+  aggregates.forEach((cell) => {
+    if (cell.testedFilled === 0 && cell.deadFilled === 0) return;
+    active += 1;
+    if (cell.testedFilled === 0) {
+      // 有死亡数却没受试数 → 这档没法算比例。
+      issues.push({ code: 'probit_tested_required', dose: cell.dose });
+      return;
+    }
+    if (cell.ntested <= 0) {
+      issues.push({ code: 'probit_tested_positive', dose: cell.dose });
+    }
+    if (cell.ndead > cell.ntested) {
+      issues.push({ code: 'probit_dead_exceeds', dose: cell.dose });
+    }
+  });
+  if (active < 3) {
+    issues.push({ code: 'probit_need_three_doses', count: active });
+  }
+  return issues;
+}
+
+function normalizeLogBase(raw) {
+  const text = String(raw === null || raw === undefined ? '' : raw).trim().toLowerCase();
+  if (text === 'e' || text === 'ln' || text === 'natural') return 'e';
+  return DEFAULT_LOG_BASE;
+}
+
+function normalizeLevel(raw) {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0 || value >= 1) return DEFAULT_LEVEL;
+  return value;
+}
+
+/**
+ * 组装 run_analysis 的 params：series 名、dose_column、log_base、level，另按需带
+ * figure / alpha。series 名来自 UI 输入框（用户可改口径），不硬编码。
+ */
+export function buildProbitParams(options = {}) {
+  const params = {
+    ndead_series: (options.ndeadSeries || term(DEFAULT_NDEAD_SERIES)).trim(),
+    ntested_series: (options.ntestedSeries || term(DEFAULT_NTESTED_SERIES)).trim(),
+    dose_column: options.doseColumn || DEFAULT_DOSE_COLUMN,
+    log_base: normalizeLogBase(options.logBase),
+    level: normalizeLevel(options.level),
+  };
+  if (options.alpha !== undefined && options.alpha !== null) {
+    const alpha = Number(options.alpha);
+    if (Number.isFinite(alpha) && alpha > 0 && alpha < 1) params.alpha = alpha;
+  }
+  if (options.figure !== undefined) params.figure = Boolean(options.figure);
+  return params;
+}
