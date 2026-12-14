@@ -56,7 +56,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.0.0"
+INSTALLER_VERSION = "1.0.1"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"

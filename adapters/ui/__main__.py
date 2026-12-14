@@ -276,6 +276,97 @@ def _apply_macos_app_icon() -> None:
             return
 
 
+def _windows_icon_candidates() -> list[str]:
+    """窗口图标的候选路径（b-960）：环境变量优先，再找构建产物 / 安装根内的 ico。"""
+    candidates: list[str] = []
+    env = os.environ.get("TOXLIB_ICON")
+    if env:
+        candidates.append(env)
+    root = str(bundle_root())
+    candidates += [
+        os.path.join(root, "dist", "Toxlib.ico"),
+        os.path.join(root, "Toxlib.ico"),
+    ]
+    exe = sys.executable or ""
+    if exe:
+        exe_dir = os.path.dirname(exe)
+        candidates += [
+            os.path.join(exe_dir, "Toxlib.ico"),
+            os.path.join(exe_dir, "_internal", "Toxlib.ico"),
+            os.path.join(exe_dir, os.pardir, "Toxlib.ico"),
+        ]
+    return candidates
+
+
+#: 载入的 HICON 句柄要保持存活，否则窗口会退回默认图标。
+_WINDOW_ICON_HANDLES: list[int] = []
+
+
+def _apply_windows_window_icon(title: str = "toxlib", timeout: float = 15.0) -> None:
+    """窗口模式：把顶层窗口图标设成自定义图标（标题栏 / 任务栏）——b-960。
+
+    只用标准库 ctypes 调 user32：等窗口出现后 ``WM_SETICON``。图标来源是可定位的
+    ``Toxlib.ico``（构建产物 ``dist/`` 或安装根）；找不到 / 取不到窗口都**静默降级**，
+    绝不影响开窗（图标是锦上添花）。非 Windows 直接返回。
+    """
+    if os.name != "nt":
+        return
+    icon_path = next((p for p in _windows_icon_candidates() if os.path.isfile(p)), None)
+    if not icon_path:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return
+
+    def work() -> None:
+        try:
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            user32.SendMessageW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            ]
+            deadline = time.time() + timeout
+            hwnd = None
+            while time.time() < deadline:
+                hwnd = user32.FindWindowW(None, title)
+                if hwnd:
+                    break
+                time.sleep(0.2)
+            if not hwnd:
+                return
+            LR_LOADFROMFILE = 0x10
+            LR_DEFAULTSIZE = 0x40
+            IMAGE_ICON = 1
+            WM_SETICON = 0x80
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            cx = user32.GetSystemMetrics(49)  # SM_CXSMICON
+            cy = user32.GetSystemMetrics(50)  # SM_CYSMICON
+            small = user32.LoadImageW(None, icon_path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+            big = user32.LoadImageW(
+                None, icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
+            )
+            if small:
+                _WINDOW_ICON_HANDLES.append(small)
+                user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small)
+            if big:
+                _WINDOW_ICON_HANDLES.append(big)
+                user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big)
+        except Exception:  # noqa: BLE001 - 设图标失败必须静默，不能影响开窗
+            pass
+
+    threading.Thread(target=work, name="toxlib-win-icon", daemon=True).start()
+
+
 #: 启动检查延迟，避开启动时的资源竞争。
 UPDATE_CHECK_DELAY_SECONDS = 5.0
 
@@ -383,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             # b-670：重启时先关服务再关窗口，webview.start() 才会返回，
             # 主线程才能切换暂存版本并拉起新进程。
             set_restart_window_closer(lambda: window.destroy())
+            _apply_windows_window_icon("toxlib")
             webview.start()
         except KeyboardInterrupt:
             pass

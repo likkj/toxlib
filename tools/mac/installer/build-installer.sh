@@ -48,6 +48,54 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$OUTDIR/toxlib-installer" "$APP/Contents/MacOS/toxlib-installer"
 
+# ---------------------------------------------------------------------------
+# 图标（b-960）：从 tools/mac/launcher/AppIcon.png 用 sips + iconutil 现场生成
+# AppIcon.icns 放进 Resources，并在 Info.plist 里声明 CFBundleIconFile。
+# 缺工具 / 缺源图时降级：拷 PNG 或干脆不写图标键，构建不失败。
+# ---------------------------------------------------------------------------
+ICON_SRC="$ROOT/tools/mac/launcher/AppIcon.png"
+ICON_FILE=""
+if [ -f "$ICON_SRC" ]; then
+    if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+        ICON_TMP=$(mktemp -d "${TMPDIR:-/tmp}/toxlib-inst-icon.XXXXXX")
+        ICONSET="$ICON_TMP/AppIcon.iconset"
+        mkdir -p "$ICONSET"
+        icon_ok=1
+        for pair in \
+            "16 icon_16x16" "32 icon_16x16@2x" \
+            "32 icon_32x32" "64 icon_32x32@2x" \
+            "128 icon_128x128" "256 icon_128x128@2x" \
+            "256 icon_256x256" "512 icon_256x256@2x" \
+            "512 icon_512x512" "1024 icon_512x512@2x"
+        do
+            set -- $pair
+            if ! sips -z "$1" "$1" "$ICON_SRC" --out "$ICONSET/$2.png" >/dev/null 2>&1; then
+                icon_ok=0
+                break
+            fi
+        done
+        if [ "$icon_ok" = 1 ] && iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" >/dev/null 2>&1; then
+            ICON_FILE="AppIcon.icns"
+        else
+            cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.png"
+            ICON_FILE="AppIcon.png"
+            echo "提示：生成 .icns 失败，降级为 Resources/AppIcon.png"
+        fi
+        rm -rf "$ICON_TMP"
+    else
+        cp "$ICON_SRC" "$APP/Contents/Resources/AppIcon.png"
+        ICON_FILE="AppIcon.png"
+        echo "提示：没有 sips/iconutil，图标降级为 Resources/AppIcon.png"
+    fi
+else
+    echo "提示：找不到 $ICON_SRC，本次不写应用图标"
+fi
+
+ICON_PLIST=""
+if [ -n "$ICON_FILE" ]; then
+    ICON_PLIST="    <key>CFBundleIconFile</key><string>$ICON_FILE</string>"
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -57,6 +105,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>toxlib 安装向导</string>
     <key>CFBundleIdentifier</key><string>local.toxlib.installer</string>
     <key>CFBundleExecutable</key><string>toxlib-installer</string>
+$ICON_PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>1</string>
