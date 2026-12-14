@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "record_id": "SAMPLE-REC-QPCR-01",
+  "created_at": "2026-12-14T07:56:17Z",
+  "updated_at": "2026-12-14T07:56:17Z",
+  "experiment": "SAMPLE-QPCR-01",
+  "kind": "qpcr",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "qpcr",
+  "summary": "qPCR：Vtg 相对表达量（内参 GAPDH，校准组=对照组）。",
+  "notes": "示例项目自带记录；可整体复制到自己的项目。",
+  "refs": {
+    "plates": [
+      "SAMPLE-PLATE-QPCR"
+    ],
+    "reagents": [],
+    "entities": [],
+    "samples": []
+  },
+  "data": {
+    "file": "data.csv",
+    "columns": [
+      "group",
+      "series",
+      "value",
+      "unit",
+      "replicate",
+      "sample",
+      "note"
+    ],
+    "rows": 20,
+    "series": [
+      "Ct",
+      "Vtg·Ct",
+      "Vtg·ΔCt",
+      "Vtg·ΔΔCt",
+      "Vtg·相对表达量"
+    ]
+  }
+}

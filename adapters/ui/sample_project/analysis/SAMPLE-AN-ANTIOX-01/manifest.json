@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "analysis_id": "SAMPLE-AN-ANTIOX-01",
+  "created_at": "2026-12-14T07:56:17+00:00",
+  "method": "describe",
+  "method_version": "1.0.0",
+  "experiment": "SAMPLE-ANTIOX-01",
+  "record_ids": [
+    "SAMPLE-REC-ANTIOX-01"
+  ],
+  "params": {
+    "series": "MDA"
+  },
+  "warnings": [],
+  "has_figure": true,
+  "artifacts": [
+    {
+      "name": "stats.json",
+      "path": "stats.json",
+      "sha256": "a82a10b247adfe26e12221e13d6865352959149b67e67e4fc53ea96a2b707fec",
+      "size": 760
+    },
+    {
+      "name": "figure.svg",
+      "path": "figure.svg",
+      "sha256": "00060e4c612f79ea94ccf2d1966dc2a0cacbc7953ca3efc202eb18750c746acc",
+      "size": 12211
+    }
+  ]
+}

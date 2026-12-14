@@ -1,0 +1,30 @@
+{
+  "schema_version": "2.0",
+  "kind": "experiment",
+  "exp_id": "SAMPLE-ANTIOX-01",
+  "purpose": "antioxidant_capacity",
+  "assays": [
+    "MDA",
+    "SOD"
+  ],
+  "type": "antioxidant_capacity",
+  "title": "示例：抗氧化能力（MDA / SOD）",
+  "design": {
+    "groups": [
+      {
+        "id": "G1",
+        "label": "默认组",
+        "animals_per_group": 3,
+        "role": "test"
+      }
+    ],
+    "n_per_group": 3,
+    "replicates": {
+      "biological": 3,
+      "technical": 3
+    }
+  },
+  "plate_ids": [
+    "SAMPLE-PLATE-ANTIOX"
+  ]
+}

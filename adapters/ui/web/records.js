@@ -760,8 +760,8 @@ function ensure(host) {
       <h2 id="records-title"></h2>
       <p class="hint" id="records-hint"></p>
       <div class="row">
-        <button type="button" id="records-create"></button>
-        <button type="button" id="records-import-instrument" class="secondary"></button>
+        <button type="button" data-tour="tour-records-create" id="records-create"></button>
+        <button type="button" data-tour="tour-records-import" id="records-import-instrument" class="secondary"></button>
         <button type="button" id="records-reload" class="secondary"></button>
       </div>
     </div>
@@ -769,7 +769,7 @@ function ensure(host) {
       <div class="row">
         <div class="field">
           <label for="records-filter-kind"></label>
-          <select id="records-filter-kind"></select>
+          <select data-tour="tour-records-filter" id="records-filter-kind"></select>
           <p class="hint"></p>
         </div>
         <div class="field">
@@ -789,7 +789,7 @@ function ensure(host) {
         </div>
       </div>
       <div id="records-status" class="notice" role="status" hidden></div>
-      <table id="records-table" class="data-table" hidden>
+      <table id="records-table" class="data-table" data-tour="tour-records-table" hidden>
         <thead><tr>
           <th id="records-th-date"></th>
           <th id="records-th-timepoint"></th>
@@ -3690,7 +3690,11 @@ function switchGridShape(host, shape) {
   if (!state.grid) return;
   const result = switchShape(state.grid.value, shape);
   if (result.error) {
-    setGridStatus(host, message(host, 'records.msg.grid_switch_failed'), true);
+    /* b-990：空指标切到需要 series 的形状被拒绝——提示先填指标，而不是「多指标」口径。 */
+    const code = result.error === 'empty_series'
+      ? 'records.msg.grid_series_required'
+      : 'records.msg.grid_switch_failed';
+    setGridStatus(host, message(host, code), true);
     renderShapeRadios(host);
     return;
   }

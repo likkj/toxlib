@@ -8,7 +8,7 @@
 | 层 | 载体 | 装什么 |
 |:--|:--|:--|
 | **规程层**（本目录） | `SKILL.md` + `references/` | 何时用、走哪条、怎么判、什么时候停 |
-| **机械层** | `toxlib` CLI（`$HOME/toxlib` 源码或安装后的 shim） | 全部实际读写：项目 / 实验 / 化合物 / 试剂 / 板 / 运行 / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 记录 / qPCR / 更新 |
+| **机械层** | `toxlib` CLI（`$HOME/toxlib` 源码或安装后的 shim） | 全部实际读写：项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 运行 / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / 记录 / qPCR / 更新 |
 | **契约层** | `toxlib <组> <动词> --help`、仓库 `README.md`、`docs/architecture/11_CLI契约.md` | 子命令参数、信封字段、错误码、退出码 |
 
 **三条边界**
@@ -21,7 +21,7 @@
 ## 安装与加载位置
 
 **默认不装到任何全局目录。** 这份 skill 只对「要操作 toxlib 项目的 agent」有意义，
-不是全局常识。b-662 起的形态是**「共享源 + 项目级链接」**：
+不是全局常识。形态是**「共享源 + 项目级链接」**：
 
 1. **本体**（`SKILL.md` + `references/`）由安装器**复制**到一份**共享源**目录；
    位置可自定义（`--skill-source-dir`，默认建议 `~/.toxlib/skill-source/toxlib`）。
@@ -32,55 +32,7 @@
 3. **全局 `~/.claude/skills` 只列出、默认不勾**（标注「所有项目都会加载」）。
    官方优先级 Personal > Project，家目录有同名 toxlib 会**遮蔽**项目级那份。
 
-### 项目级 `.claude` 怎么探测
-
-扫描根（默认 `$HOME`）下，深度 2 内、名字不以 `.` 开头的目录：
-
-- **项目根判据**：目录里有 `.git`、`study.toxproj`、`.claude` 任一；
-- 已有 `.claude` 的 → 可直接勾选建链（`skills` 子目录缺了就补建）；
-- 没有 `.claude` 的 → 默认只列出；**用户显式勾「新建」/ 加 `--create-claude`**
-  才会创建 `.claude/skills`（不主动往项目里塞目录）。
-
-其它 agent 的项目级目录（`.agents/skills`、`.codex/skills`、`.gemini/skills`、
-`.cursor/skills`、`.opencode/skills`、`.continue/skills`）**只探测列出、不建链**；
-本轮只实现 Claude。注意 `.claude/skills` 同时被 Cursor 与 OpenCode 兼容读取，
-所以项目级装一次对这三家都生效。
-
-### 同名冲突三态（安装器不覆盖）
-
-| 目标状态 | 行为 |
-|:--|:--|
-| 不存在 | 建软链 → 共享源 |
-| 是软链且指向同一共享源 | 「已就绪」，跳过 |
-| 普通文件 / 目录 / 指向别处的软链 | **报错，不覆盖**，由用户先改名或删除 |
-
-**家目录残留**：若 `~/.claude/skills/toxlib` 已存在，安装器打印 WARN——
-Personal 级会遮蔽项目级，用户会以为「明明装了却不生效」。
-
-### 软链形式
-
-```bash
-# TARGET 是勾中的项目根；源用共享源的绝对路径
-mkdir -p "$TARGET/.claude/skills"
-ln -sfn "$HOME/.toxlib/skill-source/toxlib" "$TARGET/.claude/skills/toxlib"
-```
-
-Windows 用目录联接（Junction），目标同样指向共享源副本：
-
-```powershell
-New-Item -ItemType Junction -Path "$TARGET\.claude\skills\toxlib" -Target "<共享源>"
-```
-
-**加载时机**：项目级 skill 只在**从该项目根或其子目录启动 Claude Code** 时加载；
-装完换到别处启动看不到，这不是装坏了。
-
-### CLI 入口（与 skill 位置无关）
-
-Mac 用 `tools/mac/toxlib` shim（安装器装到 `~/.local/bin/toxlib`）；
-开发态直接 `PYTHONPATH=<仓库> python3 -m adapters.cli`。skill 装不装、装给谁，
-都不影响 CLI 本身。
-
-### 安装器命令（b-662）
+### Mac 安装器命令
 
 ```text
 toxlib-installer install --project <项目根> [--project <项目根>]...
@@ -94,24 +46,90 @@ CLI **一律要求显式 `--project`**；不给就只装共享源、不建任何
 `--skill-target claude` 仍保留，表示**显式要全局链接**（不推荐）。
 `--no-skill` 跳过共享源与所有链接。
 
+### Windows 安装步骤
+
+Windows **没有** `toxlib-installer` 的 Mac 安装器链路；用打包的 exe 安装器，
+显式指定项目根并让安装器顺手建 `.claude/skills/toxlib`：
+
+```powershell
+# 1) 安装 app / CLI（安装器会弹项目选择；这里显式给参数跳过交互）
+toxlib-installer.exe --project "$env:USERPROFILE\projects\demo" --create-claude
+
+# 2) 只想补 skill（不写安装配置）
+toxlib-installer.exe --skill-only --project "$env:USERPROFILE\projects\demo" --create-claude
+
+# 3) 开发态直接从源码跑 CLI，不装 app 也能用
+$env:PYTHONPATH = "$env:USERPROFILE\toxlib"
+python -m adapters.cli project info --project "$env:USERPROFILE\projects\demo" --json
+```
+
+- `--create-claude`：目标项目没有 `.claude` 时允许创建 `.claude/skills`（默认只列出，不主动塞目录）。
+- 建链用目录联接（Junction），目标指向共享源副本：
+
+  ```powershell
+  New-Item -ItemType Junction -Path "$TARGET\.claude\skills\toxlib" -Target "<共享源>"
+  ```
+
+- **加载时机**：项目级 skill 只在**从该项目根或其子目录启动 Claude Code** 时加载；
+  装完换到别处启动看不到，这不是装坏了。
+- `.claude/skills` 同时被 Cursor 与 OpenCode 兼容读取，项目级装一次对这三家都生效。
+
+### 项目级 `.claude` 怎么探测
+
+扫描根（默认 `$HOME`）下，深度 2 内、名字不以 `.` 开头的目录：
+
+- **项目根判据**：目录里有 `.git`、`study.toxproj`、`.claude` 任一；
+- 已有 `.claude` 的 → 可直接勾选建链（`skills` 子目录缺了就补建）；
+- 没有 `.claude` 的 → 默认只列出；**用户显式勾「新建」/ 加 `--create-claude`**
+  才会创建 `.claude/skills`（不主动往项目里塞目录）。
+
+其它 agent 的项目级目录（`.agents/skills`、`.codex/skills`、`.gemini/skills`、
+`.cursor/skills`、`.opencode/skills`、`.continue/skills`）**只探测列出、不建链**；
+本轮只实现 Claude。
+
+### 同名冲突三态（安装器不覆盖）
+
+| 目标状态 | 行为 |
+|:--|:--|
+| 不存在 | 建软链 → 共享源 |
+| 是软链且指向同一共享源 | 「已就绪」，跳过 |
+| 普通文件 / 目录 / 指向别处的软链 | **报错，不覆盖**，由用户先改名或删除 |
+
+**家目录残留**：若 `~/.claude/skills/toxlib` 已存在，安装器打印 WARN——
+Personal 级会遮蔽项目级，用户会以为「明明装了却不生效」。
+
+### CLI 入口（与 skill 位置无关）
+
+Mac 用 `tools/mac/toxlib` shim（安装器装到 `~/.local/bin/toxlib`）；
+开发态直接 `PYTHONPATH=<仓库> python3 -m adapters.cli`。Windows 可直接
+`python -m adapters.cli`（先 `pip install -e .`）。skill 装不装、装给谁，都不影响 CLI 本身。
+
 ## 文件
 
 | 文件 | 内容 |
 |:--|:--|
-| `SKILL.md` | 触发与边界、6 条硬规则、项目路径来源、调用方式、references 索引 |
-| `references/project.md` | 项目建/查、目录形状、板独立与 run 不可变 |
-| `references/experiment.md` | 实验生命周期、**设计写回**（groups / treatnum / bio-tech）与约束 |
-| `references/plate.md` | 板建/铺孔/注释/改名/卸挂、7 列 CSV 与侧车 |
-| `references/records.md` | record（长表、照片、xlsx、修订）与不可变 run |
-| `references/analysis.md` | 7 种分析 method、R+drc 剂量效应、external run |
-| `references/plugin.md` | 安装/启停/action、pending_restart、host_api_version |
-| `references/settings.md` | 可写节、路径 copy 迁移、校验范围 |
-| `references/troubleshooting.md` | 信封与退出码、锁、R/drc、中文方框 |
+| `SKILL.md` | 触发与边界、6 条硬规则、项目路径来源、调用方式、references 索引、parity 入口 |
+| `references/project.md` | 项目建/查/改、**多项目列表**、**示例重置**、**项目包导出导入**、**回收站**、目录形状 |
+| `references/experiment.md` | 实验生命周期、**五目的**、**设计写回**与约束、**撤销重做**、**慢性时点**、两层试剂引用、**删除/恢复** |
+| `references/plate.md` | 板建/铺孔/注释/改名/卸挂、**移出/生成组/批量别名/同步设计/撤销**、7 列 CSV 与侧车 |
+| `references/records.md` | record（长表、**时点/备注**、照片、xlsx、修订、**预处理**、仪器读数导入）与不可变 run |
+| `references/analysis.md` | 分析方法与参数、**方法清单**、**数据表**、**分组**、R+drc 剂量效应、probit 互校、external run |
+| `references/qpcr.md` | 解析 / join / ΔΔCt / 三份 CSV / RNA / 引物 / Master Mix |
+| `references/exposure-acute.md` | 环境暴露基准与换算、急性 TG 202 判据 |
+| `references/library.md` | 化合物 / 试剂（含**编辑**）/ **溶液发布** / 检测项 / 规则条文 |
+| `references/plugin.md` | 安装/启停/**卸载**/**重启**/**注册表**/action、pending_restart、host_api_version |
+| `references/settings.md` | 可写节、路径 copy 迁移、校验范围、**更新与重建应用** |
+| `references/parity.md` | **UI 操作 ↔ CLI 对等矩阵**（6 列 6 状态；parity / partial / missing-cli / missing-skill / defer / exempt） |
+| `references/troubleshooting.md` | 信封与退出码、锁、R/drc、中文方框、更新与回滚 |
 
 ## 维护
 
-- 版本号 + 日期写在 `SKILL.md` 顶部；本仓直接 `git commit`。
+- 内容与 CLI 漂移时，跑静态审计：`python tools/skill_audit.py`（文本）或 `--json`。
+  它只读 `build_parser` 与文件、不启 UI、不跑子进程；A1-A7 覆盖命令 / 参数 / 反向覆盖 /
+  禁写项 / 符号 / parity 一致性 / 索引同步。退出码 0 全过、1 任一 FAIL、2 环境错。
 - 改规程前先看 CLI `--help` 与 `11_CLI契约` 有没有更新；机械细节以那边为准。
+- 新增 UI 操作或 CLI 子命令后，同步改 `references/parity.md`，否则 A6 会红。
+- 本仓直接 `git commit`；**不钉版本号**（以 `toxlib --version` 为准）。
 - **不搬进来**：全局铁律、子命令参数表、实现细节。
 
 ## 姊妹

@@ -1,17 +1,20 @@
 # 插件（plugin）
 
 插件是宿主加载的 Python 代码，装进 `<状态根>/plugins/<plugin_id>/`，启停清单是
-`<状态根>/plugins/installed.json`。插件能注册**通用操作**（`action`），宿主不认识
-具体工具名。**启停和安装后要重启 GUI 才生效。**
+`<状态根>/plugins/installed.json`。插件能注册**通用操作**（`action`）与**可替换实现**
+（`registrations`），宿主不认识具体工具名。**启停和安装后要重启 GUI 才生效。**
 
 ## 命令
 
 ```bash
-toxlib plugin list    --json
-toxlib plugin install PKG.zip --json
-toxlib plugin enable  PLUGIN_ID --json
-toxlib plugin disable PLUGIN_ID --json
-toxlib plugin action  ACTION_ID --value '{"x":1}' --json
+toxlib plugin list          --json
+toxlib plugin install       PKG.zip --json
+toxlib plugin enable        PLUGIN_ID --json
+toxlib plugin disable       PLUGIN_ID --json
+toxlib plugin uninstall     PLUGIN_ID --json
+toxlib plugin restart       --json
+toxlib plugin registrations --json
+toxlib plugin action        ACTION_ID --value '{"x":1}' --json
 ```
 
 | 命令 | 说明 |
@@ -19,12 +22,17 @@ toxlib plugin action  ACTION_ID --value '{"x":1}' --json
 | `install` | 插件 zip 根目录必须有 `plugin.json`；同 id 已存在**拒绝覆盖**。zip 有文件数/大小上限 |
 | `list` | 已安装插件 + 加载状态（`loaded` / `pending_restart` / 错误） |
 | `enable` / `disable` | 只写启停清单；已加载的实现继续跑到重启 |
+| `uninstall` | 卸载**用户层**插件（`server._post_plugin_uninstall()`）；内置 / 共享层只能停用 |
+| `restart` | 显式重载插件清单并报告加载结果。CLI 每次调用本已是新进程，这条把「重启生效」语义显式化，供脚本启停后验证 |
+| `registrations` | 列出所有可替换注册表与当前生效 / 候选 / 冲突（`server._get_registrations()`，与 `GET /api/registrations` 同源） |
 | `action` | `ACTION_ID` 由插件注册；宿主只负责转发 payload |
 
 - 安装/启停后 `list` 会给出 `pending_restart: true`：让用户从 GUI 主菜单「重启」，
-  或重开应用。CLI 不会替你重启。
+  或重开应用。CLI 不会替你重启 GUI；`plugin restart` 只重载**本进程**的插件面。
 - `plugin action` 的 payload 用 `--value JSON` 或 `--payload FILE`；未注册 id 返回
   `E_NOT_FOUND`，`error.details.registered` 列出可用 id——先读它再重试。
+- `plugin registrations` 用来查某类实现有哪些候选、当前选的是哪个、有没有冲突；
+  切换实现在设置 `registry_choices`（`references/settings.md`）。
 - 插件 manifest 的 `host_api_version` 与宿主比 **MAJOR**；MAJOR 不同不会加载。
 
 ## 边界

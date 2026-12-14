@@ -233,6 +233,10 @@ function renderLines(title, lines) {
   box.appendChild(heading);
   const list = document.createElement('ul');
   list.className = 'solution-lines';
+  /* b-968：教程锚点挂在这条「计算结果行」上，而不是恒存在的空态容器
+   * #solution-result 上——没点过「计算」时它不存在，教程才会自然触发
+   * missingCallout（『先点计算』）。 */
+  list.dataset.tour = 'tour-solution-result';
   lines.forEach((line) => {
     const item = document.createElement('li');
     item.textContent = line;

@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-ANTIOX-01",
+  "experiment": "SAMPLE-ANTIOX-01",
+  "record_kind": "general",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "antioxidant_capacity",
+  "summary": "抗氧化能力：对照 / 处理各 2 重复，测 MDA 与 SOD。",
+  "timepoint": null,
+  "created_at": "2026-12-14T07:56:17Z",
+  "updated_at": "2026-12-14T07:56:17Z",
+  "supersedes": null,
+  "row_count": 8,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "76a1b41cb367737c3e45bc3b21d5b01536217003ba18653f109afdb9c30a8016"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "f200bb9d28fc3f63462983ba17a3a99a8b4bab6fa21c2a09fd47080b32fcaba6"
+    }
+  ]
+}

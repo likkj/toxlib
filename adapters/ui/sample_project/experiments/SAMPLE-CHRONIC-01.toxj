@@ -1,0 +1,27 @@
+{
+  "schema_version": "2.0",
+  "kind": "experiment",
+  "exp_id": "SAMPLE-CHRONIC-01",
+  "purpose": "chronic_toxicity",
+  "assays": [],
+  "type": "chronic_toxicity",
+  "title": "示例：慢性毒性 21 天",
+  "design": {
+    "groups": [
+      {
+        "id": "G1",
+        "label": "默认组",
+        "animals_per_group": 3,
+        "role": "test"
+      }
+    ],
+    "n_per_group": 3,
+    "replicates": {
+      "biological": 3,
+      "technical": 3
+    }
+  },
+  "plate_ids": [
+    "SAMPLE-PLATE-CHRONIC"
+  ]
+}

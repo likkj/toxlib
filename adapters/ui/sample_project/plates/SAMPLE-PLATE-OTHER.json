@@ -1,0 +1,58 @@
+{
+  "id": "SAMPLE-PLATE-OTHER",
+  "format": "96",
+  "groups": [
+    {
+      "id": "G1",
+      "name": "对照组",
+      "type": "SC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "A1",
+        "A2",
+        "A3"
+      ]
+    },
+    {
+      "id": "G2",
+      "name": "处理组",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "B1",
+        "B2",
+        "B3"
+      ]
+    }
+  ],
+  "wells": [
+    {
+      "well": "A1",
+      "group_id": "G1"
+    },
+    {
+      "well": "A2",
+      "group_id": "G1"
+    },
+    {
+      "well": "A3",
+      "group_id": "G1"
+    },
+    {
+      "well": "B1",
+      "group_id": "G2"
+    },
+    {
+      "well": "B2",
+      "group_id": "G2"
+    },
+    {
+      "well": "B3",
+      "group_id": "G2"
+    }
+  ],
+  "name": "行为学示例板",
+  "assay": "无关"
+}

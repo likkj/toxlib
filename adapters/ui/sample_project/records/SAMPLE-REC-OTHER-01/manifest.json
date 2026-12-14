@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-OTHER-01",
+  "experiment": "SAMPLE-OTHER-01",
+  "record_kind": "general",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "other",
+  "summary": "其他目的示例：记录运动距离（自由文本目的）。",
+  "timepoint": null,
+  "created_at": "2026-12-14T07:56:17Z",
+  "updated_at": "2026-12-14T07:56:17Z",
+  "supersedes": null,
+  "row_count": 4,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "2a8095ca822bffbdfe293a5eed202f3cad71e76a69f38ddf061cbfd3c48c119c"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "f5897b0c2a818610c50c6d712f5ca71a4211ce42018366b0f90b5b414fda671b"
+    }
+  ]
+}

@@ -63,6 +63,17 @@ function term(labels, code, fallback) {
   return (entry && entry.zh) || fallback;
 }
 
+/* b-976：示例项目与 5 条示例实验的稳定教程锚点。本阶段只挂 data-tour，
+ * 流程教程正文（第二批）另行追加；ID 与 sample_manifest.json 一一对应。 */
+const SAMPLE_PROJECT_TOUR = 'tour-tree-sample-project';
+const SAMPLE_EXPERIMENT_TOURS = {
+  'SAMPLE-ACUTE-01': 'tour-tree-sample-acute',
+  'SAMPLE-ANTIOX-01': 'tour-tree-sample-antiox',
+  'SAMPLE-QPCR-01': 'tour-tree-sample-qpcr',
+  'SAMPLE-OTHER-01': 'tour-tree-sample-other',
+  'SAMPLE-CHRONIC-01': 'tour-tree-sample-chronic',
+};
+
 function reagentLabel(value) {
   if (value && typeof value === 'object') return value.name || value.id || JSON.stringify(value);
   return String(value);
@@ -81,10 +92,10 @@ function stepHost(step) {
 }
 
 /** 一个 step 描述 → 树节点。 */
-function stepNode(exp, step, labels, extra) {
+function stepNode(exp, step, labels, extra, prefix) {
   return Object.assign(
     {
-      id: `exp:${exp.exp_id}:${step.kind}`,
+      id: `${prefix || ''}exp:${exp.exp_id}:${step.kind}`,
       kind: step.kind,
       expId: exp.exp_id,
       label: term(labels, step.label_code, step.kind),
@@ -97,9 +108,9 @@ function stepNode(exp, step, labels, extra) {
 
 /** 挂到宿主节点下的子项；kind 以 _entry 结尾时去掉后缀就是记录层录入面板键。
  *  宿主名只参与节点 id，不参与视图分派。 */
-function hostedNode(exp, step, labels, hostKind) {
+function hostedNode(exp, step, labels, hostKind, prefix) {
   return stepNode(exp, step, labels, {
-    id: `exp:${exp.exp_id}:${hostKind}:${step.kind}`,
+    id: `${prefix || ''}exp:${exp.exp_id}:${hostKind}:${step.kind}`,
     recordKind: step.kind.endsWith('_entry')
       ? step.kind.slice(0, -'_entry'.length)
       : undefined,
@@ -107,9 +118,9 @@ function hostedNode(exp, step, labels, hostKind) {
 }
 
 /* 板节点：只有声明了 ``plates`` 树步骤的目的才会走到这里（b-863）。 */
-function plateNode(exp, plate) {
+function plateNode(exp, plate, prefix) {
   return {
-    id: `exp:${exp.exp_id}:plate:${plate.id}`,
+    id: `${prefix || ''}exp:${exp.exp_id}:plate:${plate.id}`,
     kind: 'plate',
     expId: exp.exp_id,
     plateId: plate.id,
@@ -122,64 +133,66 @@ function plateNode(exp, plate) {
 /** 实验节点的顶层步骤（host=top）。host 等于某个顶层步骤 kind 的条目挂到该步骤下
  *  （b-769：设计子树；只支持一层）。b-863：``plates`` 步骤的 children 来自
  *  ``platesByExp``，不再是每个实验无条件插入的固定节点。 */
-function treeStepNodes(exp, experimentTypes, labels, plateList) {
+function treeStepNodes(exp, experimentTypes, labels, plateList, prefix) {
   const steps = stepsOf(exp, experimentTypes);
   return steps
     .filter((step) => stepHost(step) === HOST_TOP)
     .map((step) => {
-      const node = stepNode(exp, step, labels);
+      const node = stepNode(exp, step, labels, undefined, prefix);
       if (step.kind === 'plates') {
-        node.children = (plateList || []).map((plate) => plateNode(exp, plate));
+        node.children = (plateList || []).map((plate) => plateNode(exp, plate, prefix));
       }
       const children = steps
         .filter((child) => stepHost(child) === step.kind)
-        .map((child) => hostedNode(exp, child, labels, step.kind));
+        .map((child) => hostedNode(exp, child, labels, step.kind, prefix));
       if (children.length) node.children = children;
       return node;
     });
 }
 
 /** 挂在固定宿主（实验记录 / 分析）下的子项；服务端下发什么就渲染什么。 */
-function hostedChildrenOf(exp, experimentTypes, labels, hostKind) {
+function hostedChildrenOf(exp, experimentTypes, labels, hostKind, prefix) {
   return stepsOf(exp, experimentTypes)
     .filter((step) => stepHost(step) === hostKind)
-    .map((step) => hostedNode(exp, step, labels, hostKind));
+    .map((step) => hostedNode(exp, step, labels, hostKind, prefix));
 }
 
 /** 实验记录节点的子项（录入类，b-639）。 */
-function recordsChildNodes(exp, experimentTypes, labels) {
-  return hostedChildrenOf(exp, experimentTypes, labels, HOST_RECORDS);
+function recordsChildNodes(exp, experimentTypes, labels, prefix) {
+  return hostedChildrenOf(exp, experimentTypes, labels, HOST_RECORDS, prefix);
 }
 
 /** 分析节点的子项（b-643）。 */
-function analysisChildNodes(exp, experimentTypes, labels) {
-  return hostedChildrenOf(exp, experimentTypes, labels, HOST_ANALYSIS);
+function analysisChildNodes(exp, experimentTypes, labels, prefix) {
+  return hostedChildrenOf(exp, experimentTypes, labels, HOST_ANALYSIS, prefix);
 }
 
 /**
  * 构建树模型（纯函数）。
- * @param {object} input {project, experiments, platesByExp, experimentTypes, labels}
+ * @param {object} input {project, experiments, platesByExp, experimentTypes, labels, prefix}
  * @returns {Array} 根节点数组
+ * prefix（b-976）：多项目森林里每个项目的节点命名空间，避免同名实验/板撞 id。
  */
-export function buildTree({ project, experiments, platesByExp, experimentTypes, labels }) {
+export function buildTree({ project, experiments, platesByExp, experimentTypes, labels, prefix = '' }) {
   const exps = experiments || [];
   const expNodes = exps.map((exp) => {
     const plateList = (platesByExp && platesByExp[exp.exp_id]) || [];
     /* b-639：实验记录的子项（RNA 测量录入 / qPCR结果录入）来自该目的的
        tree_steps；非 qPCR 目的没有这些步骤，记录节点就是普通入口。
        b-643：qPCR 分析归分析节点，不再放这里。 */
-    const recordsChildren = recordsChildNodes(exp, experimentTypes, labels);
-    const analysisChildren = analysisChildNodes(exp, experimentTypes, labels);
+    const recordsChildren = recordsChildNodes(exp, experimentTypes, labels, prefix);
+    const analysisChildren = analysisChildNodes(exp, experimentTypes, labels, prefix);
     /* b-863：板入口也由 tree_steps 声明——只有声明了 ``plates`` 步骤的目的才有
        板节点与「N 块板」tooltip；没有板目的不留「0 块板」的孤儿 tooltip。 */
-    const stepNodes = treeStepNodes(exp, experimentTypes, labels, plateList);
+    const stepNodes = treeStepNodes(exp, experimentTypes, labels, plateList, prefix);
     const node = {
-      id: `exp:${exp.exp_id}`,
+      id: `${prefix}exp:${exp.exp_id}`,
       kind: 'experiment',
       expId: exp.exp_id,
       file: exp.file,
       label: exp.title || exp.exp_id,
       icon: TYPE_ICON[exp.type] || '▣',
+      tour: SAMPLE_EXPERIMENT_TOURS[exp.exp_id],
       /* 顺序（b-639）：设计 / 计算试剂 → 板 → 实验记录（带子项）→ 分析；
          b-863：板的位置由注册表 tree_steps 的顺序决定。 */
       children: [
@@ -187,7 +200,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
         /* 实验记录（b-583）：对所有实验目的都可用，固定挂在每个实验节点下。
            b-639 起它的录入子项按目的显隐（来自 tree_steps）。 */
         {
-          id: `exp:${exp.exp_id}:records`,
+          id: `${prefix}exp:${exp.exp_id}:records`,
           kind: 'records_entry',
           expId: exp.exp_id,
           label: term(labels, 'shell.tree.records', 'records'),
@@ -198,7 +211,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
         /* 分析入口（b-596）：与记录一样对所有实验目的都可用，固定挂在实验节点下。
            b-643：qPCR 分析作为它的子项（分析消费实验记录里的数据）。 */
         {
-          id: `exp:${exp.exp_id}:analysis`,
+          id: `${prefix}exp:${exp.exp_id}:analysis`,
           kind: 'analysis_entry',
           expId: exp.exp_id,
           label: term(labels, 'shell.tree.analysis', 'analysis'),
@@ -218,7 +231,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
   const assetValues = (project && project.assets) || [];
   /* 溶液配制入口（b-404）：与项目试剂列表并列，常驻可点。 */
   const solutionEntry = {
-    id: 'reagents:solution',
+    id: `${prefix}reagents:solution`,
     kind: 'solution_entry',
     label: term(labels, 'shell.tree.solution', '溶液配制'),
     icon: '⚗',
@@ -226,7 +239,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
   };
   /* 环境暴露基准入口（b-425）：与溶液配制并列，常驻可点。 */
   const exposureEntry = {
-    id: 'reagents:exposure',
+    id: `${prefix}reagents:exposure`,
     kind: 'exposure_entry',
     label: term(labels, 'shell.tree.exposure', '环境暴露基准'),
     icon: '◎',
@@ -236,7 +249,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
   const reagentChildren = [solutionEntry, exposureEntry].concat(
     reagentValues.length
       ? reagentValues.map((value, index) => ({
-          id: `reagent:${index}`,
+          id: `${prefix}reagent:${index}`,
           kind: 'reagent',
           label: reagentLabel(value),
           icon: '·',
@@ -244,7 +257,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
         }))
       : [
           {
-            id: 'reagents:empty',
+            id: `${prefix}reagents:empty`,
             kind: 'empty',
             emptyFor: 'reagents',
             label: term(labels, 'shell.tree.reagents_empty', '暂无试剂'),
@@ -254,7 +267,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
   );
   const assetChildren = assetValues.length
     ? assetValues.map((value, index) => ({
-        id: `asset:${index}`,
+        id: `${prefix}asset:${index}`,
         kind: 'asset',
         label: reagentLabel(value),
         icon: '·',
@@ -262,7 +275,7 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
       }))
     : [
         {
-          id: 'assets:empty',
+          id: `${prefix}assets:empty`,
           kind: 'empty',
           emptyFor: 'assets',
           label: term(labels, 'shell.tree.assets_empty', '暂无素材'),
@@ -272,35 +285,36 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
 
   return [
     {
-      id: 'project',
+      id: `${prefix}project`,
       kind: 'project',
       label: (project && project.study_id) || '',
       icon: '▾',
+      tour: project && project.sample ? SAMPLE_PROJECT_TOUR : undefined,
       tooltip: `${term(labels, 'shell.tree.project', '项目根')}：${(project && project.root) || ''}`,
       children: [
         {
-          id: 'info',
+          id: `${prefix}info`,
           kind: 'info',
           label: term(labels, 'shell.tree.project_info', '项目信息'),
           icon: 'ⓘ',
           opens: opensFor('info'),
         },
         {
-          id: 'group:experiments',
+          id: `${prefix}group:experiments`,
           kind: 'experiments',
           label: term(labels, 'shell.tree.experiments', '实验'),
           icon: '🧫',
           children: expNodes,
         },
         {
-          id: 'group:reagents',
+          id: `${prefix}group:reagents`,
           kind: 'reagents',
           label: term(labels, 'shell.tree.reagents', '试剂'),
           icon: '⚗',
           children: reagentChildren,
         },
         {
-          id: 'group:assets',
+          id: `${prefix}group:assets`,
           kind: 'assets',
           label: term(labels, 'shell.tree.assets', '素材'),
           icon: '▤',
@@ -308,13 +322,83 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
         },
         {
           /* b-799：项目回收站。删除的实验先到这里，可恢复。 */
-          id: 'trash',
+          id: `${prefix}trash`,
           kind: 'trash',
           label: term(labels, 'shell.tree.trash', '回收站'),
           icon: '🗑',
           opens: opensFor('trash'),
         },
       ],
+    },
+  ];
+}
+
+/** 项目节点 id / 子节点命名空间（b-976）：path 本身可含冒号，id 不解析，仅作键。 */
+export function projectNodeId(path) {
+  return `project:${path}`;
+}
+
+export function treePrefix(path) {
+  return `project:${path}:`;
+}
+
+/**
+ * 多项目森林（b-976）：根组 ``projects`` 下每个项目一个同级节点。
+ * 只有活动项目展开子节点；非活动项目是一行（点击即切换）。
+ */
+export function buildForest({
+  projects,
+  activePath,
+  experiments,
+  platesByExp,
+  experimentTypes,
+  labels,
+}) {
+  const nodes = (projects || []).map((item) => {
+    const path = String(item.path || '');
+    if (activePath && path === activePath) {
+      const [root] = buildTree({
+        project: {
+          study_id: item.study_id || item.name || '',
+          root: path,
+          reagents: item.reagents || [],
+          assets: item.assets || [],
+          sample: Boolean(item.sample),
+        },
+        experiments,
+        platesByExp,
+        experimentTypes,
+        labels,
+        prefix: treePrefix(path),
+      });
+      root.projectPath = path;
+      root.active = true;
+      root.sample = Boolean(item.sample);
+      root.tooltip = item.tooltip || root.tooltip;
+      return root;
+    }
+    const exists = item.exists !== false;
+    return {
+      id: projectNodeId(path),
+      kind: 'project',
+      projectPath: path,
+      active: false,
+      sample: Boolean(item.sample),
+      label: item.name || path,
+      icon: item.sample ? '🧪' : '▤',
+      muted: !exists,
+      disabled: !exists,
+      disabledReason: !exists ? term(labels, 'shell.tree.project_missing', '项目目录不存在') : undefined,
+      tour: item.sample ? SAMPLE_PROJECT_TOUR : undefined,
+    };
+  });
+  return [
+    {
+      id: 'projects',
+      kind: 'projects',
+      label: term(labels, 'shell.tree.projects', '项目'),
+      icon: '🗂',
+      children: nodes,
     },
   ];
 }
@@ -358,6 +442,8 @@ export function renderTree(container, nodes, options) {
       row.setAttribute('role', 'treeitem');
       row.dataset.nodeId = node.id;
       row.dataset.kind = node.kind;
+      if (node.tour) row.dataset.tour = node.tour;
+      if (node.projectPath) row.dataset.projectPath = node.projectPath;
       if (hasChildren) row.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
       if (node.id === selectedId) row.setAttribute('aria-selected', 'true');
       if (node.tooltip) row.title = node.tooltip;
@@ -424,9 +510,10 @@ export function renderTree(container, nodes, options) {
   renderLevel(nodes, container);
 }
 
-/** 默认展开：项目根、实验分组、以及指定实验。 */
-export function defaultExpanded(expId) {
-  const set = new Set(['project', 'group:experiments']);
-  if (expId) set.add(`exp:${expId}`);
+/** 默认展开：项目森林根、活动项目、实验分组、以及指定实验。
+ *  prefix 由 buildForest 的项目命名空间给出（b-976）；不传时保持旧的单项目 id。 */
+export function defaultExpanded(expId, prefix = '') {
+  const set = new Set(['projects', `${prefix}project`, `${prefix}group:experiments`]);
+  if (expId) set.add(`${prefix}exp:${expId}`);
   return set;
 }

@@ -31,13 +31,8 @@ from core.design.analysis import (  # noqa: E402
 )
 
 from . import statistics  # noqa: E402
-from .figure import (  # noqa: E402
-    render_amplification_curves,
-    render_dose_response,
-    render_grouped_bar,
-    render_melt_curves,
-    render_relative_expression,
-)
+from core.design.figure_renderer import get_figure_renderer  # noqa: E402
+from .figure import ensure_default_figure_renderer  # noqa: E402,F401  导入即注册默认渲染器
 from .probit import DEFAULT_LEVEL, probit_analysis  # noqa: E402
 from .rows import select_groups, select_regression_rows, triplets_from_long_rows  # noqa: E402
 
@@ -103,6 +98,10 @@ class _GroupedBackend:
     key = ""
     version = VERSION
     description = ""
+    #: 分析库分组（UI 按注册表给的 purpose 分组，不再硬编码方法白名单）。
+    purpose = ""
+    #: 本后端接受的 params 键；CLI ``--param`` 据此拒绝拼错的参数。
+    param_keys = ("alpha", "series", "test", "control", "equal_var", "group_by", "figure")
 
     def compute(self, groups, params, alpha):
         """返回 ``(data, annotations)``；annotations 是柱顶字母。"""
@@ -123,7 +122,7 @@ class _GroupedBackend:
         data = {"series": series, "unit": unit, **data}
         figure = None
         if params.get("figure", True) is not False:
-            figure = render_grouped_bar(
+            figure = get_figure_renderer().grouped_bar(
                 groups,
                 annotations=annotations,
                 alpha=alpha,
@@ -142,6 +141,7 @@ class _GroupedBackend:
 class DescribeBackend(_GroupedBackend):
     key = "describe"
     description = "描述统计"
+    purpose = "compare"
     # 公式文案只给人看，不参与求值；照 statistics.describe 的实现写。
     formula = (
         "每组按 numpy 计算：均值 x̄=Σx/n，样本标准差 s=√(Σ(x−x̄)²/(n−1))，"
@@ -155,6 +155,7 @@ class DescribeBackend(_GroupedBackend):
 class TTestBackend(_GroupedBackend):
     key = "t_test"
     description = "t 检验"
+    purpose = "compare"
     # 照 statistics.t_test：ttest_ind(equal_var=...) / ttest_rel。
     formula = (
         "两组均值比较：t=(x̄₁−x̄₂)/SE。Student 用合并方差与 df=n₁+n₂−2；"
@@ -173,6 +174,7 @@ class TTestBackend(_GroupedBackend):
 class RankTestBackend(_GroupedBackend):
     key = "rank_test"
     description = "秩检验（Mann-Whitney / Kruskal-Wallis）"
+    purpose = "compare"
     # 照 statistics.rank_test：mannwhitneyu(alternative=two-sided) / kruskal。
     formula = (
         "Mann-Whitney U：两组秩和检验（scipy.stats.mannwhitneyu，双侧）；"
@@ -190,6 +192,7 @@ class RankTestBackend(_GroupedBackend):
 class VarianceBackend(_GroupedBackend):
     key = "variance_homogeneity"
     description = "方差齐性（Levene / Bartlett / Fligner）"
+    purpose = "inspect"
     # 照 statistics.variance_homogeneity：levene(center=median) / bartlett / fligner。
     formula = (
         "Levene：对 |x−中位数| 做单因素方差分析（scipy.stats.levene，"
@@ -207,6 +210,7 @@ class VarianceBackend(_GroupedBackend):
 class NormalityBackend(_GroupedBackend):
     key = "normality"
     description = "正态性（Shapiro / Normaltest / Anderson）"
+    purpose = "inspect"
     # 照 statistics.normality：shapiro / normaltest（D'Agostino）/ anderson。
     formula = (
         "逐组正态性：Shapiro-Wilk 给 W 与 p（scipy.stats.shapiro，n≥3）；"
@@ -223,6 +227,7 @@ class NormalityBackend(_GroupedBackend):
 class MultipleComparisonBackend(_GroupedBackend):
     key = "multiple_comparison"
     description = "多重比较（Tukey / Dunn / Games-Howell / Dunnett）"
+    purpose = "compare"
     # 照 statistics.multiple_comparison 的四条分支与 compact_letter_display。
     formula = (
         "两两比较的校正 p 值与显著性字母：Tukey HSD"
@@ -249,6 +254,7 @@ class MultipleComparisonBackend(_GroupedBackend):
 class AnovaBackend(_GroupedBackend):
     key = "anova"
     description = "单因素 ANOVA（等方差 / Welch + Brown-Forsythe）"
+    purpose = "compare"
     # 照 statistics.anova：f_oneway；不等方差时 f_oneway(equal_var=False)
     # + _brown_forsythe（Satterthwaite 近似分母自由度）。
     formula = (
@@ -279,6 +285,8 @@ class LinearRegressionBackend:
     key = "linear_regression"
     version = VERSION
     description = "线性回归与标准曲线（含由 Y 反推 X）"
+    purpose = "curve"
+    param_keys = ("alpha", "series", "group_by", "invert_y")
     # 照 statistics.linear_regression：stats.linregress + 反演区间。
     formula = (
         "最小二乘直线 y=a·x+b（scipy.stats.linregress），给斜率/截距 95% CI、"
@@ -322,6 +330,12 @@ class ProbitBackend:
     key = "probit"
     version = VERSION
     description = "急性 probit / LCx（LC50 与置信区间）"
+    purpose = "dose"
+    param_keys = (
+        "alpha", "figure", "series", "group_by",
+        "ndead_series", "ntested_series", "ntested_constant", "dose_column",
+        "log_base", "level",
+    )
     # 照 probit.probit_analysis 的实现写。
     formula = (
         "对 dose 取 log_base（默认 log10）后拟合二项 probit："
@@ -362,7 +376,7 @@ class ProbitBackend:
                 )
             else:
                 note = None
-            figure = render_dose_response(
+            figure = get_figure_renderer().dose_response(
                 data["lcx"],
                 data["doses_used"],
                 level=float(data["lc50"]["level"]),
@@ -398,6 +412,8 @@ class QpcrFiguresBackend:
     key = "qpcr_figures"
     version = VERSION
     description = "qPCR 三图（相对表达量 / 熔解曲线 / 扩增曲线）"
+    purpose = "qpcr"
+    param_keys = ("raw_files", "figure", "series")
     formula = (
         "① 相对表达量：ΔCt = Ct(靶基因) − mean(Ct(内参 GAPDH/RPL13))；"
         "ΔΔCt = ΔCt − 校准组同一基因的 ΔCt 均值；rel = 2^(−ΔΔCt)。"
@@ -426,7 +442,7 @@ class QpcrFiguresBackend:
             "与「先聚合 Ct 再算 ΔCt」口径并列，本数据两者最大相对差 "
             f"{max_diff:.1%}（详见结果 comparison）"
         )
-        figures["relative_expression"] = render_relative_expression(
+        figures["relative_expression"] = get_figure_renderer().relative_expression(
             groups, title="相对表达量（2^(−ΔΔCt)）", note=note
         )
 
@@ -473,13 +489,13 @@ class QpcrFiguresBackend:
             if not valid_wells:
                 warnings.append("原始 xls 里没有有效孔：熔解与扩增图没有可画的曲线")
 
-        figures["melt_curves"] = render_melt_curves(
+        figures["melt_curves"] = get_figure_renderer().melt_curves(
             melt_curves,
             title="熔解曲线（−dF/dT，自算差分）",
             note="曲线 = 荧光对温度中心差分取负 + 3 点平滑；只画有效孔；不用仪器「导数」列",
         )
         threshold_values = sorted({round(value, 6) for value in thresholds.values()})
-        figures["amplification_curves"] = render_amplification_curves(
+        figures["amplification_curves"] = get_figure_renderer().amplification_curves(
             amplification,
             thresholds=thresholds,
             cts=cts,

@@ -1,0 +1,72 @@
+{
+  "source": "record",
+  "raw_files": [],
+  "relative_expression": {
+    "reference_genes": [
+      "GAPDH",
+      "RPL13"
+    ],
+    "calibrators": [
+      "对照组"
+    ],
+    "groups": [
+      {
+        "group": "对照组",
+        "calibrator": true,
+        "genes": [
+          {
+            "gene": "Vtg",
+            "n": 3,
+            "mean": 1.006807777360285,
+            "sem": 0.08102977503179037
+          }
+        ]
+      },
+      {
+        "group": "处理组",
+        "calibrator": false,
+        "genes": [
+          {
+            "gene": "Vtg",
+            "n": 3,
+            "mean": 3.3372512342031357,
+            "sem": 0.20034248791902307
+          }
+        ]
+      }
+    ]
+  },
+  "comparison": {
+    "aggregate_caliber": [
+      {
+        "group": "对照组",
+        "gene": "Vtg",
+        "per_well_mean": 1.006807777360285,
+        "aggregate_rel_expr": 1.0,
+        "relative_diff": 0.006807777360285039
+      },
+      {
+        "group": "处理组",
+        "gene": "Vtg",
+        "per_well_mean": 3.3372512342031357,
+        "aggregate_rel_expr": 3.41,
+        "relative_diff": 0.02133394891403648
+      }
+    ],
+    "max_abs_relative_diff": 0.02133394891403648
+  },
+  "melt": {
+    "valid_wells": 0,
+    "points_per_well": []
+  },
+  "amplification": {
+    "valid_wells": 0,
+    "thresholds": [],
+    "ct_count": 0
+  },
+  "figure_names": [
+    "relative_expression",
+    "melt_curves",
+    "amplification_curves"
+  ]
+}

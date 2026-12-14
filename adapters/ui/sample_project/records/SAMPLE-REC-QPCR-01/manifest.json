@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-QPCR-01",
+  "experiment": "SAMPLE-QPCR-01",
+  "record_kind": "qpcr",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "qpcr",
+  "summary": "qPCR：Vtg 相对表达量（内参 GAPDH，校准组=对照组）。",
+  "timepoint": null,
+  "created_at": "2026-12-14T07:56:17Z",
+  "updated_at": "2026-12-14T07:56:17Z",
+  "supersedes": null,
+  "row_count": 20,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "17f6746e6fed07cc95e06821b0d13f6a4d53b8953cb24d74c684244e0ffa04a8"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "20008e8a6e467f78757767d446754439b6b7a86bdf2d9603734efbd140716feb"
+    }
+  ]
+}

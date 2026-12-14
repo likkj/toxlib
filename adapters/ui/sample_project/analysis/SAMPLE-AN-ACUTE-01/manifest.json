@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "analysis_id": "SAMPLE-AN-ACUTE-01",
+  "created_at": "2026-12-14T07:56:17+00:00",
+  "method": "describe",
+  "method_version": "1.0.0",
+  "experiment": "SAMPLE-ACUTE-01",
+  "record_ids": [
+    "SAMPLE-REC-ACUTE-01"
+  ],
+  "params": {
+    "series": "死亡率"
+  },
+  "warnings": [],
+  "has_figure": true,
+  "artifacts": [
+    {
+      "name": "stats.json",
+      "path": "stats.json",
+      "sha256": "5b9588c30d23a5c88f29d41789242e244b82211d40ea5bc0b91a1a82ac592fd7",
+      "size": 1452
+    },
+    {
+      "name": "figure.svg",
+      "path": "figure.svg",
+      "sha256": "7b372f066bac0eb80befd11bcefa15cfd2e42d7bf876f3413b0a74a01752c6e7",
+      "size": 15665
+    }
+  ]
+}

@@ -39,10 +39,10 @@ class RegistryInfo:
     evidence: str
 
 
-#: 19 套注册表 + 1 个挂载点声明（``declareSlotHost``；它本身不是注册表，
+#: 20 套注册表 + 1 个挂载点声明（``declareSlotHost``；它本身不是注册表，
 #: 但插件若要「造新宿主」必须经过它，所以同表管理）。
 REGISTRIES: dict[str, RegistryInfo] = {
-    # ---- 扩展点：后端（10 套） --------------------------------------------
+    # ---- 扩展点：后端（11 套） --------------------------------------------
     "assay": RegistryInfo(
         "assay", EXTENSION_POINT, "backend",
         "core/design/assay_registry.py:register_assay；compute_count 每次 get_assay() 读它，"
@@ -96,6 +96,13 @@ REGISTRIES: dict[str, RegistryInfo] = {
         "analyze(request) → AnalysisResult。与 calculator 不同：同一份 rows 可选多种分析，"
         "/api/analysis/run、GET /api/analysis/methods 与 toxlib analysis run 都读它；"
         "加一种检验 / 模型不改分发。",
+    ),
+    "figure_renderer": RegistryInfo(
+        "figure_renderer", EXTENSION_POINT, "backend",
+        "core/design/figure_renderer.py:register_figure_renderer；默认渲染器（key=default）"
+        "包装 adapters/analysis/figure.py 的 5 个 render_*，分析后端经 "
+        "get_figure_renderer() 取当前生效实现；插件用同 key + replace 声明顶替（如 toxfig），"
+        "不改调用方即可换绘图后端。",
     ),
     # ---- 扩展点：前端（3 套） --------------------------------------------
     "command": RegistryInfo(

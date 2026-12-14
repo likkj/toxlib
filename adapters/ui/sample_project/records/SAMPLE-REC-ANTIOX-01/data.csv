@@ -1,0 +1,9 @@
+group,series,value,unit,replicate,sample,note
+对照组,MDA,1.02,nmol/mg,1,A1,
+对照组,MDA,1.08,nmol/mg,2,A2,
+处理组,MDA,0.61,nmol/mg,1,B1,
+处理组,MDA,0.66,nmol/mg,2,B2,
+对照组,SOD,82.4,U/mg,1,A3,
+对照组,SOD,85.1,U/mg,2,A4,
+处理组,SOD,118.7,U/mg,1,B3,
+处理组,SOD,121.3,U/mg,2,B4,

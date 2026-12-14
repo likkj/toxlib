@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from adapters import minimd
+from adapters import project_registry
 from adapters.json_safe import json_safe
 import adapters.platform as _platform  # noqa: F401  # 导入即注册默认宿主实现
 from adapters.run_publish import RunPublishError, publish_run
@@ -62,6 +63,7 @@ from adapters.storage.dir_manifest.atomic import (
 )
 from adapters.storage.dir_manifest import undo as design_undo_store
 from adapters.storage.dir_manifest import plate_undo as plate_undo_store
+from adapters.storage.dir_manifest import package as project_package
 from adapters.storage.dir_manifest import trash as trash_store
 from adapters.storage.dir_manifest.lock import ProjectLock
 from adapters.storage.dir_manifest.paths import resolve_inside
@@ -183,6 +185,7 @@ from core.design.experiment_types import (
 from core.calculators.registry import UnknownCalculator
 from core.design.objects import (
     AUTO_SEGMENT_NAMES,
+    AssetRef,
     Design,
     DesignEndpoint,
     DesignGroup,
@@ -219,6 +222,13 @@ from core.design.host import DialogUnavailable, get_host, get_trash_port
 from core.design.ports import ProjectStore, get_project_initializer, get_project_store
 from core.design.run_outputs import artifact_for_filename, get_run_artifact
 from core.design.record_channels import get_record_channel
+from core.design.experiment_copy import (
+    SEVERITY_BLOCKING,
+    CopyConflict,
+    CopySource,
+    plan_copy,
+)
+from core.design.project_package import summarize as summarize_package
 from core.design import registry_sources
 from core.design.external_call import (
     E_EXTERNAL_TOOL_UNKNOWN,
@@ -365,6 +375,8 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_PROJECT_LOCKED": "关闭另一个实例",
     "E_EXP_NOT_FOUND": "新建实验",
     "E_EXP_EXISTS": "换一个实验编号",
+    # b-978：整条实验复制遇到同名实验 / 无法安全写入的目标对象。
+    "E_COPY_CONFLICT": "换一个实验编号或先处理冲突项",
     "E_PLATE_NOT_FOUND": "新建板",
     "E_PLATE_EXISTS": "换一个板编号",
     "E_DUPLICATE": "检查已有挂接",
@@ -640,6 +652,8 @@ UI_STATE_DEFAULTS: dict[str, Any] = {
     "right_panel_tab": "assets",
     # b-490：命令面板的最近使用（最多 8 个条目 id，面板自己裁剪）
     "recent_palette": [],
+    # b-967：新手教程是否看过（每机器一次；与 web/shell.js 的 DEFAULT_UI_STATE 同名成对）
+    "tutorial_seen": False,
 }
 
 #: 服务端持有的当前项目（13 §3：打开后由服务端记住，``GET /api/project`` 不带 path 时用它）。
@@ -1634,6 +1648,818 @@ def _remember_project(root: Path) -> None:
     ]
     entries.insert(0, {"path": value, "name": root.name, "last_opened_at": _utc_now()})
     write_json_atomic(home / "recent.json", entries[:RECENT_LIMIT])
+
+
+# --------------------------------------------------------------------------- #
+# 项目注册表（b-976）：projects.json 是多项目树的数据源
+# --------------------------------------------------------------------------- #
+def _project_summary(root: Path) -> dict:
+    """轻量摘要：直接读 study.toxproj，不取锁（树只展示，不做写前校验）。"""
+    return project_registry.project_summary(root)
+
+
+def _project_path_key(value: Any) -> str:
+    """注册表里的路径键：统一 expanduser + resolve，避免同一项目两种写法各存一条。"""
+    return project_registry.project_path_key(value)
+
+
+def _read_projects() -> list[dict]:
+    return project_registry.read_projects()
+
+
+def _write_projects(entries: list[dict]) -> None:
+    project_registry.write_projects(entries)
+
+
+def _register_project(root: Path, *, sample: bool = False) -> None:
+    project_registry.register_project(root, sample=sample)
+
+
+def _unregister_project(root: Path) -> bool:
+    return project_registry.unregister_project(root)
+
+
+def projects_list() -> tuple[Any, list]:
+    """注册项 + exists / 摘要；服务端当前项目若不在注册表则临时补进返回。"""
+    current = current_project()
+    items: list[dict] = []
+    seen: set[str] = set()
+    for entry in _read_projects():
+        path = Path(entry["path"])
+        item = dict(entry)
+        item["exists"] = path.is_dir() and (path / PROJECT_FILE).is_file()
+        item["active"] = current is not None and str(current) == entry["path"]
+        if item["exists"]:
+            item.update(_project_summary(path))
+        seen.add(entry["path"])
+        items.append(item)
+    if current is not None and str(current) not in seen:
+        item = {
+            "path": str(current),
+            "name": current.name,
+            "added_at": None,
+            "last_opened_at": None,
+            "sample": _project_path_key(current) == _project_path_key(_sample_project_path()),
+            "exists": (current / PROJECT_FILE).is_file(),
+            "active": True,
+        }
+        if item["exists"]:
+            item.update(_project_summary(current))
+        items.insert(0, item)
+    return items, []
+
+
+def projects_add(payload: dict) -> tuple[Any, list]:
+    raw = payload.get("path")
+    if not raw:
+        raise ApiError("E_USAGE", "注册项目需要 path")
+    data, warnings = project_info(str(raw))
+    _register_project(Path(data["root"]))
+    return projects_list()[0], warnings
+
+
+def projects_remove(payload: dict) -> tuple[Any, list]:
+    raw = payload.get("path")
+    if not raw:
+        raise ApiError("E_USAGE", "移除项目需要 path")
+    root = Path(str(raw)).expanduser().resolve()
+    if current_project() is not None and root == current_project():
+        raise ApiError("E_USAGE", "不能从项目列表移除当前打开的项目")
+    removed = _unregister_project(root)
+    return {"removed": removed, "path": str(root), "projects": projects_list()[0]}, []
+
+
+# --------------------------------------------------------------------------- #
+# 示例项目（b-976）：随包目录 → state_home/projects/sample
+# --------------------------------------------------------------------------- #
+def _sample_source() -> Path:
+    return project_registry.sample_source()
+
+
+def _sample_project_path() -> Path:
+    return project_registry.sample_project_path()
+
+
+def _copy_sample_tree(source: Path, target: Path) -> None:
+    """复制示例项目；``.toxlocal`` / ``__pycache__`` 是本机锁与缓存，不随复制。"""
+    try:
+        project_registry.copy_sample_tree(source, target)
+    except FileExistsError as exc:
+        raise ApiError("E_PROJECT_EXISTS", str(exc)) from None
+
+
+def ensure_sample_project() -> dict:
+    """首启把随包示例复制到可写目录并注册；已存在则只补注册（可重复调用）。"""
+    try:
+        return project_registry.ensure_sample_project()
+    except FileExistsError as exc:
+        raise ApiError("E_PROJECT_EXISTS", str(exc)) from None
+
+
+def reset_sample_project() -> tuple[Any, list]:
+    """重置示例：旧示例整体移进 state_home/trash，再复制一份干净示例。"""
+    try:
+        result = project_registry.reset_sample()
+    except FileNotFoundError:
+        raise ApiError("E_IO", "随包示例项目缺失") from None
+    if result["trashed"] and current_project() == Path(result["path"]):
+        set_current_project(None)
+    result["projects"] = projects_list()[0]
+    return result, []
+
+
+# --------------------------------------------------------------------------- #
+# 整条实验复制（b-978）：源实验闭包 → core 分配/重映射 → 目标项目落盘
+# --------------------------------------------------------------------------- #
+def _remove_tree_force(path: Path) -> None:
+    """记录目录写完置只读；Windows 删除前先恢复写权限。"""
+    if not path.exists():
+        return
+    for base, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                os.chmod(os.path.join(base, name), 0o666)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _target_project_ids(root: Path) -> dict[str, set[str]]:
+    """目标项目里已占用的 实验 / 板 / 记录 / 分析 ID。"""
+    from adapters.analysis.storage import list_analyses
+    from adapters.storage.dir_manifest.experiment_records import list_experiment_records
+
+    store = get_project_store(root, read_only=True)
+    project = store.load()
+    return {
+        "experiments": {entry.exp_id for entry in project.study.experiments},
+        "plates": {plate.id for plate in store.list_plates()},
+        "records": {item["record_id"] for item in list_experiment_records(root)},
+        "analyses": {
+            str(item.get("analysis_id"))
+            for item in list_analyses(root)
+            if item.get("analysis_id")
+        },
+    }
+
+
+def _read_experiment_closure(source_root: Path, exp_id: str) -> CopySource:
+    """读源实验的完整闭包（实验 + 板 + 记录 + 分析），只读、不加锁。"""
+    from adapters.analysis.storage import list_analyses
+    from adapters.storage.dir_manifest.experiment_records import list_experiment_records
+
+    store = get_project_store(source_root, read_only=True)
+    project = store.load()
+    experiment, _entry, _path = _find_experiment(source_root, project, exp_id)
+    experiment_dict = experiment.to_dict()
+
+    plates = []
+    for plate_id in experiment_dict.get("plate_ids") or []:
+        try:
+            plates.append(store.load_plate(plate_id).to_dict())
+        except NotFound:
+            continue
+
+    channel = get_record_channel(source_root, key="experiment_records")
+    records = []
+    for item in list_experiment_records(source_root):
+        if item.get("experiment") != exp_id:
+            continue
+        detail = channel.read(item["record_id"]) or {}
+        records.append(
+            {
+                "record_id": item["record_id"],
+                "payload": detail.get("payload") or {},
+                "tables": [
+                    {"name": table.get("name"), "rows": list(table.get("rows") or [])}
+                    for table in detail.get("tables") or []
+                ],
+            }
+        )
+
+    return CopySource(
+        exp_id=exp_id,
+        experiment=experiment_dict,
+        plates=plates,
+        records=records,
+        analyses=list_analyses(source_root, experiment=exp_id),
+    )
+
+
+def _copy_analysis_directory(
+    source_root: Path,
+    target_root: Path,
+    source_id: str,
+    manifest: dict,
+) -> None:
+    """把一份分析目录原样复制到目标项目；只重写 manifest 的身份字段。
+
+    产物字节不动 → ``adapters.analysis.storage.read_analysis`` 的 sha256 校验
+    仍然成立。先写 ``.staging-<id>`` 再整目录 rename，失败不留半份。
+    """
+    analysis_dir = target_root / "analysis"
+    destination = analysis_dir / str(manifest["analysis_id"])
+    if destination.exists():
+        raise ApiError("E_COPY_CONFLICT", f"分析目录已存在：{manifest['analysis_id']}")
+    staging = analysis_dir / f".staging-{manifest['analysis_id']}"
+    _remove_tree_force(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        for item in manifest.get("artifacts") or []:
+            name = str(item.get("name") or "")
+            relative = PurePosixPath(name)
+            if (
+                not name
+                or relative.is_absolute()
+                or ".." in relative.parts
+                or ":" in relative.parts[0]
+            ):
+                raise ApiError("E_COPY_CONFLICT", f"分析产物路径非法：{name!r}")
+            target = staging.joinpath(*relative.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(
+                (source_root / "analysis" / source_id).joinpath(*relative.parts).read_bytes()
+            )
+        write_json_atomic(staging / "manifest.json", manifest)
+        os.rename(staging, destination)
+    except BaseException:
+        _remove_tree_force(staging)
+        raise
+
+
+def _annotate_raw_files(plan: Any, source_root: Path, target_root: Path) -> None:
+    """把记录 ``refs.raw`` 的文件存在性 / 内容冲突逐项记进计划。
+
+    - 源文件缺失：警告（记录层本就允许悬空 raw）；
+    - 目标已有同名文件且内容不同：阻塞（不能拿源文件覆盖目标里另一份原始数据）；
+    - 目标已有同名同内容：警告并复用。
+    """
+    for relative in plan.raw_files:
+        try:
+            source_file = resolve_inside(source_root, relative)
+        except (StorageError, PathEscape):
+            plan.conflicts.append(
+                CopyConflict("raw", relative, f"原始文件路径越界：{relative}", SEVERITY_BLOCKING)
+            )
+            continue
+        if not source_file.is_file():
+            plan.conflicts.append(
+                CopyConflict(
+                    "raw",
+                    relative,
+                    f"源项目里缺少记录引用的原始文件 {relative}，复制后该引用会悬空",
+                )
+            )
+            continue
+        try:
+            target_file = resolve_inside(target_root, relative)
+        except (StorageError, PathEscape):
+            plan.conflicts.append(
+                CopyConflict("raw", relative, f"目标项目路径越界：{relative}", SEVERITY_BLOCKING)
+            )
+            continue
+        if not target_file.is_file():
+            continue
+        if sha256_bytes(target_file.read_bytes()) != sha256_bytes(source_file.read_bytes()):
+            plan.conflicts.append(
+                CopyConflict(
+                    "raw",
+                    relative,
+                    f"目标项目已存在同名但内容不同的原始文件 {relative}，不覆盖",
+                    SEVERITY_BLOCKING,
+                )
+            )
+        else:
+            plan.conflicts.append(
+                CopyConflict("raw", relative, f"目标项目已有相同原始文件 {relative}，复用")
+            )
+
+
+def _annotate_photo_files(plan: Any, source_root: Path, target_root: Path) -> None:
+    """把记录 ``photos``（``[{path, sha256}]``）的文件存在性 / 内容冲突逐项记进计划。
+
+    口径与 :func:`_annotate_raw_files` 一致，只是冲突 ``kind`` 记 ``photo``：
+
+    - 源文件缺失：警告（记录层本就允许悬空照片）；
+    - 目标已有同路径同内容：警告并复用；
+    - 目标已有同路径不同内容：阻塞（不覆盖目标里另一份照片）。
+    """
+    for photo in plan.photo_files:
+        relative = str(photo.get("path") or "")
+        try:
+            source_file = resolve_inside(source_root, relative)
+        except (StorageError, PathEscape):
+            plan.conflicts.append(
+                CopyConflict("photo", relative, f"照片路径越界：{relative}", SEVERITY_BLOCKING)
+            )
+            continue
+        if not source_file.is_file():
+            plan.conflicts.append(
+                CopyConflict(
+                    "photo",
+                    relative,
+                    f"源项目里缺少记录引用的照片 {relative}，复制后该引用会悬空",
+                )
+            )
+            continue
+        try:
+            target_file = resolve_inside(target_root, relative)
+        except (StorageError, PathEscape):
+            plan.conflicts.append(
+                CopyConflict("photo", relative, f"目标项目路径越界：{relative}", SEVERITY_BLOCKING)
+            )
+            continue
+        if not target_file.is_file():
+            continue
+        if sha256_bytes(target_file.read_bytes()) != sha256_bytes(source_file.read_bytes()):
+            plan.conflicts.append(
+                CopyConflict(
+                    "photo",
+                    relative,
+                    f"目标项目已存在同名但内容不同的照片 {relative}，不覆盖",
+                    SEVERITY_BLOCKING,
+                )
+            )
+        else:
+            plan.conflicts.append(
+                CopyConflict("photo", relative, f"目标项目已有相同照片 {relative}，复用")
+            )
+
+
+def _experiment_copy_plan(
+    payload: dict,
+) -> tuple[Path, Path, CopySource, Any]:
+    """解析复制入参并生成计划；返回 ``(source_root, target_root, source, plan)``。"""
+    target_raw = payload.get("path")
+    source_raw = payload.get("source_path")
+    if payload.get("sample") and not source_raw:
+        info = ensure_sample_project()
+        if not info.get("available"):
+            raise ApiError("E_NOT_FOUND", "示例项目不可用", hint="帮助 → 重置示例项目")
+        source_raw = info["path"]
+    source_exp = str(
+        payload.get("source_exp") or payload.get("source") or payload.get("source_exp_id") or ""
+    ).strip()
+    new_exp = str(payload.get("exp") or payload.get("exp_id") or "").strip()
+    if not target_raw or not source_raw or not source_exp or not new_exp:
+        raise ApiError(
+            "E_USAGE",
+            "复制实验需要 path（目标项目）、source_path / sample、source_exp 与 exp（新编号）",
+        )
+    target_root = _root(str(target_raw))
+    source_root = Path(str(source_raw)).expanduser().resolve()
+    if not (source_root / PROJECT_FILE).is_file():
+        raise ApiError("E_PROJECT_NOT_FOUND", f"源项目不存在：{source_root}")
+    source = _read_experiment_closure(source_root, source_exp)
+
+    taken = _target_project_ids(target_root)
+    available_reagents = {item.id for item in _reagent_repository(target_root).list()}
+    available_entities = {item.id for item in _compound_repository(target_root).list()}
+    plan = plan_copy(
+        source,
+        new_exp_id=new_exp,
+        title=payload.get("title"),
+        taken_experiments=taken["experiments"],
+        taken_plates=taken["plates"],
+        taken_records=taken["records"],
+        taken_analyses=taken["analyses"],
+        available_reagents=available_reagents,
+        available_entities=available_entities,
+    )
+    _annotate_raw_files(plan, source_root, target_root)
+    _annotate_photo_files(plan, source_root, target_root)
+    return source_root, target_root, source, plan
+
+
+def experiment_copy(payload: dict) -> tuple[Any, list]:
+    """从另一项目的一条实验整条复制到目标项目（b-978）。
+
+    ``dry_run=true`` 只返回计划与逐项冲突（供弹窗预览）；否则在同一请求里
+    取目标项目写锁、重算一次计划再落盘，避免预览与写入之间的竞态。
+    """
+    source_root, target_root, source, plan = _experiment_copy_plan(payload)
+    dry_run = bool(payload.get("dry_run"))
+
+    if dry_run or plan.blocking:
+        data = plan.summary()
+        data.update(
+            {
+                "source_path": str(source_root),
+                "source_exp": source.exp_id,
+                "dry_run": dry_run,
+                "written": False,
+            }
+        )
+        if plan.blocking and not dry_run:
+            raise ApiError(
+                "E_COPY_CONFLICT",
+                "; ".join(item.message for item in plan.blocking),
+                details={"plan": data},
+            )
+        return data, []
+
+    new_exp = plan.new_exp_id
+    created_plates: list[str] = []
+    created_records: list[str] = []
+    created_analyses: list[str] = []
+    created_raw: list[Path] = []
+    created_photos: list[Path] = []
+    experiment_path: Optional[Path] = None
+    experiment_created = False
+    try:
+        with _write_session(str(target_root)) as (root, store):
+            # 锁内重算一次目标 ID 集合：预览与写入之间目标项目可能新增对象。
+            taken = _target_project_ids(root)
+            fresh = plan_copy(
+                source,
+                new_exp_id=new_exp,
+                title=payload.get("title"),
+                taken_experiments=taken["experiments"],
+                taken_plates=taken["plates"],
+                taken_records=taken["records"],
+                taken_analyses=taken["analyses"],
+                available_reagents={item.id for item in _reagent_repository(root).list()},
+                available_entities={item.id for item in _compound_repository(root).list()},
+            )
+            _annotate_raw_files(fresh, source_root, root)
+            _annotate_photo_files(fresh, source_root, root)
+            if fresh.blocking:
+                raise ApiError(
+                    "E_COPY_CONFLICT",
+                    "; ".join(item.message for item in fresh.blocking),
+                    details={"plan": fresh.summary()},
+                )
+            plan = fresh
+            project = store.load()
+            for plate_dict in plan.plates:
+                store.save_plate(Plate.from_dict(plate_dict))
+                created_plates.append(plate_dict["id"])
+            experiment_path = resolve_inside(root, f"experiments/{new_exp}.toxj")
+            if experiment_path.exists():
+                raise ApiError("E_EXP_EXISTS", f"实验文件已存在：{new_exp}.toxj")
+            experiment = Experiment.from_dict(plan.experiment)
+            issues = validate_experiment(experiment, filename=experiment_path.name)
+            if issues:
+                raise ApiError(
+                    "E_SCHEMA_INVALID",
+                    "; ".join(issue.message for issue in issues),
+                    details={"issues": [issue.to_dict() for issue in issues]},
+                )
+            write_json_atomic(experiment_path, experiment.to_dict())
+            experiment_created = True
+            project.study.experiments.append(
+                ExperimentIndex(
+                    exp_id=new_exp,
+                    type=experiment.purpose or experiment.type,
+                    file=f"experiments/{new_exp}.toxj",
+                    title=experiment.title,
+                )
+            )
+            store.save(project)
+            for record in plan.records:
+                from adapters.storage.dir_manifest.experiment_records import (
+                    write_experiment_record,
+                )
+
+                record_id = write_experiment_record(
+                    root,
+                    record["meta"],
+                    record["tables"][0]["rows"] if len(record["tables"]) == 1 else None,
+                    record_id=record["record_id"],
+                    variables=record.get("variables"),
+                    formulas=record.get("formulas"),
+                    tables=record["tables"] if len(record["tables"]) > 1 else None,
+                    exclusions=record.get("exclusions"),
+                )
+                created_records.append(record_id)
+            for analysis in plan.analyses:
+                manifest = analysis["manifest"]
+                _copy_analysis_directory(
+                    source_root,
+                    root,
+                    str(analysis["source_analysis_id"]),
+                    manifest,
+                )
+                created_analyses.append(str(manifest["analysis_id"]))
+            for relative in plan.raw_files:
+                source_file = resolve_inside(source_root, relative)
+                target_file = resolve_inside(root, relative)
+                if target_file.is_file():
+                    continue
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(target_file, source_file.read_bytes())
+                created_raw.append(target_file)
+            # 记录照片：复制字节（同路径同内容复用）并在目标项目登记 AssetRef。
+            photos_added = False
+            for photo in plan.photo_files:
+                relative = str(photo.get("path") or "")
+                source_file = resolve_inside(source_root, relative)
+                if not source_file.is_file():
+                    continue  # 已由 _annotate_photo_files 记为警告
+                data = source_file.read_bytes()
+                target_file = resolve_inside(root, relative)
+                if not target_file.is_file():
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    write_atomic(target_file, data)
+                    created_photos.append(target_file)
+                assets = list(project.study.assets or [])
+                if not any(getattr(item, "path", None) == relative for item in assets):
+                    assets.append(
+                        AssetRef(
+                            path=relative,
+                            sha256=sha256_bytes(data),
+                            kind="record_photo",
+                            added_at=utc_iso(),
+                        )
+                    )
+                    project.study.assets = assets
+                    photos_added = True
+            if photos_added:
+                store.save(project)
+    except BaseException:
+        # 任一对象失败 → 清掉本次已写出的东西，不把半条实验留在项目里。
+        for plate_id in created_plates:
+            try:
+                (target_root / "plates" / f"{plate_id}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+        for record_id in created_records:
+            _remove_tree_force(target_root / "records" / record_id)
+        for analysis_id in created_analyses:
+            _remove_tree_force(target_root / "analysis" / analysis_id)
+        for raw_path in created_raw:
+            try:
+                raw_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for photo_path in created_photos:
+            try:
+                photo_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if experiment_created and experiment_path is not None:
+            try:
+                experiment_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        # 索引可能已经写进去：重读项目、移除本次实验后保存。
+        try:
+            store = get_project_store(target_root)
+            project = store.load()
+            before = len(project.study.experiments)
+            project.study.experiments = [
+                entry for entry in project.study.experiments if entry.exp_id != new_exp
+            ]
+            if len(project.study.experiments) != before:
+                store.save(project)
+        except Exception:
+            pass
+        raise
+
+    data = plan.summary()
+    data.update(
+        {
+            "source_path": str(source_root),
+            "source_exp": source.exp_id,
+            "dry_run": False,
+            "written": True,
+            "written_counts": {
+                "plates": len(created_plates),
+                "records": len(created_records),
+                "analyses": len(created_analyses),
+            },
+        }
+    )
+    return data, []
+
+
+def sample_experiments() -> tuple[Any, list]:
+    """``GET /api/sample/experiments``：弹窗「从示例开始」的数据源。"""
+    info = ensure_sample_project()
+    if not info.get("available"):
+        return {"available": False, "path": info.get("path"), "experiments": []}, []
+    root = Path(info["path"])
+    manifest_path = root / "sample_manifest.json"
+    experiments: list[dict] = []
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        for item in manifest.get("experiments") or []:
+            experiments.append(
+                {
+                    "exp_id": item.get("exp_id"),
+                    "purpose": item.get("purpose"),
+                    "title": item.get("title"),
+                    "plates": list(item.get("plates") or []),
+                    "records": list(item.get("records") or []),
+                    "analyses": list(item.get("analyses") or []),
+                    "counts": {
+                        "plates": len(item.get("plates") or []),
+                        "records": len(item.get("records") or []),
+                        "analyses": len(item.get("analyses") or []),
+                    },
+                }
+            )
+    return {"available": True, "path": str(root), "experiments": experiments}, []
+
+
+# --------------------------------------------------------------------------- #
+# 项目包导出 / 导入（b-981）
+# --------------------------------------------------------------------------- #
+#: 导入包上传（raw application/zip）；解包到隔离临时目录，按 token 复用一份会话。
+_IMPORT_SCAN_PATH = "/api/project/import/scan"
+_IMPORT_SESSIONS: dict[str, dict[str, Any]] = {}
+_IMPORT_SESSION_LIMIT = 6
+
+
+def _prune_import_sessions() -> None:
+    while len(_IMPORT_SESSIONS) > _IMPORT_SESSION_LIMIT:
+        token = next(iter(_IMPORT_SESSIONS))
+        _drop_import_session(token)
+
+
+def _drop_import_session(token: str) -> None:
+    session = _IMPORT_SESSIONS.pop(token, None)
+    if not session:
+        return
+    shutil.rmtree(session.get("work") or "", ignore_errors=True)
+    try:
+        Path(session.get("zip") or "").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def project_export_preview(payload: dict) -> tuple[Any, list]:
+    """``POST /api/project/export/preview``：列出可勾选的成员（含依赖）。"""
+    root = _root(payload.get("path"))
+    doc, _files, warnings = project_package.collect_package(root)
+    data = summarize_package(doc)
+    data["path"] = str(root)
+    return data, warnings
+
+
+def project_export_save(payload: dict) -> tuple[Any, list]:
+    """``POST /api/project/export-save``：打包后弹「另存为」写 zip。
+
+    目标路径只来自宿主对话框（与反馈导出同一套令牌口径），调用方不能指定写到哪。
+    """
+    root = _root(payload.get("path"))
+    selection = payload.get("selection")
+    if selection is not None and not isinstance(selection, list):
+        raise ApiError("E_USAGE", "selection 必须是成员键数组")
+    if isinstance(selection, list) and not selection:
+        raise ApiError("E_USAGE", "没有勾选任何内容")
+    include_assets = payload.get("include_assets", True)
+    fd, tmp = tempfile.mkstemp(prefix="toxlib-package-", suffix=".zip")
+    os.close(fd)
+    try:
+        summary = project_package.build_package(
+            root,
+            tmp,
+            keys=selection,
+            include_assets=bool(include_assets),
+        )
+        if os.environ.get("TOXLIB_NO_DIALOG"):
+            raise ApiError("E_DIALOG_UNAVAILABLE", "另存为对话框已被禁用（TOXLIB_NO_DIALOG）")
+        dialog, _reveal = get_host()
+        try:
+            selected = dialog.save_file(
+                suggested_name=f"{root.name}-export.zip",
+                filetypes=[("ZIP 压缩包", "*.zip")],
+                title="导出项目包",
+            )
+        except DialogUnavailable as exc:
+            raise ApiError("E_DIALOG_UNAVAILABLE", str(exc)) from None
+        except Exception as exc:
+            raise ApiError("E_DIALOG_UNAVAILABLE", f"另存为对话框不可用：{exc}") from None
+        if not selected:
+            return {"path": None, "cancelled": True, "summary": summary}, []
+        target = Path(selected).expanduser()
+        if not target.is_absolute():
+            raise ApiError("E_USAGE", "另存为返回的路径必须是绝对路径")
+        write_atomic(target, Path(tmp).read_bytes())
+        return {"path": str(target), "cancelled": False, "summary": summary}, []
+    finally:
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _project_import_scan(data: bytes, query: dict[str, list[str]]) -> tuple[Any, list]:
+    """``POST /api/project/import/scan``（raw zip）：解包到隔离临时目录并返回清单。
+
+    只解包到临时目录、只读目标项目；真正写入在 ``/api/project/import/commit``。
+    """
+    if not data:
+        raise ApiError("E_SCHEMA_INVALID", "上传内容为空")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ApiError(
+            "E_USAGE", f"上传包超过上限（{len(data)} > {MAX_UPLOAD_BYTES} 字节）"
+        )
+    target = _root(_param(query, "path"))
+    fd, zip_path = tempfile.mkstemp(prefix="toxlib-import-", suffix=".zip")
+    os.close(fd)
+    work = Path(tempfile.mkdtemp(prefix="toxlib-import-work-"))
+    try:
+        Path(zip_path).write_bytes(data)
+        manifest = project_package.scan_package(zip_path, work)
+        preview = project_package.plan_import(manifest, work / "unpacked", target)
+        token = uuid.uuid4().hex
+        _prune_import_sessions()
+        _IMPORT_SESSIONS[token] = {
+            "work": work,
+            "zip": zip_path,
+            "manifest": manifest,
+            "target": str(target),
+        }
+        data_out = summarize_package(manifest)
+        data_out.update(
+            {
+                "token": token,
+                "target": str(target),
+                "conflicts": preview["conflicts"],
+                "blocking": preview["blocking"],
+                "required_by": preview["required_by"],
+                "closure": preview["closure"],
+            }
+        )
+        return data_out, []
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            Path(zip_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _import_session(token: Any) -> dict[str, Any]:
+    key = str(token or "").strip()
+    session = _IMPORT_SESSIONS.get(key)
+    if session is None:
+        raise ApiError(
+            "E_USAGE",
+            "导入会话已失效，请重新选择 zip 包",
+            action="重新选择包",
+        )
+    return session
+
+
+def project_import_commit(payload: dict) -> tuple[Any, list]:
+    """``POST /api/project/import/commit``：按勾选落盘；``dry_run`` 只预览。
+
+    同名实验冲突：``on_conflict=ask`` 返回 plan 的 blocking 列表；``skip`` 跳过；
+    ``rename`` 自动加 ``-2``。板 / 记录 / 分析一律重新分配 ID（warning）。
+    """
+    session = _import_session(payload.get("token"))
+    target = _root(payload.get("path") or session.get("target"))
+    manifest = session["manifest"]
+    unpacked = Path(session["work"]) / "unpacked"
+    selection = payload.get("selection")
+    exp_id_map = payload.get("exp_id_map") or {}
+    skip = payload.get("skip") or []
+    on_conflict = str(payload.get("on_conflict") or "ask")
+    asset_actions = payload.get("asset_actions") or {}
+    dry_run = bool(payload.get("dry_run"))
+    if selection is not None and not isinstance(selection, list):
+        raise ApiError("E_USAGE", "selection 必须是成员键数组")
+    if not isinstance(exp_id_map, dict) or not isinstance(skip, list):
+        raise ApiError("E_USAGE", "exp_id_map 必须是对象、skip 必须是数组")
+    if not isinstance(asset_actions, dict):
+        raise ApiError("E_USAGE", "asset_actions 必须是对象（附件相对路径 → skip/rename）")
+
+    if dry_run:
+        preview = project_package.plan_import(
+            manifest,
+            unpacked,
+            target,
+            selection=selection,
+            exp_id_map=exp_id_map,
+            on_conflict=on_conflict,
+            skip=skip,
+            asset_actions=asset_actions,
+        )
+        preview["dry_run"] = True
+        preview["target"] = str(target)
+        return preview, []
+
+    with _write_session(str(target)) as (root, _store):
+        result = project_package.commit_import(
+            manifest,
+            unpacked,
+            root,
+            selection=selection,
+            exp_id_map=exp_id_map,
+            on_conflict=on_conflict,
+            skip=skip,
+            asset_actions=asset_actions,
+        )
+    _drop_import_session(str(payload.get("token") or "").strip())
+    result["target"] = str(target)
+    return result, []
 
 
 def ui_state() -> tuple[Any, list]:
@@ -4162,6 +4988,8 @@ def project_init(payload: dict) -> tuple[Any, list]:
             ".toxlocal/",
         ],
     }
+    # b-976：新建的项目也进注册表，多项目树里立即能看到。
+    _register_project(root)
     return data, warnings
 
 
@@ -4323,6 +5151,8 @@ def project_open(payload: dict) -> tuple[Any, list]:
     plate_undo_store.clear_project(root)
     set_current_project(root)
     _remember_project(root)
+    # b-976：打开过的项目进注册表（多项目树的数据源）。
+    _register_project(root)
     return data, warnings
 
 
@@ -9728,6 +10558,10 @@ _GET_ROUTES = {
     "/api/options": lambda q: options(),
     "/api/experiment-types": lambda q: experiment_type_sets(),
     "/api/project": lambda q: project_info(_param(q, "path")),
+    # b-981：导出预览是只读扫描，走 GET（写 zip 才走 POST 另存为）。
+    "/api/project/export/preview": lambda q: project_export_preview(
+        {"path": _param(q, "path")}
+    ),
     "/api/experiments": lambda q: experiments(_param(q, "path")),
     "/api/experiment/attachments": lambda q: experiment_attachments(
         _param(q, "path"), _param(q, "exp")
@@ -9751,6 +10585,10 @@ _GET_ROUTES = {
     "/api/rules": lambda q: rules(),
     "/api/reference": lambda q: reference(),
     "/api/recent": lambda q: recent(),
+    # b-976：多项目注册表（树的数据源）。
+    "/api/projects": lambda q: projects_list(),
+    # b-978：新建实验弹窗「从示例开始」的示例清单。
+    "/api/sample/experiments": lambda q: sample_experiments(),
     #: 使用体验反馈历史（b-687）：本机态，不属于任何项目。
     "/api/feedback/list": lambda q: feedback_list(q),
     "/api/ui-state": lambda q: ui_state(),
@@ -10062,6 +10900,10 @@ _POST_ROUTES = {
     "/api/project/init": project_init,
     "/api/project/open": project_open,
     "/api/project/close": lambda payload: project_close(),
+    # b-976：项目注册表（只增删注册项，不碰磁盘上的项目目录）。
+    "/api/projects/add": projects_add,
+    "/api/projects/remove": projects_remove,
+    "/api/projects/reset-sample": lambda payload: reset_sample_project(),
     # b-759：项目信息页保存（白名单字段 + 备份 + 校验 + 锁）。
     "/api/project/update": project_update,
     "/api/ui-state": ui_state_write,
@@ -10069,6 +10911,12 @@ _POST_ROUTES = {
     "/api/dialog/files": dialog_files,
     "/api/dialog/save": dialog_save,
     "/api/experiment/create": experiment_create,
+    # b-978：整条实验复制（实验 + 板 + 记录 + 分析，ID 重映射）。
+    "/api/experiment/copy": experiment_copy,
+    # b-981：项目包导出 / 导入（zip；导入的 scan 走原始字节通路，见 do_POST）。
+    "/api/project/export/preview": project_export_preview,
+    "/api/project/export-save": project_export_save,
+    "/api/project/import/commit": project_import_commit,
     "/api/experiment/rename": experiment_rename,
     # b-799：删除实验 → 项目回收站（文件先进 trash、索引后改）。
     "/api/experiment/trash": experiment_trash,
@@ -10222,6 +11070,25 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(_failure(err), status=400)
                 return
             self._execute(lambda: _post_plugin_install(raw))
+            return
+        if parsed.path == _IMPORT_SCAN_PATH:
+            # b-981：导入包上传与插件安装同一套 raw 通路（只收 application/zip）。
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/zip":
+                self.close_connection = True
+                self._send_json(
+                    _failure(ApiError("E_USAGE", "导入包必须是 application/zip")),
+                    status=415,
+                )
+                return
+            try:
+                raw = self._read_raw_body(MAX_UPLOAD_BYTES)
+            except ApiError as err:
+                self.close_connection = True
+                self._send_json(_failure(err), status=400)
+                return
+            query = parse_qs(parsed.query)
+            self._execute(lambda: _project_import_scan(raw, query))
             return
         route = _POST_ROUTES.get(parsed.path)
         if route is None:
@@ -10414,6 +11281,11 @@ def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     try:
         load_plugins()
     except Exception:  # 加载器自身异常也不阻断起服务
+        pass
+    # b-976：首启把随包示例项目复制到可写目录并注册（失败不阻断起服务）。
+    try:
+        ensure_sample_project()
+    except Exception:
         pass
     server = _UIHTTPServer((host, int(port)), _Handler)
     _ACTIVE_SERVER = server

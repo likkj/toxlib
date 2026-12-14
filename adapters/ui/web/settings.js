@@ -7,6 +7,7 @@ import * as app from './app.js';
 import * as commandRegistry from './command_registry.mjs';
 import * as pluginManager from './plugin_manager.mjs';
 import { downloadPluginGuide } from './plugin_guide.mjs';
+import { openTourCatalog } from './tour.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -601,6 +602,15 @@ function renderAbout(body) {
   renderUpdate(body);
 
   const actions = el('div', { className: 'row' });
+  /* b-967：与帮助菜单同一入口；复看不写 tutorial_seen。 */
+  const tourButton = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'tour-settings-replay',
+    textContent: '重新查看教程',
+  });
+  tourButton.addEventListener('click', () => openTourCatalog());
+  actions.appendChild(tourButton);
   const openState = el('button', { type: 'button', className: 'secondary', textContent: term('shell.settings.about.open_state') });
   openState.addEventListener('click', async () => {
     try {

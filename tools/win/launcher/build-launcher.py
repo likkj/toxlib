@@ -21,7 +21,7 @@ rename。onedir 没有引导器父进程（单进程），``ToxlibLauncher.py`` 
 
     dist/toxlib/toxlib.exe          启动器（PyInstaller onedir）
     dist/toxlib/_internal/          运行时依赖目录（与 exe 同目录）
-    dist/toxlib/installdir.txt      exe 同级的源码目录指针（等价 Mac 的 Resources/installdir）
+    dist/toxlib/installdir.txt      exe 同级的源码目录占位指针（b-1016：不含构建机路径，安装时由 installer 重写）
     dist/Toxlib.ico                 从 tools/mac/launcher/AppIcon.png 生成的图标（可降级）
 
 图标与版本资源都是「尽力」：任一步失败只降级并打印提示，构建本身不失败。
@@ -39,6 +39,10 @@ ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 LAUNCHER = HERE / "ToxlibLauncher.py"
 ICON_SRC = ROOT / "tools" / "mac" / "launcher" / "AppIcon.png"
+
+#: dist/toxlib/installdir.txt 的占位符（b-1016）：构建产物不得携带构建机绝对路径；
+#: 安装时 installer.step_shell 会把它重写为安装根。只含字母/下划线，非绝对路径。
+INSTALLDIR_PLACEHOLDER = "__TOXLIB_INSTALL_DIR__"
 
 # 图标生成抽到共享模块 tools/win/ico_gen.py（b-919）：薄壳与首装下载器共用一份，
 # 避免两份 ICO 逻辑。重构前后产物字节一致（同源同算法）。
@@ -181,14 +185,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # 指针必须与 exe 同级（ToxlibLauncher._pointer_dir() 读 _exe_dir()/installdir.txt）；
     # onedir 下 exe 在 <dist>/toxlib/ 里，所以指针也写进该目录。
-    (exe.parent / "installdir.txt").write_text(str(ROOT) + "\n", encoding="utf-8")
+    # b-1016：不写构建机绝对路径，只写占位符；安装时 installer.step_shell 重写为安装根。
+    (exe.parent / "installdir.txt").write_text(
+        INSTALLDIR_PLACEHOLDER + "\n", encoding="utf-8"
+    )
     total = sum(p.stat().st_size for p in exe.parent.rglob("*") if p.is_file())
     print(f"built {exe}")
     print(f"  shape=onedir dir={exe.parent}")
     print(f"  size={exe.stat().st_size} total={total}")
     print(f"  version={version}")
     print(f"  icon={'Toxlib.ico' if has_icon else '默认'}")
-    print(f"  installdir={ROOT}")
+    print(f"  installdir={INSTALLDIR_PLACEHOLDER}")
     return 0
 
 

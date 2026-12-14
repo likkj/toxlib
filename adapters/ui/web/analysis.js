@@ -64,25 +64,22 @@ export function testOptions(key) {
 //: Prism 的默认检验习惯：t 检验默认 Welch（许多统计学家建议用它当默认）。
 export const DEFAULT_TEST = { t_test: 'welch' };
 
-//: 按「分析目的」分组（约束：只做四组，全部方法 key 必须与后端注册表对齐）。
-//: 「回归与标准曲线」由 linear_regression（b-614 补上），不再显示「暂未提供」。
+//: 分析库的分组顺序与标题。**方法归属不在这里硬编码**：每个分析后端在注册时
+//: 带 ``purpose``（compare / inspect / dose / curve / qpcr），UI 直接按注册表给的
+//: purpose 归组；注册表里有、但 purpose 不在本表里的方法（如插件方法）落到「其他」。
+//: 这样新增一个插件分析后端即可见可选，不需要改本文件的白名单。
 export const PURPOSE_GROUPS = [
-  {
-    id: 'compare',
-    get label() { return term('analysis.purpose.compare'); },
-    methods: ['t_test', 'rank_test', 'anova', 'multiple_comparison'],
-  },
-  {
-    id: 'inspect',
-    get label() { return term('analysis.purpose.inspect'); },
-    methods: ['normality', 'variance_homogeneity', 'describe'],
-  },
-  { id: 'dose', get label() { return opt('analysis.purpose.dose', 'dose'); }, methods: ['dose_response', 'probit'] },
-  { id: 'curve', get label() { return term('analysis.purpose.curve'); }, methods: ['linear_regression'] },
+  { id: 'compare', get label() { return term('analysis.purpose.compare'); } },
+  { id: 'inspect', get label() { return term('analysis.purpose.inspect'); } },
+  { id: 'dose', get label() { return opt('analysis.purpose.dose', 'dose'); } },
+  { id: 'curve', get label() { return term('analysis.purpose.curve'); } },
   // b-754：qPCR 三图也在分析注册表里（含 formula）；入口在 qPCR 分析视图，这里只保证
   // 前端分组与后端注册表逐个对齐，不额外做页面入口。
-  { id: 'qpcr', get label() { return term('analysis.purpose.qpcr'); }, methods: ['qpcr_figures'] },
+  { id: 'qpcr', get label() { return term('analysis.purpose.qpcr'); } },
 ];
+
+//: 注册表里 ``purpose`` 不在 PURPOSE_GROUPS 的方法归到这里（插件方法默认落点）。
+const OTHER_PURPOSE_ID = 'other';
 
 //: 多重比较第一段「要回答什么问题」。后端只覆盖前两种，另两种如实说明暂不可用。
 export const MC_QUESTIONS = ['none', 'all', 'control', 'trend'];
@@ -164,12 +161,14 @@ export function mcSupported(question) {
   return question === 'all' || question === 'control';
 }
 
-/** 默认选中哪个方法：优先 t_test，否则按分组顺序取第一个已注册的。 */
+/** 默认选中哪个方法：优先 t_test，否则取清单里的第一个。
+ *  入参可以是 key 数组，也可以是 ``/api/analysis/methods`` 的对象数组。 */
 export function pickDefaultMethod(availableKeys) {
-  const available = new Set(availableKeys || []);
-  if (available.has('t_test')) return 't_test';
-  const ordered = PURPOSE_GROUPS.flatMap((group) => group.methods);
-  return ordered.find((key) => available.has(key)) || '';
+  const keys = (availableKeys || [])
+    .map((item) => (typeof item === 'string' ? item : item && item.key))
+    .filter(Boolean);
+  if (keys.includes('t_test')) return 't_test';
+  return keys[0] || '';
 }
 
 /** 某方法的默认检验（t 检验按 Prism 默认 Welch）。 */
@@ -606,41 +605,52 @@ export function formulaHtml(methods, methodKey, result, labelsByCode) {
 }
 
 /**
- * 分析库列表（纯函数）：只渲染后端注册表里有的方法（按 key 对齐），
- * 按四组分析目的分组；`filter` 非空时按 key / 说明做子串过滤，空组不显示。
+ * 分析库列表（纯函数）：**按后端注册表给的方法清单渲染**，每个方法带 ``purpose``
+ * 决定归组；``purpose`` 不在 PURPOSE_GROUPS 的方法（插件方法）落到「其他」。
+ * `filter` 非空时按 key / 说明做子串过滤，空组不显示。
  */
 export function purposeGroupsHtml(methods, selectedKey, filter = '') {
   const needle = String(filter || '').trim().toLowerCase();
-  const byKey = new Map((methods || []).map((item) => [item.key, item]));
-  return PURPOSE_GROUPS.map((group) => {
-    let available = group.methods.filter((key) => byKey.has(key));
-    if (needle) {
-      available = available.filter((key) => {
-        const item = byKey.get(key);
-        return key.toLowerCase().includes(needle)
-          || String(item.description || '').toLowerCase().includes(needle);
-      });
-    }
-    const items = available.map((key) => {
-      const item = byKey.get(key);
-      const label = item.description || key;
-      const checked = key === selectedKey ? ' checked' : '';
-      return '<li><label class="analysis-method-option">'
-        + `<input type="radio" name="analysis-method" value="${escapeHtml(key)}"`
-        + ` id="analysis-method-${escapeHtml(key)}"${checked}>`
-        + ` <span>${escapeHtml(label)}</span></label></li>`;
-    });
-    if (needle && !items.length) return '';
+  const visible = (methods || []).filter((item) => item && item.library !== false);
+  const byKey = new Map(visible.map((item) => [item.key, item]));
+  const known = new Set(PURPOSE_GROUPS.map((group) => group.id));
+
+  const filterItems = (items) => {
+    if (!needle) return items;
+    return items.filter((item) => item.key.toLowerCase().includes(needle)
+      || String(item.description || '').toLowerCase().includes(needle));
+  };
+  const itemsHtml = (items) => items.map((item) => {
+    const key = item.key;
+    const label = item.description || key;
+    const checked = key === selectedKey ? ' checked' : '';
+    return '<li><label class="analysis-method-option">'
+      + `<input type="radio" name="analysis-method" value="${escapeHtml(key)}"`
+      + ` id="analysis-method-${escapeHtml(key)}"${checked}>`
+      + ` <span>${escapeHtml(label)}</span></label></li>`;
+  }).join('');
+
+  const sections = PURPOSE_GROUPS.map((group) => {
+    const available = filterItems(visible.filter((item) => (item.purpose || '') === group.id));
+    const items = itemsHtml(available);
+    if (needle && !available.length) return '';
     let empty = '';
-    if (!group.methods.length) {
-      empty = `<li class="muted analysis-purpose-empty">${escapeHtml(group.note || term('analysis.l658_90'))}</li>`;
-    } else if (!items.length && byKey.size) {
-      empty = msg('analysis.l660_0');
-    }
+    if (!available.length && byKey.size) empty = msg('analysis.l660_0');
     return `<section class="analysis-purpose-group" data-purpose="${group.id}">`
       + `<h4>${escapeHtml(group.label)}</h4>`
-      + `<ul>${items.join('')}${empty}</ul></section>`;
-  }).filter(Boolean).join('');
+      + `<ul>${items}${empty}</ul></section>`;
+  }).filter(Boolean);
+
+  // 注册表里有、但不属于任何已知目的的方法（插件方法默认落点）。
+  const extras = filterItems(visible.filter((item) => !known.has(item.purpose || '')));
+  if (extras.length) {
+    sections.push(
+      `<section class="analysis-purpose-group" data-purpose="${OTHER_PURPOSE_ID}">`
+      + `<h4>${escapeHtml(term('analysis.purpose.other'))}</h4>`
+      + `<ul>${itemsHtml(extras)}</ul></section>`,
+    );
+  }
+  return sections.join('');
 }
 
 /** 对话框的左侧分析库：分组 + 搜索框过滤；调用方另渲染依赖不可用的原因。 */
@@ -1320,7 +1330,7 @@ function openAnalysisDialog(host) {
   const search = byId('analysis-lib-search');
   if (search) search.value = '';
   if (!state.method) {
-    state.method = pickDefaultMethod(state.availableMethods.map((item) => item.key));
+    state.method = pickDefaultMethod(state.availableMethods);
   }
   const message = byId('analysis-dialog-message');
   if (message) message.textContent = '';
@@ -1672,7 +1682,7 @@ async function loadMethods(host) {
     }
     const keys = state.availableMethods.map((item) => item.key);
     if (!state.method || !keys.includes(state.method)) {
-      state.method = pickDefaultMethod(keys);
+      state.method = pickDefaultMethod(state.availableMethods);
     }
     state.methodsLoaded = true;
   } catch (error) {

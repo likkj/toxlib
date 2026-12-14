@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "analysis_id": "SAMPLE-AN-OTHER-01",
+  "created_at": "2026-12-14T07:56:17+00:00",
+  "method": "describe",
+  "method_version": "1.0.0",
+  "experiment": "SAMPLE-OTHER-01",
+  "record_ids": [
+    "SAMPLE-REC-OTHER-01"
+  ],
+  "params": {
+    "series": "运动距离"
+  },
+  "warnings": [],
+  "has_figure": true,
+  "artifacts": [
+    {
+      "name": "stats.json",
+      "path": "stats.json",
+      "sha256": "f7f97d1a2c9ca6ba2879331f22c60cdab01cfc2a0f59a3a6d98203ffbcf4a695",
+      "size": 796
+    },
+    {
+      "name": "figure.svg",
+      "path": "figure.svg",
+      "sha256": "ddf84b29e90cbff1393dd307265a249e86ca20d981691b150a74bf8d951bd2fd",
+      "size": 12910
+    }
+  ]
+}

@@ -8705,6 +8705,13 @@
     "unit": null
   },
   {
+    "code": "analysis.purpose.other",
+    "zh": "其他",
+    "definition": "不属于已知分析目的的方法（含插件方法）",
+    "help": "按注册表里的 method 直接选择",
+    "unit": null
+  },
+  {
     "code": "analysis.purpose.curve",
     "zh": "回归与标准曲线",
     "definition": "回归与标准曲线",

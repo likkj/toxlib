@@ -23,4 +23,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.ico
+# b-962：这是软件运行时要读的交付物（不是构建产物），必须留在公开仓里。
+!tools/win/Toxlib.ico
 *.webp

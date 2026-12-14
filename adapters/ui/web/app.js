@@ -82,6 +82,7 @@ export const state = {
   showArchived: false,
   runs: [],
   runsSeq: 0, // b-485：右栏运行记录刷新序号；晚到的旧实验响应直接丢弃
+  boardSeq: 0, // b-973：板刷新序号；删孔/删实验后立刻切板时，晚到的旧板响应直接丢弃
   runPlan: null, // 历史运行里打开的试剂计划（与当前结果分开渲染）
   referenceDocs: [],
   entityItems: [],
@@ -656,11 +657,169 @@ export async function activateExperiment(expId, plateId) {
 
 export function openExperimentDialog() {
   $('new-exp-id').value = '';
+  $('new-exp-id').dataset.auto = '';
   $('new-exp-title').value = '';
+  const sample = $('new-exp-sample');
+  if (sample) sample.value = '';
+  clearSamplePreview();
+  loadSampleExperiments();
   const goal = $('new-exp-goal');
   if (goal) goal.value = 'antioxidant_capacity';
   syncDialogAssayOptions();
   $('experiment-dialog').showModal();
+}
+
+/* b-978：新建实验弹窗「从示例开始」——列出随包示例实验，选择后整条复制
+   板 / 记录 / 分析到当前项目。示例清单来自 /api/sample/experiments。 */
+let sampleSourcePath = '';
+
+async function loadSampleExperiments() {
+  const field = $('new-exp-sample-field');
+  const select = $('new-exp-sample');
+  if (!field || !select) return;
+  try {
+    const body = await api('/api/sample/experiments');
+    const data = (body && body.data) || {};
+    const items = data.experiments || [];
+    if (!data.available || !items.length) {
+      field.hidden = true;
+      return;
+    }
+    sampleSourcePath = data.path || '';
+    select.innerHTML = '';
+    const blank = document.createElement('option');
+    blank.value = '';
+    blank.textContent = '（空白实验）';
+    select.appendChild(blank);
+    items.forEach((item) => {
+      const option = document.createElement('option');
+      option.value = item.exp_id;
+      option.textContent = `${item.title || item.exp_id}（${item.purpose}）`;
+      option.dataset.title = item.title || '';
+      option.dataset.counts = `板 ${item.counts ? item.counts.plates : (item.plates || []).length}`
+        + ` / 记录 ${item.counts ? item.counts.records : (item.records || []).length}`
+        + ` / 分析 ${item.counts ? item.counts.analyses : (item.analyses || []).length}`;
+      select.appendChild(option);
+    });
+    field.hidden = false;
+  } catch (err) {
+    field.hidden = true;
+  }
+}
+
+function sampleSelection() {
+  const select = $('new-exp-sample');
+  if (!select || !select.value || !sampleSourcePath) return null;
+  const option = select.options[select.selectedIndex];
+  return {
+    exp_id: select.value,
+    title: (option && option.dataset.title) || '',
+    sourcePath: sampleSourcePath,
+  };
+}
+
+function clearSamplePreview() {
+  const summary = $('new-exp-sample-summary');
+  const list = $('new-exp-sample-conflicts');
+  if (summary) summary.textContent = '选一条示例：整条复制板 / 记录 / 分析到当前项目';
+  if (list) {
+    list.innerHTML = '';
+    list.hidden = true;
+  }
+}
+
+function renderSampleConflicts(conflicts) {
+  const list = $('new-exp-sample-conflicts');
+  if (!list) return;
+  list.innerHTML = '';
+  (conflicts || []).forEach((item) => {
+    const li = document.createElement('li');
+    const blocking = item.severity === 'blocking';
+    li.textContent = `${blocking ? '冲突' : '提示'}：${item.message || item.id}`;
+    li.dataset.severity = item.severity || 'warning';
+    list.appendChild(li);
+  });
+  list.hidden = !list.children.length;
+}
+
+function applySampleSelection() {
+  const picked = sampleSelection();
+  if (!picked) {
+    clearSamplePreview();
+    return;
+  }
+  const idInput = $('new-exp-id');
+  const titleInput = $('new-exp-title');
+  if (idInput && !idInput.value.trim()) {
+    idInput.value = `${picked.exp_id}-COPY`;
+  }
+  if (titleInput && !titleInput.value.trim() && picked.title) {
+    titleInput.value = `${picked.title}（副本）`;
+  }
+  previewSampleCopy();
+}
+
+async function previewSampleCopy() {
+  const summary = $('new-exp-sample-summary');
+  const picked = sampleSelection();
+  if (!picked || !state.project) {
+    clearSamplePreview();
+    return;
+  }
+  const expId = $('new-exp-id').value.trim();
+  if (!expId) {
+    if (summary) summary.textContent = '填实验编号后预览将复制的对象';
+    return;
+  }
+  if (summary) summary.textContent = '正在检查冲突…';
+  renderSampleConflicts([]);
+  try {
+    const body = await api('/api/experiment/copy', postOptions({
+      path: state.project,
+      source_path: picked.sourcePath,
+      source_exp: picked.exp_id,
+      exp: expId,
+      title: $('new-exp-title').value.trim() || null,
+      dry_run: true,
+    }));
+    const data = (body && body.data) || {};
+    const counts = data.counts || {};
+    if (summary) {
+      summary.textContent = `将复制：板 ${counts.plates || 0} / 记录 ${counts.records || 0}`
+        + ` / 分析 ${counts.analyses || 0}`;
+    }
+    renderSampleConflicts(data.conflicts || []);
+  } catch (err) {
+    if (summary) summary.textContent = err.message;
+  }
+}
+
+async function copyExperimentFromSample(picked, expId) {
+  try {
+    clearErrors();
+    const body = await api('/api/experiment/copy', postOptions({
+      path: state.project,
+      source_path: picked.sourcePath,
+      source_exp: picked.exp_id,
+      exp: expId,
+      title: $('new-exp-title').value.trim() || null,
+    }));
+    $('experiment-dialog').close();
+    state.exp = expId;
+    state.plate = null;
+    await loadExperiments();
+    await loadPlates();
+    await refreshBoard();
+    const counts = (body && body.data && body.data.written_counts) || {};
+    notify(`已从示例复制实验 ${expId}（板 ${counts.plates || 0} / 记录 ${counts.records || 0}`
+      + ` / 分析 ${counts.analyses || 0}）`);
+    if (state.onDataChanged) state.onDataChanged();
+  } catch (err) {
+    const plan = err && err.body && err.body.error && err.body.error.details
+      && err.body.error.details.plan;
+    if (plan) renderSampleConflicts(plan.conflicts || []);
+    handleError(err);
+  }
 }
 
 async function createExperiment() {
@@ -672,6 +831,11 @@ async function createExperiment() {
   if (!expId) {
     handleError(new Error(termHelp('shell.board.exp_id_required')));
     $('new-exp-id').focus();
+    return;
+  }
+  const picked = sampleSelection();
+  if (picked) {
+    await copyExperimentFromSample(picked, expId);
     return;
   }
   const box = $('exp-assay-options');
@@ -834,6 +998,12 @@ function showBoard() {
 }
 
 export async function refreshBoard() {
+  // b-973：板刷新序号。必须在空态早返回之前占号——否则切到空态不推进序号，
+  // 更早的在途刷新会在空态渲染之后把旧板画回来。回包序号不对即丢弃
+  // （同 refreshRuns 的 runsSeq 范式），避免旧板覆盖新板、或过期报错清空当前板。
+  const seq = (state.boardSeq || 0) + 1;
+  state.boardSeq = seq;
+  const params = { path: state.project, exp: state.exp, plate: state.plate };
   if (!state.project) {
     showBoardEmpty('project');
     renderSelection();
@@ -850,7 +1020,6 @@ export async function refreshBoard() {
     return;
   }
   try {
-    const params = { path: state.project, exp: state.exp, plate: state.plate };
     // b-902：撤销 / 重做会整块重绘板图；焦点原本在板上时还回去，
     // 这样连按 Ctrl+Z / Ctrl+Shift+Z 不用再点一次格子。
     const hadBoardFocus = Boolean(
@@ -859,7 +1028,9 @@ export async function refreshBoard() {
         document.activeElement.closest('#board-svg'),
     );
     const body = await api(withQuery('/api/board', params));
+    if (state.boardSeq !== seq) return;
     const svg = await api(withQuery('/api/board.svg', params));
+    if (state.boardSeq !== seq) return;
     $('board-svg').innerHTML = svg;
     showBoard();
     if (hadBoardFocus) {
@@ -882,6 +1053,7 @@ export async function refreshBoard() {
       if (rect) rect.classList.add('focused');
     }
   } catch (err) {
+    if (state.boardSeq !== seq) return;
     showBoardEmpty('plate');
     handleError(err);
   }
@@ -4447,6 +4619,341 @@ export async function exportPlateCsv(expId, plateId) {
   }
 }
 
+/* ---------------- b-981：项目包导出 / 导入 ---------------- */
+const MEMBER_TYPE_LABEL = {
+  experiment: '实验（含设计）',
+  plate: '板',
+  record: '记录',
+  analysis: '分析',
+  asset: '附件',
+};
+
+function memberLabel(member) {
+  const type = MEMBER_TYPE_LABEL[member.type] || member.type;
+  const title = member.title || member.id;
+  const kind = member.kind && member.kind !== 'general' ? `（${member.kind}）` : '';
+  return `${type}：${title}${kind}`;
+}
+
+function memberCheckbox(member, checked, onChange) {
+  const label = document.createElement('label');
+  label.className = 'check-row';
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = checked;
+  input.dataset.key = member.key;
+  input.dataset.type = member.type;
+  if (member.type === 'asset') input.dataset.asset = '1';
+  input.addEventListener('change', onChange);
+  label.appendChild(input);
+  const text = document.createElement('span');
+  text.textContent = memberLabel(member);
+  label.appendChild(text);
+  return label;
+}
+
+function checkedKeysIn(container) {
+  return Array.from(container.querySelectorAll('input[type="checkbox"]'))
+    .filter((input) => input.checked)
+    .map((input) => input.dataset.key);
+}
+
+export async function openExportProjectDialog() {
+  if (!state.project) return;
+  const box = $('export-project-members');
+  const status = $('export-project-status');
+  const confirm = $('export-project-confirm');
+  box.innerHTML = '';
+  status.textContent = '正在读取可导出内容…';
+  confirm.disabled = true;
+  $('export-project-confirm').onclick = confirmExportProject;
+  $('export-project-cancel').onclick = () => $('export-project-dialog').close();
+  $('export-project-dialog').showModal();
+  try {
+    const body = await api(withQuery('/api/project/export/preview', { path: state.project }));
+    const members = (body.data && body.data.members) || [];
+    if (!members.length) {
+      status.textContent = '这个项目没有可导出的内容。';
+      return;
+    }
+    const refresh = () => {
+      confirm.disabled = checkedKeysIn(box).length === 0;
+    };
+    members.forEach((member) => box.appendChild(memberCheckbox(member, true, refresh)));
+    status.textContent = `共 ${members.length} 项，默认全选。`;
+    confirm.disabled = false;
+  } catch (err) {
+    handleError(err);
+    status.textContent = err.message || '读取失败';
+  }
+}
+
+async function confirmExportProject() {
+  const selection = checkedKeysIn($('export-project-members'));
+  if (!selection.length) return;
+  const status = $('export-project-status');
+  status.textContent = '正在打包…';
+  try {
+    const body = await api(
+      '/api/project/export-save',
+      postOptions({ path: state.project, selection }),
+    );
+    if (body.data && body.data.cancelled) {
+      status.textContent = '';
+      return;
+    }
+    $('export-project-dialog').close();
+    notify(term('shell.project.exported', '项目包已导出'));
+    if (body.data && body.data.path) pushOutput(body.data.path);
+  } catch (err) {
+    handleError(err);
+    status.textContent = err.message || '导出失败';
+  }
+}
+
+let importPackage = null;
+// 附件冲突的逐项决定：相对路径 → 'skip' | 'rename'（b-988；与 CLI --on-conflict 同语义）。
+let importAssetActions = {};
+
+function setImportAssetAction(rel, action) {
+  importAssetActions[rel] = action;
+  refreshImportPreview();
+}
+
+function importTargetPath() {
+  const select = $('import-project-target');
+  return (select && select.value) || state.project || '';
+}
+
+async function fillImportTargets() {
+  const select = $('import-project-target');
+  if (!select) return;
+  select.innerHTML = '';
+  let items = [];
+  try {
+    const body = await api('/api/projects');
+    items = (body.data || []).filter((item) => item.exists);
+  } catch (err) {
+    items = [];
+  }
+  if (state.project && !items.some((item) => item.path === state.project)) {
+    items.unshift({ path: state.project, name: '当前项目' });
+  }
+  items.forEach((item) => {
+    const option = document.createElement('option');
+    option.value = item.path;
+    option.textContent = `${item.name || item.path}${item.active ? '（当前）' : ''}`;
+    select.appendChild(option);
+  });
+  if (state.project) select.value = state.project;
+}
+
+function renderImportConflicts(conflicts) {
+  const list = $('import-project-conflicts');
+  list.innerHTML = '';
+  const items = (conflicts || []).filter((item) => item.severity !== 'warning');
+  if (!items.length) {
+    list.hidden = true;
+    return;
+  }
+  items.forEach((item) => {
+    const li = document.createElement('li');
+    const text = document.createElement('span');
+    text.textContent = item.message;
+    li.appendChild(text);
+    // 附件同名不同内容：逐项给「跳过 / 改名」两个动作（b-988）。
+    if (item.kind === 'asset' && item.severity === 'blocking') {
+      const skip = document.createElement('button');
+      skip.type = 'button';
+      skip.className = 'secondary';
+      skip.textContent = '跳过';
+      skip.addEventListener('click', () => setImportAssetAction(item.id, 'skip'));
+      const rename = document.createElement('button');
+      rename.type = 'button';
+      rename.className = 'secondary';
+      rename.textContent = '改名导入';
+      rename.addEventListener('click', () => setImportAssetAction(item.id, 'rename'));
+      li.appendChild(skip);
+      li.appendChild(rename);
+    }
+    list.appendChild(li);
+  });
+  list.hidden = false;
+}
+
+function updateImportDependencyState() {
+  if (!importPackage) return;
+  const box = $('import-project-members');
+  const requiredBy = importPackage.required_by || {};
+  const checked = new Set(checkedKeysIn(box));
+  box.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+    const dependents = (requiredBy[input.dataset.key] || []).filter((key) => checked.has(key));
+    input.disabled = dependents.length > 0;
+    input.title = dependents.length
+      ? '被已选内容依赖，不能单独取消；要取消请先取消依赖它的项'
+      : '';
+  });
+}
+
+function renderImportMembers() {
+  const box = $('import-project-members');
+  const confirm = $('import-project-confirm');
+  box.innerHTML = '';
+  const members = (importPackage && importPackage.members) || [];
+  if (!members.length) {
+    confirm.disabled = true;
+    return;
+  }
+  members.forEach((member) => {
+    box.appendChild(
+      memberCheckbox(member, true, () => {
+        updateImportDependencyState();
+        refreshImportPreview();
+      }),
+    );
+  });
+  updateImportDependencyState();
+  renderImportConflicts(importPackage.conflicts);
+  confirm.disabled = false;
+}
+
+async function refreshImportPreview() {
+  if (!importPackage || !importPackage.token) return;
+  const status = $('import-project-status');
+  try {
+    const body = await api(
+      '/api/project/import/commit',
+      postOptions({
+        token: importPackage.token,
+        path: importTargetPath(),
+        selection: checkedKeysIn($('import-project-members')),
+        dry_run: true,
+        on_conflict: 'ask',
+        asset_actions: importAssetActions,
+      }),
+    );
+    renderImportConflicts((body.data && body.data.conflicts) || []);
+    status.textContent = `已选 ${checkedKeysIn($('import-project-members')).length} 项。`;
+  } catch (err) {
+    status.textContent = err.message || '预览失败';
+  }
+}
+
+async function scanImportPackage(file) {
+  const status = $('import-project-status');
+  const target = importTargetPath();
+  if (!target) {
+    status.textContent = '请先选择目标项目。';
+    return;
+  }
+  status.textContent = '正在解析 zip…';
+  $('import-project-confirm').disabled = true;
+  try {
+    const body = await api(
+      withQuery('/api/project/import/scan', { path: target }),
+      { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file },
+    );
+    importPackage = body.data;
+    importAssetActions = {};
+    renderImportMembers();
+    status.textContent = `解析到 ${importPackage.members.length} 项。`;
+  } catch (err) {
+    importPackage = null;
+    handleError(err);
+    status.textContent = err.message || '解析失败';
+  }
+}
+
+async function confirmImportProject() {
+  if (!importPackage || !importPackage.token) return;
+  const status = $('import-project-status');
+  const selection = checkedKeysIn($('import-project-members'));
+  if (!selection.length) return;
+  const target = importTargetPath();
+  try {
+    const preview = await api(
+      '/api/project/import/commit',
+      postOptions({
+        token: importPackage.token,
+        path: target,
+        selection,
+        dry_run: true,
+        on_conflict: 'ask',
+        asset_actions: importAssetActions,
+      }),
+    );
+    const expMap = {};
+    const skip = [];
+    const blocking = (preview.data && preview.data.blocking) || [];
+    for (const item of blocking) {
+      if (item.kind !== 'experiment') {
+        throw new Error(item.message);
+      }
+      const answer = window.prompt(
+        `实验 ${item.id} 与目标项目重名。输入新编号，留空则跳过：`,
+        `${item.id}-COPY`,
+      );
+      if (answer && answer.trim()) expMap[item.id] = answer.trim();
+      else skip.push(`experiment:${item.id}`);
+    }
+    status.textContent = '正在写入…';
+    const body = await api(
+      '/api/project/import/commit',
+      postOptions({
+        token: importPackage.token,
+        path: target,
+        selection,
+        exp_id_map: expMap,
+        skip,
+        on_conflict: 'ask',
+        asset_actions: importAssetActions,
+      }),
+    );
+    $('import-project-dialog').close();
+    importPackage = null;
+    importAssetActions = {};
+    const counts = (body.data && body.data.written_counts) || {};
+    notify(term('shell.project.imported', '项目包已导入'));
+    pushOutput(
+      `导入 ${counts.experiments || 0} 实验 / ${counts.plates || 0} 板 / `
+        + `${counts.records || 0} 记录 / ${counts.analyses || 0} 分析`,
+    );
+    await loadExperiments();
+    await loadPlates();
+    if (state.onDataChanged) state.onDataChanged();
+  } catch (err) {
+    handleError(err);
+    status.textContent = err.message || '导入失败';
+  }
+}
+
+export async function openImportProjectDialog() {
+  $('import-project-file').value = '';
+  $('import-project-members').innerHTML = '';
+  $('import-project-conflicts').hidden = true;
+  $('import-project-status').textContent = '';
+  $('import-project-confirm').disabled = true;
+  importPackage = null;
+  importAssetActions = {};
+  $('import-project-dialog').showModal();
+  $('import-project-cancel').onclick = () => $('import-project-dialog').close();
+  await fillImportTargets();
+  $('import-project-target').onchange = () => {
+    if (importPackage) {
+      importPackage = null;
+      importAssetActions = {};
+      $('import-project-members').innerHTML = '';
+      $('import-project-confirm').disabled = true;
+      $('import-project-status').textContent = '目标项目已更改，请重新选择 zip。';
+    }
+  };
+  $('import-project-file').onchange = (event) => {
+    const file = event.target.files && event.target.files[0];
+    if (file) scanImportPackage(file);
+  };
+  $('import-project-confirm').onclick = confirmImportProject;
+}
+
 export function exportPlateSvg(expId, plateId) {
   if (!state.project || !expId || !plateId) return;
   exportSvgContext = { exp: expId, plate: plateId };
@@ -5057,6 +5564,14 @@ export function initBoardEditor() {
   $('create-experiment').addEventListener('click', createExperiment);
   const goalSelect = $('new-exp-goal');
   if (goalSelect) goalSelect.addEventListener('change', syncDialogAssayOptions);
+  const sampleSelect = $('new-exp-sample');
+  if (sampleSelect) sampleSelect.addEventListener('change', applySampleSelection);
+  const expIdInput = $('new-exp-id');
+  if (expIdInput) {
+    expIdInput.addEventListener('change', () => {
+      if (sampleSelect && sampleSelect.value) previewSampleCopy();
+    });
+  }
 
   $('new-plate').addEventListener('click', openPlateDialog);
   $('empty-new-plate').addEventListener('click', openPlateDialog);

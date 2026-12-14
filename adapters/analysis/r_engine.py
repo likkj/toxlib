@@ -430,6 +430,10 @@ class DoseResponseBackend:
     key = "dose_response"
     version = VERSION
     description = "剂量效应（R drc）"
+    purpose = "dose"
+    param_keys = (
+        "alpha", "series", "group_by", "model", "reference", "timeout", "figure"
+    )
     # 照 _R_SCRIPT：drc::drm(fct=...) + ED(..., interval="delta")。
     formula = (
         "R drc::drm 拟合浓度-效应曲线：LL.4 四参数 log-logistic、"

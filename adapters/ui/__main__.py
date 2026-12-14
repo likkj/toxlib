@@ -277,7 +277,12 @@ def _apply_macos_app_icon() -> None:
 
 
 def _windows_icon_candidates() -> list[str]:
-    """窗口图标的候选路径（b-960）：环境变量优先，再找构建产物 / 安装根内的 ico。"""
+    """窗口图标的候选路径（b-960）：环境变量优先，再找构建产物 / 随包装交付的 ico。
+
+    b-962：安装布局里没有 ``dist/``（``pack_dist`` 排除）也没有根级 ico，
+    所以再加一条 ``tools/win/Toxlib.ico``——它是仓内文件、随源码包交付，
+    首装解包与软件内更新（整根换新）后都会落到 ``<安装根>\\tools\\win\\``。
+    """
     candidates: list[str] = []
     env = os.environ.get("TOXLIB_ICON")
     if env:
@@ -285,6 +290,7 @@ def _windows_icon_candidates() -> list[str]:
     root = str(bundle_root())
     candidates += [
         os.path.join(root, "dist", "Toxlib.ico"),
+        os.path.join(root, "tools", "win", "Toxlib.ico"),
         os.path.join(root, "Toxlib.ico"),
     ]
     exe = sys.executable or ""

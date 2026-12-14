@@ -44,12 +44,13 @@ toxlib update --json                # 有新版就更新（备份旧版 → 替�
 toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/installer.json）
 ```
 
-- `update` 与 GUI 设置 → 关于的「检查更新 / 立即更新」共用 `adapters.updater`
-  （`adapters/cli/app.py:3093`，handler `:4694`）。
+- `update` 与 GUI 设置 → 关于的「检查更新 / 立即更新」共用同一套实现
+  （`updater.rebuild_app()` 负责重建薄壳 app）。
 - **GUI 正在运行时 CLI 拒绝就地更新**（`E_UPDATE_APP_RUNNING`）：先退出 app，
   或在 app 里点「立即更新」。
 - 更新完成后要重启 toxlib / `Toxlib.app` 才生效；旧版本保留一版，失败自动回滚。
   错误码与手动切回旧版见 `references/troubleshooting.md` 的「怎么更新 toxlib」。
+- **没有 CLI 的「重建应用」**：只能在 GUI 点（实现是 `updater.rebuild_app()`）。
 
 ### GUI：设置 → 关于
 
@@ -57,12 +58,9 @@ toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/inst
 |:--|:--|
 | 「检查更新」 | 只查版，显示当前 / 最新版本 |
 | 「立即更新」 | 下载并安装；完成后重启 |
-| 「重建应用」 | **只重建 `~/Applications/Toxlib.app`**（b-694），不动源码与 venv；换新图标 / 新 plist 后必须点一次，重启后生效 |
+| 「重建应用」 | **只重建 `~/Applications/Toxlib.app`**，不动源码与 venv；换新图标 / 新 plist 后必须点一次，重启后生效 |
 
-- 「重建应用」走 `POST /api/app/rebuild` → `adapters.updater.rebuild_app`
-  （`adapters/ui/server.py:8129`、`adapters/updater.py:1114`；按钮见
-  `adapters/ui/web/settings.js:699-726`）。
-- **没有 CLI 等价子命令**：`toxlib` 的 17 组命令里没有 rebuild，只能在 GUI 点。
+- 「重建应用」走 `POST /api/app/rebuild` → `updater.rebuild_app()`；**没有 CLI 等价子命令**。
 - 重建需要本机 `swiftc`（Xcode Command Line Tools）；缺了报 `E_APP_REBUILD`，
   先 `xcode-select --install`。失败保留旧 `.app`（临时 bundle → 原子换入，不会留半成品）。
 

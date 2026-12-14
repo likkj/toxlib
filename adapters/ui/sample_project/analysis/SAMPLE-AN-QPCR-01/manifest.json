@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "analysis_id": "SAMPLE-AN-QPCR-01",
+  "created_at": "2026-12-14T07:56:17+00:00",
+  "method": "qpcr_figures",
+  "method_version": "1.0.0",
+  "experiment": "SAMPLE-QPCR-01",
+  "record_ids": [
+    "SAMPLE-REC-QPCR-01"
+  ],
+  "params": {},
+  "warnings": [
+    "这条记录的 refs.raw 为空：没有原始 .xls，熔解曲线与扩增曲线只能出占位图"
+  ],
+  "has_figure": true,
+  "artifacts": [
+    {
+      "name": "stats.json",
+      "path": "stats.json",
+      "sha256": "bac66523189003c7166a5caef60be038831af638ca3f111e4d3b29bcff650f5c",
+      "size": 1458
+    },
+    {
+      "name": "figures/relative_expression.svg",
+      "path": "figures/relative_expression.svg",
+      "sha256": "f73fd72578e68c9ede7456bb2bfb72c54423d9105be70dbe7ccdfed490e47303",
+      "size": 12565
+    },
+    {
+      "name": "figures/melt_curves.svg",
+      "path": "figures/melt_curves.svg",
+      "sha256": "ca9a6466db6098d9fdc54e16bc70017c496fc674c5e96e95eb1d341eb1978e43",
+      "size": 1287
+    },
+    {
+      "name": "figures/amplification_curves.svg",
+      "path": "figures/amplification_curves.svg",
+      "sha256": "1c9a4f743ce051fe65c202f9c8c3931b9073455c12fd4363bfa560587656e87f",
+      "size": 1286
+    }
+  ],
+  "figures": [
+    "relative_expression",
+    "melt_curves",
+    "amplification_curves"
+  ]
+}

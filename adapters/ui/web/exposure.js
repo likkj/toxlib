@@ -94,6 +94,10 @@ function renderResult(data) {
   box.appendChild(el('h3', app.msg('exposure.l107_0', { concentration: number(base.concentration), unit: base.unit || '' })));
 
   const meta = el('dl', null, 'meta-list');
+  /* b-968：教程锚点挂在换算结果明细上，而不是恒存在的空态容器
+   * #exposure-detail 上——没点过「换算」时它不存在，教程才会自然触发
+   * missingCallout（『先选基准并换算』）。 */
+  meta.dataset.tour = 'tour-exposure-detail';
   const add = (key, value) => {
     meta.appendChild(el('dt', key));
     meta.appendChild(el('dd', value));

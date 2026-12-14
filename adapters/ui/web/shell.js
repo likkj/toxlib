@@ -14,7 +14,7 @@ import * as qpcrView from './qpcr.js';
 import * as rnaView from './rna.js';
 import { renderRecordsView } from './records.js';
 import { fillUnitOptions, mountUnitField } from './unit_field.js';
-import { buildTree, filterTree, renderTree, defaultExpanded } from './tree.js';
+import { buildForest, filterTree, renderTree, defaultExpanded, treePrefix, projectNodeId } from './tree.js';
 import {
   highlightHtml,
   rankPaletteEntries,
@@ -54,6 +54,7 @@ import {
 } from './slot_registry.mjs';
 import { configureSlotHost, mountSlotHosts, navigate, readOnlyState } from './slot_host.mjs';
 import { loadPluginFrontends } from './plugin_frontends.mjs';
+import { configureTour, openTour, openTourCatalog } from './tour.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -68,13 +69,22 @@ const DEFAULT_UI_STATE = {
   right_panel_width: 320,
   right_panel_tab: 'assets',
   recent_palette: [],
+  /* b-967：新手教程是否看过（每机器一次，存 ~/.toxlocal/ui-state.json）。
+   * 必须与 server.py 的 UI_STATE_DEFAULTS 同名成对，只改一端会被服务端静默丢弃。 */
+  tutorial_seen: false,
 };
 
 const shell = {
   uiState: { ...DEFAULT_UI_STATE },
   expanded: new Set(),
   selectedNodeId: null,
+  /* b-979：选中节点的**对象本身**。节点 id 自 b-976 起带 ``project:<path>:`` 前缀，
+     而 Windows 盘符路径本身含冒号，按冒号切分无法可靠还原 kind / expId / plateId；
+     这里直接留结构化字段（tree.js 的节点已带 kind / expId / plateId）。 */
+  selectedNode: null,
   filter: '',
+  /* b-976：多项目注册表（/api/projects）；树按它画森林，一次只活动一个项目。 */
+  projects: [],
   tabs: [], // {id, view, title, closable, exp, plate}
   tabSeq: 0,
   activeTabId: null,
@@ -545,15 +555,67 @@ function openTool(key, forceNew) {
 }
 
 /* ---------------- 打开 / 关闭项目 ---------------- */
+/** b-976：多项目注册表；树按它画森林。 */
+async function loadProjects() {
+  try {
+    const body = await app.api('/api/projects');
+    shell.projects = (body.data || []).filter((item) => item && item.path);
+  } catch (err) {
+    shell.projects = [];
+  }
+  return shell.projects;
+}
+
+/** 切换项目前的项目页脏值确认（b-976）：同一项目重新打开不拦。 */
+function projectSwitchNeedsConfirm(value) {
+  return Boolean(
+    app.state.project
+      && app.state.project !== value
+      && shell.projectBaseline !== null
+      && shell.projectFormPath === app.state.project
+      && projectFieldsDirty(shell.projectBaseline, projectFormSnapshot()),
+  );
+}
+
 async function openProjectFlow(path) {
   const value = String(path || '').trim();
   if (!value) {
     app.notify(app.msg('shell.l553_0'));
     return false;
   }
+  if (projectSwitchNeedsConfirm(value)) {
+    app.askConfirm(
+      app.term(
+        'shell.project.switch_dirty',
+        '当前项目页有未保存的修改，切换项目将放弃这些修改。继续？',
+      ),
+      () => {
+        app.closeConfirm();
+        openProjectFlowConfirmed(value);
+      },
+      {
+        okText: app.term('shell.dialog.switch_project', '切换'),
+        cancelText: app.term('shell.dialog.cancel', '取消'),
+        focusCancel: true,
+      },
+    );
+    return false;
+  }
+  return openProjectFlowConfirmed(value);
+}
+
+async function openProjectFlowConfirmed(value) {
   try {
     const body = await app.api('/api/project/open', app.postOptions({ path: value }));
-    shell.tabs = shell.tabs.filter((tab) => tab.view !== 'welcome');
+    const switching = Boolean(app.state.project && app.state.project !== value);
+    if (switching) {
+      /* 先落旧项目的展开态，再关掉旧项目除欢迎页外的标签，并清掉编辑器恢复点。 */
+      persistTree();
+      shell.tabs = shell.tabs.filter((tab) => tab.view === 'welcome');
+      persist({ last_editor: null, last_board: null });
+    } else {
+      shell.tabs = shell.tabs.filter((tab) => tab.view !== 'welcome');
+    }
     await applyProject(body.data);
     app.resetProblems();
     app.showStatus(app.msg('shell.l561_0'));
@@ -567,6 +629,47 @@ async function openProjectFlow(path) {
     app.pushProblem(err.message);
     return false;
   }
+}
+
+/** b-998：流程教程用 '@sample' 指向随包示例。服务端 ensure 会复制并注册，
+ *  这里只取可打开的真实路径；不可用时返回空串，由教程的 missingCallout 兜底。 */
+async function sampleProjectRoot() {
+  try {
+    const body = await app.api('/api/sample/experiments');
+    const data = body.data || {};
+    if (!data.available || !data.path) return '';
+    await loadProjects();
+    return data.path;
+  } catch (err) {
+    return '';
+  }
+}
+
+/** b-976：重置示例项目（旧示例移入 state_home/trash，再复制干净的一份）。 */
+function resetSampleProject() {
+  app.askConfirm(
+    app.term(
+      'shell.project.reset_sample_confirm',
+      '重置示例项目会把当前示例整体移入回收站，并复制一份干净的示例。继续？',
+    ),
+    async () => {
+      app.closeConfirm();
+      try {
+        await app.api('/api/projects/reset-sample', app.postOptions({}));
+        await loadProjects();
+        if (app.state.project) await openProjectFlow(app.state.project);
+        else await refreshTree();
+        app.notify(app.term('shell.project.reset_sample_done', '示例项目已重置'));
+      } catch (err) {
+        app.handleError(err);
+      }
+    },
+    {
+      okText: app.term('shell.dialog.reset', '重置'),
+      cancelText: app.term('shell.dialog.cancel', '取消'),
+      focusCancel: true,
+    },
+  );
 }
 
 async function closeProject() {
@@ -591,6 +694,7 @@ async function closeProject() {
   shell.projectFormPath = null;
   shell.projectBaseline = null;
   shell.selectedNodeId = null;
+  shell.selectedNode = null;
   shell.overviewDetail = null;
   shell.designDetail = null;
   renderRightAssets();
@@ -599,6 +703,18 @@ async function closeProject() {
   app.showErrorSummary('');
   await showWelcome();
   app.notify(app.msg('shell.l603_0'));
+}
+
+/** b-976：tree_expanded 按项目分组；兼容旧版扁平布尔 map（升级时映射到当前项目）。 */
+function expandedForProject(path) {
+  const raw = shell.uiState.tree_expanded;
+  if (!raw || typeof raw !== 'object' || !path) return [];
+  const bucket = raw[path];
+  if (bucket && typeof bucket === 'object') {
+    return Object.keys(bucket).filter((key) => bucket[key]);
+  }
+  const flat = Object.keys(raw).filter((key) => raw[key] === true);
+  return flat.map((key) => `${treePrefix(path)}${key}`);
 }
 
 async function applyProject(data) {
@@ -612,6 +728,7 @@ async function applyProject(data) {
   app.state.reagentPlanExp = null;
   app.resetCopiedGroup();
   shell.selectedNodeId = null;
+  shell.selectedNode = null;
   shell.overviewDetail = null;
   shell.designDetail = null;
   $('title-project').textContent = data.study_id || data.root;
@@ -619,11 +736,12 @@ async function applyProject(data) {
   if (data.locked) showLockBanner(data);
   else app.showErrorSummary('');
 
+  await loadProjects();
   await app.loadExperiments();
   await app.loadPlates();
   shell.expanded = new Set([
-    ...defaultExpanded(app.state.exp),
-    ...Object.keys(shell.uiState.tree_expanded || {}),
+    ...defaultExpanded(app.state.exp, treePrefix(app.state.project)),
+    ...expandedForProject(app.state.project),
   ]);
   await refreshTree();
   await restoreEditor();
@@ -717,23 +835,30 @@ async function refreshTree() {
     return;
   }
   empty.hidden = true;
-  if (!app.state.exps.length) {
-    tree.innerHTML = '';
-    shell.treeNodes = [];
-    treeEmpty.hidden = false;
-    return;
-  }
-  treeEmpty.hidden = true;
+  /* b-979：恢复 0 实验项目的「新建实验…」空态（6eecc28 语义）。但不把树清空——
+     b-978 的「新建实验 → 从示例开始」要在 0 实验项目的「实验」分组上右键，
+     清空森林会掐掉这条入口（browser_check check_sample_copy_dialog 实测）。 */
+  treeEmpty.hidden = Boolean((app.state.exps || []).length);
   const { platesByExp, latestCalc } = await collectTreeData();
   if (latestCalc) $('status-calc').textContent = `calc_version ${latestCalc}`;
-  const project = {
-    study_id: shell.projectData ? shell.projectData.study_id : '',
-    root: app.state.project,
-    reagents: shell.projectData ? shell.projectData.reagents : [],
-    assets: shell.projectData ? shell.projectData.assets : [],
-  };
-  const nodes = buildTree({
-    project,
+  if (!shell.projects.length && !(await loadProjects()).length) {
+    /* 注册表不可用时退化为当前项目单节点，树仍可用。 */
+    shell.projects = [{ path: app.state.project, name: app.state.project, exists: true }];
+  }
+  /* 活动项目的 study_id / 试剂 / 素材以 shell.projectData 为准（注册表摘要不含这些）。 */
+  const projects = shell.projects.map((item) => (
+    item.path === app.state.project && shell.projectData
+      ? {
+          ...item,
+          study_id: shell.projectData.study_id || item.study_id,
+          reagents: shell.projectData.reagents || [],
+          assets: shell.projectData.assets || [],
+        }
+      : item
+  ));
+  const nodes = buildForest({
+    projects,
+    activePath: app.state.project,
     experiments: app.state.exps,
     platesByExp,
     experimentTypes: app.state.experimentTypes,
@@ -800,7 +925,7 @@ export function applyMenuContext() {
 }
 
 /** 树里只是「分组展开」的节点 kind，不打开视图。 */
-const TREE_GROUP_KINDS = new Set(['project', 'experiments', 'plates', 'reagents', 'assets']);
+const TREE_GROUP_KINDS = new Set(['projects', 'project', 'experiments', 'plates', 'reagents', 'assets']);
 
 /** 树节点激活的宿主上下文（b-522）：节点 → 视图的分派来自描述符。 */
 function treeHost(desc, forceNew) {
@@ -818,9 +943,16 @@ function treeHost(desc, forceNew) {
 
 async function handleNodeActivate(node, event) {
   shell.selectedNodeId = node.id;
+  /* b-979：选中态同时留节点对象——重命名 / 显示所在文件夹按它取 kind / expId / plateId。 */
+  shell.selectedNode = node;
   const forceNew = Boolean(event && (event.ctrlKey || event.metaKey || event.button === 1));
   if (node.disabled) {
     app.notify(app.msg('shell.l825_0', { label: node.label }));
+    return;
+  }
+  /* b-976：点非活动项目节点 = 切换项目（复用 openProjectFlow，含脏值确认）。 */
+  if (node.kind === 'project' && node.projectPath && node.projectPath !== app.state.project) {
+    await openProjectFlow(node.projectPath);
     return;
   }
   if (TREE_GROUP_KINDS.has(node.kind)) {
@@ -857,7 +989,14 @@ function selectExperiment(expId) {
 async function openBoard(expId, plateId, options) {
   const token = shell.navToken;
   const forceNew = Boolean(options && options.forceNew);
-  shell.selectedNodeId = `exp:${expId}:plate:${plateId}`;
+  shell.selectedNodeId = `${treePrefix(app.state.project || '')}exp:${expId}:plate:${plateId}`;
+  /* b-979：程序化打开板时也维护节点对象，重命名才能命中板而不是实验。 */
+  shell.selectedNode = {
+    id: shell.selectedNodeId,
+    kind: 'plate',
+    expId,
+    plateId,
+  };
   if (app.state.exp !== expId) {
     app.state.reagentPlanExp = null;
     shell.overviewDetail = null;
@@ -886,7 +1025,8 @@ function setExperiment(expId) {
  * run 收 node（菜单打开时就确定节点，点击时宿主再传回来）；label 是术语 code，
  * fallback 是术语缺失时的兜底。 */
 function collapseTree() {
-  shell.expanded = new Set(['project', 'group:experiments']);
+  const prefix = treePrefix(app.state.project || '');
+  shell.expanded = new Set(['projects', `${prefix}project`, `${prefix}group:experiments`]);
   refreshTree();
   persistTree();
 }
@@ -1063,6 +1203,11 @@ registerContextMenuItem({
 });
 
 function showContextMenu(node, event) {
+  /* b-976：非活动项目节点只有「点击切换」一个动作，不套用活动项目的右键菜单。 */
+  if (node.kind === 'project' && node.projectPath && node.projectPath !== app.state.project) {
+    closeContextMenu();
+    return;
+  }
   const actions = contextItemsFor(node.kind);
   const menu = $('tree-menu');
   menu.innerHTML = '';
@@ -4632,16 +4777,20 @@ async function initProjectFlow() {
   }
 }
 
-/** 当前选中对象（重命名 / 导出用）：优先看树里选中的节点，其次看板编辑器状态。 */
+/** 当前选中对象（重命名 / 导出用）：优先看树里选中的节点，其次看板编辑器状态。
+ *  b-979：用节点自带的结构化字段（kind / expId / plateId）判定，不按 id 冒号切分——
+ *  ``project:<path>:exp:<exp>:plate:<plate>`` 的 path 是 Windows 绝对路径，自带盘符冒号。 */
 function selectedObject() {
-  const nodeId = shell.selectedNodeId || '';
-  const parts = nodeId.split(':');
-  if (parts[0] === 'exp' && parts.length >= 4 && parts[2] === 'plate') {
-    const plateId = parts.slice(3).join(':');
-    const plate = (app.state.plates || []).find((item) => item.id === plateId);
-    return { kind: 'plate', id: plateId, label: plate ? plate.name || plate.id : plateId };
+  const node = shell.selectedNode;
+  if (node && node.kind === 'plate' && node.plateId) {
+    const plate = (app.state.plates || []).find((item) => item.id === node.plateId);
+    return {
+      kind: 'plate',
+      id: node.plateId,
+      label: plate ? plate.name || plate.id : node.plateId,
+    };
   }
-  const expId = parts[0] === 'exp' ? parts[1] : app.state.exp;
+  const expId = (node && node.expId) || app.state.exp;
   const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
   if (exp) return { kind: 'experiment', id: exp.exp_id, label: exp.title || exp.exp_id };
   if (app.state.plate) {
@@ -4662,8 +4811,7 @@ function renameSelected() {
 }
 
 function revealSelected() {
-  const nodeId = shell.selectedNodeId || '';
-  const expId = nodeId.split(':')[0] === 'exp' ? nodeId.split(':')[1] : app.state.exp;
+  const expId = (shell.selectedNode && shell.selectedNode.expId) || app.state.exp;
   const exp = (app.state.exps || []).find((item) => item.exp_id === expId);
   app.revealInFileManager(exp ? exp.file || '' : '');
 }
@@ -4694,6 +4842,9 @@ const NON_VIEW_ACTIONS = {
   'open-folder': () => openOpenDialog(),
   'new-project': () => openNewProjectDialog(),
   'close-project': () => closeProject(),
+  /* b-981：文件 → 导出 / 导入项目包（zip）。 */
+  'export-project': () => app.openExportProjectDialog(),
+  'import-project': () => app.openImportProjectDialog(),
   'clear-selection': () => app.clearSelection(),
   unassign: () => app.unassignViaMenu(),
   'toggle-explorer': () => toggleExplorer(),
@@ -4713,6 +4864,10 @@ const NON_VIEW_ACTIONS = {
   reveal: () => revealSelected(),
   /* b-647：「帮助 → 使用体验反馈…」对话框入口；上下文由外壳组装。 */
   feedback: () => openFeedbackDialog(feedbackContext()),
+  /* b-967：「帮助 → 新手教程…」打开教程目录（复看不写 tutorial_seen）。 */
+  'tour-help': () => openTourCatalog(),
+  /* b-976：「帮助 → 重置示例项目…」：旧示例移入回收站后重新复制。 */
+  'reset-sample': () => resetSampleProject(),
   /* b-610：「参考」菜单的对外规范下载，与参考视图 / 设置插件页同一端点。 */
   'plugin-guide': () => downloadPluginGuide(),
   /* 只由快捷键触发的动作（b-524）：命令描述符引用这些动作名。 */
@@ -4856,11 +5011,20 @@ function persist(patch) {
 }
 
 function persistTree() {
-  const map = {};
-  shell.expanded.forEach((id) => {
-    map[id] = true;
-  });
-  persist({ tree_expanded: map });
+  const raw = shell.uiState.tree_expanded;
+  const all = raw && typeof raw === 'object' ? { ...raw } : {};
+  /* 旧版是扁平布尔 map；升级后第一次写时丢弃，改存按项目的嵌套结构（b-976）。 */
+  for (const key of Object.keys(all)) {
+    if (typeof all[key] !== 'object' || all[key] === null) delete all[key];
+  }
+  if (app.state.project) {
+    const bucket = {};
+    shell.expanded.forEach((id) => {
+      bucket[id] = true;
+    });
+    all[app.state.project] = bucket;
+  }
+  persist({ tree_expanded: all });
 }
 
 /* ---------------- 顶栏命令面板（b-490） ----------------
@@ -5615,9 +5779,20 @@ async function boot() {
     shell.overviewDetail = null;
     shell.designDetail = null;
     if (app.state.exp && app.state.plate) {
-      shell.selectedNodeId = `exp:${app.state.exp}:plate:${app.state.plate}`;
+      shell.selectedNodeId = `${treePrefix(app.state.project || '')}exp:${app.state.exp}:plate:${app.state.plate}`;
+      shell.selectedNode = {
+        id: shell.selectedNodeId,
+        kind: 'plate',
+        expId: app.state.exp,
+        plateId: app.state.plate,
+      };
     } else if (app.state.exp) {
-      shell.selectedNodeId = `exp:${app.state.exp}`;
+      shell.selectedNodeId = `${treePrefix(app.state.project || '')}exp:${app.state.exp}`;
+      shell.selectedNode = {
+        id: shell.selectedNodeId,
+        kind: 'experiment',
+        expId: app.state.exp,
+      };
     }
     await refreshTree();
     markSaved();
@@ -5663,6 +5838,33 @@ async function boot() {
   };
   bindShellEvents();
   applyMenuContext();
+  /* b-967：教程引擎只经宿主注入拿导航与「看过」写入，不 import shell 本身。 */
+  let tourView = null;
+  configureTour({
+    activateView: (view) => {
+      tourView = view;
+      activateView(view);
+    },
+    /* b-976：教程可要求先打开某个项目；b-998 增加 '@sample'（随包示例）。
+     * b-1008：流程教程同时给出示例实验，打开后切过去——applyProject 会清空
+     * state.exp 并由 loadExperiments 选列表第一条，不切就全落在急性示例上。 */
+    openProject: async (path, sample) => {
+      const raw = String(path || '');
+      const target = raw === '@sample' ? await sampleProjectRoot() : raw;
+      if (!target) return false;
+      const opened = await openProjectFlow(target);
+      if (opened && sample && (app.state.exps || []).some((exp) => exp.exp_id === sample)) {
+        selectExperiment(sample);
+      }
+      /* 打开项目会顺带恢复上次视图，把教程自己的视图盖掉；这里补一次。 */
+      if (opened && tourView) activateView(tourView);
+      return opened;
+    },
+    onMarkSeen: () => {
+      shell.uiState.tutorial_seen = true;
+      persist({ tutorial_seen: true });
+    },
+  });
 
   try {
     const body = await app.api('/api/ui-state');
@@ -5745,7 +5947,15 @@ async function boot() {
       }
     }
   }
-  if (!opened) await showWelcome();
+  if (!opened) {
+    await showWelcome();
+    /* b-967：首启仅在最终落到欢迎页（没有打开项目）时自动播一遍；
+     * 跳过 / 完成 / Esc 都会写 tutorial_seen=true，第二次启动不再弹。
+     * 从帮助菜单或设置复看不写该键。 */
+    if (shell.uiState.tutorial_seen !== true) {
+      openTour('welcome', { markSeen: true });
+    }
+  }
   /* b-670：设置页签角标（启动检查在服务端延迟几秒跑，这里补拉一次状态）。 */
   settingsPanel.loadUpdateBadge();
   window.__toxready = true;

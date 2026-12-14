@@ -1,0 +1,29 @@
+{
+  "schema_version": "2.0",
+  "kind": "experiment",
+  "exp_id": "SAMPLE-QPCR-01",
+  "purpose": "qpcr",
+  "assays": [
+    "qPCR"
+  ],
+  "type": "qpcr",
+  "title": "示例：qPCR 基因表达（Vtg）",
+  "design": {
+    "groups": [
+      {
+        "id": "G1",
+        "label": "默认组",
+        "animals_per_group": 3,
+        "role": "test"
+      }
+    ],
+    "n_per_group": 3,
+    "replicates": {
+      "biological": 3,
+      "technical": 3
+    }
+  },
+  "plate_ids": [
+    "SAMPLE-PLATE-QPCR"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "kind": "study",
+  "study_id": "SAMPLE-PROJECT",
+  "title": "示例项目：5 个实验目的各一条实验",
+  "compound": {
+    "name": "SAMPLE-PROJECT",
+    "purity_pct": 0.0
+  },
+  "subject": {
+    "type": "other"
+  },
+  "experiments": [
+    {
+      "exp_id": "SAMPLE-ACUTE-01",
+      "type": "acute_toxicity",
+      "file": "experiments/SAMPLE-ACUTE-01.toxj",
+      "title": "示例：急性毒性 LC50 预试"
+    },
+    {
+      "exp_id": "SAMPLE-ANTIOX-01",
+      "type": "antioxidant_capacity",
+      "file": "experiments/SAMPLE-ANTIOX-01.toxj",
+      "title": "示例：抗氧化能力（MDA / SOD）"
+    },
+    {
+      "exp_id": "SAMPLE-QPCR-01",
+      "type": "qpcr",
+      "file": "experiments/SAMPLE-QPCR-01.toxj",
+      "title": "示例：qPCR 基因表达（Vtg）"
+    },
+    {
+      "exp_id": "SAMPLE-OTHER-01",
+      "type": "other",
+      "file": "experiments/SAMPLE-OTHER-01.toxj",
+      "title": "示例：其他目的（行为学观察）"
+    },
+    {
+      "exp_id": "SAMPLE-CHRONIC-01",
+      "type": "chronic_toxicity",
+      "file": "experiments/SAMPLE-CHRONIC-01.toxj",
+      "title": "示例：慢性毒性 21 天"
+    }
+  ]
+}

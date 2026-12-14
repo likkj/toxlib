@@ -1569,3 +1569,162 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
   font-size: 12px; padding: 2px 4px; min-height: 22px;
 }
 .record-rna-blank { opacity: .55; }
+
+/* ---------------- 新手教程聚光灯（b-967） ----------------
+ * 全自绘，不用原生 <dialog> 承载导览：b-720/b-966 实测模态 ::backdrop 会把
+ * SVG 遮罩挖出的亮框一起压暗。层级必须高于现有最大值（50），用 9000 段。 */
+.tour-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  pointer-events: none;
+}
+.tour-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+.tour-blocker {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+  cursor: default;
+}
+.tour-spot {
+  position: fixed;
+  border: 2px solid #f97316;
+  border-radius: 10px;
+  box-sizing: border-box;
+  pointer-events: none;
+  box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.35);
+}
+.tour-card {
+  position: fixed;
+  width: 300px;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+  padding: 14px 16px 12px;
+  background: #fff;
+  border: 1px solid #d0d7de;
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+  pointer-events: auto;
+  z-index: 2;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #1f2328;
+}
+.tour-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.tour-count {
+  font-size: 12px;
+  color: #6a737d;
+  font-variant-numeric: tabular-nums;
+}
+.tour-skip {
+  border: 0;
+  background: transparent;
+  color: #6a737d;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.tour-skip:hover { color: #1f2328; text-decoration: underline; }
+.tour-card-title {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.tour-card-body {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: #444d56;
+}
+.tour-missing {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fff4e5;
+  color: #8a4b00;
+  font-size: 12px;
+}
+.tour-dots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 8px 0 10px;
+}
+.tour-dot {
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: #c9d1d9;
+  cursor: pointer;
+}
+.tour-dot.active {
+  width: 16px;
+  background: #f97316;
+}
+.tour-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.tour-actions button {
+  font-size: 12px;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+.tour-actions button:disabled { opacity: 0.5; cursor: default; }
+
+/* 教程目录（原生 dialog；启动导览前先关闭，避免与自绘遮罩叠加） */
+.tour-catalog { width: min(560px, 92vw); max-height: 86vh; overflow: auto; }
+.tour-catalog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tour-catalog-title { margin: 0; font-size: 16px; }
+.tour-catalog-group {
+  margin: 14px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #6a737d;
+  text-transform: none;
+}
+.tour-catalog-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.tour-catalog-item {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border: 1px solid #d0d7de;
+  border-radius: 7px;
+  background: #fff;
+  cursor: pointer;
+  text-align: left;
+  font-size: 13px;
+}
+.tour-catalog-item:hover { border-color: #f97316; background: #fff8f1; }
+.tour-catalog-name { font-weight: 500; }
+.tour-catalog-meta { color: #6a737d; font-size: 11.5px; white-space: nowrap; }

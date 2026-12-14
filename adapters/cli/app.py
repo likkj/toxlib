@@ -1,9 +1,10 @@
 """toxlib CLI 主体（11 §1–§8）。
 
-17 组命令：``project / experiment / compound / reagent / plate / run / rules / assay /
-plugin / settings / external / analysis / exposure / acute / record / qpcr / update``；
-统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时 stdout 只输出这一个 JSON），
-退出码 0/1/2/3。计算、板投影、序列化一律调用 ``core/`` 与 ``adapters/storage/``。
+19 组命令：``project / experiment / trash / compound / reagent / solution / plate /
+run / rules / assay / plugin / settings / external / analysis / exposure / acute /
+record / qpcr / update``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
+stdout 只输出这一个 JSON），退出码 0/1/2/3。计算、板投影、序列化一律调用
+``core/`` 与 ``adapters/storage/``。
 
 本模块只做三件事：解析参数、把 core 的结果装进信封、把异常翻成错误码。
 """
@@ -39,6 +40,7 @@ from adapters.plugins import (
     PluginError,
     install_zip,
     load_plugins,
+    loaded_plugin_ids,
     plugin_records,
     set_enabled,
 )
@@ -556,7 +558,86 @@ def cmd_project_init(args: argparse.Namespace) -> tuple[Any, list]:
         data["would_write"] = [str((root / PROJECT_FILE).resolve())]
         return data, warnings
     get_project_initializer()(root, study=study)
+    # b-994：与 UI 的 project_init 同口径写注册表，CLI 建的项目也能进多项目树。
+    # --dry-run 已在上面返回，不会落盘；register_project 对已存在条目只更新不追加。
+    from adapters import project_registry
+
+    project_registry.register_project(root)
     return data, warnings
+
+
+def cmd_project_list(args: argparse.Namespace) -> tuple[Any, list]:
+    """只读列出多项目注册表（``<state_home>/projects.json``）。
+
+    与 UI 的 ``GET /api/projects`` 同一数据源；CLI 无会话态，``active`` 仅当
+    ``--project`` / ``TOXLIB_PROJECT`` 指向该项时为真。注册表缺失按空列表处理。
+    """
+    from adapters import project_registry
+
+    active_key = _active_project_key(getattr(args, "project", None))
+    items: list[dict[str, Any]] = []
+    for entry in project_registry.read_projects():
+        path = Path(entry["path"])
+        exists = path.is_dir() and (path / PROJECT_FILE).is_file()
+        item: dict[str, Any] = {
+            "path": entry["path"],
+            "name": entry["name"],
+            "study_id": None,
+            "experiment_count": None,
+            "exists": exists,
+            "active": active_key is not None and entry["path"] == active_key,
+            "sample": entry["sample"],
+            "last_opened_at": entry["last_opened_at"],
+        }
+        if exists:
+            item.update(project_registry.project_summary(path))
+        items.append(item)
+    return items, []
+
+
+def _active_project_key(project_arg: Optional[str]) -> Optional[str]:
+    """``--project`` / ``TOXLIB_PROJECT`` 的注册表路径键；没给则无 active。"""
+    source = project_arg or os.environ.get("TOXLIB_PROJECT")
+    if not source:
+        return None
+    from adapters import project_registry
+
+    candidate = Path(source).expanduser()
+    if candidate.name == PROJECT_FILE or candidate.is_file():
+        candidate = candidate.parent
+    return project_registry.project_path_key(candidate)
+
+
+def cmd_project_reset_sample(args: argparse.Namespace) -> tuple[Any, list]:
+    """把旧示例移进 ``<state_home>/trash/sample-<utc>`` 后从随包目录重拷并注册。
+
+    只在示例已注册或目标目录已存在时执行；``--dry-run`` 只算路径、零写盘。
+    """
+    from adapters import project_registry
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    target = project_registry.sample_project_path()
+    target_key = project_registry.project_path_key(target)
+    registered = any(
+        project_registry.project_path_key(entry["path"]) == target_key
+        for entry in project_registry.read_projects()
+    )
+    if not registered and not target.exists():
+        raise CliError(
+            "E_PROJECT_NOT_FOUND",
+            "示例项目尚未创建",
+            hint="先启动一次 toxlib 界面（首启会自动复制示例），或检查 state_home 设置",
+            details={"sample_path": str(target)},
+        )
+    result = project_registry.reset_sample(dry_run=dry_run)
+    data = {
+        "path": result["path"],
+        "trashed": result["trashed"],
+        "written": not dry_run,
+    }
+    if dry_run:
+        data["would_write"] = result["would_write"]
+    return data, []
 
 
 def cmd_project_info(args: argparse.Namespace) -> tuple[Any, list]:
@@ -682,6 +763,109 @@ def cmd_project_set(args: argparse.Namespace) -> tuple[Any, list]:
         if dry_run:
             data["would_write"] = [str((root / PROJECT_FILE).resolve())]
         return data, warnings
+
+
+def _split_csv(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return []
+
+
+def _parse_exp_map(value: Any) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for item in _split_csv(value):
+        source, sep, target = item.partition("=")
+        if not sep or not source.strip() or not target.strip():
+            raise CliError("E_USAGE", f"--exp-map 格式应为 SRC=NEW：{item!r}")
+        mapping[source.strip()] = target.strip()
+    return mapping
+
+
+def cmd_project_export(args: argparse.Namespace) -> tuple[Any, list]:
+    """导出项目包（zip）；``--keys`` / ``--include`` / ``--exp`` / ``--no-assets`` 控制内容。
+
+    ``--dry-run`` 只读预览（成员 / 依赖 / 计数），**不写 ``--out``**——与 UI 的
+    导出预览同语义，且不再重演 b-985 指出的「dry-run 静默写盘」。
+    """
+    from adapters.storage.dir_manifest.package import build_package, preview_package
+    from core.design.project_package import MEMBER_TYPES
+
+    out = getattr(args, "out", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not out and not dry_run:
+        raise CliError("E_USAGE", "导出需要 --out 输出路径", hint="例：--out D:/tmp/pkg.zip")
+    types = _split_csv(getattr(args, "include", None))
+    unknown = [item for item in types if item not in MEMBER_TYPES]
+    if unknown:
+        raise CliError(
+            "E_USAGE",
+            f"--include 含未知类型：{', '.join(unknown)}",
+            hint=f"可用：{', '.join(MEMBER_TYPES)}",
+        )
+    keys = _split_csv(getattr(args, "keys", None)) or None
+    root = _resolve_root(getattr(args, "project", None))
+    options = dict(
+        keys=keys,
+        types=types or None,
+        exp_ids=_split_csv(getattr(args, "exp_ids", None)) or None,
+        include_assets=not bool(getattr(args, "no_assets", False)),
+    )
+    if dry_run:
+        summary = preview_package(root, **options)
+        summary["dry_run"] = True
+        return summary, []
+    summary = build_package(root, out, **options)
+    return summary, []
+
+
+def cmd_project_import(args: argparse.Namespace) -> tuple[Any, list]:
+    """导入项目包（zip）；``--dry-run`` 只列出内容与冲突，不写盘。"""
+    import tempfile
+    from adapters.storage.dir_manifest.package import (
+        commit_import,
+        plan_import,
+        scan_package,
+    )
+
+    zip_path = Path(getattr(args, "file", "") or "").expanduser()
+    if not zip_path.is_file():
+        raise CliError("E_USAGE", f"找不到导入包：{zip_path}")
+    selection = _split_csv(getattr(args, "select", None)) or None
+    skip = _split_csv(getattr(args, "skip", None)) or None
+    exp_map = _parse_exp_map(getattr(args, "exp_map", None))
+    on_conflict = str(getattr(args, "on_conflict", "ask") or "ask")
+    dry_run = bool(getattr(args, "dry_run", False))
+    work = Path(tempfile.mkdtemp(prefix="toxlib-cli-import-"))
+    try:
+        manifest = scan_package(zip_path, work)
+        unpacked = work / "unpacked"
+        if dry_run:
+            result = plan_import(
+                manifest,
+                unpacked,
+                _resolve_root(getattr(args, "project", None)),
+                selection=selection,
+                exp_id_map=exp_map,
+                on_conflict=on_conflict,
+                skip=skip,
+            )
+            result["dry_run"] = True
+            return result, []
+        with _project_session(args, write=True) as (root, _store):
+            result = commit_import(
+                manifest,
+                unpacked,
+                root,
+                selection=selection,
+                exp_id_map=exp_map,
+                on_conflict=on_conflict,
+                skip=skip,
+            )
+        return result, []
+    finally:
+        import shutil
+
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -2101,6 +2285,33 @@ def cmd_plugin_disable(args: argparse.Namespace) -> tuple[Any, list]:
     ]
 
 
+def cmd_plugin_registrations(args: argparse.Namespace) -> tuple[Any, list]:
+    """列出所有可替换注册表与当前生效 / 候选 / 冲突（b-987）。
+
+    与 ``GET /api/registrations`` 同一份数据；内置注册在读取前补一次（分析是懒
+    注册），这样 ``figure_renderer`` 的默认实现也会出现。
+    """
+    from adapters.ui.server import _get_registrations
+
+    return _get_registrations()
+
+
+def _parse_analysis_params(entries: list[str]) -> dict[str, Any]:
+    """``--param K=V``（可重复）→ dict；值能按 JSON 解析就按 JSON。"""
+    params: dict[str, Any] = {}
+    for spec in entries or []:
+        key, sep, raw = str(spec).partition("=")
+        key = key.strip()
+        if not sep or not key:
+            raise CliError(
+                "E_USAGE",
+                f"--param 需要 KEY=VALUE，收到 {spec!r}",
+                hint="例：--param test=welch --param alpha=0.01",
+            )
+        params[key] = _dotted_value(raw)
+    return params
+
+
 # --------------------------------------------------------------------------- #
 # 与 GUI 共用的写操作（b-655）
 #
@@ -2248,6 +2459,348 @@ def cmd_plugin_action(args: argparse.Namespace) -> tuple[Any, list]:
 
 
 # --------------------------------------------------------------------------- #
+# b-969：UI→CLI 对等补齐
+#
+# 数据写操作一律复用 ``adapters.ui.server`` 里的既有实现（与 b-655 的五个动词
+# 同一依赖方向：CLI → UI 后端，懒 import），不在 CLI 里复制业务逻辑。
+# 插件 / 分析类命令走既有插件通道或 core 注册表，不硬编码原生后端。
+# --------------------------------------------------------------------------- #
+def _reject_dry_run(args: argparse.Namespace, command: str) -> None:
+    """没有预览实现的写命令遇到 ``--dry-run`` 直接拒绝，不能静默照写。"""
+    if getattr(args, "dry_run", False):
+        raise CliError(
+            "E_USAGE",
+            f"{command} 不支持 --dry-run",
+            hint="该命令没有预览实现；先执行，需要回退用对应的 undo / 修订命令",
+        )
+
+
+def _read_json_arg(raw: str, what: str) -> Any:
+    """``--variables`` / ``--formulas``：文件路径或内联 JSON（数组 / 对象）。"""
+    text = raw
+    candidate = Path(raw).expanduser()
+    if candidate.is_file():
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CliError("E_IO", f"读不了 {raw}：{exc}", exit_code=2) from None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CliError("E_SCHEMA_INVALID", f"{what}不是合法 JSON：{exc}") from None
+
+
+def cmd_experiment_rename(args: argparse.Namespace) -> tuple[Any, list]:
+    """改实验的人读标题；``exp_id`` 与文件名不变，同时更新项目索引。"""
+    _reject_dry_run(args, "experiment rename")
+    from adapters.ui.server import experiment_rename
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        experiment_rename,
+        {"path": str(root), "exp": args.exp_id, "title": args.title},
+    )
+
+
+def cmd_experiment_design_undo(args: argparse.Namespace) -> tuple[Any, list]:
+    """设计撤销 / 重做；``--dry-run`` 只预览能否回退。"""
+    from adapters.ui.server import design_undo
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        design_undo,
+        {
+            "path": str(root),
+            "exp": args.exp_id,
+            "mode": args.mode,
+            "apply": not bool(getattr(args, "dry_run", False)),
+        },
+    )
+
+
+def cmd_plate_unassign(args: argparse.Namespace) -> tuple[Any, list]:
+    """把孔移出组；组因此变空则删组（复用 place ``_detach`` 语义）。"""
+    _reject_dry_run(args, "plate unassign")
+    from adapters.ui.server import plate_unassign
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        plate_unassign,
+        {
+            "path": str(root),
+            "plate": args.plate_id,
+            "wells": args.wells,
+            "exp": getattr(args, "exp_id", None),
+        },
+    )
+
+
+def cmd_plate_generate_group(args: argparse.Namespace) -> tuple[Any, list]:
+    """按组别名 + 生物学 / 技术重复生成两层组（选区孔数 = bio × tech）。"""
+    _reject_dry_run(args, "plate generate-group")
+    from adapters.ui.server import plate_generate_group
+
+    root = _resolve_root(getattr(args, "project", None))
+    on_conflict = getattr(args, "on_conflict", "ask") or "ask"
+    if on_conflict == "error":
+        on_conflict = "ask"
+    return _shared_write(
+        plate_generate_group,
+        {
+            "path": str(root),
+            "exp": args.exp_id,
+            "plate": getattr(args, "plate_id", None),
+            "group_id": args.group_id,
+            "alias": args.alias,
+            "bio_repeats": args.bio_repeats,
+            "tech_repeats": args.tech_repeats,
+            "wells": args.wells,
+            "order": getattr(args, "order", None),
+            "direction": getattr(args, "direction", None),
+            "type": getattr(args, "group_type", None),
+            "on_conflict": on_conflict,
+        },
+    )
+
+
+def cmd_plate_batch_alias(args: argparse.Namespace) -> tuple[Any, list]:
+    """批量改组别前缀；每组必须带完整 wells（服务端整批校验后一次写盘）。"""
+    _reject_dry_run(args, "plate batch-alias")
+    from adapters.ui.server import plate_batch_alias
+
+    root = _resolve_root(getattr(args, "project", None))
+    payload = _read_payload_arg(args, "批量改组 payload")
+    payload["path"] = str(root)
+    payload["exp"] = args.exp_id
+    if getattr(args, "plate_id", None):
+        payload["plate"] = args.plate_id
+    return _shared_write(plate_batch_alias, payload)
+
+
+def cmd_plate_sync_design(args: argparse.Namespace) -> tuple[Any, list]:
+    """把板组同步为当前实验设计（清空板组后按设计组 auto_fill）。"""
+    _reject_dry_run(args, "plate sync-design")
+    from adapters.ui.server import plate_sync_design
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        plate_sync_design,
+        {
+            "path": str(root),
+            "exp": args.exp_id,
+            "plate": getattr(args, "plate_id", None),
+        },
+    )
+
+
+def cmd_plate_undo(args: argparse.Namespace) -> tuple[Any, list]:
+    """板级撤销 / 重做；``record`` 在写前压栈，``undo/redo`` 可先预览。"""
+    from adapters.ui.server import plate_undo
+
+    # b-981：record 是纯写操作（写 .toxlocal/undo-plate/），没有预览实现——
+    # 旧代码只给 undo/redo 传 apply=False，record + --dry-run 会静默写盘。
+    # 这里直接拒绝，dry-run 一律零写盘（与其它无预览写命令同口径）。
+    if args.mode == "record":
+        _reject_dry_run(args, "plate undo --mode record")
+    root = _resolve_root(getattr(args, "project", None))
+    payload = {
+        "path": str(root),
+        "plate": args.plate_id,
+        "exp": getattr(args, "exp_id", None),
+        "mode": args.mode,
+    }
+    if args.mode != "record":
+        payload["apply"] = not bool(getattr(args, "dry_run", False))
+    return _shared_write(plate_undo, payload)
+
+
+def cmd_reagent_update(args: argparse.Namespace) -> tuple[Any, list]:
+    """编辑项目层试剂；省略的字段沿用原值，旧值写进 ``revisions[]``。"""
+    _reject_dry_run(args, "reagent update")
+    from adapters.ui.server import reagent_update
+
+    reagent_id = str(getattr(args, "id", "") or "").strip()
+    if not reagent_id:
+        raise CliError("E_USAGE", "缺少试剂编号")
+    reason = str(getattr(args, "reason", "") or "").strip()
+    if not reason:
+        raise CliError(
+            "E_USAGE",
+            "修改试剂必须给 --reason",
+            hint="ALCOA：任何编辑都要注明日期与理由",
+        )
+    root = _resolve_root(getattr(args, "project", None))
+    existing = _reagent_repository(root).get(reagent_id)
+    if existing is None:
+        raise CliError(
+            "E_NOT_FOUND",
+            f"试剂不存在：{reagent_id}",
+            hint="先用 reagent list 查项目层现有条目",
+        )
+    old_solvent = (
+        existing.solvent
+        if isinstance(existing.solvent, dict)
+        else {"name": str(existing.solvent or "")}
+    )
+    payload: dict[str, Any] = {
+        "path": str(root),
+        "id": reagent_id,
+        "reason": reason,
+        "kind": getattr(args, "kind", None) or existing.reagent_type,
+        "conc": (
+            existing.target_conc
+            if getattr(args, "conc", None) is None
+            else args.conc
+        ),
+        "unit": getattr(args, "unit", None) or existing.target_unit,
+        "solvent": getattr(args, "solvent", None) or old_solvent.get("name") or "",
+        "volume_ml": (
+            existing.volume_ml
+            if getattr(args, "volume_ml", None) is None
+            else args.volume_ml
+        ),
+        "batch": (
+            existing.batch if getattr(args, "batch", None) is None else args.batch
+        ),
+        "prepared_on": getattr(args, "prepared_on", None) or existing.prepared_on,
+        "expires_on": (
+            existing.expires_on
+            if getattr(args, "expires_on", None) is None
+            else args.expires_on
+        ),
+        "entity_id": (
+            existing.entity_id
+            if getattr(args, "entity_id", None) is None
+            else args.entity_id
+        ),
+    }
+    # 助溶剂浓度：用户没提就沿用原值的键（不写会清空；server b-885 只认缺键）。
+    if getattr(args, "solvent_conc", None) is not None:
+        payload["solvent_conc"] = args.solvent_conc
+    elif old_solvent.get("concentration") is not None:
+        payload["solvent_conc"] = old_solvent["concentration"]
+    if getattr(args, "solvent_unit", None):
+        payload["solvent_unit"] = args.solvent_unit
+    elif old_solvent.get("unit"):
+        payload["solvent_unit"] = old_solvent["unit"]
+    return _shared_write(reagent_update, payload)
+
+
+def cmd_solution_publish(args: argparse.Namespace) -> tuple[Any, list]:
+    """计算并落一份配制产物（``baselines/<record_id>/``，不写试剂库）。"""
+    _reject_dry_run(args, "solution publish")
+    from adapters.ui.server import solution_publish
+
+    root = _resolve_root(getattr(args, "project", None))
+    solvent = str(getattr(args, "solvent", "") or "").strip() or None
+    cosolvent = str(getattr(args, "cosolvent", "") or "").strip() or None
+    payload: dict[str, Any] = {
+        "path": str(root),
+        "conc": args.conc,
+        "unit": args.unit,
+        "volume_ml": args.volume_ml,
+        "solute_state": args.solute_state,
+        "mw": getattr(args, "mw", None),
+        "density": getattr(args, "density", None),
+        "solvent_density": getattr(args, "solvent_density", None),
+        "purity": getattr(args, "purity", 100.0),
+        "solvent_name": solvent,
+        "solvent_source": "manual" if solvent else None,
+        "cosolvent_name": cosolvent,
+        "cosolvent_source": "manual" if cosolvent else None,
+        "cosolvent_pct": getattr(args, "cosolvent_pct", None),
+    }
+    return _shared_write(solution_publish, payload)
+
+
+def cmd_compound_archive(args: argparse.Namespace) -> tuple[Any, list]:
+    """归档 / 取消归档实体（软删除，只改 archived 标志）。"""
+    _reject_dry_run(args, "compound archive")
+    from adapters.ui.server import entity_archive
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        entity_archive,
+        {
+            "path": str(root),
+            "id": args.id,
+            "archived": not bool(getattr(args, "unarchive", False)),
+        },
+    )
+
+
+def cmd_record_preprocess(args: argparse.Namespace) -> tuple[Any, list]:
+    """公式当场校验 + 派生预览（只读，不写记录目录）。"""
+    from adapters.ui.server import experiment_record_preprocess
+
+    payload: dict[str, Any] = {}
+    record_id = str(getattr(args, "record", None) or "").strip()
+    if record_id:
+        root = _resolve_root(getattr(args, "project", None))
+        payload["path"] = str(root)
+        payload["record_id"] = record_id
+    else:
+        data = getattr(args, "data", None)
+        if not data:
+            raise CliError("E_USAGE", "需要 --record 或 --data", hint="二选一")
+        payload["rows"] = _read_long_table(data)
+    for flag, key in (("variables", "variables"), ("formulas", "formulas")):
+        raw = getattr(args, flag, None)
+        if raw:
+            payload[key] = _read_json_arg(raw, f"--{flag} ")
+    return _shared_write(experiment_record_preprocess, payload)
+
+
+def cmd_analysis_table(args: argparse.Namespace) -> tuple[Any, list]:
+    """把记录投成分析数据表（实测 / 派生各一张；表型不可用不报错）。"""
+    from adapters.ui.server import analysis_table
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        analysis_table,
+        {
+            "path": str(root),
+            "record_ids": list(getattr(args, "records", None) or []),
+            "exp": getattr(args, "exp_id", None),
+            "shape": getattr(args, "shape", None),
+            "series": getattr(args, "series", None),
+        },
+    )
+
+
+def cmd_analysis_methods(args: argparse.Namespace) -> tuple[Any, list]:
+    """可用分析后端清单（读 core 注册表；已加载插件注册的后端同样出现）。"""
+    from adapters.ui.server import analysis_methods_endpoint
+
+    return analysis_methods_endpoint()
+
+
+def cmd_plugin_uninstall(args: argparse.Namespace) -> tuple[Any, list]:
+    """卸载用户层插件；内置 / 共享层只能停用（与 GUI 同一实现）。"""
+    from adapters.ui.server import _post_plugin_uninstall
+
+    return _shared_write(_post_plugin_uninstall, args.plugin_id)
+
+
+def cmd_plugin_restart(args: argparse.Namespace) -> tuple[Any, list]:
+    """显式重载插件清单并报告结果。
+
+    CLI 没有长驻服务：每次调用本来就是新进程、启动时已 ``load_plugins``。
+    这条命令把「重启后生效」的语义显式化，供脚本在启停后验证加载状态。
+    """
+    load_plugins()
+    return (
+        {
+            "restarted": True,
+            "loaded": sorted(loaded_plugin_ids()),
+            "plugins": plugin_records(),
+        },
+        [],
+    )
+
+
+
+# --------------------------------------------------------------------------- #
 # acute（急性毒性设计校验，b-431）
 # --------------------------------------------------------------------------- #
 def cmd_acute_check(args: argparse.Namespace) -> tuple[Any, list]:
@@ -2363,6 +2916,15 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--study-id", dest="study_id", required=True)
     init.add_argument("--title", default=None)
     init.add_argument("--purpose", default=None)
+    plist = psub.add_parser(
+        "list", help="列出多项目注册表（只读；与界面左侧项目树同一份数据）"
+    )
+    _add_common(plist)
+    preset = psub.add_parser(
+        "reset-sample",
+        help="重置示例项目：旧示例移入回收目录后重拷干净示例（--dry-run 只预览）",
+    )
+    _add_common(preset)
     info = psub.add_parser("info", help="项目信息")
     _add_common(info)
     pset = psub.add_parser("set", help="修改项目级字段（写回 study.toxproj）")
@@ -2401,6 +2963,43 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="JSON",
         help="结构化立足点（子项同 background）内联 JSON",
     )
+    pexport = psub.add_parser(
+        "export", help="导出项目包（zip；--out 指定输出；--dry-run 只预览不写盘）"
+    )
+    _add_common(pexport)
+    pexport.add_argument(
+        "--include",
+        default=None,
+        help="按类型筛选：experiment / plate / record / analysis / asset，逗号分隔；缺省全部",
+    )
+    pexport.add_argument(
+        "--keys",
+        default=None,
+        help="按成员键导出：experiment:<id>,plate:<id>,… 逗号分隔；优先于 --include",
+    )
+    pexport.add_argument(
+        "--exp", dest="exp_ids", default=None, help="只导出这些实验，逗号分隔"
+    )
+    pexport.add_argument(
+        "--no-assets", dest="no_assets", action="store_true", help="不包含照片 / raw 附件"
+    )
+    pimport = psub.add_parser("import", help="导入项目包（zip；--dry-run 只预览）")
+    _add_common(pimport)
+    pimport.add_argument("--file", required=True, help="要导入的 zip 包")
+    pimport.add_argument(
+        "--select", default=None, help="要导入的成员键，逗号分隔；缺省全部实验"
+    )
+    pimport.add_argument(
+        "--exp-map", dest="exp_map", default=None, help="同名实验改名：SRC=NEW,SRC2=NEW2"
+    )
+    pimport.add_argument("--skip", default=None, help="跳过的实验成员键，逗号分隔")
+    pimport.add_argument(
+        "--on-conflict",
+        dest="on_conflict",
+        choices=("ask", "skip", "rename"),
+        default="ask",
+        help="同名实验策略：ask（默认，报冲突）/ skip / rename",
+    )
 
     experiment = groups.add_parser("experiment", help="实验")
     _add_common(experiment)
@@ -2434,6 +3033,10 @@ def build_parser() -> argparse.ArgumentParser:
     eshow = esub.add_parser("show")
     _add_common(eshow)
     eshow.add_argument("exp_id", metavar="EXP_ID")
+    erename = esub.add_parser("rename", help="修改实验的人读标题（exp_id 与文件名不变）")
+    _add_common(erename)
+    erename.add_argument("--exp", dest="exp_id", required=True)
+    erename.add_argument("--title", required=True, help="新的实验标题（不能为空）")
     eaddplate = esub.add_parser("add-plate", help="把板挂到实验")
     _add_common(eaddplate)
     eaddplate.add_argument("--exp", dest="exp_id", required=True)
@@ -2477,6 +3080,14 @@ def build_parser() -> argparse.ArgumentParser:
     edesign_set.add_argument("--treatnum", type=int, default=None, help="处理数（与 groups 数一致）")
     edesign_set.add_argument("--bio", dest="biological", type=int, default=None, help="生物学重复")
     edesign_set.add_argument("--tech", dest="technical", type=int, default=None, help="技术重复")
+    edesign_undo = edesign_sub.add_parser(
+        "undo", help="设计撤销 / 重做（--dry-run 只预览，不写回）"
+    )
+    _add_common(edesign_undo)
+    edesign_undo.add_argument("--exp", dest="exp_id", required=True)
+    edesign_undo.add_argument(
+        "--mode", choices=("undo", "redo"), default="undo", help="undo（默认）/ redo"
+    )
 
     # b-799：项目回收站。CLI 不加载平台实现 → purge 永远降级为「保留在项目回收站」。
     trash_group = groups.add_parser("trash", help="项目回收站")
@@ -2528,6 +3139,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="写入层；project 为兼容旧行为的开关（只写项目内、不认识共享库）",
     )
+    carchive = csub.add_parser("archive", help="归档 / 取消归档实体（软删除）")
+    _add_common(carchive)
+    carchive.add_argument("--id", required=True, metavar="ID", help="实体 id")
+    carchive.add_argument("--unarchive", action="store_true", help="取消归档")
 
     reagent = groups.add_parser("reagent", help="试剂与耗材")
     _add_common(reagent)
@@ -2740,6 +3355,51 @@ def build_parser() -> argparse.ArgumentParser:
         "--steps", default=None, metavar="SEQ",
         help="连续稀释序列，逗号分隔的 1:N（如 1:10,1:100）；省略则只算一步",
     )
+    rupdate = rsub.add_parser(
+        "update", help="编辑项目层试剂（省略字段沿用原值，旧值记入 revisions）"
+    )
+    _add_common(rupdate)
+    rupdate.add_argument("id", metavar="ID")
+    rupdate.add_argument("--reason", required=True, help="修改理由（ALCOA 必填）")
+    rupdate.add_argument("--kind", default=None, help="省略沿用原值")
+    rupdate.add_argument("--conc", type=float, default=None, help="省略沿用原值")
+    rupdate.add_argument("--unit", default=None, help="省略沿用原值")
+    rupdate.add_argument("--solvent", default=None, help="省略沿用原值")
+    rupdate.add_argument("--solvent-conc", dest="solvent_conc", type=float, default=None)
+    rupdate.add_argument("--solvent-unit", dest="solvent_unit", default=None)
+    rupdate.add_argument("--volume-ml", dest="volume_ml", type=float, default=None)
+    rupdate.add_argument("--batch", default=None, help="省略沿用原值；给空串表示清空")
+    rupdate.add_argument("--prepared-on", dest="prepared_on", default=None)
+    rupdate.add_argument("--expires-on", dest="expires_on", default=None)
+    rupdate.add_argument("--entity", dest="entity_id", default=None, help="省略沿用原值")
+
+    solution = groups.add_parser(
+        "solution", help="溶液配制产物（发布到 baselines/，不写试剂库）"
+    )
+    _add_common(solution)
+    solsub = solution.add_subparsers(dest="verb", required=True)
+    solpublish = solsub.add_parser("publish", help="计算并落一份配制产物")
+    _add_common(solpublish)
+    solpublish.add_argument("--conc", type=float, required=True, metavar="N", help="目标浓度（>0）")
+    solpublish.add_argument("--unit", required=True, metavar="UNIT", help="浓度单位")
+    solpublish.add_argument(
+        "--volume-ml", dest="volume_ml", type=float, required=True, metavar="ML",
+        help="目标体积（mL，>0）",
+    )
+    solpublish.add_argument(
+        "--solute-state", dest="solute_state", choices=("solid", "liquid"), default="solid"
+    )
+    solpublish.add_argument("--mw", type=float, default=None, metavar="G/MOL")
+    solpublish.add_argument("--density", type=float, default=None, metavar="G/ML")
+    solpublish.add_argument(
+        "--solvent-density", dest="solvent_density", type=float, default=None, metavar="G/ML"
+    )
+    solpublish.add_argument("--purity", type=float, default=100.0, metavar="PCT")
+    solpublish.add_argument("--solvent", default=None, metavar="NAME")
+    solpublish.add_argument("--cosolvent", default=None, metavar="NAME")
+    solpublish.add_argument(
+        "--cosolvent-pct", dest="cosolvent_pct", type=float, default=None, metavar="PCT"
+    )
 
     plate = groups.add_parser("plate", help="板（独立对象，按板 id 操作）")
     _add_common(plate)
@@ -2800,6 +3460,61 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(pldetach)
     pldetach.add_argument("--exp", dest="exp_id", required=True)
     pldetach.add_argument("--plate", dest="plate_id", required=True)
+    punassign = plsub.add_parser("unassign", help="把孔移出组；组变空则删组")
+    _add_common(punassign)
+    punassign.add_argument("--plate", dest="plate_id", required=True)
+    punassign.add_argument("--wells", required=True, help="A1,C1 或 A1:H1")
+    punassign.add_argument("--exp", dest="exp_id", default=None, help="关联实验（可选）")
+    pgenerate = plsub.add_parser(
+        "generate-group", help="按组别名 + 生物学/技术重复生成两层组（孔数 = bio × tech）"
+    )
+    _add_common(pgenerate)
+    pgenerate.add_argument("--exp", dest="exp_id", required=True)
+    pgenerate.add_argument("--plate", dest="plate_id", default=None)
+    pgenerate.add_argument("--group", dest="group_id", required=True, help="组 id")
+    pgenerate.add_argument("--alias", required=True, help="组别前缀，如 BC")
+    pgenerate.add_argument("--bio", dest="bio_repeats", type=int, required=True, help="生物学重复数")
+    pgenerate.add_argument("--tech", dest="tech_repeats", type=int, required=True, help="技术重复数")
+    pgenerate.add_argument("--wells", required=True)
+    pgenerate.add_argument(
+        "--direction",
+        choices=(
+            "row",
+            "column",
+            "row_major",
+            "column_major",
+            "row_serpentine",
+            "column_serpentine",
+        ),
+        default=None,
+    )
+    pgenerate.add_argument("--type", dest="group_type", default=None)
+    pgenerate.add_argument(
+        "--order", choices=("tech_first", "bio_first"), default=None,
+        help="组内先变哪个（默认 tech_first）",
+    )
+    pgenerate.add_argument(
+        "--on-conflict", dest="on_conflict",
+        choices=("ask", "skip", "overwrite", "error"), default="ask",
+    )
+    pbatch = plsub.add_parser("batch-alias", help="批量改组别前缀（每组须带完整 wells）")
+    _add_common(pbatch)
+    pbatch.add_argument("--exp", dest="exp_id", required=True)
+    pbatch.add_argument("--plate", dest="plate_id", default=None)
+    pbatch.add_argument("--payload", default=None, metavar="FILE", help="含 groups 数组的 JSON 文件")
+    pbatch.add_argument("--value", default=None, metavar="JSON", help="含 groups 数组的内联 JSON")
+    psync = plsub.add_parser("sync-design", help="把板组同步为当前实验设计")
+    _add_common(psync)
+    psync.add_argument("--exp", dest="exp_id", required=True)
+    psync.add_argument("--plate", dest="plate_id", default=None)
+    pundo = plsub.add_parser("undo", help="板级撤销 / 重做（record 在写前压栈）")
+    _add_common(pundo)
+    pundo.add_argument("--plate", dest="plate_id", required=True)
+    pundo.add_argument("--exp", dest="exp_id", default=None)
+    pundo.add_argument(
+        "--mode", choices=("record", "undo", "redo"), default="undo",
+        help="record 压栈 / undo（默认）/ redo；undo/redo 加 --dry-run 只预览",
+    )
     pexport = plsub.add_parser("export", help="导出")
     _add_common(pexport)
     exsub = pexport.add_subparsers(dest="sub", required=True)
@@ -2856,6 +3571,19 @@ def build_parser() -> argparse.ArgumentParser:
     pdisable = psub.add_parser("disable", help="停用插件（写入清单，重启后生效）")
     _add_common(pdisable)
     pdisable.add_argument("plugin_id", metavar="ID")
+    puninstall = psub.add_parser(
+        "uninstall", help="卸载用户层插件（内置 / 共享层只能停用）"
+    )
+    _add_common(puninstall)
+    puninstall.add_argument("plugin_id", metavar="ID")
+    prestart = psub.add_parser(
+        "restart", help="显式重载插件清单（CLI 每次调用本就是新进程）"
+    )
+    _add_common(prestart)
+    pregistrations = psub.add_parser(
+        "registrations", help="列出可替换注册表：生效来源 / 用户选择 / 候选 / 冲突"
+    )
+    _add_common(pregistrations)
     paction = psub.add_parser("action", help="调用插件注册的通用操作（宿主不认具体工具）")
     _add_common(paction)
     paction.add_argument("action_id", metavar="ACTION_ID")
@@ -2943,6 +3671,11 @@ def build_parser() -> argparse.ArgumentParser:
     arun.add_argument("--timeout", type=float, default=None, help="R 外部调用超时秒数")
     arun.add_argument("--analysis-id", default=None, help="指定分析 id（默认自动生成）")
     arun.add_argument("--no-figure", action="store_true", help="不生成柱状图 SVG")
+    arun.add_argument(
+        "--param", action="append", default=[], metavar="K=V",
+        help="分析参数，可重复（与 UI 的 params 等价，值能按 JSON 解析就按 JSON）；"
+             "插件专属参数原样转交，内置后端拼错参数会报错",
+    )
     alist = ansub.add_parser("list", help="列出已落盘的分析（时间倒序）")
     _add_common(alist)
     alist.add_argument(
@@ -2966,6 +3699,21 @@ def build_parser() -> argparse.ArgumentParser:
     acchk.add_argument("--level", type=float, default=0.5, help="LCx 的概率档（默认 0.5）")
     acchk.add_argument("--alpha", type=float, default=0.05, help="显著性水平（默认 0.05）")
     acchk.add_argument("--timeout", type=float, default=None, help="R 外部调用超时秒数")
+    amethods = ansub.add_parser(
+        "methods", help="列出可用分析后端（读 core 注册表，含插件注册的后端）"
+    )
+    _add_common(amethods)
+    atable = ansub.add_parser(
+        "table", help="把记录投成分析数据表（实测 / 派生各一张）"
+    )
+    _add_common(atable)
+    atable.add_argument(
+        "--record", dest="records", action="append", default=[], metavar="ID",
+        help="实验记录 id，可重复；至少一条",
+    )
+    atable.add_argument("--exp", dest="exp_id", default=None, help="校验记录归属的实验 exp_id（可选）")
+    atable.add_argument("--shape", choices=("wide", "xy", "grouped"), default=None)
+    atable.add_argument("--series", default=None, help="指标名（可选）")
 
     exposure = groups.add_parser("exposure", help="环境暴露基准与换算")
     _add_common(exposure)
@@ -3143,6 +3891,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(recshow)
     recshow.add_argument("record_id", metavar="RECORD_ID")
     recshow.add_argument("--preview", type=int, default=10, help="预览前 N 行（默认 10）")
+    recpre = recsub.add_parser(
+        "preprocess", help="公式当场校验 + 派生预览（只读，不落盘）"
+    )
+    _add_common(recpre)
+    recpre.add_argument("--record", dest="record", default=None, metavar="RECORD_ID")
+    recpre.add_argument(
+        "--data", default=None, metavar="FILE",
+        help="长表文件（- 读 stdin）；与 --record 二选一",
+    )
+    recpre.add_argument("--variables", default=None, metavar="JSON|FILE")
+    recpre.add_argument("--formulas", default=None, metavar="JSON|FILE")
     recexport = recsub.add_parser("export", help="把一条实验记录导成 xlsx（按指标分 sheet）")
     _add_common(recexport)
     recexport.add_argument("record_id", metavar="RECORD_ID")
@@ -4725,6 +5484,7 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
         AnalysisRequestInvalid,
         AnalysisUnavailable,
         UnknownAnalysis,
+        get_analysis,
     )
     from core.presentation.stats_input import build_stats_input
 
@@ -4758,6 +5518,26 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
         params["timeout"] = float(args.timeout)
     if getattr(args, "no_figure", False):
         params["figure"] = False
+    # b-987：--param K=V 可重复，与 UI 的 params 等价；插件专属参数原样转交。
+    extra_params = _parse_analysis_params(getattr(args, "param", None) or [])
+    if extra_params:
+        try:
+            from adapters.analysis import ensure_builtin_analyses
+
+            ensure_builtin_analyses()
+            backend = get_analysis(method)
+        except (UnknownAnalysis, AnalysisUnavailable):
+            backend = None
+        allowed = getattr(backend, "param_keys", None) if backend is not None else None
+        if allowed is not None:
+            unknown = sorted(set(extra_params) - set(allowed))
+            if unknown:
+                raise CliError(
+                    "E_USAGE",
+                    f"未知分析参数：{', '.join(unknown)}",
+                    hint=f"{method} 可用参数：{', '.join(allowed)}",
+                )
+        params.update(extra_params)
 
     root = _resolve_root(getattr(args, "project", None))
     wanted_exp = getattr(args, "exp", None)
@@ -5017,11 +5797,16 @@ def cmd_update(args: argparse.Namespace) -> tuple[Any, list]:
 
 _HANDLERS = {
     ("project", "init"): cmd_project_init,
+    ("project", "list"): cmd_project_list,
+    ("project", "reset-sample"): cmd_project_reset_sample,
     ("project", "info"): cmd_project_info,
     ("project", "set"): cmd_project_set,
+    ("project", "export"): cmd_project_export,
+    ("project", "import"): cmd_project_import,
     ("experiment", "init"): cmd_experiment_init,
     ("experiment", "list"): cmd_experiment_list,
     ("experiment", "show"): cmd_experiment_show,
+    ("experiment", "rename"): cmd_experiment_rename,
     ("experiment", "add-plate"): cmd_experiment_add_plate,
     ("experiment", "trash"): cmd_experiment_trash,
     ("experiment", "restore"): cmd_experiment_restore,
@@ -5031,6 +5816,7 @@ _HANDLERS = {
     ("compound", "list"): cmd_compound_list,
     ("compound", "show"): cmd_compound_show,
     ("compound", "import"): cmd_compound_import,
+    ("compound", "archive"): cmd_compound_archive,
     ("reagent", "plan"): cmd_reagent_plan,
     ("reagent", "add"): cmd_reagent_add,
     ("reagent", "list"): cmd_reagent_list,
@@ -5038,11 +5824,18 @@ _HANDLERS = {
     ("reagent", "solve"): cmd_reagent_solve,
     ("reagent", "convert"): cmd_reagent_convert,
     ("reagent", "dilute"): cmd_reagent_dilute,
+    ("reagent", "update"): cmd_reagent_update,
+    ("solution", "publish"): cmd_solution_publish,
     ("plate", "list"): cmd_plate_list,
     ("plate", "create"): cmd_plate_create,
     ("plate", "show"): cmd_plate_show,
     ("plate", "import"): cmd_plate_import,
     ("plate", "assign"): cmd_plate_assign,
+    ("plate", "unassign"): cmd_plate_unassign,
+    ("plate", "generate-group"): cmd_plate_generate_group,
+    ("plate", "batch-alias"): cmd_plate_batch_alias,
+    ("plate", "sync-design"): cmd_plate_sync_design,
+    ("plate", "undo"): cmd_plate_undo,
     ("plate", "notes"): cmd_plate_notes,
     ("plate", "rename"): cmd_plate_rename,
     ("plate", "detach"): cmd_plate_detach,
@@ -5057,12 +5850,17 @@ _HANDLERS = {
     ("plugin", "list"): cmd_plugin_list,
     ("plugin", "enable"): cmd_plugin_enable,
     ("plugin", "disable"): cmd_plugin_disable,
+    ("plugin", "uninstall"): cmd_plugin_uninstall,
+    ("plugin", "restart"): cmd_plugin_restart,
+    ("plugin", "registrations"): cmd_plugin_registrations,
     ("plugin", "action"): cmd_plugin_action,
     ("settings", "set"): cmd_settings_set,
     ("external", "run"): cmd_external_run,
     ("analysis", "run"): cmd_analysis_run,
     ("analysis", "list"): cmd_analysis_list,
     ("analysis", "show"): cmd_analysis_show,
+    ("analysis", "table"): cmd_analysis_table,
+    ("analysis", "methods"): cmd_analysis_methods,
     ("analysis", "crosscheck-probit"): cmd_analysis_crosscheck_probit,
     ("exposure", "baseline-add"): cmd_exposure_baseline_add,
     ("exposure", "baseline-list"): cmd_exposure_baseline_list,
@@ -5076,6 +5874,7 @@ _HANDLERS = {
     ("record", "list"): cmd_record_list,
     ("record", "show"): cmd_record_show,
     ("record", "export"): cmd_record_export,
+    ("record", "preprocess"): cmd_record_preprocess,
     ("record", "revise"): cmd_record_revise,
     # b-736：酶标仪读数导入（--dry-run = 解析预览，不写盘）
     ("record", "import-instrument"): cmd_record_import_instrument,
@@ -5095,6 +5894,8 @@ def dispatch(args: argparse.Namespace) -> tuple[Any, list]:
         return cmd_plate_export(args)
     if args.group == "experiment" and args.verb == "design" and getattr(args, "sub", None) == "set":
         return cmd_experiment_design_set(args)
+    if args.group == "experiment" and args.verb == "design" and getattr(args, "sub", None) == "undo":
+        return cmd_experiment_design_undo(args)
     if args.group == "qpcr" and args.verb in ("rna", "prep"):
         handler = _QPCR_NESTED.get((args.verb, getattr(args, "sub", None)))
         if handler is not None:

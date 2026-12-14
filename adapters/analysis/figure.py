@@ -627,10 +627,55 @@ def render_amplification_curves(
         return _svg_from(figure)
 
 
+class DefaultFigureRenderer:
+    """默认图形渲染后端：逐字节包装本模块的 5 个 ``render_*``（b-987）。
+
+    只是把「分析后端直接调 render_*」改成「经 ``figure_renderer`` 注册表取当前
+    生效实现」；所有参数原样转交，因此输出与 b-987 之前完全一致。插件（如 toxfig）
+    用 ``key="default"`` + ``replace=True`` 声明顶替后，调用方无需修改。
+    """
+
+    key = "default"
+    version = "1.0.0"
+
+    def grouped_bar(self, data, labels=None, **options):
+        return render_grouped_bar(data, labels, **options)
+
+    def dose_response(self, lcx, doses=None, **options):
+        return render_dose_response(lcx, doses, **options)
+
+    def relative_expression(self, groups, **options):
+        return render_relative_expression(groups, **options)
+
+    def melt_curves(self, curves, **options):
+        return render_melt_curves(curves, **options)
+
+    def amplification_curves(self, series, **options):
+        return render_amplification_curves(series, **options)
+
+
+def ensure_default_figure_renderer() -> None:
+    """注册内置默认渲染器；``replace=True`` 保证重复调用幂等。
+
+    显式标成 ``builtin`` 来源：即便由插件加载路径间接触发，实现也是宿主的。
+    """
+    from core.design.figure_renderer import register_figure_renderer
+    from core.design.registry_sources import registration_source
+
+    with registration_source(source="builtin"):
+        register_figure_renderer(DefaultFigureRenderer(), replace=True)
+
+
+# 模块导入即注册：任何分析后端只要 import 了本模块，resolver 就能取到默认实现。
+ensure_default_figure_renderer()
+
+
 __all__ = [
     "render_grouped_bar",
     "render_dose_response",
     "render_relative_expression",
     "render_melt_curves",
     "render_amplification_curves",
+    "DefaultFigureRenderer",
+    "ensure_default_figure_renderer",
 ]

@@ -1,8 +1,8 @@
 """注册来源追踪与「同一 key 多实现」裁决（b-603 阶段 2c）。
 
-**为什么需要**：后端有 10 个「二选一」型扩展点（assay / experiment_type /
+**为什么需要**：后端有 11 个「二选一」型扩展点（assay / experiment_type /
 calculator / exporter / koc_method / run_artifact / record_channel / doi_checker /
-external_tool / analysis），内置与插件可能注册同一个 key。以前 ``register_*`` 只有
+external_tool / analysis / figure_renderer），内置与插件可能注册同一个 key。以前 ``register_*`` 只有
 ``replace`` 一个开关、且不留来源，冲突既看不见也无法让用户选。
 
 **本模块只做簿记与裁决，不碰 IO、不 import adapters**（原则 1 判据④）。用户选择
@@ -45,7 +45,7 @@ from typing import Any, Iterator, Mapping, Optional
 #: 内置来源标识。插件来源标识用 ``plugin_id``（见 :class:`RegistrationSource`）。
 BUILTIN_SOURCE = "builtin"
 
-#: 纳入选择机制的 10 个后端扩展点。前端 slot / command / context_menu 是「并存」型，
+#: 纳入选择机制的 11 个后端扩展点。前端 slot / command / context_menu 是「并存」型，
 #: 不同 id 挂同一 host 是合法扩展，不参与本机制（见插件制作指南 §9.1）。
 REGISTRY_NAMES: tuple[str, ...] = (
     "assay",
@@ -58,6 +58,7 @@ REGISTRY_NAMES: tuple[str, ...] = (
     "doi_checker",
     "external_tool",
     "analysis",
+    "figure_renderer",
 )
 
 #: :func:`adjudicate` 的返回值闭集。
@@ -269,8 +270,12 @@ def conflicts() -> list[dict[str, Any]]:
 
 
 def snapshot() -> dict[str, Any]:
-    """供 ``GET /api/registrations`` 的自省快照（纯数据，不含实现对象）。"""
-    registries: dict[str, dict[str, Any]] = {}
+    """供 ``GET /api/registrations`` 的自省快照（纯数据，不含实现对象）。
+
+    ``registries`` 预置全部已知注册表（无候选的给空对象），这样 ``toxlib plugin
+    registrations`` 能一次列出「所有注册表与可替换键」，不用调用方再拼清单。
+    """
+    registries: dict[str, dict[str, Any]] = {name: {} for name in REGISTRY_NAMES}
     for (registry, key), bucket in sorted(_candidates.items()):
         active = _active.get((registry, key))
         choice = choice_for(registry, key)

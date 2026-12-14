@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from core.design.analysis import (
     AnalysisRequest,
     AnalysisResult,
@@ -36,6 +38,11 @@ from .storage import (
 
 _READY = False
 
+#: b-895：这两个是「附加图」后端（绘图插件注册进 analysis 表），不进左侧分析库。
+#: 它们是 registry 里真实存在的分析方法，所以 `/api/analysis/methods` 仍列出，
+#: 只是标 ``library=false``，由 UI 决定不放进分析库选择器。
+LIBRARY_HIDDEN = frozenset({"boxplot", "line_chart"})
+
 
 def ensure_builtin_analyses() -> None:
     """导入并注册内置分析后端；依赖缺失时抛 ``AnalysisUnavailable``。"""
@@ -50,22 +57,40 @@ def ensure_builtin_analyses() -> None:
     _READY = True
 
 
-def analysis_methods() -> list[dict[str, str]]:
+def analysis_methods() -> list[dict[str, Any]]:
     """全部可用分析后端（key / version / description / formula）。
 
     ``formula`` 是给人看的公式文案，**不参与求值**；与 ``description``（界面标签）
     分开，因为标签要求短，公式要能说明实际算法。
+
+    b-987：额外给 ``purpose``（分析库分组，UI 据此分组，不再硬编码方法白名单）、
+    ``library``（是否进分析库；附加图后端为 false）、以及注册来源自省
+    ``source`` / ``active`` / ``choice`` / ``conflict``——CLI 与 UI 看到同一套能力视图。
     """
+    from core.design import registry_sources
+
     ensure_builtin_analyses()
-    return [
-        {
-            "key": backend.key,
-            "version": backend.version,
-            "description": str(getattr(backend, "description", "") or ""),
-            "formula": str(getattr(backend, "formula", "") or ""),
-        }
-        for backend in registered_analysis_backends()
-    ]
+    methods: list[dict[str, Any]] = []
+    for backend in registered_analysis_backends():
+        key = backend.key
+        choice = registry_sources.choice_for("analysis", key)
+        candidates = registry_sources.candidates_for("analysis", key)
+        methods.append(
+            {
+                "key": key,
+                "version": backend.version,
+                "description": str(getattr(backend, "description", "") or ""),
+                "formula": str(getattr(backend, "formula", "") or ""),
+                "purpose": str(getattr(backend, "purpose", "") or ""),
+                "library": bool(getattr(backend, "library", True))
+                and key not in LIBRARY_HIDDEN,
+                "source": registry_sources.active_source("analysis", key),
+                "active": True,
+                "choice": choice,
+                "conflict": len(candidates) > 1 and choice is None,
+            }
+        )
+    return methods
 
 
 def run_analysis(request: AnalysisRequest) -> AnalysisResult:
@@ -86,6 +111,7 @@ __all__ = [
     "ANALYSIS_DIR",
     "ensure_builtin_analyses",
     "analysis_methods",
+    "LIBRARY_HIDDEN",
     "run_analysis",
     "render_grouped_bar",
     "render_dose_response",

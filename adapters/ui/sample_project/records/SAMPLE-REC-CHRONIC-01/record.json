@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "record_id": "SAMPLE-REC-CHRONIC-01",
+  "created_at": "2026-12-14T07:56:17Z",
+  "updated_at": "2026-12-14T07:56:17Z",
+  "experiment": "SAMPLE-CHRONIC-01",
+  "kind": "general",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "chronic_toxicity",
+  "summary": "慢性毒性：第 21 天体重观察。",
+  "timepoint": 21,
+  "notes": "示例项目自带记录；可整体复制到自己的项目。",
+  "refs": {
+    "plates": [
+      "SAMPLE-PLATE-CHRONIC"
+    ],
+    "reagents": [],
+    "entities": [],
+    "samples": []
+  },
+  "data": {
+    "file": "data.csv",
+    "columns": [
+      "group",
+      "series",
+      "value",
+      "unit",
+      "replicate",
+      "sample",
+      "note"
+    ],
+    "rows": 4,
+    "series": [
+      "体重"
+    ]
+  }
+}

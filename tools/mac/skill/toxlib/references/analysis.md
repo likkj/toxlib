@@ -11,11 +11,18 @@ toxlib analysis run --project P --method t_test \
 
 toxlib analysis run --project P --method dose_response \
   --record REC-DOSE --model LL.4 --reference curve1 --timeout 120 --json
+
+# 慢性跨时点：按 组别 × 时点 分组
+toxlib analysis run --project P --method multiple_comparison \
+  --record REC-28 --series SOD --test tukey --group-by group,sample --json
 ```
 
 - `--method` 必填；`--record` 至少一条，可重复；多指标记录必须给 `--series`。
 - `--exp` 可选：校验这些记录确实属于该实验。
 - `--analysis-id` 可指定产物目录名（默认自动生成）；`--no-figure` 不出 SVG。
+- `--group-by`：分组列，逗号分隔（默认 `group`；慢性跨时点用 `group,sample`）。
+- `--param K=V` 可重复：与 GUI 的 params 等价，值能按 JSON 解析就按 JSON；插件专属参数
+  原样转交，内置后端拼错参数会报 `E_USAGE` 并列出可用键。
 - 同一 `analysis_id` 目录已存在会拒绝（分析产物不可覆盖）。
 
 ### method 与参数
@@ -29,16 +36,33 @@ toxlib analysis run --project P --method dose_response \
 | `normality` | `shapiro` / `normaltest` / `anderson` | 正态性 |
 | `multiple_comparison` | `tukey` / `dunn` / `games_howell` / `dunnett` | Dunnett 要 `--control <组名>` |
 | `dose_response` | —— | R 的 drc；`--model` / `--reference` / `--timeout` |
-| `probit` | —— | 急性 probit / LCx（LC50 与 Fieller 95% CI）；输入是 `(dose, ntested, ndead)` 三元组 |
+| `probit` | —— | 急性 probit / LCx（LC50 与 Fieller 95% CI） |
 
 注册表还注册了 `anova`（单因素 ANOVA）、`linear_regression`（线性回归 / 标准曲线）、
-`qpcr_figures`（qPCR 三图）；GUI 分组见 `adapters/ui/web/analysis.js:86-90`。
-`analysis run --method` 接受任何已注册键，但 CLI 只透传
-`--series / --test / --control / --model / --reference / --alpha / --timeout`；
-qPCR 出图走 qPCR 视图，probit 的入口见下。
+`qpcr_figures`（qPCR 三图）；查完整清单用 `analysis methods`。`analysis run --method`
+接受任何已注册键，但 CLI 只透传
+`--series / --group-by / --test / --control / --model / --reference / --alpha / --timeout /
+--param`；qPCR 出图走 qPCR 视图，probit 的入口见下。
 
 统计方法的输出在 `data` 里（统计量、p 值、检验名）；除 `describe` 外通常还带
 柱状图 SVG（`figure`）。
+
+### 列表 / 查看 / 方法 / 数据表
+
+```bash
+toxlib analysis list  --project P --json                     # 时间倒序
+toxlib analysis list  --project P --experiment EXP-1 --json  # 只列某实验
+toxlib analysis show  --project P ANALYSIS_ID --json         # 含结果与图路径
+toxlib analysis methods --json                               # 可用分析后端清单（含插件注册）
+toxlib analysis table --project P --record REC-1 --record REC-2 --series SOD --shape wide --json
+toxlib analysis table --project P --record REC-1 --shape xy --json
+```
+
+- `analysis methods` 读 `server.analysis_methods_endpoint()`（与 `/api/analysis/methods`
+  同源）；已加载插件注册的后端同样出现。
+- `analysis table` 把记录投成分析数据表（`server.analysis_table()`）；`--shape` 取
+  `wide` / `xy` / `grouped`，表型不可用不报错（返回空表）。`--record` 可重复，`--exp`
+  限定归属，`--series` 选指标。
 
 ### 剂量效应（R + drc）
 
@@ -47,14 +71,15 @@ qPCR 出图走 qPCR 视图，probit 的入口见下。
   以及剂量-反应 SVG。
 - **R 定位顺序**：`TOXLIB_RSCRIPT` → `TOXLIB_R_HOME` / `R_HOME` 下的 `bin/Rscript` →
   随包/状态根 `r_portable/bin/Rscript` → macOS 常见路径（Homebrew / R.framework）→ PATH。
+  解析函数是 `r_engine.locate_rscript()`。
 - 每次分析先跑一个**依赖探针**：Rscript 找得到但 `library(drc)` 失败 → 抛
   `AnalysisUnavailable`，CLI 归 `E_ANALYSIS_UNAVAILABLE`（退 1），**不是** `E_ANALYSIS_FAILED`。
   按 `references/troubleshooting.md` 的「R / drc」一节处理。
 
 ### 急性 probit / LC50
 
-后端键 `probit`（`adapters/analysis/backends.py:322`）：对 dose 取对数后拟合二项 probit，
-输出 `lcx`（35 档）+ `lc50` + 拟合系数 / 优度，CI 用 Fieller。
+后端键 `probit`：对 dose 取对数后拟合二项 probit，输出 `lcx`（35 档）+ `lc50` +
+拟合系数 / 优度，CI 用 Fieller。
 
 - **GUI 入口**：急性视图「LC50分析」或记录树「LC50结果录入」→ 两块宽表
   （受试数表 + 死亡数表），可挂一篇同实验记录（`refs.records`）。
@@ -67,22 +92,20 @@ qPCR 出图走 qPCR 视图，probit 的入口见下。
 
   `--log-base` 取 `10`（默认）或 `e`；`--level` 是 LCx 的概率档（默认 0.5）。
   **不落盘、不是分析后端**，返回 Python 与 R 两套结果。
-- 〔事实〕`analysis run --method probit` 在 CLI 上喂不进数据：`build_stats_input` 只保留
-  7 列长表（`core/design/experiment_record.py:307-310` 拒绝未知列），而 CLI 不透传 probit 需要的
+- 〔事实〕`analysis run --method probit` 在 CLI 上喂不进数据：长表构造
+  （`stats_input.build_stats_input()`）只保留 7 列长表并拒绝未知列，而 CLI 不透传 probit 需要的
   `ndead_series` / `ntested_series`。要出 LC50 用上面两条入口。
 
 ### 导出（GUI）
 
-分析页只有一个「导出」按钮（b-757 把原七个动作合并），点开**两段弹窗**：
+分析页只有一个「导出」按钮，点开**两段弹窗**：
 
 1. 选格式与位置：`xlsx`（Excel 工作簿）、`prism`（`.prism` 数据表工程）、`svg`
    （当前分析已落盘的图，没有图时禁用并给原因）；位置用宿主「另存为」对话框，可存到任意位置。
 2. 成功后二选一：「在 Prism 里打开」（仅 `prism`）或「定位文件」。
 
-**没有 `.pzfx`、没有复制 TSV**——旧的兼容 XML 格式与剪贴板已在 b-757 下线
-（`plugins/analysis-toolkit/analysis_toolkit_export.py:18`、`:49-50`）。
-这是 GUI 插件动作，不是 CLI 子命令；CLI 侧只有 `analysis run` 落盘 SVG 与
-`record export` 导 xlsx。
+**没有 `.pzfx`、没有复制 TSV**——旧的兼容 XML 格式与剪贴板已下线。这是 GUI 插件动作，
+不是 CLI 子命令；CLI 侧只有 `analysis run` 落盘 SVG 与 `record export` 导 xlsx。
 
 ### 图里中文方框
 
@@ -109,6 +132,6 @@ toxlib external run --timeout 60 --expect out.json --workdir /tmp/job -- \
 
 四种失败**分开**：`E_EXTERNAL_EXIT` / `E_EXTERNAL_TIMEOUT` / `E_EXTERNAL_CANCELLED` /
 `E_EXTERNAL_ARTIFACT_MISSING`，另有 `E_EXTERNAL_SPAWN`（根本没起来）。返回体始终带
-`status` 与输出尾部；**不要只看退出码**。
+`status` 与输出尾部；**不要只看退出码**。CLI 没有 `external cancel`，取消靠 `--timeout`。
 
 `external run` 不需要 `--project`（不读写项目数据）。

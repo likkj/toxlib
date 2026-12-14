@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "kind": "toxlib-sample-manifest",
+  "study_id": "SAMPLE-PROJECT",
+  "title": "示例项目：5 个实验目的各一条实验",
+  "note": "每条示例实验自包含：板与记录都在本目录内，不引用示例项目之外的对象。后续「从整条示例实验开始」按此清单复制并重映射 id。",
+  "experiments": [
+    {
+      "exp_id": "SAMPLE-ACUTE-01",
+      "purpose": "acute_toxicity",
+      "title": "示例：急性毒性 LC50 预试",
+      "file": "experiments/SAMPLE-ACUTE-01.toxj",
+      "plates": [
+        "SAMPLE-PLATE-ACUTE"
+      ],
+      "records": [
+        "SAMPLE-REC-ACUTE-01"
+      ],
+      "analyses": [
+        "SAMPLE-AN-ACUTE-01"
+      ],
+      "compounds": [],
+      "reagents": [],
+      "external_refs": []
+    },
+    {
+      "exp_id": "SAMPLE-ANTIOX-01",
+      "purpose": "antioxidant_capacity",
+      "title": "示例：抗氧化能力（MDA / SOD）",
+      "file": "experiments/SAMPLE-ANTIOX-01.toxj",
+      "plates": [
+        "SAMPLE-PLATE-ANTIOX"
+      ],
+      "records": [
+        "SAMPLE-REC-ANTIOX-01"
+      ],
+      "analyses": [
+        "SAMPLE-AN-ANTIOX-01"
+      ],
+      "compounds": [],
+      "reagents": [],
+      "external_refs": []
+    },
+    {
+      "exp_id": "SAMPLE-QPCR-01",
+      "purpose": "qpcr",
+      "title": "示例：qPCR 基因表达（Vtg）",
+      "file": "experiments/SAMPLE-QPCR-01.toxj",
+      "plates": [
+        "SAMPLE-PLATE-QPCR"
+      ],
+      "records": [
+        "SAMPLE-REC-QPCR-01"
+      ],
+      "analyses": [
+        "SAMPLE-AN-QPCR-01"
+      ],
+      "compounds": [],
+      "reagents": [],
+      "external_refs": []
+    },
+    {
+      "exp_id": "SAMPLE-OTHER-01",
+      "purpose": "other",
+      "title": "示例：其他目的（行为学观察）",
+      "file": "experiments/SAMPLE-OTHER-01.toxj",
+      "plates": [
+        "SAMPLE-PLATE-OTHER"
+      ],
+      "records": [
+        "SAMPLE-REC-OTHER-01"
+      ],
+      "analyses": [
+        "SAMPLE-AN-OTHER-01"
+      ],
+      "compounds": [],
+      "reagents": [],
+      "external_refs": []
+    },
+    {
+      "exp_id": "SAMPLE-CHRONIC-01",
+      "purpose": "chronic_toxicity",
+      "title": "示例：慢性毒性 21 天",
+      "file": "experiments/SAMPLE-CHRONIC-01.toxj",
+      "plates": [
+        "SAMPLE-PLATE-CHRONIC"
+      ],
+      "records": [
+        "SAMPLE-REC-CHRONIC-01"
+      ],
+      "analyses": [
+        "SAMPLE-AN-CHRONIC-01"
+      ],
+      "compounds": [],
+      "reagents": [],
+      "external_refs": []
+    }
+  ]
+}

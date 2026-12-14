@@ -838,6 +838,18 @@ function matrixGridFromRows(rows, shape, unit) {
 /** 切换列定义：长表往返一次；list 容不下多个 series 时返回 error。 */
 export function switchShape(grid, shape) {
   if (!GRID_SHAPE_IDS.includes(shape)) return { error: 'unknown_shape' };
+  /* b-990：列表的 series 是切到 XY / 分组后「列」的来源。series 为空时切过去，
+   * matrixGridFromRows 的 columns 会是空数组 → 0 列 → 整表（未保存）数据被清空。
+   * 规则只看 series、不看有没有数据：拒绝切换并让调用方提示先填指标；
+   * 空表同样拦，避免同一操作随数据有无而时灵时不灵。
+   * b-1002：只拦「来源是 list」——矩阵网格（xy / grouped）的 series 恒为 ''
+   * （列名才是 series，见 matrixGridFromRows），从既有记录读回时同样如此；
+   * 对它们套用这条规则会把 xy↔grouped 切换整条掐死，而矩阵切矩阵不经过
+   * series 派生列，没有清空风险。 */
+  const sourceShape = GRID_SHAPE_IDS.includes(grid && grid.shape) ? grid.shape : 'list';
+  if (sourceShape === 'list' && shape !== 'list' && !text(grid && grid.series)) {
+    return { error: 'empty_series' };
+  }
   const rows = gridToRows(grid);
   if (shape === 'list') {
     const series = unique(rows.map((row) => text(row.series)).filter(Boolean));

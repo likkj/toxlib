@@ -48,21 +48,24 @@ toxlib qpcr project --project P --results qpcr-results.json --xls in.xls --out D
 ```bash
 # RNA 测量记录（可附照片）
 toxlib qpcr rna add  --project P --exp EXP-1 --sample S1 --conc 120.5 \
-  --a260-280 2.0 --a260-230 1.9 --photo rna.jpg --json
+  --a260-280 2.0 --a260-230 1.9 --photo rna.jpg --date 2026-12-06 --notes "复测" --json
 toxlib qpcr rna list --project P --exp EXP-1 --sample S1 --json
 
 # RNA 稀释到目标浓度并给取液量
-toxlib qpcr prep rna --project P --exp EXP-1 --sample S1 --conc 120.5 --json
+toxlib qpcr prep rna --project P --exp EXP-1 --sample S1 --conc 120.5 \
+  --target-conc 100 --target-amount 20 --json
 
 # 引物储存液 → 工作液
 toxlib qpcr prep primer --stock 100 --working 10 --volume 100 --json
 
-# Master Mix 总量（默认 +2 孔 overage）
-toxlib qpcr prep master-mix --wells 96 --json
+# Master Mix 总量（--overage 默认 2 孔）
+toxlib qpcr prep master-mix --wells 96 --overage 2 --json
 ```
 
-- `qpcr rna add` 的 `--source` 可选 `手打` 等（默认 `手打`）；照片复制进 `assets/rna/`。
+- `qpcr rna add` 的 `--source` 可选 `手打` 等（默认 `手打`）；`--date` 省略取今天，
+  `--notes` 记备注；照片复制进 `assets/rna/`。
 - `qpcr prep rna` 的 `--target-conc` / `--target-amount` 有默认值；省略用默认。
+- `qpcr prep master-mix` 的 `--overage` 是额外富余孔数（默认 2）。
 - 准备阶段计算不写项目数据（`rna add` 除外，它写测量记录）。
 
 ## 常见坑
