@@ -35,12 +35,17 @@ _find_uv / _python_for_venv / _rebuild_venv / tar 解包）**不复制**，Windo
 from __future__ import annotations
 
 import argparse
+import errno
+import functools
 import hashlib
+import http.client
 import json
 import os
 import queue
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -50,13 +55,15 @@ import urllib.error
 import urllib.request
 import zipfile
 import pathlib
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 Path = pathlib.Path
 PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.2.2"
+INSTALLER_VERSION = "1.2.3"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -80,6 +87,8 @@ PBS_FALLBACK = (
     "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/"
     "LatestRelease/" + PYTHON_TARBALL_NAME
 )
+#: PBS 官方 release（astral-sh/python-build-standalone tag 20261211）的 SHA256SUMS。
+PBS_SHA256 = "7e10570ab4d0c7b21560f86ddf8b2214f4192a9ec4428c57b8250adab68755cd"
 
 #: R 用 CRAN 官方 Windows 安装器（Inno Setup），/CURRENTUSER 免管理员。
 R_INSTALLER_NAME = "R-4.6.2-win.exe"
@@ -89,6 +98,23 @@ R_PRIMARY = (
 R_FALLBACK = "https://mirrors.ustc.edu.cn/CRAN/bin/windows/base/" + R_INSTALLER_NAME
 CRAN_PRIMARY = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
 CRAN_FALLBACK = "https://mirrors.ustc.edu.cn/CRAN"
+#: CRAN 官方仅发布 MD5（md5sum.R-4.6.2.txt），未发布 sha256；这里 pin 官方 MD5 并在
+#: 下载后校验。若后续上游发布 sha256，再补 R_INSTALLER_SHA256 并同时校验。
+R_INSTALLER_MD5 = "d01b7413cce5540a35eaf8295ef32197"
+
+#: 下载/重试参数：connect 短超时 + read 长超时；可重试错误按指数退避。
+CONNECT_TIMEOUT = 20.0
+READ_TIMEOUT = 120.0
+RETRY_BACKOFF_INITIAL = 0.5
+RETRY_BACKOFF_CAP = 30.0
+#: 无持久进展的失败最多重试次数（共 1 + 4 次尝试，等待 0.5→1→2→4s）。
+RETRY_MAX_FAILURES = 4
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+
+#: Windows 文件占用（PermissionError / EACCES / EPERM / EBUSY / WinError 5/32）退避重试。
+FILE_RETRY_INITIAL = 0.1
+FILE_RETRY_MAX_DELAY = 1.6
+FILE_RETRY_TOTAL_SECONDS = 60.0
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -285,8 +311,325 @@ def _parse_manifest(raw) -> dict:
     }
 
 
-def _open_url(url: str, timeout: float):
-    return urllib.request.urlopen(url, timeout=timeout)
+class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
+    """连接阶段用短超时（CONNECT_TIMEOUT），建立后改用 read 超时。"""
+
+    def __init__(
+        self,
+        host,
+        port=None,
+        timeout: float = READ_TIMEOUT,
+        *,
+        _connect_timeout: float = CONNECT_TIMEOUT,
+        **kwargs,
+    ) -> None:
+        self._read_timeout = timeout
+        super().__init__(host, port, timeout=_connect_timeout, **kwargs)
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            self.sock.settimeout(self._read_timeout)
+
+
+class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
+    """同 ``_SplitTimeoutHTTPConnection``，用于 HTTPS。"""
+
+    def __init__(
+        self,
+        host,
+        port=None,
+        timeout: float = READ_TIMEOUT,
+        *,
+        _connect_timeout: float = CONNECT_TIMEOUT,
+        **kwargs,
+    ) -> None:
+        self._read_timeout = timeout
+        super().__init__(host, port, timeout=_connect_timeout, **kwargs)
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            self.sock.settimeout(self._read_timeout)
+
+
+class _SplitTimeoutHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, *, connect_timeout: float = CONNECT_TIMEOUT) -> None:
+        super().__init__()
+        self._connect_timeout = connect_timeout
+
+    def http_open(self, req):
+        return self.do_open(
+            functools.partial(
+                _SplitTimeoutHTTPConnection, _connect_timeout=self._connect_timeout
+            ),
+            req,
+        )
+
+
+class _SplitTimeoutHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(
+        self,
+        *,
+        connect_timeout: float = CONNECT_TIMEOUT,
+        context=None,
+        check_hostname=None,
+    ) -> None:
+        # 与标准库一致：check_hostname 只作用于 HTTPSHandler 持有的 context，
+        # 不能透传给 HTTPSConnection.__init__（Python 3.12 不接受该关键字）。
+        super().__init__(context=context, check_hostname=check_hostname)
+        self._connect_timeout = connect_timeout
+
+    def https_open(self, req):
+        return self.do_open(
+            functools.partial(
+                _SplitTimeoutHTTPSConnection, _connect_timeout=self._connect_timeout
+            ),
+            req,
+            context=self._context,
+        )
+
+
+def _open_url(
+    url: str,
+    timeout: float = READ_TIMEOUT,
+    *,
+    connect_timeout: float = CONNECT_TIMEOUT,
+):
+    """打开 URL：connect 阶段短超时、随后切到 ``timeout``（read 超时）。"""
+    handlers = [
+        _SplitTimeoutHTTPHandler(connect_timeout=connect_timeout),
+        _SplitTimeoutHTTPSHandler(connect_timeout=connect_timeout),
+    ]
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(url, timeout=timeout)
+
+
+def _parse_retry_after(value) -> float | None:
+    """解析 HTTP ``Retry-After``（秒数或 HTTP-date），返回非负秒数。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, parsed.timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+    try:
+        return _parse_retry_after(headers.get("Retry-After"))
+    except Exception:  # noqa: BLE001 - 头部解析失败不影响主流程
+        return None
+
+
+def _is_retryable_error(exc: BaseException) -> bool:
+    """下载错误分类：408/429/5xx、超时、连接重置/失败、短读、临时 DNS 可重试。"""
+    if isinstance(exc, InstallerError):
+        return False
+    if isinstance(exc, (ssl.SSLCertVerificationError, ssl.CertificateError)):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        return code in (408, 429) or 500 <= code <= 599
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            return _is_retryable_error(reason)
+        return False
+    if isinstance(exc, http.client.IncompleteRead):
+        return True
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.timeout, socket.gaierror)):
+        return True
+    if isinstance(exc, ssl.SSLError):
+        return False
+    if isinstance(exc, http.client.HTTPException):
+        return False
+    return False
+
+
+def _retry_delay(failure_index: int, retry_after: float | None = None) -> float:
+    """第 N 次失败后的等待：0.5→1→2→4s 指数退避，尊重 Retry-After，单次封顶 30s。"""
+    base = RETRY_BACKOFF_INITIAL * (2 ** max(0, failure_index - 1))
+    delay = min(base, RETRY_BACKOFF_CAP)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+    return min(delay, RETRY_BACKOFF_CAP)
+
+
+def _sleep_or_cancel(seconds: float, cancel_event: threading.Event | None) -> None:
+    if seconds <= 0:
+        return
+    if cancel_event is None:
+        time.sleep(seconds)
+    elif cancel_event.wait(seconds):
+        raise InstallerError("已取消（用户请求停止）")
+
+
+def _is_file_busy_error(exc: BaseException) -> bool:
+    """是否属于 Windows 文件占用类错误（可退避重试）。"""
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError):
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY):
+            return True
+        if getattr(exc, "winerror", None) in (5, 32):
+            return True
+    return False
+
+
+def _retry_io(
+    func,
+    *args,
+    cancel_event: threading.Event | None = None,
+    total_seconds: float = FILE_RETRY_TOTAL_SECONDS,
+    **kwargs,
+):
+    """有界退避执行文件操作：占用类错误 0.1s 起倍增到 1.6s 上限，总时长约 60s。"""
+    start = time.monotonic()
+    delay = FILE_RETRY_INITIAL
+    while True:
+        try:
+            return func(*args, **kwargs)
+        except OSError as exc:
+            if not _is_file_busy_error(exc):
+                raise
+            elapsed = time.monotonic() - start
+            if elapsed >= total_seconds:
+                raise
+            wait = min(delay, max(0.0, total_seconds - elapsed))
+            if cancel_event is not None:
+                if cancel_event.wait(wait):
+                    raise InstallerError("已取消（用户请求停止）") from exc
+            else:
+                time.sleep(wait)
+            delay = min(delay * 2, FILE_RETRY_MAX_DELAY)
+
+
+def _discard_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _make_temp(dest: Path) -> Path:
+    handle_fd, temp_name = tempfile.mkstemp(
+        prefix=dest.name + ".", suffix=".part", dir=str(dest.parent)
+    )
+    os.close(handle_fd)
+    return Path(temp_name)
+
+
+class _RetryExhaustedError(Exception):
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _download_chunked(
+    url: str,
+    temp: Path,
+    *,
+    timeout: float = READ_TIMEOUT,
+    connect_timeout: float = CONNECT_TIMEOUT,
+    progress=None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """把 URL 流式写入 ``temp``，逐块回报字节进度并响应取消。"""
+    report = progress or (lambda done, total: None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise InstallerError("已取消（用户请求停止）")
+    with _open_url(url, timeout, connect_timeout=connect_timeout) as response:
+        headers = getattr(response, "headers", None)
+        raw_total = None
+        if headers is not None:
+            try:
+                raw_total = headers.get("Content-Length")
+            except Exception:  # noqa: BLE001
+                raw_total = None
+        try:
+            total = int(raw_total) if raw_total is not None else 0
+        except (TypeError, ValueError):
+            total = 0
+        if total < 0:
+            total = 0
+        done = 0
+        report(0, total)
+        with temp.open("wb") as handle:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InstallerError("已取消（用户请求停止）")
+                chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                done += len(chunk)
+                report(done, total)
+        if total and done != total:
+            raise http.client.IncompleteRead(b"", total - done)
+
+
+def _download_with_retries(
+    url: str,
+    temp_factory,
+    *,
+    timeout: float,
+    connect_timeout: float,
+    progress,
+    cancel_event: threading.Event | None,
+    log,
+    max_retries: int,
+) -> Path:
+    """单 URL 下载：错误分类 + 指数退避 + Retry-After；返回已写完的临时文件。"""
+    failures = 0
+    while True:
+        temp = temp_factory()
+        try:
+            _download_chunked(
+                url,
+                temp,
+                timeout=timeout,
+                connect_timeout=connect_timeout,
+                progress=progress,
+                cancel_event=cancel_event,
+            )
+            return temp
+        except InstallerError:
+            _discard_file(temp)
+            raise
+        except Exception as exc:
+            _discard_file(temp)
+            if cancel_event is not None and cancel_event.is_set():
+                raise InstallerError("已取消（用户请求停止）") from exc
+            if not _is_retryable_error(exc):
+                raise
+            failures += 1
+            if failures > max_retries:
+                raise _RetryExhaustedError(exc) from exc
+            delay = _retry_delay(failures, _retry_after_seconds(exc))
+            if log is not None:
+                log(
+                    f"  下载失败（{exc}）；{delay:.1f}s 后重试"
+                    f"（第 {failures}/{max_retries} 次重试）"
+                )
+            _sleep_or_cancel(delay, cancel_event)
 
 
 def fetch_manifest(source: str, *, timeout: float = 20, retries: int = 2) -> dict:
@@ -305,12 +648,20 @@ def fetch_manifest(source: str, *, timeout: float = 20, retries: int = 2) -> dic
     raise InstallerError(f"取版本清单失败：{url}（{last}）")
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
+def _hash_file(path: Path, algorithm: str) -> str:
+    digest = hashlib.new(algorithm)
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _hash_file(path, "sha256")
+
+
+def _md5_file(path: Path) -> str:
+    return _hash_file(path, "md5")
 
 
 def _download_lock(dest: Path) -> threading.Lock:
@@ -322,111 +673,256 @@ def _download_lock(dest: Path) -> threading.Lock:
         return lock
 
 
-def download_asset(source: str, asset: dict, dest: Path, *, timeout: float = 120, retries: int = 2) -> Path:
-    """下载安装包并校验 size + sha256（复制自 updater.py:303-396）。"""
+def download_asset(
+    source: str,
+    asset: dict,
+    dest: Path,
+    *,
+    timeout: float = READ_TIMEOUT,
+    retries: int = RETRY_MAX_FAILURES,
+    ctx: "Context | None" = None,
+) -> Path:
+    """下载安装包并校验 size + sha256；缓存校验不过则删除重下。"""
     dest = Path(dest)
     with _download_lock(dest):
-        return _download_asset(source, asset, dest, timeout=timeout, retries=retries)
+        return _download_asset(
+            source, asset, dest, timeout=timeout, retries=retries, ctx=ctx
+        )
 
 
-def _download_asset(source: str, asset: dict, dest: Path, *, timeout: float, retries: int) -> Path:
+def _download_asset(
+    source: str,
+    asset: dict,
+    dest: Path,
+    *,
+    timeout: float,
+    retries: int,
+    ctx: "Context | None" = None,
+) -> Path:
     url = join_url(source, str(asset["name"]))
     expected_sha = str(asset.get("sha256") or "").lower()
     expected_size = int(asset.get("size") or 0)
+    cancel_event = ctx.cancel_event if ctx is not None else None
+    log = ctx.log if ctx is not None else None
+    progress = ctx.byte_progress if ctx is not None else None
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and expected_sha and _sha256_file(dest) == expected_sha:
-        return dest
-    last = None
-    temp = None
-    for _attempt in range(max(1, retries + 1)):
-        handle_fd, temp_name = tempfile.mkstemp(
-            prefix=dest.name + ".", suffix=".part", dir=str(dest.parent)
-        )
-        os.close(handle_fd)
-        temp = Path(temp_name)
-        try:
-            with _open_url(url, timeout) as response, temp.open("wb") as handle:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-            last = None
-            break
-        except (urllib.error.URLError, OSError) as exc:
-            last = exc
+    if dest.is_file():
+        if expected_sha and _sha256_file(dest) == expected_sha:
+            return dest
+        if expected_sha and log is not None:
+            log(f"缓存校验失败，删除后重新下载：{dest.name}")
+        if expected_sha:
             try:
-                temp.unlink()
+                _retry_io(dest.unlink, cancel_event=cancel_event)
             except OSError:
                 pass
-            temp = None
-    if last is not None or temp is None:
-        raise InstallerError(f"下载安装包失败：{url}（{last}）")
-
-    def _discard() -> None:
-        try:
-            temp.unlink()
-        except OSError:
-            pass
-
-    actual_size = temp.stat().st_size
-    if expected_size and actual_size != expected_size:
-        _discard()
-        raise InstallerError(
-            f"安装包大小不符（期望 {expected_size}，实际 {actual_size}）：{url}"
+    try:
+        temp = _download_with_retries(
+            url,
+            lambda: _make_temp(dest),
+            timeout=timeout,
+            connect_timeout=CONNECT_TIMEOUT,
+            progress=progress,
+            cancel_event=cancel_event,
+            log=log,
+            max_retries=max(0, int(retries)),
         )
-    actual_sha = _sha256_file(temp)
-    if expected_sha and actual_sha != expected_sha:
-        _discard()
-        raise InstallerError(f"安装包 sha256 校验失败：{url}")
-    os.replace(temp, dest)
+    except _RetryExhaustedError as exc:
+        raise InstallerError(f"下载安装包失败：{url}（{exc.cause}）") from exc.cause
+    except InstallerError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 不可重试错误也转中文提示
+        raise InstallerError(f"下载安装包失败：{url}（{exc}）") from exc
+
+    try:
+        actual_size = temp.stat().st_size
+        if expected_size and actual_size != expected_size:
+            raise InstallerError(
+                f"安装包大小不符（期望 {expected_size}，实际 {actual_size}）：{url}"
+            )
+        actual_sha = _sha256_file(temp)
+        if expected_sha and actual_sha != expected_sha:
+            raise InstallerError(f"安装包 sha256 校验失败：{url}")
+        try:
+            _retry_io(os.replace, temp, dest, cancel_event=cancel_event)
+        except OSError as exc:
+            raise InstallerError(f"安装包落盘失败：{dest}（{exc}）") from exc
+    except InstallerError:
+        _discard_file(temp)
+        raise
     return dest
 
 
-def download_first(urls: list[str], dest: Path, ctx: "Context") -> Path:
-    """按顺序尝试多个镜像下载到 ``dest``；已存在且非空则复用（无清单 sha 时）。"""
+def _download_url_impl(
+    url: str,
+    dest: Path,
+    ctx: "Context",
+    *,
+    timeout: float,
+    retries: int,
+    expected_sha256: str | None,
+    expected_md5: str | None,
+) -> tuple[bool, BaseException | None]:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 0:
-        ctx.log(f"复用缓存：{dest.name}（{dest.stat().st_size} 字节）")
-        return dest
-    last = None
-    for url in urls:
-        if not url:
-            continue
-        ctx.log(f"下载：{url}")
-        if download_url(url, dest, ctx):
-            return dest
-        last = url
-    raise InstallerError(f"下载失败（所有镜像均不可用）：{last}")
-
-
-def download_url(url: str, dest: Path, ctx: "Context", *, timeout: float = 120, retries: int = 2) -> bool:
-    """无清单校验的下载：原子写 ``.part`` → 非空才落位。失败返回 False。"""
-    for _attempt in range(max(1, retries + 1)):
-        handle_fd, temp_name = tempfile.mkstemp(
-            prefix=dest.name + ".", suffix=".part", dir=str(dest.parent)
+    if ctx.cancel_event.is_set():
+        raise InstallerError("已取消（用户请求停止）")
+    try:
+        temp = _download_with_retries(
+            url,
+            lambda: _make_temp(dest),
+            timeout=timeout,
+            connect_timeout=CONNECT_TIMEOUT,
+            progress=ctx.byte_progress,
+            cancel_event=ctx.cancel_event,
+            log=ctx.log,
+            max_retries=max(0, int(retries)),
         )
-        os.close(handle_fd)
-        temp = Path(temp_name)
+    except _RetryExhaustedError as exc:
+        ctx.log(f"  下载失败（已重试 {max(0, int(retries))} 次）：{exc.cause}")
+        return False, exc.cause
+    except InstallerError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if ctx.cancel_event.is_set():
+            raise InstallerError("已取消（用户请求停止）") from exc
+        if _is_retryable_error(exc):
+            ctx.log(f"  下载失败：{exc}")
+        else:
+            ctx.log(f"  下载失败（不可重试）：{exc}")
+        return False, exc
+    try:
+        if temp.stat().st_size <= 0:
+            raise InstallerError("下载内容为空")
+        if expected_sha256:
+            actual = _sha256_file(temp)
+            if actual != expected_sha256.lower():
+                raise InstallerError(
+                    f"校验失败（sha256 期望 {expected_sha256.lower()}，实际 {actual}）：{url}"
+                )
+        if expected_md5:
+            actual_md5 = _md5_file(temp)
+            if actual_md5 != expected_md5.lower():
+                raise InstallerError(
+                    f"校验失败（md5 期望 {expected_md5.lower()}，实际 {actual_md5}）：{url}"
+                )
         try:
-            with _open_url(url, timeout) as response, temp.open("wb") as handle:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-            if temp.stat().st_size <= 0:
-                raise OSError("下载内容为空")
-            os.replace(temp, dest)
-            return True
-        except (urllib.error.URLError, OSError) as exc:
-            ctx.log(f"  下载重试（{exc}）")
+            _retry_io(os.replace, temp, dest, cancel_event=ctx.cancel_event)
+        except OSError as exc:
+            raise InstallerError(f"落盘失败：{dest}（{exc}）") from exc
+        return True, None
+    except InstallerError as exc:
+        _discard_file(temp)
+        ctx.log(f"  {exc}")
+        return False, exc
+    except OSError as exc:
+        _discard_file(temp)
+        ctx.log(f"  写入失败：{exc}")
+        return False, exc
+
+
+def download_first(
+    urls: list[str],
+    dest: Path,
+    ctx: "Context",
+    *,
+    expected_sha256: str | None = None,
+    expected_md5: str | None = None,
+) -> Path:
+    """按顺序尝试多个镜像下载到 ``dest``。
+
+    只复用经过 sha 校验通过的缓存；校验失败删除后重下。每轮每个镜像只试一次
+    （失败尽快切下一个镜像），全部镜像失败后再按指数退避重试整轮。
+    """
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    candidates = [url for url in (urls or []) if url]
+    if not candidates:
+        raise InstallerError("下载失败：没有可用的下载地址")
+    if dest.is_file() and dest.stat().st_size > 0:
+        if expected_sha256 or expected_md5:
+            valid = True
+            if expected_sha256 and _sha256_file(dest) != expected_sha256.lower():
+                valid = False
+            if valid and expected_md5 and _md5_file(dest) != expected_md5.lower():
+                valid = False
+            if valid:
+                ctx.log(
+                    f"复用缓存：{dest.name}（{dest.stat().st_size} 字节，校验通过）"
+                )
+                return dest
+            ctx.log(f"缓存校验失败，删除后重新下载：{dest.name}")
             try:
-                temp.unlink()
-            except OSError:
-                pass
-    return False
+                _retry_io(dest.unlink, cancel_event=ctx.cancel_event)
+            except OSError as exc:
+                raise InstallerError(
+                    f"删除校验失败的缓存失败：{dest}（{exc}）"
+                ) from exc
+        else:
+            ctx.log(f"缓存缺少校验值，不复用：{dest.name}")
+
+    failures = 0
+    while True:
+        retryable_error: BaseException | None = None
+        last_error: BaseException | None = None
+        for url in candidates:
+            ctx.check()
+            ctx.log(f"下载：{url}")
+            ok, error = _download_url_impl(
+                url,
+                dest,
+                ctx,
+                timeout=READ_TIMEOUT,
+                retries=0,
+                expected_sha256=expected_sha256,
+                expected_md5=expected_md5,
+            )
+            if ok:
+                return dest
+            last_error = error
+            if error is not None and _is_retryable_error(error):
+                retryable_error = error
+        if ctx.cancel_event.is_set():
+            raise InstallerError("已取消（用户请求停止）")
+        if retryable_error is None:
+            detail = f"（{last_error}）" if last_error is not None else ""
+            raise InstallerError(
+                f"下载失败（所有镜像均不可用）：{candidates[-1]}{detail}"
+            )
+        failures += 1
+        if failures > RETRY_MAX_FAILURES:
+            raise InstallerError(
+                f"下载失败（所有镜像均不可用）：{candidates[-1]}（{retryable_error}）"
+            )
+        delay = _retry_delay(failures, _retry_after_seconds(retryable_error))
+        ctx.log(
+            f"  所有镜像均失败（{retryable_error}）；{delay:.1f}s 后重试"
+            f"（第 {failures}/{RETRY_MAX_FAILURES} 次重试）"
+        )
+        _sleep_or_cancel(delay, ctx.cancel_event)
+
+
+def download_url(
+    url: str,
+    dest: Path,
+    ctx: "Context",
+    *,
+    timeout: float = READ_TIMEOUT,
+    retries: int = RETRY_MAX_FAILURES,
+    expected_sha256: str | None = None,
+    expected_md5: str | None = None,
+) -> bool:
+    """无清单校验的下载：原子写 ``.part`` → 校验 → 落位。失败返回 False。"""
+    ok, _error = _download_url_impl(
+        url,
+        Path(dest),
+        ctx,
+        timeout=timeout,
+        retries=retries,
+        expected_sha256=expected_sha256,
+        expected_md5=expected_md5,
+    )
+    return ok
 
 
 # --------------------------------------------------------------------------- #
@@ -458,21 +954,44 @@ def validate_zip(path: Path) -> None:
         raise InstallerError(f"安装包损坏（CRC 校验失败）：{bad}")
 
 
-def extract_zip(path: Path, target: Path) -> None:
+def extract_zip(
+    path: Path, target: Path, *, cancel_event: threading.Event | None = None
+) -> None:
     target = Path(target).resolve()
     target.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
+            if cancel_event is not None and cancel_event.is_set():
+                raise InstallerError("已取消（用户请求停止）")
             _check_member(info.filename, "安装包")
             dest = target.joinpath(*PurePosixPath(info.filename).parts).resolve()
             if dest != target and target not in dest.parents:
                 raise InstallerError(f"安装包条目越界，拒绝解包：{info.filename}")
             if info.is_dir():
-                dest.mkdir(parents=True, exist_ok=True)
+                _retry_io(
+                    dest.mkdir, parents=True, exist_ok=True, cancel_event=cancel_event
+                )
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info) as src, open(dest, "wb") as out:
-                shutil.copyfileobj(src, out)
+
+            def _extract_one(dest=dest, info=info) -> None:
+                def _do() -> None:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(info) as src, open(dest, "wb") as out:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InstallerError("已取消（用户请求停止）")
+                            chunk = src.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+
+                try:
+                    _retry_io(_do, cancel_event=cancel_event)
+                except InstallerError:
+                    _discard_file(dest)
+                    raise
+
+            _extract_one()
 
 
 def _tar_executable() -> str:
@@ -485,24 +1004,33 @@ def _tar_executable() -> str:
     return shutil.which("tar") or "tar"
 
 
-def extract_tar_gz(path: Path, target: Path, strip: int = 1) -> None:
+def extract_tar_gz(
+    path: Path,
+    target: Path,
+    strip: int = 1,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     """用 Windows 自带 bsdtar 解 tar.gz（System32\\tar.exe，Win10 1803+）。
 
     先 ``tar -tzf`` 列表并逐条做与 zip 相同的路径安全检查，再解包。
     不依赖 PATH 上的裸 ``tar``：优先 ``%SystemRoot%\\System32\\tar.exe``，
-    不存在才回退 ``shutil.which("tar")``（b-1071）。
+    不存在才回退 ``shutil.which("tar")``（b-1071）。解包子进程可被取消中断。
     """
     target.mkdir(parents=True, exist_ok=True)
     tar = _tar_executable()
-    rc, listing = _run_capture([tar, "-tzf", str(path)])
+    rc, listing = _run_capture([tar, "-tzf", str(path)], cancel_event=cancel_event)
     if rc != 0:
         raise InstallerError(f"无法读取 Python 安装包：{listing[-400:]}")
     for line in listing.splitlines():
         name = line.strip()
         if name:
             _check_member(name, "Python 包")
+    if cancel_event is not None and cancel_event.is_set():
+        raise InstallerError("已取消（用户请求停止）")
     rc = _run(
-        [tar, "-xzf", str(path), "-C", str(target), "--strip-components", str(strip)]
+        [tar, "-xzf", str(path), "-C", str(target), "--strip-components", str(strip)],
+        cancel_event=cancel_event,
     )
     if rc != 0:
         raise InstallerError(f"解包 Python 运行时失败（tar 退出码 {rc}）")
@@ -511,7 +1039,83 @@ def extract_tar_gz(path: Path, target: Path, strip: int = 1) -> None:
 # --------------------------------------------------------------------------- #
 # 子进程
 # --------------------------------------------------------------------------- #
-def _run(command: list[str], *, cwd: Path | None = None, timeout: float = 600) -> int:
+def _command_failure_error(command: list[str], returncode: int, output: str) -> InstallerError:
+    detail = _tail(output or "", 1200)
+    notes: list[str] = []
+    if not detail:
+        notes.append("无输出")
+    if returncode == 0xC000013A:
+        notes.append("进程可能被控制台窗口关闭、Ctrl+C 或安全软件终止")
+    note = f"\n（{'；'.join(notes)}）" if notes else ""
+    return InstallerError(
+        f"命令失败（退出码 {returncode}）：{command[0]}\n{detail}{note}"
+    )
+
+
+def _terminate_process(proc) -> None:
+    """取消/超时时终止子进程：先 terminate，等不到再 kill。"""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+    except OSError:
+        pass
+
+
+def _run_cancellable(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 600,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, str, str]:
+    """Popen + 轮询：支持取消与超时，取消时终止子进程并清理。"""
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except FileNotFoundError as exc:
+        raise InstallerError(f"找不到命令：{command[0]}（{exc}）") from exc
+    deadline = time.monotonic() + timeout if timeout else None
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            _terminate_process(proc)
+            raise InstallerError("已取消（用户请求停止）")
+        if deadline is not None and time.monotonic() >= deadline:
+            _terminate_process(proc)
+            raise InstallerError(f"命令超时（{timeout:.0f}s）：{command[0]}")
+        try:
+            stdout, stderr = proc.communicate(timeout=0.2)
+            return proc.returncode, stdout or "", stderr or ""
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 600,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    if cancel_event is not None:
+        rc, stdout, stderr = _run_cancellable(
+            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event
+        )
+        if rc != 0:
+            raise _command_failure_error(command, rc, stderr + stdout)
+        return rc
     try:
         result = subprocess.run(
             command,
@@ -528,20 +1132,24 @@ def _run(command: list[str], *, cwd: Path | None = None, timeout: float = 600) -
     except subprocess.TimeoutExpired as exc:
         raise InstallerError(f"命令超时（{timeout:.0f}s）：{command[0]}") from exc
     if result.returncode != 0:
-        detail = _tail((result.stderr or "") + (result.stdout or ""), 1200)
-        notes: list[str] = []
-        if not detail:
-            notes.append("无输出")
-        if result.returncode == 0xC000013A:
-            notes.append("进程可能被控制台窗口关闭、Ctrl+C 或安全软件终止")
-        note = f"\n（{'；'.join(notes)}）" if notes else ""
-        raise InstallerError(
-            f"命令失败（退出码 {result.returncode}）：{command[0]}\n{detail}{note}"
+        raise _command_failure_error(
+            command, result.returncode, (result.stderr or "") + (result.stdout or "")
         )
     return result.returncode
 
 
-def _run_capture(command: list[str], *, cwd: Path | None = None, timeout: float = 600) -> tuple[int, str]:
+def _run_capture(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 600,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, str]:
+    if cancel_event is not None:
+        rc, stdout, stderr = _run_cancellable(
+            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event
+        )
+        return rc, stdout + stderr
     try:
         result = subprocess.run(
             command,
@@ -585,6 +1193,7 @@ class Context:
         shortcuts: str = "none",
         log_fn=None,
         progress_fn=None,
+        byte_progress_fn=None,
     ) -> None:
         self.root = Path(root).expanduser()
         self.data_dir = Path(data_dir).expanduser()
@@ -598,12 +1207,17 @@ class Context:
         self.cancel_event = threading.Event()
         self._log_fn = log_fn or (lambda message: print(message, flush=True))
         self._progress_fn = progress_fn or (lambda done, total: None)
+        self._byte_progress_fn = byte_progress_fn or (lambda done, total: None)
 
     def log(self, message: str) -> None:
         self._log_fn(message)
 
     def progress(self, done: int, total: int) -> None:
         self._progress_fn(done, total)
+
+    def byte_progress(self, done: int, total: int) -> None:
+        """当前下载已收字节 / 总字节（total=0 表示未知）。"""
+        self._byte_progress_fn(done, total)
 
     def begin(self, index: int, label: str) -> None:
         self.progress(index - 1, 6)
@@ -612,6 +1226,10 @@ class Context:
     def end(self, index: int) -> None:
         self.progress(index, 6)
         self.log(f"[{index}/6] 完成")
+
+    def skip(self, index: int, label: str, reason: str) -> None:
+        self.progress(index, 6)
+        self.log(f"[{index}/6] 跳过 {label}：{reason}")
 
     def check(self) -> None:
         if self.cancel_event.is_set():
@@ -639,6 +1257,115 @@ def _resource_dir(name: str) -> Path | None:
 
 
 # --------------------------------------------------------------------------- #
+# 已有安装环境检测（复用依赖，仅更新 toxlib 包）
+# --------------------------------------------------------------------------- #
+def _same_path(left, right) -> bool:
+    try:
+        a = os.path.normcase(os.path.abspath(os.path.expanduser(str(left))))
+        b = os.path.normcase(os.path.abspath(os.path.expanduser(str(right))))
+    except OSError:
+        return False
+    return a == b
+
+
+def _read_installer_config() -> dict:
+    path = config_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _probe_existing(
+    command: list[str],
+    *,
+    expected: str | None = None,
+    timeout: float = 120,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    try:
+        rc, out = _run_capture(command, timeout=timeout, cancel_event=cancel_event)
+    except InstallerError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise
+        return False, ""
+    except OSError as exc:
+        return False, str(exc)
+    ok = rc == 0 and (expected is None or expected in out)
+    return ok, out
+
+
+def detect_existing_environment(ctx: Context) -> dict:
+    """探测安装根是否已有可用环境：文件存在 + 轻量探活。"""
+    root = ctx.root
+    ctx.check()
+    result = {
+        "root": str(root),
+        "config_points_to_root": False,
+        "python_runtime_ok": False,
+        "venv_ok": False,
+        "rscript_ok": False,
+        "drc_ok": False,
+        "shell_ok": False,
+        "reuse_python": False,
+        "reuse_r": False,
+        "reuse_dependencies": False,
+    }
+    config = _read_installer_config()
+    if config.get("install_dir") and _same_path(config["install_dir"], root):
+        result["config_points_to_root"] = True
+
+    python_exe = root / ".python" / "python.exe"
+    if python_exe.is_file():
+        ok, _out = _probe_existing(
+            [str(python_exe), "-c", "import sys; print(sys.version_info[0])"],
+            timeout=60,
+            cancel_event=ctx.cancel_event,
+        )
+        result["python_runtime_ok"] = ok
+
+    venv_python = root / ".venv" / "Scripts" / "python.exe"
+    if venv_python.is_file():
+        ok, _out = _probe_existing(
+            [
+                str(venv_python),
+                "-c",
+                "import webview, numpy, matplotlib; print('deps_ok')",
+            ],
+            expected="deps_ok",
+            timeout=180,
+            cancel_event=ctx.cancel_event,
+        )
+        result["venv_ok"] = ok
+
+    rscript = root / "r_portable" / "bin" / "x64" / "Rscript.exe"
+    if rscript.is_file():
+        ok_r, _out = _probe_existing(
+            [str(rscript), "--version"], timeout=60, cancel_event=ctx.cancel_event
+        )
+        result["rscript_ok"] = ok_r
+        if ok_r:
+            ok_drc, out_drc = _probe_existing(
+                [
+                    str(rscript),
+                    "--vanilla",
+                    "-e",
+                    "cat(as.character(packageVersion('drc')))",
+                ],
+                timeout=180,
+                cancel_event=ctx.cancel_event,
+            )
+            result["drc_ok"] = ok_drc and bool(out_drc.strip())
+
+    result["shell_ok"] = (root / "toxlib" / "toxlib.exe").is_file()
+    result["reuse_python"] = result["python_runtime_ok"] and result["venv_ok"]
+    result["reuse_r"] = result["rscript_ok"] and result["drc_ok"]
+    result["reuse_dependencies"] = result["reuse_python"] and result["reuse_r"]
+    return result
+
+
+# --------------------------------------------------------------------------- #
 # 六个步骤
 # --------------------------------------------------------------------------- #
 def step_package(ctx: Context) -> dict:
@@ -653,10 +1380,12 @@ def step_package(ctx: Context) -> dict:
     ctx.log(f"版本：{version}；资产：{asset.get('name')}")
     dest = ctx.data_dir / "cache" / str(asset["name"])
     ctx.log(f"下载安装包：{join_url(ctx.source, str(asset['name']))}")
-    download_asset(ctx.source, asset, dest)
+    download_asset(ctx.source, asset, dest, ctx=ctx)
+    ctx.check()
     ctx.log("校验并解包安装包（zip，含路径安全预检）…")
     validate_zip(dest)
-    extract_zip(dest, ctx.root)
+    ctx.check()
+    extract_zip(dest, ctx.root, cancel_event=ctx.cancel_event)
     if not (ctx.root / "adapters" / "ui" / "server.py").is_file():
         raise InstallerError(
             f"解包后没有找到源码根标记：{ctx.root}\\adapters\\ui\\server.py"
@@ -684,78 +1413,144 @@ def _ensure_uv(ctx: Context) -> Path:
         raise InstallerError(
             "安装器里没有内嵌 uv.exe，PATH 里也找不到 uv。请用 build-installer.py 重新构建。"
         )
-    shutil.copy2(source, target)
+    try:
+        _retry_io(shutil.copy2, source, target, cancel_event=ctx.cancel_event)
+    except OSError as exc:
+        raise InstallerError(f"复制 uv 失败：{target}（{exc}）") from exc
     ctx.log(f"安装 uv：{target}")
     return target
 
 
-def step_python(ctx: Context) -> dict:
+def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
     """2/6 Python + venv + 依赖：pbs → 解包 → uv venv → uv pip install → import 自检。"""
+    existing = existing or {}
+    python_dir = ctx.root / ".python"
+    python_exe = python_dir / "python.exe"
+    venv = ctx.root / ".venv"
+    venv_python = venv / "Scripts" / "python.exe"
+
+    if existing.get("python_runtime_ok") and existing.get("venv_ok"):
+        ctx.skip(2, "安装 Python 运行时与依赖", "已有可用环境，复用（不重复下载 PBS / 依赖）")
+        uv = _ensure_uv(ctx)
+        return {"uv": str(uv), "venv_python": str(venv_python)}
+
     ctx.begin(2, "安装 Python 运行时与依赖")
     uv = _ensure_uv(ctx)
 
-    python_dir = ctx.root / ".python"
-    python_exe = python_dir / "python.exe"
-    if not python_exe.is_file():
+    runtime_ready = (
+        bool(existing.get("python_runtime_ok"))
+        if existing
+        else python_exe.is_file()
+    )
+    if not runtime_ready:
         archive = ctx.data_dir / "cache" / PYTHON_TARBALL_NAME
         urls = [os.environ.get("TOXLIB_PBS_URL") or PBS_PRIMARY, PBS_FALLBACK]
-        download_first(urls, archive, ctx)
+        download_first(urls, archive, ctx, expected_sha256=PBS_SHA256)
+        ctx.check()
         ctx.log("解包 Python 运行时（python-build-standalone）…")
-        extract_tar_gz(archive, python_dir, strip=1)
+        try:
+            extract_tar_gz(
+                archive, python_dir, strip=1, cancel_event=ctx.cancel_event
+            )
+        except InstallerError:
+            if ctx.cancel_event.is_set() and python_dir.exists():
+                try:
+                    shutil.rmtree(python_dir)
+                except OSError:
+                    pass
+            raise
+    else:
+        ctx.log("复用已有 Python 运行时（跳过 PBS 下载）")
     if not python_exe.is_file():
         raise InstallerError(f"解包后没有找到解释器：{python_exe}")
 
-    venv = ctx.root / ".venv"
-    venv_python = venv / "Scripts" / "python.exe"
-    if not venv_python.is_file():
-        ctx.log("创建虚拟环境（uv venv）…")
-        _run([str(uv), "venv", "--python", str(python_exe), str(venv)], cwd=ctx.root, timeout=600)
-    if not venv_python.is_file():
-        raise InstallerError(f"uv venv 没有生成解释器：{venv_python}")
-
-    rc, _out = _run_capture([str(venv_python), "-c", "import webview, numpy, matplotlib"])
-    if rc != 0:
-        ctx.log("安装项目依赖（uv pip install -e .[analysis] pywebview）…")
-        indexes = [os.environ.get("TOXLIB_PYPI_INDEX") or TUNA_PYPI, ALIYUN_PYPI]
-        failures = []
-        for index in indexes:
+    venv_ready = bool(existing.get("venv_ok")) if existing else venv_python.is_file()
+    if not venv_ready:
+        if existing and venv.exists():
+            ctx.log("已有虚拟环境探活失败，重建虚拟环境（.venv）…")
             try:
-                _run(
-                    [
-                        str(uv), "pip", "install", "--python", str(venv_python),
-                        "--index-url", index, "-e", ".[analysis]",
-                        f"pywebview=={PYWEBVIEW_VERSION}",
-                    ],
-                    cwd=ctx.root,
-                    timeout=1800,
-                )
-                failures = []
-                break
-            except InstallerError as exc:
-                failures.append(f"{index}：{exc}")
-        if failures:
-            raise InstallerError("应用依赖安装失败（所有源）：\n" + "\n".join(failures))
+                _retry_io(shutil.rmtree, venv, cancel_event=ctx.cancel_event)
+            except OSError as exc:
+                raise InstallerError(f"清理损坏的虚拟环境失败：{venv}（{exc}）") from exc
+        if not venv_python.is_file():
+            ctx.log("创建虚拟环境（uv venv）…")
+            _run(
+                [str(uv), "venv", "--python", str(python_exe), str(venv)],
+                cwd=ctx.root,
+                timeout=600,
+                cancel_event=ctx.cancel_event,
+            )
+        if not venv_python.is_file():
+            raise InstallerError(f"uv venv 没有生成解释器：{venv_python}")
 
-    rc, out = _run_capture(
-        [str(venv_python), "-c", "import webview, numpy, matplotlib; print('deps_ok')"]
-    )
-    if rc != 0 or "deps_ok" not in out:
-        raise InstallerError(
-            "依赖自检失败（import webview/numpy/matplotlib）：" + _tail(out, 800)
+        rc, _out = _run_capture(
+            [str(venv_python), "-c", "import webview, numpy, matplotlib"],
+            cancel_event=ctx.cancel_event,
         )
-    ctx.log(f"依赖自检通过：{out.strip()}")
+        if rc != 0:
+            ctx.log("安装项目依赖（uv pip install -e .[analysis] pywebview）…")
+            indexes = [
+                os.environ.get("TOXLIB_PYPI_INDEX") or TUNA_PYPI,
+                ALIYUN_PYPI,
+            ]
+            failures = []
+            for index in indexes:
+                ctx.check()
+                try:
+                    _run(
+                        [
+                            str(uv), "pip", "install", "--python", str(venv_python),
+                            "--index-url", index, "-e", ".[analysis]",
+                            f"pywebview=={PYWEBVIEW_VERSION}",
+                        ],
+                        cwd=ctx.root,
+                        timeout=1800,
+                        cancel_event=ctx.cancel_event,
+                    )
+                    failures = []
+                    break
+                except InstallerError as exc:
+                    failures.append(f"{index}：{exc}")
+            if failures:
+                raise InstallerError("应用依赖安装失败（所有源）：\n" + "\n".join(failures))
+
+        rc, out = _run_capture(
+            [
+                str(venv_python),
+                "-c",
+                "import webview, numpy, matplotlib; print('deps_ok')",
+            ],
+            cancel_event=ctx.cancel_event,
+        )
+        if rc != 0 or "deps_ok" not in out:
+            raise InstallerError(
+                "依赖自检失败（import webview/numpy/matplotlib）：" + _tail(out, 800)
+            )
+        ctx.log(f"依赖自检通过：{out.strip()}")
+    else:
+        ctx.log("复用已有虚拟环境与依赖（探活通过，跳过 uv venv / uv pip）")
     ctx.end(2)
     return {"uv": str(uv), "venv_python": str(venv_python)}
 
 
-def step_r(ctx: Context) -> dict:
+def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
     """3/6 R + drc：CRAN 官方安装器静默装到 <root>\\r_portable，drc 装进 R 自带 library。"""
-    ctx.begin(3, "安装 R 与 drc")
+    existing = existing or {}
     rscript = ctx.root / "r_portable" / "bin" / "x64" / "Rscript.exe"
-    if not rscript.is_file():
+    library = ctx.root / "r_portable" / "library"
+    rscript_ready = bool(existing.get("rscript_ok")) if existing else rscript.is_file()
+    drc_ready = bool(existing.get("drc_ok")) if existing else (library / "drc").is_dir()
+
+    if rscript_ready and drc_ready:
+        ctx.skip(3, "安装 R 与 drc", "已有可用环境，复用（不重复下载 R 安装器与 drc）")
+        return {"rscript": str(rscript), "drc": "复用"}
+
+    ctx.begin(3, "安装 R 与 drc")
+    if not rscript_ready:
         installer = ctx.data_dir / "cache" / R_INSTALLER_NAME
         urls = [os.environ.get("TOXLIB_R_INSTALLER_URL") or R_PRIMARY, R_FALLBACK]
-        download_first(urls, installer, ctx)
+        download_first(urls, installer, ctx, expected_md5=R_INSTALLER_MD5)
+        ctx.check()
         ctx.log("运行 R 安装器（/VERYSILENT /CURRENTUSER，免管理员）…")
         # Inno Setup：/CURRENTUSER 装到当前用户、不弹 UAC；/DIR 指定 <root>\r_portable。
         rc, out = _run_capture(
@@ -764,35 +1559,45 @@ def step_r(ctx: Context) -> dict:
                 f"/DIR={ctx.root / 'r_portable'}", "/COMPONENTS=main,x64", "/NORESTART",
             ],
             timeout=1800,
+            cancel_event=ctx.cancel_event,
         )
         # Inno：0 成功；3010 成功但需重启。其余视为失败。
         if rc not in (0, 3010):
             raise InstallerError(f"R 安装失败（退出码 {rc}）：{_tail(out, 800)}")
+    else:
+        ctx.log("复用已有 R 运行时（跳过 R 安装器下载与安装）")
     if not rscript.is_file():
         raise InstallerError(f"R 安装后没有找到 Rscript：{rscript}")
 
-    library = ctx.root / "r_portable" / "library"
     if not (library / "drc").is_dir():
         repos = [os.environ.get("TOXLIB_CRAN_REPO") or CRAN_PRIMARY, CRAN_FALLBACK]
         # dependencies 只取 Depends/Imports/LinkingTo，不要 TRUE（会多拉 Suggests）。
         failures = []
         for repo in repos:
+            ctx.check()
             code = (
                 f'install.packages("drc", lib="{library.as_posix()}", '
                 f'repos="{repo}", '
                 'dependencies=c("Depends","Imports","LinkingTo"))'
             )
             ctx.log(f"安装 drc（CRAN：{repo}）…")
-            rc, out = _run_capture([str(rscript), "--vanilla", "-e", code], timeout=2400)
+            rc, out = _run_capture(
+                [str(rscript), "--vanilla", "-e", code],
+                timeout=2400,
+                cancel_event=ctx.cancel_event,
+            )
             if rc == 0 and (library / "drc").is_dir():
                 failures = []
                 break
             failures.append(f"{repo}：{_tail(out, 600)}")
         if failures:
             raise InstallerError("drc 安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures))
+    else:
+        ctx.log("drc 已存在，跳过安装")
 
     rc, out = _run_capture(
-        [str(rscript), "--vanilla", "-e", "cat(as.character(packageVersion('drc')))"]
+        [str(rscript), "--vanilla", "-e", "cat(as.character(packageVersion('drc')))"],
+        cancel_event=ctx.cancel_event,
     )
     if rc != 0 or not out.strip():
         raise InstallerError(f"drc 验收失败：{_tail(out, 600)}")
@@ -857,7 +1662,7 @@ def step_shell(ctx: Context) -> dict:
     legacy_exe = ctx.root / "toxlib.exe"
     if legacy_exe.exists():
         try:
-            legacy_exe.unlink()
+            _retry_io(legacy_exe.unlink, cancel_event=ctx.cancel_event)
             ctx.log(f"已移除旧版单文件薄壳：{legacy_exe}")
         except OSError as exc:
             ctx.log(
@@ -867,13 +1672,25 @@ def step_shell(ctx: Context) -> dict:
     legacy_pointer = ctx.root / "installdir.txt"
     if legacy_pointer.exists():
         try:
-            legacy_pointer.unlink()
+            _retry_io(legacy_pointer.unlink, cancel_event=ctx.cancel_event)
         except OSError:
             pass
-    try:
+
+    def _replace_shell() -> None:
         if target.exists():
-            shutil.rmtree(target)
+            if os.path.islink(str(target)) or (
+                hasattr(os.path, "isjunction") and os.path.isjunction(target)
+            ):
+                if hasattr(os.path, "isjunction") and os.path.isjunction(target):
+                    os.rmdir(target)
+                else:
+                    os.unlink(target)
+            else:
+                shutil.rmtree(target)
         shutil.copytree(source, target)
+
+    try:
+        _retry_io(_replace_shell, cancel_event=ctx.cancel_event)
     except OSError as exc:
         raise InstallerError(f"拷贝薄壳目录失败：{target}（{exc}）") from exc
     exe = target / "toxlib.exe"
@@ -881,7 +1698,15 @@ def step_shell(ctx: Context) -> dict:
         raise InstallerError(f"拷贝薄壳失败：{exe}")
     pointer = target / "installdir.txt"
     # 批①的 dist/toxlib/installdir.txt 写的是构建机路径；这里必须重写为安装根。
-    pointer.write_text(str(ctx.root) + "\n", encoding="utf-8")
+    try:
+        _retry_io(
+            pointer.write_text,
+            str(ctx.root) + "\n",
+            encoding="utf-8",
+            cancel_event=ctx.cancel_event,
+        )
+    except OSError as exc:
+        raise InstallerError(f"写入薄壳指针失败：{pointer}（{exc}）") from exc
     ctx.log(f"薄壳：{exe}")
     ctx.log(f"指针：{pointer} → {ctx.root}")
     ctx.end(4)
@@ -969,7 +1794,12 @@ def step_cli(ctx: Context) -> dict:
         raise InstallerError(
             f"没有找到 CLI 入口：{cli}（uv pip install -e . 应生成 project.scripts）"
         )
-    rc, out = _run_capture([str(cli), "--version"], cwd=ctx.root, timeout=180)
+    rc, out = _run_capture(
+        [str(cli), "--version"],
+        cwd=ctx.root,
+        timeout=180,
+        cancel_event=ctx.cancel_event,
+    )
     if rc != 0:
         raise InstallerError(f"CLI 自检失败（--version 退出码 {rc}）：{_tail(out, 600)}")
     ctx.log(f"CLI：{cli}（{out.strip()}）")
@@ -989,10 +1819,18 @@ def _install_skill_source(source: Path, destination: Path, ctx: Context) -> None
             raise InstallerError(
                 f"{destination} 已存在但缺 SKILL.md；不覆盖，请先手动清理"
             )
-        shutil.rmtree(destination)
         ctx.log(f"刷新 skill 共享源：{destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, destination)
+
+    def _replace_skill_copy() -> None:
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.copytree(source, destination)
+
+    try:
+        _retry_io(_replace_skill_copy, cancel_event=ctx.cancel_event)
+    except OSError as exc:
+        raise InstallerError(f"复制 skill 共享源失败：{destination}（{exc}）") from exc
     ctx.log(f"skill 共享源：{destination}（从 {source} 复制）")
 
 
@@ -1024,12 +1862,15 @@ def _link_project_skill(
             failures.append(f"{dest} 冲突")
         return
     # Windows 建目录链接要提权（符号链接）；junction（mklink /J）免提权。
-    rc, _out = _run_capture(["cmd", "/c", "mklink", "/J", str(dest), str(shared)])
+    rc, _out = _run_capture(
+        ["cmd", "/c", "mklink", "/J", str(dest), str(shared)],
+        cancel_event=ctx.cancel_event,
+    )
     if rc == 0:
         ctx.log(f"[ OK ] {dest} → {shared}（junction）")
     else:
         try:
-            shutil.copytree(shared, dest)
+            _retry_io(shutil.copytree, shared, dest, cancel_event=ctx.cancel_event)
         except OSError as exc:
             ctx.log(f"[FAIL] 建链接与复制都失败：{dest}（{exc}）")
             failures.append(f"{dest}：{exc}")
@@ -1057,21 +1898,82 @@ def step_skill(ctx: Context) -> list[str]:
     return failures
 
 
-def write_installer_config(ctx: Context, version: str) -> Path:
+def write_installer_config(
+    ctx: Context, version: str, *, shortcut: Path | None = None
+) -> Path:
     """写 ``~/.toxlib/installer.json``（不写的话软件内更新不知道装在哪、从哪更新）。"""
     path = config_path()
+    skill_links = [
+        str(Path(project).expanduser() / ".claude" / "skills" / "toxlib")
+        for project in ctx.projects
+    ]
     config = {
         "source": ctx.source,
         "install_dir": str(ctx.root),
         "data_dir": str(ctx.data_dir),
+        "skill_source_dir": str(ctx.skill_source_dir),
         "version": version,
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if skill_links:
+        config["skill_links"] = skill_links
+    if shortcut is not None:
+        config["shortcut"] = str(shortcut)
+    try:
+        _retry_io(
+            path.parent.mkdir,
+            parents=True,
+            exist_ok=True,
+            cancel_event=ctx.cancel_event,
+        )
+    except OSError as exc:
+        raise InstallerError(f"创建配置目录失败：{path.parent}（{exc}）") from exc
     temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temp, path)
+    payload = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    try:
+        _retry_io(
+            temp.write_text, payload, encoding="utf-8", cancel_event=ctx.cancel_event
+        )
+        _retry_io(os.replace, temp, path, cancel_event=ctx.cancel_event)
+    except OSError as exc:
+        _discard_file(temp)
+        raise InstallerError(f"写入安装器配置失败：{path}（{exc}）") from exc
     return path
+
+
+def _uninstaller_source() -> Path | None:
+    """查找随包/构建目录里的独立卸载器 uninstaller.exe。"""
+    embedded = _resource_path("uninstaller.exe")
+    if embedded is not None:
+        return embedded
+    explicit = os.environ.get("TOXLIB_UNINSTALLER_EXE")
+    if explicit and Path(explicit).is_file():
+        return Path(explicit)
+    here = Path(__file__).resolve().parent / "uninstaller.exe"
+    if here.is_file():
+        return here
+    fallback = Path(__file__).resolve().parents[3] / "dist" / "uninstaller.exe"
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+def _install_uninstaller(ctx: Context) -> Path | None:
+    """把独立卸载器复制到安装根 ``<root>\\uninstaller.exe``（只放安装目录内）。"""
+    source = _uninstaller_source()
+    if source is None:
+        ctx.log(
+            "提示：安装器里没有内嵌 uninstaller.exe，跳过安装卸载器"
+            "（请用 build-installer.py 重新构建）"
+        )
+        return None
+    target = ctx.root / "uninstaller.exe"
+    try:
+        _retry_io(shutil.copy2, source, target, cancel_event=ctx.cancel_event)
+    except OSError as exc:
+        raise InstallerError(f"复制卸载器失败：{target}（{exc}）") from exc
+    ctx.log(f"卸载器：{target}")
+    return target
 
 
 def run_steps(ctx: Context) -> dict:
@@ -1079,11 +1981,27 @@ def run_steps(ctx: Context) -> dict:
     ctx.root.mkdir(parents=True, exist_ok=True)
     ctx.data_dir.mkdir(parents=True, exist_ok=True)
     ctx.check()
+    ctx.log("检测已有安装环境…")
+    existing = detect_existing_environment(ctx)
+    if existing.get("config_points_to_root"):
+        ctx.log("检测到已有安装记录（installer.json 指向当前安装根）")
+    if existing["reuse_dependencies"]:
+        ctx.log(
+            "检测到已有环境，复用依赖，仅更新 toxlib 包"
+            "（跳过 Python 运行时与 R/drc 依赖下载）"
+        )
+    elif any(
+        existing.get(key)
+        for key in ("python_runtime_ok", "venv_ok", "rscript_ok", "drc_ok", "shell_ok")
+    ):
+        ctx.log("检测到部分已有环境，仅补齐缺失或损坏的依赖")
+    else:
+        ctx.log("未检测到可复用的已有环境，执行完整安装")
     package = step_package(ctx)
     ctx.check()
-    step_python(ctx)
+    step_python(ctx, existing=existing)
     ctx.check()
-    step_r(ctx)
+    step_r(ctx, existing=existing)
     ctx.check()
     step_shell(ctx)
     ctx.check()
@@ -1092,20 +2010,73 @@ def run_steps(ctx: Context) -> dict:
     failures = step_skill(ctx)
     config = write_installer_config(ctx, package["version"])
     ctx.log(f"安装器配置已写入：{config}")
+    _install_uninstaller(ctx)
     if failures:
         raise InstallerError("skill 步骤有失败：" + "；".join(failures))
     # 六步之外的收尾：可选的桌面快捷方式（失败只提示，绝不影响安装结果）。
-    _maybe_create_shortcut(ctx)
+    shortcut = _maybe_create_shortcut(ctx)
+    if shortcut is not None:
+        try:
+            write_installer_config(ctx, package["version"], shortcut=shortcut)
+        except InstallerError as exc:
+            ctx.log(f"提示：记录快捷方式路径失败（{exc}）；安装不受影响")
     return {"ok": True, "version": package["version"], "root": str(ctx.root)}
 
 
 # --------------------------------------------------------------------------- #
 # 入口：--yes（非交互）与 tkinter 图形界面
 # --------------------------------------------------------------------------- #
+def _format_bytes_size(value: int) -> str:
+    value = max(0, int(value or 0))
+    if value < 1024:
+        return f"{value} B"
+    size = float(value)
+    for unit in ("KB", "MB", "GB", "TB"):
+        size /= 1024.0
+        if size < 1024.0 or unit == "TB":
+            return f"{size:.2f} {unit}"
+    return f"{value} B"
+
+
+def _format_bytes_progress(done: int, total: int) -> str:
+    done = max(0, int(done or 0))
+    total = max(0, int(total or 0))
+    if total > 0:
+        percent = min(100, int(done * 100 / total))
+        return (
+            f"已下载 {_format_bytes_size(done)} / {_format_bytes_size(total)}"
+            f"（{percent}%）"
+        )
+    return f"已下载 {_format_bytes_size(done)}"
+
+
+def _make_byte_progress_logger(log, *, interval: float = 1.0):
+    """--yes / CLI 模式的字节进度：按时间节流写日志。"""
+    state = {"last_time": 0.0, "last_done": -1}
+
+    def report(done: int, total: int) -> None:
+        done = max(0, int(done or 0))
+        total = max(0, int(total or 0))
+        if done == 0:
+            state["last_time"] = 0.0
+            state["last_done"] = -1
+            return
+        now = time.monotonic()
+        finished = total > 0 and done >= total
+        due = state["last_time"] == 0.0 or (now - state["last_time"]) >= interval
+        if done != state["last_done"] and (due or finished):
+            log(f"  下载进度：{_format_bytes_progress(done, total)}")
+            state["last_time"] = now
+            state["last_done"] = done
+
+    return report
+
+
 def run_cli(ctx: Context, log) -> int:
     """``--yes``：进度走 ``log``（stdout + ``--log-file``），不依赖 stdout 重定向。"""
     ctx._log_fn = log  # type: ignore[attr-defined]
     ctx._progress_fn = lambda done, total: None  # type: ignore[attr-defined]
+    ctx._byte_progress_fn = _make_byte_progress_logger(log)  # type: ignore[attr-defined]
     try:
         result = run_steps(ctx)
     except InstallerError as exc:
@@ -1184,6 +2155,9 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     ctx._log_fn = lambda message: events.put(("log", message))  # type: ignore[attr-defined]
     ctx._progress_fn = lambda done, total: events.put(  # type: ignore[attr-defined]
         ("progress", done, total)
+    )
+    ctx._byte_progress_fn = lambda done, total: events.put(  # type: ignore[attr-defined]
+        ("byte_progress", done, total)
     )
 
     # 测试缝（b-936）：只在显式设环境变量时生效，双击 / 命令行常规运行零影响。
@@ -1295,6 +2269,9 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     status = tk.Label(progress, text="准备开始…", anchor="w")
     status.pack(fill="x", padx=14)
 
+    byte_status = tk.Label(progress, text="下载进度：—", anchor="w", fg="#555555")
+    byte_status.pack(fill="x", padx=14)
+
     log_box = scrolledtext.ScrolledText(progress, height=18, state="disabled", wrap="word")
     log_box.pack(fill="both", expand=True, padx=14, pady=8)
 
@@ -1381,7 +2358,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     def cancel() -> None:
         ctx.cancel_event.set()
         cancel_button.configure(state="disabled")
-        append("正在取消…（当前下载 / 安装结束后停止）")
+        append("正在取消…（立即中断当前下载 / 安装并清理临时文件）")
 
     def close() -> None:
         if not state["started"]:
@@ -1402,6 +2379,11 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 elif kind == "progress":
                     bar.configure(value=item[1])
                     status.configure(text=f"进度：{item[1]}/{item[2]}")
+                    byte_status.configure(text="下载进度：—")
+                elif kind == "byte_progress":
+                    byte_status.configure(
+                        text=f"下载进度：{_format_bytes_progress(item[1], item[2])}"
+                    )
                 elif kind == "done":
                     state["code"] = EXIT_OK
                     state["running"] = False

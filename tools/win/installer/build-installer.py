@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -38,11 +39,15 @@ HERE = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 WORK = ROOT / "build" / "installer"
 ENTRY = HERE / "installer.py"
+UNINSTALLER_ENTRY = HERE / "uninstaller.py"
 ICON_SRC = ROOT / "tools" / "mac" / "launcher" / "AppIcon.png"
 ICO_GEN = ROOT / "tools" / "win" / "ico_gen.py"
 LAUNCHER_DIR = DIST / "toxlib"
 UV_EXE = DIST / "uv.exe"
 UV_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple/uv/"
+UV_WHEEL_PATTERN = re.compile(
+    r'href="([^"]*uv-[0-9][^"]*-py3-none-win_amd64\.whl[^"]*)"'
+)
 
 
 def _version() -> str:
@@ -114,26 +119,52 @@ def _build_icon(target: Path) -> bool:
     return result.returncode == 0 and target.is_file()
 
 
+def _parse_uv_wheel(index_html: str, index_url: str = UV_INDEX) -> tuple[str, str] | None:
+    """从 PyPI simple 索引取 last win_amd64 wheel 的 URL 与 ``#sha256=``。"""
+    matches = UV_WHEEL_PATTERN.findall(index_html or "")
+    if not matches:
+        return None
+    raw = matches[-1]
+    url_part, _, fragment = raw.partition("#")
+    sha_match = re.search(r"(?:^|[&#])sha256=([0-9a-fA-F]{64})", fragment or raw)
+    if not sha_match:
+        return None
+    return urljoin(index_url, url_part), sha_match.group(1).lower()
+
+
 def _download_uv_wheel(target: Path) -> bool:
-    """从 TUNA PyPI 取 uv 的 win_amd64 wheel，解出 uv.exe 缓存到 dist。"""
+    """从 TUNA PyPI 取 uv 的 win_amd64 wheel，按索引 sha256 校验后解出 uv.exe。"""
     try:
         with urllib.request.urlopen(UV_INDEX, timeout=30) as response:
             index = response.read().decode("utf-8", "replace")
     except (urllib.error.URLError, OSError) as exc:
         print(f"提示：取 uv 简单索引失败（{exc}）")
         return False
-    matches = re.findall(r'href="([^"]*uv-[0-9][^"]*-py3-none-win_amd64\.whl[^"]*)"', index)
-    if not matches:
-        print("提示：简单索引里没找到 uv 的 win_amd64 wheel")
+    parsed = _parse_uv_wheel(index)
+    if parsed is None:
+        print("提示：简单索引里没找到 uv 的 win_amd64 wheel，或缺少 sha256 校验值")
         return False
-    wheel_url = urljoin(UV_INDEX, matches[-1].split("#", 1)[0])
+    wheel_url, expected_sha = parsed
     handle_fd, temp_name = tempfile.mkstemp(prefix="uv-", suffix=".whl", dir=str(target.parent))
     os.close(handle_fd)
     temp = Path(temp_name)
     try:
-        print(f"下载 uv wheel：{wheel_url}")
+        print(f"下载 uv wheel：{wheel_url}（sha256 {expected_sha}）")
+        digest = hashlib.sha256()
         with urllib.request.urlopen(wheel_url, timeout=120) as response, temp.open("wb") as out:
-            shutil.copyfileobj(response, out)
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+        actual_sha = digest.hexdigest().lower()
+        if actual_sha != expected_sha:
+            print(
+                f"提示：uv wheel sha256 校验失败（期望 {expected_sha}，实际 {actual_sha}）",
+                file=sys.stderr,
+            )
+            return False
         with zipfile.ZipFile(temp) as wheel:
             members = [n for n in wheel.namelist() if n.endswith("scripts/uv.exe")]
             if not members:
@@ -169,6 +200,49 @@ def _ensure_uv() -> Path | None:
         print(f"uv：已下载到 {UV_EXE}")
         return UV_EXE
     return None
+
+
+def _build_uninstaller(
+    python: str, dist: Path, work: Path, icon: Path | None
+) -> Path | None:
+    """构建独立图形卸载器 ``dist/uninstaller.exe``（随后内嵌进安装器）。"""
+    if not UNINSTALLER_ENTRY.is_file():
+        print(f"缺少 {UNINSTALLER_ENTRY}", file=sys.stderr)
+        return None
+    command = [
+        python,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--windowed",
+        "--noupx",
+        "--bootloader-ignore-signals",
+        "--name",
+        "uninstaller",
+        "--distpath",
+        str(dist),
+        "--workpath",
+        str(work / "build-uninstaller"),
+        "--specpath",
+        str(work),
+    ]
+    if icon is not None and icon.is_file():
+        command += ["--icon", str(icon)]
+    command.append(str(UNINSTALLER_ENTRY))
+    print("构建卸载器：", " ".join(command))
+    result = subprocess.run(command)
+    if result.returncode != 0:
+        print(
+            f"PyInstaller 构建卸载器失败（退出码 {result.returncode}）", file=sys.stderr
+        )
+        return None
+    out = dist / "uninstaller.exe"
+    if not out.is_file():
+        print(f"构建结束但没找到 {out}", file=sys.stderr)
+        return None
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,6 +302,13 @@ def main(argv: list[str] | None = None) -> int:
     icon = dist / "toxlib-installer.ico"
     has_icon = _build_icon(icon)
 
+    uninstaller = _build_uninstaller(
+        args.python, dist, work, icon if has_icon else None
+    )
+    if uninstaller is None:
+        print("无法构建 uninstaller.exe，终止。", file=sys.stderr)
+        return 2
+
     version_file = work / "version_info.txt"
     has_version_file = _write_version_file(version_file, version)
 
@@ -256,6 +337,8 @@ def main(argv: list[str] | None = None) -> int:
         "--add-data",
         f"{uv}{os.pathsep}.",
         "--add-data",
+        f"{uninstaller}{os.pathsep}.",
+        "--add-data",
         f"{launcher}{os.pathsep}toxlib",
     ]
     if has_icon:
@@ -278,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  size={exe.stat().st_size}")
     print(f"  version={version}")
     print(f"  icon={'toxlib-installer.ico' if has_icon else '默认'}")
-    print(f"  embedded=[uv.exe, toxlib/]")
+    print(f"  embedded=[uv.exe, uninstaller.exe, toxlib/]")
     return 0
 
 
