@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "kind": "environmental_baseline",
+  "id": "env-dep-01-water-2014",
+  "compound": {
+    "id": "cmp-6781",
+    "name": "邻苯二甲酸二乙酯"
+  },
+  "medium": "water",
+  "site": "太湖流域（65 点位，T1–T36、R1–R29）",
+  "sampled_at": "2014-12",
+  "concentration": 0.72,
+  "unit": "µg/L",
+  "source": {
+    "doi": "10.1016/j.ecoenv.2019.01.001",
+    "title": "Exposure and ecological risk of phthalate esters in the Taihu Lake basin, China",
+    "year": 2019
+  },
+  "doi_check": {
+    "doi": "10.1016/j.ecoenv.2019.01.001",
+    "verdict": "exists",
+    "checked_at": "2026-12-15T00:00:00Z",
+    "source": "crossref"
+  },
+  "notes": "Gao et al. (2019) Table 2：太湖流域 2014 年 12 月 65 个点位表层水（1 m 深，0.45 μm 玻璃纤维滤膜过滤）DEP 算术均值 0.720 μg/L，中位 0.580 μg/L，范围 0.0800–4.79 μg/L（§2.2 采样）。示例项目用于环境暴露页教学演示；沉积物均值见 env-dep-02-sediment-2014。",
+  "archived": false
+}

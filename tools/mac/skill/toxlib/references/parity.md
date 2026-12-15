@@ -116,6 +116,7 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 | 91 | 参考文档（规范 / PubChem） | 参考栏 | — | exempt | 静态资料 |
 | 92 | external run | 外部命令 | `toxlib external run` | parity | |
 | 93 | external cancel | 外部命令 | — | defer | CLI 靠 `--timeout` 杀进程树 |
+| 94 | 应用图标自定义 | 设置 → 关于 | — | exempt | 纯 GUI 交互（`GET/POST /api/app/icon`、`POST /api/app/icon/shortcut`）；b-1033 |
 
 ## 待办与降级（按状态归拢）
 
@@ -130,7 +131,7 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
   - 理由：#45/#67 是绘图/导出后端，插件化后由插件提供；#88 依赖 macOS `swiftc`、
     Windows 侧无对等物；#89 反馈是 UI 会话；#93 CLI 无长驻进程，取消靠 `--timeout`。
   - 代价：AI 侧暂时无法产出板图 SVG、分析 xlsx/prism，需要时回 GUI 点。
-- **exempt（16 项）**：纯交互、会话态、OS 原生或仅后端 API，不属于数据能力缺口；
+- **exempt（17 项）**：纯交互、会话态、OS 原生或仅后端 API，不属于数据能力缺口；
   底层数据能力已在其余行判定。
 
 ## 防过时

@@ -4,19 +4,20 @@
   "groups": [
     {
       "id": "G1",
-      "name": "对照组",
-      "type": "SC",
+      "name": "G1 空白对照",
+      "type": "样品",
       "replicate_count": 3,
       "direction": "row_major",
       "members": [
         "A1",
         "A2",
         "A3"
-      ]
+      ],
+      "design_group_id": "G1"
     },
     {
       "id": "G2",
-      "name": "处理组",
+      "name": "G2 溶剂对照（DMSO）",
       "type": "样品",
       "replicate_count": 3,
       "direction": "row_major",
@@ -24,33 +25,139 @@
         "B1",
         "B2",
         "B3"
-      ]
+      ],
+      "design_group_id": "G2"
+    },
+    {
+      "id": "G3",
+      "name": "G3 低浓度 Low",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "C1",
+        "C2",
+        "C3"
+      ],
+      "design_group_id": "G3"
+    },
+    {
+      "id": "G4",
+      "name": "G4 中浓度 Medium",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "D1",
+        "D2",
+        "D3"
+      ],
+      "design_group_id": "G4"
+    },
+    {
+      "id": "G5",
+      "name": "G5 高浓度 High",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "E1",
+        "E2",
+        "E3"
+      ],
+      "design_group_id": "G5"
     }
   ],
   "wells": [
     {
       "well": "A1",
-      "group_id": "G1"
+      "group_id": "G1",
+      "well_type": "样品",
+      "note": "G1 空白对照"
     },
     {
       "well": "A2",
-      "group_id": "G1"
+      "group_id": "G1",
+      "well_type": "样品",
+      "note": "G1 空白对照"
     },
     {
       "well": "A3",
-      "group_id": "G1"
+      "group_id": "G1",
+      "well_type": "样品",
+      "note": "G1 空白对照"
     },
     {
       "well": "B1",
-      "group_id": "G2"
+      "group_id": "G2",
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）"
     },
     {
       "well": "B2",
-      "group_id": "G2"
+      "group_id": "G2",
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）"
     },
     {
       "well": "B3",
-      "group_id": "G2"
+      "group_id": "G2",
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）"
+    },
+    {
+      "well": "C1",
+      "group_id": "G3",
+      "well_type": "样品",
+      "note": "G3 低浓度 Low"
+    },
+    {
+      "well": "C2",
+      "group_id": "G3",
+      "well_type": "样品",
+      "note": "G3 低浓度 Low"
+    },
+    {
+      "well": "C3",
+      "group_id": "G3",
+      "well_type": "样品",
+      "note": "G3 低浓度 Low"
+    },
+    {
+      "well": "D1",
+      "group_id": "G4",
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium"
+    },
+    {
+      "well": "D2",
+      "group_id": "G4",
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium"
+    },
+    {
+      "well": "D3",
+      "group_id": "G4",
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium"
+    },
+    {
+      "well": "E1",
+      "group_id": "G5",
+      "well_type": "样品",
+      "note": "G5 高浓度 High"
+    },
+    {
+      "well": "E2",
+      "group_id": "G5",
+      "well_type": "样品",
+      "note": "G5 高浓度 High"
+    },
+    {
+      "well": "E3",
+      "group_id": "G5",
+      "well_type": "样品",
+      "note": "G5 高浓度 High"
     }
   ],
   "name": "急性毒性示例板",

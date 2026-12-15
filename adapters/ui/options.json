@@ -25,7 +25,8 @@
   "palette.group": {
     "tool": "功能",
     "object": "实验与板",
-    "run": "运行记录"
+    "run": "运行记录",
+    "tour": "教程"
   },
   "acute.scale": {
     "10": "log10",

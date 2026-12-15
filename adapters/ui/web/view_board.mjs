@@ -12,6 +12,16 @@ registerView({
     'group.order_within_group', 'group.type', 'replicate_index', 'bio_repeats',
     'group.tech_repeats', 'shell.design.groups', 'on_conflict',
   ],
+  habits: [
+    'habit.board.select',
+    'habit.board.segment_edit',
+    'habit.board.copy_paste',
+    'habit.board.undo_redo',
+    'habit.board.delete',
+    'habit.board.focus',
+    'habit.board.row_col',
+    'habit.board.context',
+  ],
   tool: {
     order: 3,
     labelCode: 'shell.tool.board',

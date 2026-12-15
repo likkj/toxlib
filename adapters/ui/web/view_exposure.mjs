@@ -1,4 +1,4 @@
-/* 环境暴露基准视图（b-522）：树「试剂」分组下的常驻入口。 */
+/* 环境暴露数据库视图（b-1051）：保留旧 id/section 兼容，只读筛选 / 列表 / 详情。 */
 import { registerView, statusCode } from './view_registry.mjs';
 
 registerView({

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "analysis_id": "SAMPLE-AN-QPCR-01",
-  "created_at": "2026-12-14T07:56:17+00:00",
+  "created_at": "2026-12-01T08:00:00+00:00",
   "method": "qpcr_figures",
   "method_version": "1.0.0",
   "experiment": "SAMPLE-QPCR-01",
@@ -9,34 +9,32 @@
     "SAMPLE-REC-QPCR-01"
   ],
   "params": {},
-  "warnings": [
-    "这条记录的 refs.raw 为空：没有原始 .xls，熔解曲线与扩增曲线只能出占位图"
-  ],
+  "warnings": [],
   "has_figure": true,
   "artifacts": [
     {
       "name": "stats.json",
       "path": "stats.json",
-      "sha256": "bac66523189003c7166a5caef60be038831af638ca3f111e4d3b29bcff650f5c",
-      "size": 1458
+      "sha256": "e060d9db55b85df9a7e886603e1067ad4b3de827d14f21acbe43ea5fc41de7bd",
+      "size": 3014
     },
     {
       "name": "figures/relative_expression.svg",
       "path": "figures/relative_expression.svg",
-      "sha256": "f73fd72578e68c9ede7456bb2bfb72c54423d9105be70dbe7ccdfed490e47303",
-      "size": 12565
+      "sha256": "26df1080e8e4c816b5b18accecd0047c32285316f53ea4283ffe9b2fb932e389",
+      "size": 14492
     },
     {
       "name": "figures/melt_curves.svg",
       "path": "figures/melt_curves.svg",
-      "sha256": "ca9a6466db6098d9fdc54e16bc70017c496fc674c5e96e95eb1d341eb1978e43",
-      "size": 1287
+      "sha256": "7a451f767eec76fa42ae1e18b37c4cdb3543ed5534fe0b396198630ef854525d",
+      "size": 349132
     },
     {
       "name": "figures/amplification_curves.svg",
       "path": "figures/amplification_curves.svg",
-      "sha256": "1c9a4f743ce051fe65c202f9c8c3931b9073455c12fd4363bfa560587656e87f",
-      "size": 1286
+      "sha256": "3a25e237ff87ed373d888ea3e80e6cb67d930fdc0e4271f276ec7ec25aae5c98",
+      "size": 173696
     }
   ],
   "figures": [

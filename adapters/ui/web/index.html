@@ -27,9 +27,10 @@
           <li role="none"><button type="button" role="menuitem" data-action="welcome" data-context="always">欢迎</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="open-folder" data-context="always">打开文件夹…</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="new-project" data-context="always">新建项目…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="close-project" data-context="project">关闭项目</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="export-project" data-context="project">导出项目包…</button></li>
+          <li class="menu-separator" role="separator"></li>
           <li role="none"><button type="button" role="menuitem" data-action="import-project" data-context="always">导入项目包…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="export-project" data-context="project">导出项目包…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="close-project" data-context="project">关闭项目</button></li>
         </ul>
       </div>
       <div class="menu">
@@ -44,8 +45,8 @@
         <button type="button" class="menu-trigger" data-menu="view" aria-haspopup="true" aria-expanded="false">视图</button>
         <ul class="menu-list" role="menu" hidden="hidden">
           <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="true" data-action="toggle-explorer" data-context="always">资源管理器</button></li>
-          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-panel" data-context="always">底部面板</button></li>
           <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-right-panel" data-context="always">右侧栏</button></li>
+          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-panel" data-context="always">底部面板</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="welcome" data-context="always">欢迎</button></li>
         </ul>
       </div>
@@ -54,17 +55,19 @@
         <ul class="menu-list" role="menu" hidden="hidden">
           <li role="none"><button type="button" role="menuitem" data-action="new-experiment" data-context="project">新建实验…</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="new-plate" data-context="experiment">新建板…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="reagent" data-context="calculator">计算试剂</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="qpcr" data-context="experiment">qPCR 分析</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="run" data-context="experiment">运行</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="overview" data-context="experiment">实验概览</button></li>
+          <li class="menu-separator" role="separator"></li>
+          <li role="none"><button type="button" role="menuitem" data-action="reagent" data-context="calculator">计算试剂</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="qpcr" data-context="experiment">qPCR 分析</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="rename" data-context="selected">重命名</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="detach" data-context="plate">从实验移出</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="reveal" data-context="project">在文件夹中显示</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="delete-experiment" data-context="experiment">删除实验…</button></li>
+          <li class="menu-separator" role="separator"></li>
           <li role="none"><button type="button" role="menuitem" data-action="export-csv" data-context="plate_groups">导出 7 列 CSV</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="export-svg" data-context="plate">导出 SVG</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="export-labels" data-context="plate">导出标签映射</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="detach" data-context="plate">从实验移出</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="reveal" data-context="project">在文件夹中显示</button></li>
         </ul>
       </div>
       <div class="menu">
@@ -77,17 +80,18 @@
       <div class="menu">
         <button type="button" class="menu-trigger" data-tour="tour-menu-help" data-menu="help" aria-haspopup="true" aria-expanded="false">帮助</button>
         <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitem" data-action="about" data-context="always">关于 toxlib</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="shortcuts" data-context="always">快捷键</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="feedback" data-context="always">使用体验反馈…</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="tour-help" data-context="always">新手教程…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="shortcuts" data-context="always">快捷键</button></li>
+          <li class="menu-separator" role="separator"></li>
+          <li role="none"><button type="button" role="menuitem" data-action="feedback" data-context="always">使用体验反馈…</button></li>
           <li role="none"><button type="button" role="menuitem" data-action="reset-sample" data-context="always">重置示例项目…</button></li>
+          <li role="none"><button type="button" role="menuitem" data-action="about" data-context="always">关于 toxlib</button></li>
         </ul>
       </div>
       </nav>
     </div>
     <div class="titlebar-center">
-      <button type="button" id="palette-open" class="palette-open-btn" aria-label="搜索功能与运行记录" title="搜索（Ctrl+F）">⌕ 搜索</button>
+      <button type="button" id="palette-open" class="palette-open-btn" aria-label="搜索功能、实验、运行与教程" title="搜索（Ctrl+F）">⌕ 搜索</button>
     </div>
     <div class="titlebar-right">
       <span id="title-badge" class="badge" hidden="hidden">只读</span>
@@ -103,18 +107,18 @@
   <div id="command-palette" class="command-palette" aria-label="命令面板">
     <div class="command-palette-box">
       <div class="field command-palette-field">
-        <label for="command-palette-input" class="sr-only">搜索功能、实验与运行记录</label>
+        <label for="command-palette-input" class="sr-only">搜索功能、实验、运行与教程</label>
         <input
           id="command-palette-input"
           type="text"
           role="combobox"
           aria-autocomplete="list"
           aria-expanded="false"
-          placeholder="搜索功能、实验、运行记录…"
+          placeholder="搜索功能、实验、运行、教程…"
           autocomplete="off"
           spellcheck="false"
         />
-        <p class="hint sr-only">输入关键词筛选四类条目</p>
+        <p class="hint sr-only">输入关键词筛选功能、实验、运行与教程</p>
       </div>
       <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="搜索结果"></ul>
       <p id="command-palette-empty" class="palette-empty" hidden="hidden"></p>
@@ -1033,86 +1037,135 @@
           </div>
         </section>
 
-        <!-- 环境暴露基准（b-425） -->
-        <section id="view-exposure" class="editor-view" role="tabpanel" aria-label="环境暴露基准">
+        <!-- 环境暴露登记（b-1051，原环境暴露基准视图拆分） -->
+        <section id="view-exposure-register" class="editor-view" role="tabpanel" aria-label="环境暴露登记">
           <div class="view-head">
-            <h2>环境暴露基准</h2>
-            <p class="hint">把实测环境浓度换到统一口径，给出基准与建议倍数；经验式标出处与适用域，超出范围会提示。</p>
+            <h2>环境暴露登记</h2>
+            <p class="hint">把实测环境浓度按介质登记成环境基准；基准写入跨项目共享库，便于在多个项目间复用。</p>
+          </div>
+          <div id="exposure-config-hint" class="notice" role="status" hidden="hidden">
+            <p>请先在设置 → 存储位置 里选择跨项目共享库位置</p>
+            <p class="hint">登记的环境基准写进共享库，才能在多个项目间复用。</p>
+            <button type="button" id="exposure-open-settings">去设置</button>
           </div>
           <div class="view-body exposure-body">
             <h3>登记环境基准</h3>
-            <div class="field" data-field="exposure.add.compound">
-              <label for="exposure-add-compound">化合物编号</label>
-              <input id="exposure-add-compound" type="text" placeholder="cmp-1234" />
-              <p class="hint">化合物 id，如 cmp-1234</p>
-            </div>
-            <div class="field" data-field="exposure.add.name">
-              <label for="exposure-add-name">化合物名称</label>
-              <input id="exposure-add-name" type="text" placeholder="苯并[a]芘" />
-              <p class="hint">名称快照</p>
-            </div>
-            <div class="field" data-field="exposure.add.medium">
-              <label for="exposure-add-medium">介质</label>
-              <select id="exposure-add-medium">
-                <option value="water">水体</option>
-                <option value="sediment" selected="selected">沉积物</option>
-                <option value="pore_water">孔隙水</option>
-                <option value="soil">土壤</option>
-                <option value="biota">生物体</option>
-              </select>
-              <p class="hint">实测介质</p>
-            </div>
-            <div class="field" id="exposure-add-conc-host"></div>
-            <div class="field" data-field="exposure.add.site">
-              <label for="exposure-add-site">点位</label>
-              <input id="exposure-add-site" type="text" placeholder="例如 S03" />
-              <p class="hint">采样点位，可留空</p>
-            </div>
-            <div class="field" data-field="exposure.add.date">
-              <label for="exposure-add-date">采样时间</label>
-              <input id="exposure-add-date" type="text" placeholder="2026-11-18" />
-              <p class="hint">YYYY-MM-DD，可留空</p>
-            </div>
-            <div class="field" data-field="exposure.add.doi">
-              <label for="exposure-add-doi">文献 DOI</label>
-              <input id="exposure-add-doi" type="text" placeholder="10.1021/…" />
-              <p class="hint">可留空；保存时校验</p>
+            <div data-tour="tour-exposure-register-form">
+              <div class="field" data-field="exposure.add.compound">
+                <label for="exposure-add-compound">化合物编号</label>
+                <input id="exposure-add-compound" type="text" placeholder="cmp-1234" />
+                <p class="hint">化合物 id，如 cmp-1234</p>
+              </div>
+              <div class="field" data-field="exposure.add.name">
+                <label for="exposure-add-name">化合物名称</label>
+                <input id="exposure-add-name" type="text" placeholder="苯并[a]芘" />
+                <p class="hint">名称快照</p>
+              </div>
+              <div class="field" data-field="exposure.add.medium">
+                <label for="exposure-add-medium">介质</label>
+                <select id="exposure-add-medium">
+                  <option value="water">水体</option>
+                  <option value="sediment" selected="selected">沉积物</option>
+                  <option value="pore_water">孔隙水</option>
+                  <option value="soil">土壤</option>
+                  <option value="biota">生物体</option>
+                </select>
+                <p class="hint">实测介质</p>
+              </div>
+              <div class="field" id="exposure-add-conc-host"></div>
+              <div class="field" data-field="exposure.add.site">
+                <label for="exposure-add-site">点位</label>
+                <input id="exposure-add-site" type="text" placeholder="例如 S03" />
+                <p class="hint">采样点位，可留空</p>
+              </div>
+              <div class="field" data-field="exposure.add.date">
+                <label for="exposure-add-date">采样时间</label>
+                <input id="exposure-add-date" type="text" placeholder="2026-11-18" />
+                <p class="hint">YYYY-MM-DD，可留空</p>
+              </div>
+              <div class="field" data-field="exposure.add.doi">
+                <label for="exposure-add-doi">文献 DOI</label>
+                <input id="exposure-add-doi" type="text" placeholder="10.1021/…" />
+                <p class="hint">可留空；保存时校验</p>
+              </div>
             </div>
             <div class="row">
               <button type="button" data-tour="tour-exposure-add" id="exposure-add">登记基准</button>
             </div>
-            <h3>换算与建议倍数</h3>
-            <div class="field" data-field="exposure.filter.site">
-              <label for="exposure-filter-site">按点位筛选</label>
-              <input id="exposure-filter-site" type="text" placeholder="例如 S03" />
-              <p class="hint">子串匹配，可留空</p>
+            <p id="exposure-register-error" class="field-error" role="alert" hidden="hidden"></p>
+            <div id="exposure-register-result" class="empty-state" data-tour="tour-exposure-register-result">
+              <p>还没有登记结果</p>
+              <p class="hint">填好参数后点「登记基准」</p>
             </div>
-            <div class="field" data-field="exposure.filter.after">
-              <label for="exposure-filter-after">采样时间从</label>
-              <input id="exposure-filter-after" type="text" placeholder="2026-01-01" />
-              <p class="hint">ISO 日期，含当天</p>
+          </div>
+        </section>
+
+        <!-- 环境暴露数据库（b-1051：保留旧 view id exposure / view-exposure 兼容） -->
+        <section id="view-exposure" class="editor-view" role="tabpanel" aria-label="环境暴露数据库">
+          <div class="view-head">
+            <h2>环境暴露数据库</h2>
+            <p class="hint">只读浏览环境基准：按点位 / 采样时间筛选并查看详情；实测浓度换算统一口径请用环境暴露换算页。</p>
+          </div>
+          <div class="view-body exposure-body">
+            <div data-tour="tour-exposure-filter">
+              <div class="field" data-field="exposure.filter.site">
+                <label for="exposure-filter-site">按点位筛选</label>
+                <input id="exposure-filter-site" type="text" placeholder="例如 S03" />
+                <p class="hint">子串匹配，可留空</p>
+              </div>
+              <div class="field" data-field="exposure.filter.after">
+                <label for="exposure-filter-after">采样时间从</label>
+                <input id="exposure-filter-after" type="text" placeholder="YYYY-MM 或 YYYY-MM-DD" />
+                <p class="hint">YYYY-MM 或 YYYY-MM-DD，留空不限</p>
+              </div>
+              <div class="field" data-field="exposure.filter.before">
+                <label for="exposure-filter-before">采样时间到</label>
+                <input id="exposure-filter-before" type="text" placeholder="YYYY-MM 或 YYYY-MM-DD" />
+                <p class="hint">YYYY-MM 或 YYYY-MM-DD，留空不限</p>
+              </div>
+              <div class="row">
+                <button type="button" id="exposure-filter-apply">按条件筛选</button>
+                <button type="button" id="exposure-filter-clear" class="secondary">清空筛选</button>
+              </div>
             </div>
-            <div class="field" data-field="exposure.filter.before">
-              <label for="exposure-filter-before">采样时间到</label>
-              <input id="exposure-filter-before" type="text" placeholder="2026-12-31" />
-              <p class="hint">ISO 日期，含当天</p>
+            <div data-tour="tour-exposure-list">
+              <table class="data-table exposure-table">
+                <thead>
+                  <tr>
+                    <th>化合物</th>
+                    <th>介质</th>
+                    <th>浓度</th>
+                    <th>点位</th>
+                    <th>采样时间</th>
+                    <th>DOI 状态</th>
+                  </tr>
+                </thead>
+                <tbody id="exposure-table-body"></tbody>
+              </table>
             </div>
-            <div class="row">
-              <button type="button" id="exposure-filter-apply">按条件筛选</button>
+            <p id="exposure-error" class="field-error" role="alert" hidden="hidden"></p>
+            <div id="exposure-detail" class="empty-state" data-tour="tour-exposure-db-detail">
+              <p>还没有选择基准</p>
+              <p class="hint">从上方列表点一行查看详情</p>
             </div>
-            <div class="field" data-field="exposure.baseline">
+          </div>
+        </section>
+
+        <!-- 环境暴露换算（b-1051） -->
+        <section id="view-exposure-convert" class="editor-view" role="tabpanel" aria-label="环境暴露换算">
+          <div class="view-head">
+            <h2>环境暴露换算</h2>
+            <p class="hint">选一条环境基准，填有机碳分数 / Koc / logKow 等参数换算到统一口径并给出建议倍数；经验式标出处与适用域，超出范围会提示。</p>
+          </div>
+          <div class="view-body exposure-body">
+            <div class="field" data-field="exposure.baseline" data-tour="tour-exposure-convert-baseline">
               <label for="exposure-baseline">环境基准</label>
               <select id="exposure-baseline"></select>
               <p class="hint">从基准库选一条</p>
             </div>
-            <div class="field" data-field="exposure.ref.exp">
-              <label for="exposure-ref-exp">引用到实验</label>
-              <select id="exposure-ref-exp"></select>
-              <p class="hint">不选实验时引用到项目级</p>
-            </div>
             <div class="row">
-              <button type="button" id="exposure-ref-apply">引用到实验</button>
-              <button type="button" id="exposure-ref-study">引用到项目</button>
+              <button type="button" id="exposure-reload" class="secondary">重新读取</button>
+              <button type="button" data-tour="tour-exposure-convert" id="exposure-convert">换算</button>
             </div>
             <div class="field" data-field="exposure.foc">
               <label for="exposure-foc">有机碳分数</label>
@@ -1154,14 +1207,39 @@
               <input id="exposure-level-doi" type="text" placeholder="10.1021/…" />
               <p class="hint">另填定量文献；与来源 DOI 同形状落盘</p>
             </div>
-            <div class="row">
-              <button type="button" id="exposure-reload">重新读取</button>
-              <button type="button" data-tour="tour-exposure-convert" id="exposure-convert">换算</button>
-            </div>
-            <p id="exposure-error" class="field-error" role="alert" hidden="hidden"></p>
-            <div id="exposure-detail" class="empty-state">
-              <p>还没有选择基准</p>
+            <p id="exposure-convert-error" class="field-error" role="alert" hidden="hidden"></p>
+            <div id="exposure-convert-result" class="empty-state">
+              <p>还没有换算结果</p>
               <p class="hint">选一条基准后点「换算」</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 环境暴露引用（b-1051） -->
+        <section id="view-exposure-reference" class="editor-view" role="tabpanel" aria-label="环境暴露引用">
+          <div class="view-head">
+            <h2>环境暴露引用</h2>
+            <p class="hint">选一条环境基准，引用到某个实验或当前项目；引用保存基准 id 与引用时快照。</p>
+          </div>
+          <div class="view-body exposure-body">
+            <div class="field" data-field="exposure.baseline" data-tour="tour-exposure-ref-baseline">
+              <label for="exposure-ref-baseline">环境基准</label>
+              <select id="exposure-ref-baseline"></select>
+              <p class="hint">从基准库选一条</p>
+            </div>
+            <div class="field" data-field="exposure.ref.exp">
+              <label for="exposure-ref-exp">引用到实验</label>
+              <select id="exposure-ref-exp"></select>
+              <p class="hint">不选实验时引用到项目级</p>
+            </div>
+            <div class="row" data-tour="tour-exposure-ref-actions">
+              <button type="button" id="exposure-ref-apply">引用到实验</button>
+              <button type="button" id="exposure-ref-study" class="secondary">引用到项目</button>
+            </div>
+            <p id="exposure-ref-error" class="field-error" role="alert" hidden="hidden"></p>
+            <div id="exposure-ref-result" class="empty-state" data-tour="tour-exposure-ref-result">
+              <p>还没有引用结果</p>
+              <p class="hint">选好基准与实验后点「引用到实验」或「引用到项目」</p>
             </div>
           </div>
         </section>
@@ -1319,6 +1397,7 @@
           <div id="right-terms-empty" class="empty-state" hidden="hidden">
             <p>这个视图没有领域术语</p>
           </div>
+          <div id="right-habits-host" class="right-habits-host"></div>
           <!-- b-611：分析视图的「可用分析后端」搬进右栏；宿主直取 /api/analysis/methods，
                插件没装也能显示。插件 slot 渲染到 #right-info-plugin 时，宿主清单隐藏。 -->
           <div id="right-info-backends" class="right-info-backends" hidden="hidden">
@@ -1623,7 +1702,13 @@
 <dialog id="export-project-dialog" class="dialog" aria-label="导出项目包">
   <h2>导出项目包</h2>
   <p class="hint">勾选要导出的内容；「实验（含设计）」随实验整体导出设计，附件（照片 / 原始文件）会随记录自动带上。</p>
-  <div id="export-project-members" class="check-list"></div>
+  <div class="field">
+    <label for="export-project-search">搜索成员</label>
+    <input id="export-project-search" type="text" placeholder="按名称、编号或类型筛选" autocomplete="off" spellcheck="false" />
+    <p class="hint">按名称、编号或类型筛选</p>
+  </div>
+  <div id="export-project-members" class="export-tree"></div>
+  <p id="export-project-empty" class="hint" hidden="hidden"></p>
   <p id="export-project-status" class="hint" role="status" aria-live="polite"></p>
   <div class="row">
     <button type="button" id="export-project-confirm">导出…</button>

@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "kind": "compound",
+  "id": "cmp-679",
+  "name": {
+    "zh": "二甲基亚砜",
+    "en": "Dimethyl Sulfoxide"
+  },
+  "iupac_name": "methanesulfinylmethane",
+  "cas": "67-68-5",
+  "formula": "C2H6OS",
+  "mw": 78.14,
+  "pubchem": {
+    "cid": 679,
+    "inchikey": "IAZDPXIOMUYVGZ-UHFFFAOYSA-N",
+    "smiles": "CS(=O)C"
+  },
+  "properties": {
+    "xlogp3": -0.6,
+    "density": 1.1,
+    "melting_point": 18.5,
+    "boiling_point": 189.0,
+    "solubility": {
+      "value": 1000000,
+      "unit": "mg/L"
+    },
+    "hbd": 0,
+    "hba": 1
+  },
+  "provenance": {
+    "source_file": "Dimethyl Sulfoxide _ (CH3)2SO _ CID 679 - PubChem.html",
+    "parsed_at": "2026-12-03T12:00:00+08:00",
+    "sha256": "3395d4e2e9dd0eb1dfc69864859965585e283e52bf06b5785decd1e49cfd425a"
+  },
+  "archived": false
+}

@@ -50,11 +50,13 @@ __all__ = [
     "apply_staged",
     "check_update",
     "host_platform",
+    "is_newer",
     "join_url",
     "load_update_state",
     "mark_feedback_resolved",
     "maybe_check_and_prefetch",
     "parse_version",
+    "prefetch_after_check",
     "prefetch_enabled",
     "prepare_update",
     "read_version_at",
@@ -71,6 +73,15 @@ __all__ = [
 
 #: 与 Swift 安装器的 ``kDefaultSource`` 保持一致。
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
+#: b-1026：旧安装器/更新器（≤1.0.x）写进 ``installer.json`` 的历史默认 source。
+#: 只精确匹配这两个串（``normalize_source`` 去尾斜杠后相等），单向迁到 DEFAULT_SOURCE；
+#: 未知自定义 source 一律保留。b-1040：仓会进公开快照，历史源串不存明文，
+#: 改存 ``normalize_source`` 后的 SHA-256 指纹（两条：旧 Tailscale 迁移桥 / 本机回环桥），
+#: 精确匹配语义不变。
+LEGACY_SOURCE_SHA256 = (
+    "c8d3a35a75d46b1b2f302eb1405e0ee2fa6c6ebb5276ebbabda4c05e4b7ae386",
+    "40b6ac9b644091f3a7a36e1a85b41a4f7b10658da8c28bc8b5cdedbf3de23c79",
+)
 MANIFEST_NAME = "versions.json"
 MANIFEST_SCHEMA = "toxlib.dist/1"
 DEFAULT_INSTALL_DIR = "~/toxlib"
@@ -97,6 +108,9 @@ STAGING_SUFFIX = "-staging"
 FEEDBACK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 _STATE_LOCK = threading.RLock()
+#: b-1023 P2：预下载单飞（启动检查 / 手动检查 / 更新 job 之间同一时刻只跑一个）。
+_PREFETCH_GUARD = threading.Lock()
+_PREFETCH_BUSY = False
 #: 同一缓存文件的进程内下载锁（预下载线程 vs 更新 job 线程）；跨进程由 .part 兜底。
 _DOWNLOAD_LOCKS: dict[str, threading.Lock] = {}
 _DOWNLOAD_LOCKS_GUARD = threading.Lock()
@@ -213,6 +227,10 @@ def load_config() -> dict[str, Any]:
             value = raw.get(key)
             if isinstance(value, str) and value:
                 config[key] = value
+    # b-1026：installer.json 里的历史默认 source 单向迁到 DEFAULT_SOURCE；
+    # 不写盘（load_config 有只读调用方），显式 TOXLIB_SOURCE 仍在下面覆盖。
+    if _is_legacy_source(config.get("source")):
+        config["source"] = DEFAULT_SOURCE
     for env_key, config_key in (
         ("TOXLIB_SOURCE", "source"),
         ("TOXLIB_INSTALL_DIR", "install_dir"),
@@ -229,6 +247,16 @@ def normalize_source(source: str) -> str:
     while len(value) > 1 and value.endswith("/"):
         value = value[:-1]
     return value
+
+
+def _source_sha256(source: str) -> str:
+    """``normalize_source`` 后的 UTF-8 SHA-256 指纹。"""
+    return hashlib.sha256(normalize_source(source).encode("utf-8")).hexdigest()
+
+
+def _is_legacy_source(source: Any) -> bool:
+    """``source`` 是否精确等于历史默认源（``normalize_source`` 后的 SHA-256 精确匹配）。"""
+    return isinstance(source, str) and _source_sha256(source) in LEGACY_SOURCE_SHA256
 
 
 def join_url(base: str, name: str) -> str:
@@ -738,6 +766,9 @@ def _write_config_version(version: str) -> None:
     if not isinstance(raw, dict):
         raw = {}
     raw["version"] = version
+    # b-1026：写版本成功时把旧的默认 source 持久化迁移到 DEFAULT_SOURCE，保留其它键。
+    if _is_legacy_source(raw.get("source")):
+        raw["source"] = DEFAULT_SOURCE
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -898,10 +929,23 @@ def should_check_for_update(
     return elapsed >= interval
 
 
-def should_show_badge(state: dict[str, Any]) -> bool:
-    """「已检查过且有新版」才显示设置页签角标。"""
+def should_show_badge(
+    state: dict[str, Any], current_version: Optional[str] = None
+) -> bool:
+    """「已检查过且有新版」才显示设置页签角标。
+
+    版本按 :func:`is_newer` 数值元组比较（b-1042 / b-1045）：显式传入的
+    ``current_version``（实际当前版本）优先；只有调用方没给实际值时才用
+    ``last_result.current_version`` 兜底。latest <= current 一律不算有新版。
+    """
     last = (state or {}).get("last_result") or {}
-    return bool(last.get("update_available")) and bool(last.get("latest_version"))
+    latest = last.get("latest_version")
+    if not bool(last.get("update_available")) or not latest:
+        return False
+    current = current_version or last.get("current_version")
+    if not current:
+        return True
+    return is_newer(latest, current)
 
 
 def _record_check(state: dict[str, Any], result: dict[str, Any]) -> None:
@@ -911,10 +955,16 @@ def _record_check(state: dict[str, Any], result: dict[str, Any]) -> None:
     # 否则关于页会把状态话术当更新说明显示。状态话术仍留在 check_update 返回值的
     # notes 里（CLI / /api/update/check 照常可见），只是不进 last_result。
     release_notes = result.get("release_notes") or ""
+    current = result.get("current_version")
+    latest = result.get("latest_version")
+    available = bool(result.get("update_available"))
+    # b-1042：latest <= current（旧榜单 / 缓存）不落「有新版本」。
+    if available and current and latest and not is_newer(latest, current):
+        available = False
     state["last_result"] = {
-        "current_version": result.get("current_version"),
-        "latest_version": result.get("latest_version"),
-        "update_available": bool(result.get("update_available")),
+        "current_version": current,
+        "latest_version": latest,
+        "update_available": available,
         "notes": release_notes,
         "release_notes": release_notes,
         "checked_at": state["last_check_at"],
@@ -990,6 +1040,72 @@ def prefetch_update(
     return download_asset(str(source), asset, resolved_data / "cache" / str(name))
 
 
+def _write_predownload(
+    result: dict[str, Any], *, archive: Optional[Path] = None, exc: Optional[UpdateError] = None
+) -> dict[str, Any]:
+    """把预下载结论落进 ``update-state.json`` 的 ``predownload``（不碰 last_result）。"""
+    latest = result.get("latest_version")
+    if exc is not None:
+        predownload: dict[str, Any] = {
+            "version": latest,
+            "state": "failed",
+            "error": exc.code,
+            "message": exc.message,
+            "at": _now_utc(),
+        }
+    else:
+        predownload = {
+            "version": latest,
+            "state": "downloaded",
+            "archive": str(archive),
+            "at": _now_utc(),
+        }
+    mutate_update_state(lambda current: current.__setitem__("predownload", predownload))
+    return predownload
+
+
+def prefetch_after_check(
+    result: dict[str, Any], *, stop_event: Optional[threading.Event] = None
+) -> Optional[dict[str, Any]]:
+    """b-1023 P2：查版结果有新版且开关开时预下载并落 ``predownload``。
+
+    启动检查与手动检查共用这一条路径：已下载过同一版本直接复用；同一时刻只允许
+    一个预下载（``_PREFETCH_BUSY``），避免与更新 job / 另一路检查并发重复下载。
+    任何失败只写 ``predownload.state="failed"``，不抛、不改 ``last_result``。
+    """
+    if not result.get("update_available") or not prefetch_enabled():
+        return None
+    if stop_event is not None and stop_event.is_set():
+        return None
+    latest = result.get("latest_version")
+    existing = load_update_state().get("predownload") or {}
+    if (
+        isinstance(existing, dict)
+        and existing.get("state") == "downloaded"
+        and existing.get("version") == latest
+    ):
+        return existing
+    global _PREFETCH_BUSY
+    with _PREFETCH_GUARD:
+        if _PREFETCH_BUSY:
+            return None
+        _PREFETCH_BUSY = True
+    try:
+        try:
+            archive = prefetch_update(result)
+        except UpdateError as exc:
+            return _write_predownload(result, exc=exc)
+        except Exception as exc:  # noqa: BLE001 - 预下载失败不能影响查版结果
+            return _write_predownload(
+                result,
+                exc=UpdateError("E_UPDATE_DOWNLOAD", f"预下载失败：{exc}"),
+            )
+        return _write_predownload(result, archive=archive)
+    finally:
+        with _PREFETCH_GUARD:
+            _PREFETCH_BUSY = False
+
+
 def maybe_check_and_prefetch(*, stop_event: Optional[threading.Event] = None) -> dict[str, Any]:
     """启动时的一次性检查：24h 节流 → 查版 → （开关开）后台预下载。
 
@@ -1010,26 +1126,7 @@ def maybe_check_and_prefetch(*, stop_event: Optional[threading.Event] = None) ->
 
     mutate_update_state(lambda current: _record_check(current, result))
 
-    if result.get("update_available") and prefetch_enabled():
-        if stop_event is None or not stop_event.is_set():
-            try:
-                archive = prefetch_update(result)
-            except UpdateError as exc:
-                predownload = {
-                    "version": result.get("latest_version"),
-                    "state": "failed",
-                    "error": exc.code,
-                    "message": exc.message,
-                    "at": _now_utc(),
-                }
-            else:
-                predownload = {
-                    "version": result.get("latest_version"),
-                    "state": "downloaded",
-                    "archive": str(archive),
-                    "at": _now_utc(),
-                }
-            mutate_update_state(lambda current: current.__setitem__("predownload", predownload))
+    prefetch_after_check(result, stop_event=stop_event)
     return result
 
 
@@ -1410,6 +1507,7 @@ def rebuild_app(
     app_dir: Optional[str] = None,
     install_dir: Optional[str] = None,
     version: Optional[str] = None,
+    icon: Optional[str] = None,
     stage: Optional[ProgressFn] = None,
 ) -> dict[str, Any]:
     """重建 ``<app_dir>/Toxlib.app``（macOS 设置 → 关于的「重建应用」按钮）。
@@ -1457,20 +1555,22 @@ def rebuild_app(
             shutil.rmtree(stale, ignore_errors=True)
 
     emit("构建新的 .app")
-    built = _run(
-        [
-            "sh",
-            str(script),
-            "--output",
-            str(app_home),
-            "--app-name",
-            temp.name,
-            "--version",
-            str(resolved_version),
-            "--install-dir",
-            str(install),
-        ]
-    )
+    command = [
+        "sh",
+        str(script),
+        "--output",
+        str(app_home),
+        "--app-name",
+        temp.name,
+        "--version",
+        str(resolved_version),
+        "--install-dir",
+        str(install),
+    ]
+    # b-1033：自定义应用图标（<state_home>/app-icon.png）存在时才传 --icon。
+    if icon and Path(icon).is_file():
+        command += ["--icon", str(icon)]
+    built = _run(command)
     if built.returncode != 0:
         shutil.rmtree(temp, ignore_errors=True)
         raise UpdateError(

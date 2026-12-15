@@ -24,4 +24,11 @@ registerView({
     mountGuideEntry();
     host.app.loadEntities();
   },
+  /* b-1051：左树顶层「化合物库」入口领养 entities_entry 节点。 */
+  tree: {
+    kind: 'entities_entry',
+    activate(node, host) {
+      host.activateSelf({ forceNew: host.forceNew });
+    },
+  },
 });

@@ -1,21 +1,29 @@
 {
   "schema_version": "1.0",
   "record_id": "SAMPLE-REC-ANTIOX-01",
-  "created_at": "2026-12-14T07:56:17Z",
-  "updated_at": "2026-12-14T07:56:17Z",
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
   "experiment": "SAMPLE-ANTIOX-01",
   "kind": "general",
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "antioxidant_capacity",
-  "summary": "抗氧化能力：对照 / 处理各 2 重复，测 MDA 与 SOD。",
+  "summary": "抗氧化能力：空白对照 / 溶剂对照（DMSO）/ 低中高浓度处理组共 5 组各 3 重复，BCA 蛋白定量 + MDA + SOD（3 块板孔位与记录 1:1）。",
   "notes": "示例项目自带记录；可整体复制到自己的项目。",
   "refs": {
     "plates": [
-      "SAMPLE-PLATE-ANTIOX"
+      "SAMPLE-PLATE-ANTIOX",
+      "SAMPLE-PLATE-ANTIOX-MDA",
+      "SAMPLE-PLATE-ANTIOX-SOD"
     ],
-    "reagents": [],
-    "entities": [],
+    "reagents": [
+      "DEP-WORKING-1MGML",
+      "DMSO-VEHICLE-1PCT"
+    ],
+    "entities": [
+      "cmp-6781",
+      "cmp-679"
+    ],
     "samples": []
   },
   "data": {
@@ -29,8 +37,9 @@
       "sample",
       "note"
     ],
-    "rows": 8,
+    "rows": 45,
     "series": [
+      "BCA",
       "MDA",
       "SOD"
     ]

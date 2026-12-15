@@ -237,16 +237,9 @@ export function buildTree({ project, experiments, platesByExp, experimentTypes, 
     icon: '⚗',
     opens: opensFor('solution_entry'),
   };
-  /* 环境暴露基准入口（b-425）：与溶液配制并列，常驻可点。 */
-  const exposureEntry = {
-    id: `${prefix}reagents:exposure`,
-    kind: 'exposure_entry',
-    label: term(labels, 'shell.tree.exposure', '环境暴露基准'),
-    icon: '◎',
-    opens: opensFor('exposure_entry'),
-  };
+  /* 环境暴露入口（b-1051）：已迁到项目同级顶层「环境暴露」分组，不再挂在试剂下。 */
   /* 空组保留分组并给占位行（b-390）：分组因此可展开，点击占位行打开列表视图。 */
-  const reagentChildren = [solutionEntry, exposureEntry].concat(
+  const reagentChildren = [solutionEntry].concat(
     reagentValues.length
       ? reagentValues.map((value, index) => ({
           id: `${prefix}reagent:${index}`,
@@ -354,7 +347,9 @@ export function buildForest({
   experimentTypes,
   labels,
 }) {
-  const nodes = (projects || []).map((item) => {
+  let activeNode = null;
+  const otherNodes = [];
+  (projects || []).forEach((item) => {
     const path = String(item.path || '');
     if (activePath && path === activePath) {
       const [root] = buildTree({
@@ -375,10 +370,11 @@ export function buildForest({
       root.active = true;
       root.sample = Boolean(item.sample);
       root.tooltip = item.tooltip || root.tooltip;
-      return root;
+      activeNode = root;
+      return;
     }
     const exists = item.exists !== false;
-    return {
+    otherNodes.push({
       id: projectNodeId(path),
       kind: 'project',
       projectPath: path,
@@ -390,16 +386,74 @@ export function buildForest({
       disabled: !exists,
       disabledReason: !exists ? term(labels, 'shell.tree.project_missing', '项目目录不存在') : undefined,
       tour: item.sample ? SAMPLE_PROJECT_TOUR : undefined,
-    };
+    });
   });
+  const children = [];
+  if (activeNode) children.push(activeNode);
+  if (otherNodes.length) {
+    /* b-1036：非活动项目收进默认折叠的「其他项目（N）」分组，避免左栏一长串。 */
+    children.push({
+      id: 'projects:others',
+      kind: 'projects_other',
+      label: `${term(labels, 'shell.tree.other_projects', '其他项目')}（${otherNodes.length}）`,
+      icon: '▤',
+      children: otherNodes,
+    });
+  }
+  /* b-1051：项目根同级顶层共享入口——化合物库叶节点 + 环境暴露分组（下挂 4 个单一职责视图）。 */
+  const entitiesEntry = {
+    id: 'shared:entities',
+    kind: 'entities_entry',
+    label: term(labels, 'shell.tree.entities', '化合物库'),
+    icon: '⚗',
+    opens: opensFor('entities_entry'),
+  };
+  const exposureGroup = {
+    id: 'shared:exposure',
+    kind: 'exposure_group',
+    label: term(labels, 'shell.tree.exposure_group', '环境暴露'),
+    icon: '◎',
+    children: [
+      {
+        id: 'shared:exposure:register',
+        kind: 'exposure_register_entry',
+        label: term(labels, 'shell.tree.exposure_register', '环境暴露登记'),
+        icon: '＋',
+        opens: opensFor('exposure_register_entry'),
+      },
+      {
+        id: 'shared:exposure:database',
+        kind: 'exposure_entry',
+        label: term(labels, 'shell.tree.exposure_database', '环境暴露数据库'),
+        icon: '▤',
+        opens: opensFor('exposure_entry'),
+      },
+      {
+        id: 'shared:exposure:convert',
+        kind: 'exposure_convert_entry',
+        label: term(labels, 'shell.tree.exposure_convert', '环境暴露换算'),
+        icon: '⇄',
+        opens: opensFor('exposure_convert_entry'),
+      },
+      {
+        id: 'shared:exposure:reference',
+        kind: 'exposure_ref_entry',
+        label: term(labels, 'shell.tree.exposure_ref', '环境暴露引用'),
+        icon: '⇥',
+        opens: opensFor('exposure_ref_entry'),
+      },
+    ],
+  };
   return [
     {
       id: 'projects',
       kind: 'projects',
       label: term(labels, 'shell.tree.projects', '项目'),
       icon: '🗂',
-      children: nodes,
+      children,
     },
+    entitiesEntry,
+    exposureGroup,
   ];
 }
 
@@ -411,9 +465,44 @@ export function filterTree(nodes, query) {
     const children = (node.children || []).map(walk).filter(Boolean);
     const hit = String(node.label || '').toLowerCase().includes(needle);
     if (!hit && children.length === 0) return null;
-    return { ...node, children };
+    /* b-1036：过滤时强制展开命中分支的祖先，折叠分组里的命中项也能看到。 */
+    return { ...node, children, forceOpen: true };
   };
   return nodes.map(walk).filter(Boolean);
+}
+
+function nodeInView(node, view, context) {
+  const owner = viewForTreeKind(node.kind);
+  if (!owner || owner.id !== view) return false;
+  if (node.expId != null && node.expId !== context.expId) return false;
+  if (node.kind === 'plate' && node.plateId !== context.plateId) return false;
+  return true;
+}
+
+/** 当前活动视图对应的树节点 id（b-1048）：按描述符 tree.kind/kinds 反向匹配，
+ *  再按当前实验 / 板上下文过滤；多候选取主 kind 节点，其次选中节点，否则不标。 */
+export function currentTreeNodeId(nodes, view, context = {}) {
+  if (!nodes || !view) return null;
+  const candidates = [];
+  const walk = (list) => {
+    for (const node of list || []) {
+      if (!node) continue;
+      if (nodeInView(node, view, context)) candidates.push(node);
+      if (node.children && node.children.length) walk(node.children);
+    }
+  };
+  walk(nodes);
+  if (!candidates.length) return null;
+  if (candidates.length === 1) return candidates[0].id;
+  const owner = viewForTreeKind(candidates[0].kind);
+  const mainKind = owner && owner.tree ? owner.tree.kind : null;
+  const mains = candidates.filter((node) => node.kind === mainKind);
+  if (mains.length === 1) return mains[0].id;
+  if (context.selectedNodeId) {
+    const selected = candidates.find((node) => node.id === context.selectedNodeId);
+    if (selected) return selected.id;
+  }
+  return null;
 }
 
 /**
@@ -422,13 +511,13 @@ export function filterTree(nodes, query) {
  * expanded 为 Set<nodeId>。
  */
 export function renderTree(container, nodes, options) {
-  const { expanded, selectedId, onActivate, onToggle, onContext } = options;
+  const { expanded, selectedId, currentId = null, onActivate, onToggle, onContext } = options;
   container.innerHTML = '';
 
   const renderLevel = (list, parent) => {
     list.forEach((node) => {
       const hasChildren = Boolean(node.children && node.children.length);
-      const isOpen = expanded.has(node.id);
+      const isOpen = expanded.has(node.id) || Boolean(node.forceOpen);
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'tree-row' + (node.id === selectedId ? ' selected' : '');
@@ -438,6 +527,11 @@ export function renderTree(container, nodes, options) {
       if (node.disabled) {
         row.setAttribute('aria-disabled', 'true');
         row.title = node.disabledReason || app.term('tree.l355_0');
+      }
+      /* b-1048：当前活动视图对应的节点独立标灰（不与 .selected / .muted 复用）。 */
+      if (currentId && node.id === currentId) {
+        row.classList.add('current');
+        row.setAttribute('aria-current', 'page');
       }
       row.setAttribute('role', 'treeitem');
       row.dataset.nodeId = node.id;
@@ -513,7 +607,8 @@ export function renderTree(container, nodes, options) {
 /** 默认展开：项目森林根、活动项目、实验分组、以及指定实验。
  *  prefix 由 buildForest 的项目命名空间给出（b-976）；不传时保持旧的单项目 id。 */
 export function defaultExpanded(expId, prefix = '') {
-  const set = new Set(['projects', `${prefix}project`, `${prefix}group:experiments`]);
+  /* b-1051：顶层共享「环境暴露」分组默认展开（共享入口不在项目前缀下）。 */
+  const set = new Set(['projects', `${prefix}project`, `${prefix}group:experiments`, 'shared:exposure']);
   if (expId) set.add(`${prefix}exp:${expId}`);
   return set;
 }

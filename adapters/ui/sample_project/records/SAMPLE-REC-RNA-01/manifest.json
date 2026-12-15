@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-RNA-01",
+  "experiment": "SAMPLE-QPCR-01",
+  "record_kind": "rna",
+  "date": "2026-11-30",
+  "operator": "示例数据",
+  "purpose": "qpcr",
+  "summary": "qPCR 前 RNA 质量检测：5 组 × 3 生物学重复，NanoDrop 2000 测 A230/A260/A280、A260/280、A260/230 与浓度（ng/µL）。",
+  "timepoint": null,
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
+  "supersedes": null,
+  "row_count": 90,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "d4882fc989ce157e452654e71d5235ac776e723bdd0e7b471b01248e57c702df"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "02180f74080a959af38388f14c3dd6c95b35b7c2a5be915ea5b3a011d0245bbe"
+    }
+  ]
+}

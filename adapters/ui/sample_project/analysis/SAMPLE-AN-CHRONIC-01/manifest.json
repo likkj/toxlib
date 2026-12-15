@@ -1,15 +1,18 @@
 {
   "schema_version": 1,
   "analysis_id": "SAMPLE-AN-CHRONIC-01",
-  "created_at": "2026-12-14T07:56:17+00:00",
+  "created_at": "2026-12-01T08:00:00+00:00",
   "method": "describe",
   "method_version": "1.0.0",
   "experiment": "SAMPLE-CHRONIC-01",
   "record_ids": [
-    "SAMPLE-REC-CHRONIC-01"
+    "SAMPLE-REC-CHRONIC-01-D0",
+    "SAMPLE-REC-CHRONIC-02-D7",
+    "SAMPLE-REC-CHRONIC-03-D14",
+    "SAMPLE-REC-CHRONIC-04-D21"
   ],
   "params": {
-    "series": "体重"
+    "series": "体长"
   },
   "warnings": [],
   "has_figure": true,
@@ -17,14 +20,14 @@
     {
       "name": "stats.json",
       "path": "stats.json",
-      "sha256": "995d2b6cdd73cc33333448454c1c2281ec637de6e26375beb8c804d360e3b0c4",
-      "size": 757
+      "sha256": "47dea79ac885c8dd83f361794c905c673ec003b8e3bd2166e9c4d0df5844830c",
+      "size": 1128
     },
     {
       "name": "figure.svg",
       "path": "figure.svg",
-      "sha256": "3f6a1ec034c9424a8c8f4bc645e44536977b631fc8fb535e120f15de0705c83f",
-      "size": 12904
+      "sha256": "addcaadbdca717d0c0e3c45cfcf17bf26f47865b1df39e1adfb046196aa40684",
+      "size": 11682
     }
   ]
 }

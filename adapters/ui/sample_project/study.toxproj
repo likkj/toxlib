@@ -4,8 +4,14 @@
   "study_id": "SAMPLE-PROJECT",
   "title": "示例项目：5 个实验目的各一条实验",
   "compound": {
-    "name": "SAMPLE-PROJECT",
-    "purity_pct": 0.0
+    "entity_id": "cmp-6781",
+    "name": "邻苯二甲酸二乙酯",
+    "cas": "84-66-2",
+    "purity_pct": 98.0,
+    "mw": 222.24,
+    "solvent": "DMSO",
+    "solubility_limit": 2.5,
+    "solubility_limit_unit": "mg/mL"
   },
   "subject": {
     "type": "other"
@@ -40,6 +46,20 @@
       "type": "chronic_toxicity",
       "file": "experiments/SAMPLE-CHRONIC-01.toxj",
       "title": "示例：慢性毒性 21 天"
+    }
+  ],
+  "reagents": [
+    "DEP-STOCK-10MGML",
+    "DEP-WORKING-1MGML",
+    "DMSO-STOCK",
+    "DMSO-VEHICLE-1PCT"
+  ],
+  "assets": [
+    {
+      "path": "assets/raw/SAMPLE-QPCR-01/SAMPLE-QPCR-01_qpcr_raw.xls",
+      "sha256": "af0dbc601ebf7262112d92cc2914d9e4b6832d727de188634d8ca1f41630abd3",
+      "kind": "qpcr_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
     }
   ]
 }

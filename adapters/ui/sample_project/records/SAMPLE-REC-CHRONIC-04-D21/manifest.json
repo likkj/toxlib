@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-CHRONIC-04-D21",
+  "experiment": "SAMPLE-CHRONIC-01",
+  "record_kind": "general",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "chronic_toxicity",
+  "summary": "慢性毒性（水生 21 天，OECD 211 风格）第 21 天：记录存活率、繁殖数与体长。",
+  "timepoint": 21,
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
+  "supersedes": null,
+  "row_count": 45,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "4e2a528289bbffe6a71374c6f3dde773e57a12fa72ab11525f18e6bf835e6e36"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "f6f4bf131784af7ce3acfac032a39b835896d655c273745d2357aa22da8a1316"
+    }
+  ]
+}

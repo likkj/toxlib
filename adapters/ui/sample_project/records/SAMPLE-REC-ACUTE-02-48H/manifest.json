@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-ACUTE-02-48H",
+  "experiment": "SAMPLE-ACUTE-01",
+  "record_kind": "general",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "acute_toxicity",
+  "summary": "急性毒性 48 h 观察：空白/溶剂对照 + 0.1/1/10 mg/L 处理组 × 3 重复，记录死亡率。",
+  "timepoint": 2,
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
+  "supersedes": null,
+  "row_count": 15,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "53f660e4a379ff374c7a50837abd0f5e8529c076719917aff8d3a4b8ae751919"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "35dcbef79b0ce4227e00b412a3750826068a969ebaeb9bda4abf9e3836d3643f"
+    }
+  ]
+}

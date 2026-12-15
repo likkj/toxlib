@@ -10,17 +10,161 @@
     "groups": [
       {
         "id": "G1",
-        "label": "默认组",
-        "animals_per_group": 3,
-        "role": "test"
+        "label": "空白对照",
+        "animals_per_group": 30,
+        "dose": 0,
+        "dose_unit": "mg/l",
+        "control_type": "blank",
+        "role": "control"
+      },
+      {
+        "id": "G2",
+        "label": "溶剂对照（DMSO）",
+        "animals_per_group": 30,
+        "dose": 0,
+        "dose_unit": "mg/l",
+        "control_type": "solvent",
+        "uses_vehicle": true,
+        "vehicle_concentration": 0.1,
+        "vehicle_unit": "vol%",
+        "role": "control",
+        "reagent_refs": [
+          {
+            "id": "DMSO-VEHICLE-1PCT",
+            "name": "DMSO 1 vol% 溶剂对照工作液",
+            "target_conc": 1,
+            "target_unit": "vol%",
+            "solvent": {
+              "name": "水"
+            },
+            "batch": "B20261201",
+            "parent_id": "DMSO-STOCK"
+          }
+        ]
+      },
+      {
+        "id": "G3",
+        "label": "低浓度 Low",
+        "animals_per_group": 30,
+        "dose": 0.1,
+        "dose_unit": "mg/l",
+        "uses_vehicle": true,
+        "vehicle_concentration": 0.1,
+        "vehicle_unit": "vol%",
+        "role": "test",
+        "reagent_refs": [
+          {
+            "id": "DEP-WORKING-1MGML",
+            "name": "DEP 1 mg/mL 工作液（DMSO）",
+            "target_conc": 1,
+            "target_unit": "mg/ml",
+            "solvent": {
+              "name": "DMSO"
+            },
+            "batch": "B20261201",
+            "parent_id": "DEP-STOCK-10MGML"
+          }
+        ]
+      },
+      {
+        "id": "G4",
+        "label": "中浓度 Medium",
+        "animals_per_group": 30,
+        "dose": 1.0,
+        "dose_unit": "mg/l",
+        "uses_vehicle": true,
+        "vehicle_concentration": 0.1,
+        "vehicle_unit": "vol%",
+        "role": "test",
+        "reagent_refs": [
+          {
+            "id": "DEP-WORKING-1MGML",
+            "name": "DEP 1 mg/mL 工作液（DMSO）",
+            "target_conc": 1,
+            "target_unit": "mg/ml",
+            "solvent": {
+              "name": "DMSO"
+            },
+            "batch": "B20261201",
+            "parent_id": "DEP-STOCK-10MGML"
+          }
+        ]
+      },
+      {
+        "id": "G5",
+        "label": "高浓度 High",
+        "animals_per_group": 30,
+        "dose": 10.0,
+        "dose_unit": "mg/l",
+        "uses_vehicle": true,
+        "vehicle_concentration": 0.1,
+        "vehicle_unit": "vol%",
+        "role": "test",
+        "reagent_refs": [
+          {
+            "id": "DEP-WORKING-1MGML",
+            "name": "DEP 1 mg/mL 工作液（DMSO）",
+            "target_conc": 1,
+            "target_unit": "mg/ml",
+            "solvent": {
+              "name": "DMSO"
+            },
+            "batch": "B20261201",
+            "parent_id": "DEP-STOCK-10MGML"
+          }
+        ]
       }
     ],
     "n_per_group": 3,
     "replicates": {
       "biological": 3,
-      "technical": 3
+      "technical": 1
     },
-    "phase": "range_finding"
+    "protocol": [
+      "OECD TG 203（鱼类急性毒性试验，96 h）"
+    ],
+    "route": "半静态水相暴露",
+    "duration_days": 4.0,
+    "observation": [
+      "死亡",
+      "临床体征",
+      "体表异常",
+      "体重"
+    ],
+    "phase": "range_finding",
+    "observation_hours": 96.0,
+    "vehicle": {
+      "entity_id": "cmp-679",
+      "name": "DMSO",
+      "concentration": 0.1,
+      "unit": "vol%",
+      "source": "entity"
+    },
+    "exposure_mode": "semi_static",
+    "renewal_frequency": "每 24 h 更换 1 次试验液",
+    "animals_per_unit": 10,
+    "reagent_refs": [
+      {
+        "id": "DEP-STOCK-10MGML",
+        "name": "DEP 10 mg/mL 母液（DMSO）",
+        "target_conc": 10,
+        "target_unit": "mg/ml",
+        "solvent": {
+          "name": "DMSO"
+        },
+        "batch": "B20261201"
+      },
+      {
+        "id": "DMSO-STOCK",
+        "name": "DMSO 溶剂母液",
+        "target_conc": 100,
+        "target_unit": "vol%",
+        "solvent": {
+          "name": "DMSO"
+        },
+        "batch": "B20261201"
+      }
+    ]
   },
   "plate_ids": [
     "SAMPLE-PLATE-ACUTE"

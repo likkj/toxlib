@@ -13,9 +13,14 @@
     records/<record_id>/...           # 实验记录（record.json + data*.csv）
     analysis/<analysis_id>/...        # 分析产物
     assets/...                        # 记录照片 / 原始仪器文件（项目内相对路径）
+    library/reagents|compounds/...    # 被实验 / 记录引用的试剂 / 化合物（b-1038）
 
 成员键是 ``<type>:<id>``（``asset`` 用项目内相对路径当 id）。依赖只描述
 「本成员依赖哪些其它成员」，导入时按它自动带闭包。
+
+b-1038：被实验 / 记录引用的 ``library/reagents|compounds`` 文件不另建成员类型，
+而是列进对应 ``experiment`` / ``record`` 成员的 ``files[]`` 随闭包进包；导入侧
+从包内读回并复用 :mod:`core.design.experiment_copy` 的计划层做复用 / 新 ID 重映射。
 """
 
 from __future__ import annotations

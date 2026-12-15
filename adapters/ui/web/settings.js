@@ -5,7 +5,9 @@
 
 import * as app from './app.js';
 import * as commandRegistry from './command_registry.mjs';
+import { getView, hasView, registeredViews } from './view_registry.mjs';
 import * as pluginManager from './plugin_manager.mjs';
+import * as iconCrop from './icon_crop.mjs';
 import { downloadPluginGuide } from './plugin_guide.mjs';
 import { openTourCatalog } from './tour.mjs';
 
@@ -187,7 +189,10 @@ export function chordFromEvent(event) {
   const mods = [];
   if (event.ctrlKey || event.metaKey) mods.push('Ctrl');
   if (event.altKey) mods.push('Alt');
-  if (event.shiftKey) mods.push('Shift');
+  /* b-1054：单字符非字母数字的 Shift 符号键（如 Shift+/ 产生 '?'）归一为符号本身，
+     不再重复加 Shift，Ctrl+Shift+/ 记作 Ctrl+?。 */
+  const shiftSymbol = key.length === 1 && !/[A-Za-z0-9]/.test(key);
+  if (event.shiftKey && !shiftSymbol) mods.push('Shift');
   return [...mods, key].join('+');
 }
 
@@ -568,6 +573,9 @@ function renderAbout(body) {
   versionBox.appendChild(el('p', { className: 'hint', textContent: helpText('shell.settings.about.version') }));
   body.appendChild(versionBox);
 
+  renderUpdate(body);
+  renderAppIcon(body);
+
   const pathsBox = el('div', { className: 'field' });
   pathsBox.appendChild(el('label', { textContent: term('shell.settings.about.paths') }));
   const table = el('table', { className: 'data-table settings-paths' });
@@ -598,8 +606,6 @@ function renderAbout(body) {
     el('p', { className: 'hint', textContent: app.msg('settings.l597_0', { json: panel.settingsFile || 'settings.json' }) }),
   );
   body.appendChild(pathsBox);
-
-  renderUpdate(body);
 
   const actions = el('div', { className: 'row' });
   /* b-967：与帮助菜单同一入口；复看不写 tutorial_seen。 */
@@ -634,16 +640,574 @@ function renderAbout(body) {
   body.appendChild(actions);
 }
 
-/* ---------------- 程序更新（b-663 / b-670） ----------------
- * 与 CLI `toxlib update` 共用 adapters.updater。查版在设置页；「立即更新」走
- * job + 轮询（POST 立即返回 job_id，长下载不再被 WKWebView 的 60s 请求超时误报）。
- * 准备阶段只写暂存目录，装完自动重启，切换发生在进程退出后。 */
+
+/* ---------------- 应用图标（b-1033）：预览 / 选择图片 / 1:1 裁剪 / 恢复默认 ---------------- */
+const APP_ICON_STAGE_SIZE = 320;
+const APP_ICON_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function renderAppIcon(body) {
+  const box = el('div', { className: 'field app-icon-field', id: 'about-app-icon-field' });
+  box.appendChild(el('label', { textContent: term('shell.settings.about.app_icon') }));
+  const row = el('div', { className: 'app-icon-row' });
+  const preview = el('img', {
+    id: 'app-icon-preview',
+    className: 'app-icon-preview',
+    src: '/app-icon.png',
+    alt: '',
+    width: 72,
+    height: 72,
+  });
+  row.appendChild(preview);
+  const actions = el('div', { className: 'row app-icon-actions' });
+  const choose = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'app-icon-choose',
+    textContent: term('shell.settings.about.app_icon_choose'),
+  });
+  const reset = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'app-icon-reset',
+    textContent: term('shell.settings.about.app_icon_reset'),
+  });
+  const shortcut = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'app-icon-shortcut',
+    textContent: term('shell.settings.about.app_icon_shortcut_create'),
+  });
+  shortcut.hidden = true;
+  actions.appendChild(choose);
+  actions.appendChild(reset);
+  actions.appendChild(shortcut);
+  row.appendChild(actions);
+  box.appendChild(row);
+  const hint = el('p', {
+    className: 'hint',
+    id: 'app-icon-hint',
+    textContent: helpText('shell.settings.about.app_icon'),
+  });
+  box.appendChild(hint);
+  const statusLine = el('p', {
+    className: 'hint app-icon-status',
+    id: 'app-icon-status',
+    textContent: '',
+  });
+  box.appendChild(statusLine);
+  const fileInput = el('input', {
+    type: 'file',
+    id: 'app-icon-file',
+    accept: 'image/png',
+    hidden: true,
+  });
+  box.appendChild(fileInput);
+  body.appendChild(box);
+
+  let state = { custom: false, hasIco: false, platform: '', shortcutExists: false };
+  const setStatus = (text, isError) => {
+    statusLine.textContent = text || '';
+    statusLine.classList.toggle('error', Boolean(isError));
+  };
+  const refreshImages = () => {
+    const src = `/app-icon.png?t=${Date.now()}`;
+    document.querySelectorAll('.about-app-icon, .app-icon-preview').forEach((node) => {
+      node.src = src;
+    });
+  };
+  const syncShortcutButton = () => {
+    // b-1035：没有实际存在的自定义图标（或非 Windows）时不显示快捷方式按钮。
+    const show = state.platform === 'windows' && state.custom && state.hasIco;
+    shortcut.hidden = !show;
+    if (!show) {
+      // 隐藏时不保留「更新快捷方式」文案，避免状态回退后仍显示旧文案。
+      shortcut.textContent = term('shell.settings.about.app_icon_shortcut_create');
+      return;
+    }
+    shortcut.textContent = term(
+      state.shortcutExists
+        ? 'shell.settings.about.app_icon_shortcut'
+        : 'shell.settings.about.app_icon_shortcut_create',
+    );
+  };
+  const loadState = async () => {
+    try {
+      const result = await app.api('/api/app/icon');
+      const data = result.data || {};
+      state = {
+        custom: Boolean(data.custom),
+        hasIco: Boolean(data.has_ico),
+        platform: data.platform || '',
+        shortcutExists: Boolean(data.shortcut_exists),
+      };
+      syncShortcutButton();
+      if (state.platform === 'macos') {
+        hint.textContent = app.msg('shell.settings.about.app_icon_rebuild_hint');
+      }
+    } catch (err) {
+      /* 状态读取失败不影响预览与后续操作 */
+    }
+  };
+  const saveIconData = async (payload) => {
+    setStatus(app.msg('shell.settings.about.app_icon_crop_working'), false);
+    const result = await app.api('/api/app/icon', app.postOptions(payload));
+    const data = result.data || {};
+    state.custom = Boolean(data.custom);
+    state.hasIco = Boolean(data.has_ico);
+    state.platform = data.platform || state.platform;
+    state.shortcutExists = Boolean(data.shortcut_exists);
+    syncShortcutButton();
+    refreshImages();
+    setStatus(app.msg('shell.settings.about.app_icon_saved'), false);
+  };
+
+  async function isPngFile(file) {
+    if (file.size > APP_ICON_MAX_FILE_BYTES) return 'too_big';
+    const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+    if (head.length !== PNG_SIGNATURE.length) return 'not_png';
+    for (let index = 0; index < PNG_SIGNATURE.length; index += 1) {
+      if (head[index] !== PNG_SIGNATURE[index]) return 'not_png';
+    }
+    const type = String(file.type || '').toLowerCase();
+    if (type && type !== 'image/png') return 'not_png';
+    return 'ok';
+  }
+
+  choose.addEventListener('click', () => {
+    fileInput.value = '';
+    fileInput.click();
+  });
+
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (!file) return;
+    let verdict = 'not_png';
+    try {
+      verdict = await isPngFile(file);
+    } catch (err) {
+      verdict = 'not_png';
+    }
+    if (verdict === 'too_big') {
+      setStatus(app.msg('shell.settings.about.app_icon_too_big'), true);
+      return;
+    }
+    if (verdict !== 'ok') {
+      setStatus(app.msg('shell.settings.about.app_icon_not_png'), true);
+      return;
+    }
+    openAppIconCropDialog(file, saveIconData);
+  });
+
+  reset.addEventListener('click', async () => {
+    reset.disabled = true;
+    try {
+      const result = await app.api('/api/app/icon', app.postOptions({ reset: true }));
+      const data = result.data || {};
+      state.custom = false;
+      state.hasIco = false;
+      state.shortcutExists = Boolean(data.shortcut_exists);
+      syncShortcutButton();
+      refreshImages();
+      setStatus(app.msg('shell.settings.about.app_icon_reset_done'), false);
+    } catch (err) {
+      const message = (err && err.message) || String(err);
+      setStatus(app.msg('shell.settings.about.app_icon_failed', { message }), true);
+    } finally {
+      reset.disabled = false;
+    }
+  });
+
+  shortcut.addEventListener('click', async () => {
+    shortcut.disabled = true;
+    try {
+      const result = await app.api(
+        '/api/app/icon/shortcut',
+        app.postOptions({ create: true }),
+      );
+      const data = result.data || {};
+      state.shortcutExists = true;
+      syncShortcutButton();
+      setStatus(
+        app.msg(
+          data.created
+            ? 'shell.settings.about.app_icon_shortcut_created'
+            : 'shell.settings.about.app_icon_shortcut_done',
+        ),
+        false,
+      );
+    } catch (err) {
+      const message = (err && err.message) || String(err);
+      setStatus(app.msg('shell.settings.about.app_icon_shortcut_failed', { message }), true);
+    } finally {
+      shortcut.disabled = false;
+    }
+  });
+
+  loadState();
+}
+
+function openAppIconCropDialog(file, onSave) {
+  const url = URL.createObjectURL(file);
+  const dialog = el('dialog', { id: 'app-icon-crop-dialog', className: 'dialog app-icon-crop-dialog' });
+  const title = el('h2', { textContent: term('shell.settings.about.app_icon_crop_title') });
+  dialog.appendChild(title);
+
+  const bodyRow = el('div', { className: 'app-icon-crop-body' });
+  const stage = el('div', { id: 'app-icon-crop-stage', className: 'app-icon-crop-stage', tabIndex: 0 });
+  stage.setAttribute('role', 'application');
+  stage.setAttribute('aria-label', term('shell.settings.about.app_icon_crop_title'));
+  const image = el('img', { id: 'app-icon-crop-image', className: 'app-icon-crop-image', alt: '' });
+  image.draggable = false;
+  stage.appendChild(image);
+  bodyRow.appendChild(stage);
+
+  const side = el('div', { className: 'app-icon-crop-side' });
+  side.appendChild(
+    el('label', { htmlFor: 'app-icon-crop-preview', textContent: term('shell.settings.about.app_icon_preview') }),
+  );
+  const previewCanvas = el('canvas', {
+    id: 'app-icon-crop-preview',
+    className: 'app-icon-crop-preview',
+    width: iconCrop.PREVIEW_SIZE,
+    height: iconCrop.PREVIEW_SIZE,
+  });
+  side.appendChild(previewCanvas);
+  side.appendChild(
+    el('label', { htmlFor: 'app-icon-crop-zoom', textContent: term('shell.settings.about.app_icon_zoom') }),
+  );
+  const zoomRow = el('div', { className: 'app-icon-crop-zoom-row' });
+  const zoomInput = el('input', {
+    id: 'app-icon-crop-zoom',
+    type: 'range',
+    min: String(iconCrop.MIN_ZOOM),
+    max: String(iconCrop.MAX_ZOOM),
+    step: '0.01',
+    value: '1',
+  });
+  zoomInput.setAttribute('aria-label', term('shell.settings.about.app_icon_zoom'));
+  const zoomValue = el('span', {
+    id: 'app-icon-crop-zoom-value',
+    className: 'app-icon-crop-zoom-value',
+    textContent: '100%',
+  });
+  zoomRow.appendChild(zoomInput);
+  zoomRow.appendChild(zoomValue);
+  side.appendChild(zoomRow);
+  bodyRow.appendChild(side);
+  dialog.appendChild(bodyRow);
+
+  const statusBox = el('p', {
+    id: 'app-icon-crop-status',
+    className: 'hint app-icon-crop-status',
+    textContent: app.msg('shell.settings.about.app_icon_crop_hint'),
+  });
+  dialog.appendChild(statusBox);
+
+  const actions = el('div', { className: 'row app-icon-crop-actions' });
+  const resetCrop = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'app-icon-crop-reset',
+    textContent: term('shell.settings.about.app_icon_crop_reset'),
+  });
+  const cancel = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'app-icon-crop-cancel',
+    textContent: term('shell.settings.about.app_icon_cancel'),
+  });
+  const confirm = el('button', {
+    type: 'button',
+    id: 'app-icon-crop-confirm',
+    textContent: term('shell.settings.about.app_icon_confirm'),
+  });
+  actions.appendChild(resetCrop);
+  actions.appendChild(cancel);
+  actions.appendChild(confirm);
+  dialog.appendChild(actions);
+
+  let state = iconCrop.initialState();
+  let stageSize = APP_ICON_STAGE_SIZE;
+  let naturalWidth = 0;
+  let naturalHeight = 0;
+  let drag = null;
+  let cleaned = false;
+
+  const ctx = previewCanvas.getContext('2d');
+
+  const drawPreview = () => {
+    if (!naturalWidth || !naturalHeight) return;
+    const rect = iconCrop.sourceRect(
+      stageSize,
+      naturalWidth,
+      naturalHeight,
+      state.zoom,
+      state.tx,
+      state.ty,
+    );
+    ctx.clearRect(0, 0, iconCrop.PREVIEW_SIZE, iconCrop.PREVIEW_SIZE);
+    if (!rect.sw) return;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(
+      image,
+      rect.sx,
+      rect.sy,
+      rect.sw,
+      rect.sh,
+      0,
+      0,
+      iconCrop.PREVIEW_SIZE,
+      iconCrop.PREVIEW_SIZE,
+    );
+  };
+
+  const render = () => {
+    if (!naturalWidth || !naturalHeight) return;
+    const disp = iconCrop.displaySize(stageSize, naturalWidth, naturalHeight, state.zoom);
+    image.style.width = `${disp.width}px`;
+    image.style.height = `${disp.height}px`;
+    image.style.transform = `translate(-50%, -50%) translate(${state.tx}px, ${state.ty}px)`;
+    stage.dataset.tx = state.tx.toFixed(2);
+    stage.dataset.ty = state.ty.toFixed(2);
+    stage.dataset.zoom = state.zoom.toFixed(3);
+    zoomInput.value = String(state.zoom);
+    zoomValue.textContent = `${Math.round(state.zoom * 100)}%`;
+    drawPreview();
+  };
+
+  const resetView = () => {
+    state = iconCrop.initialState();
+    render();
+  };
+
+  function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    URL.revokeObjectURL(url);
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  }
+
+  stage.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    stage.setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    stage.classList.add('dragging');
+  });
+  stage.addEventListener('pointermove', (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    state = iconCrop.moveBy(state, dx, dy, stageSize, naturalWidth, naturalHeight);
+    render();
+  });
+  const endDrag = (event) => {
+    if (!drag || (event && event.pointerId !== drag.id)) return;
+    drag = null;
+    stage.classList.remove('dragging');
+  };
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+
+  stage.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      const delta = Number(event.deltaY) || 0;
+      const factor = Math.exp(-delta * 0.0015);
+      state = iconCrop.applyZoom(state, state.zoom * factor, stageSize, naturalWidth, naturalHeight);
+      render();
+    },
+    { passive: false },
+  );
+
+  zoomInput.addEventListener('input', () => {
+    state = iconCrop.applyZoom(
+      state,
+      Number(zoomInput.value),
+      stageSize,
+      naturalWidth,
+      naturalHeight,
+    );
+    render();
+  });
+
+  stage.addEventListener('keydown', (event) => {
+    const step = event.shiftKey ? 4 : 12;
+    const key = event.key;
+    if (key === 'ArrowLeft') state = iconCrop.moveBy(state, step, 0, stageSize, naturalWidth, naturalHeight);
+    else if (key === 'ArrowRight') state = iconCrop.moveBy(state, -step, 0, stageSize, naturalWidth, naturalHeight);
+    else if (key === 'ArrowUp') state = iconCrop.moveBy(state, 0, step, stageSize, naturalWidth, naturalHeight);
+    else if (key === 'ArrowDown') state = iconCrop.moveBy(state, 0, -step, stageSize, naturalWidth, naturalHeight);
+    else if (key === '+' || key === '=') state = iconCrop.applyZoom(state, state.zoom + 0.25, stageSize, naturalWidth, naturalHeight);
+    else if (key === '-' || key === '_') state = iconCrop.applyZoom(state, state.zoom - 0.25, stageSize, naturalWidth, naturalHeight);
+    else if (key === '0' || key === 'Home') resetView();
+    else return;
+    event.preventDefault();
+    render();
+  });
+
+  resetCrop.addEventListener('click', resetView);
+  cancel.addEventListener('click', cleanup);
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault();
+    cleanup();
+  });
+
+  image.addEventListener('load', () => {
+    naturalWidth = image.naturalWidth || 0;
+    naturalHeight = image.naturalHeight || 0;
+    stageSize = stage.clientWidth || APP_ICON_STAGE_SIZE;
+    if (!naturalWidth || !naturalHeight) {
+      statusBox.textContent = app.msg('shell.settings.about.app_icon_not_png');
+      return;
+    }
+    resetView();
+    stage.focus();
+  });
+  image.addEventListener('error', () => {
+    statusBox.textContent = app.msg('shell.settings.about.app_icon_not_png');
+  });
+
+  confirm.addEventListener('click', async () => {
+    if (cleaned || confirm.disabled || !naturalWidth || !naturalHeight) return;
+    confirm.disabled = true;
+    statusBox.classList.remove('error');
+    statusBox.textContent = app.msg('shell.settings.about.app_icon_crop_working');
+    try {
+      const rect = iconCrop.sourceRect(
+        stageSize,
+        naturalWidth,
+        naturalHeight,
+        state.zoom,
+        state.tx,
+        state.ty,
+      );
+      const main = document.createElement('canvas');
+      main.width = iconCrop.OUTPUT_SIZE;
+      main.height = iconCrop.OUTPUT_SIZE;
+      const mainCtx = main.getContext('2d');
+      mainCtx.imageSmoothingEnabled = true;
+      mainCtx.imageSmoothingQuality = 'high';
+      mainCtx.drawImage(
+        image,
+        rect.sx,
+        rect.sy,
+        rect.sw,
+        rect.sh,
+        0,
+        0,
+        iconCrop.OUTPUT_SIZE,
+        iconCrop.OUTPUT_SIZE,
+      );
+      const pngBase64 = main.toDataURL('image/png').split(',')[1];
+      const icoPngs = iconCrop.ICO_SIZES.map((size) => {
+        const frame = document.createElement('canvas');
+        frame.width = size;
+        frame.height = size;
+        const frameCtx = frame.getContext('2d');
+        frameCtx.imageSmoothingEnabled = true;
+        frameCtx.imageSmoothingQuality = 'high';
+        frameCtx.drawImage(
+          main,
+          0,
+          0,
+          iconCrop.OUTPUT_SIZE,
+          iconCrop.OUTPUT_SIZE,
+          0,
+          0,
+          size,
+          size,
+        );
+        return { size, data_base64: frame.toDataURL('image/png').split(',')[1] };
+      });
+      await onSave({ png_base64: pngBase64, ico_pngs: icoPngs });
+      cleanup();
+    } catch (err) {
+      const message = (err && err.message) || String(err);
+      statusBox.classList.add('error');
+      statusBox.textContent = app.msg('shell.settings.about.app_icon_failed', { message });
+      confirm.disabled = false;
+    }
+  });
+
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  image.src = url;
+}
+
+/* ---------------- 程序更新（b-663 / b-670 / b-1023） ----------------
+ * 与 CLI `toxlib update` 共用 adapters.updater。设置 → 关于 是一张 CC Switch
+ * 风格浅色蓝卡：应用图标 + 名称 + 版本 chip、主更新按钮、状态行、自动下载开关、
+ * 链接行、内联更新说明、Star 横幅（b-1023）。更新仍走 job + 轮询，准备阶段只写
+ * 暂存目录，装完自动重启，切换发生在进程退出后。 */
 const UPDATE_POLL_INTERVAL = 1000;
 const UPDATE_POLL_TIMEOUT = 30 * 60 * 1000;
 const UPDATE_RESTART_GRACE = 3000;
+const UPDATE_REPO_URL = 'https://github.com/likkj/toxlib';
+const UPDATE_RELEASES_URL = `${UPDATE_REPO_URL}/releases`;
+const UPDATE_CHECK_THROTTLE_MS = 24 * 60 * 60 * 1000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+function formatLocalDateTime(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+/** 相对时间：<1 分钟「刚刚」、<1 小时「N 分钟前」、<24 小时「N 小时前」、更早本地日期。 */
+function relativeTime(value) {
+  const date = new Date(value);
+  const time = date.getTime();
+  if (Number.isNaN(time)) return '';
+  const diff = Date.now() - time;
+  if (diff < 60 * 1000) return '刚刚';
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(diff / 3600000);
+  if (hours < 24) return `${hours} 小时前`;
+  return formatLocalDateTime(date);
+}
+
+/** 上次检查仍在 24h 节流窗内（未来超 1h 视为时钟回拨，不按节流处理）。 */
+function checkThrottled(lastStamp) {
+  const time = Date.parse(lastStamp);
+  if (!Number.isFinite(time)) return false;
+  const elapsed = Date.now() - time;
+  return elapsed < UPDATE_CHECK_THROTTLE_MS && elapsed >= -60 * 60 * 1000;
+}
+
+/** 版本号按数字元组比较（沿用 adapters/updater.py 的 parse_version / is_newer 语义）。 */
+function parseVersion(value) {
+  if (!value) return [];
+  const core = String(value).trim().replace(/^[vV]+/, '');
+  const parts = core.match(/\d+/g);
+  return parts ? parts.map((part) => Number(part)) : [];
+}
+
+export function isNewerVersion(latest, current) {
+  if (!latest) return false;
+  if (!current) return true;
+  const a = parseVersion(latest);
+  const b = parseVersion(current);
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return a.length > b.length;
 }
 
 /** 设置页签角标：只由「已检查过且有新版」决定（样式沿用 .badge）。 */
@@ -655,12 +1219,22 @@ export function refreshUpdateBadge(visible) {
   badge.textContent = show ? term('shell.settings.about.update_badge') : '';
 }
 
+/** 角标判定：与后端同口径，实际 current_version 优先，latest 必须按数字元组更新。 */
+export function shouldShowUpdateBadge(data) {
+  const state = data || {};
+  const last = state.last_result || {};
+  const latest = last.latest_version || '';
+  const current = state.current_version || last.current_version || '';
+  return Boolean(last.update_available && latest && isNewerVersion(latest, current));
+}
+
 /** 启动时拉一次角标状态；启动检查延迟 5s，之后有界补拉两次（不漏、也不无限轮询）。 */
 export async function loadUpdateBadge() {
   const fetchBadge = async () => {
     try {
       const body = await app.api('/api/update/state');
-      const badge = Boolean((body.data || {}).badge);
+      /* b-1045：不直接采信后端 badge，前端再按实际 current_version 比较一次。 */
+      const badge = shouldShowUpdateBadge(body.data || {});
       refreshUpdateBadge(badge);
       return badge;
     } catch (err) {
@@ -676,56 +1250,130 @@ export async function loadUpdateBadge() {
 }
 
 function renderUpdate(body) {
-  const box = el('div', { className: 'field' });
-  box.appendChild(el('label', { textContent: term('shell.settings.about.check_update') }));
+  const info = panel.version || { version: '—', display: '—' };
+  const card = el('div', { className: 'about-card', id: 'about-update-card' });
 
-  const current = (panel.version && panel.version.version) || '—';
-  const info = el('p', {
-    className: 'meta-value',
-    textContent: `${term('shell.settings.about.update_current')}：${current}`,
-  });
-  box.appendChild(info);
+  /* ---- 头部：图标 + 名称 + 版本 chip + 操作按钮 ---- */
+  const head = el('div', { className: 'about-head' });
+  head.appendChild(
+    el('img', { className: 'about-app-icon', src: '/app-icon.png', alt: '', width: 40, height: 40 }),
+  );
+  const titleBox = el('div', { className: 'about-head-title' });
+  const nameRow = el('div', { className: 'about-name-row' });
+  nameRow.appendChild(el('span', { className: 'about-name', textContent: 'toxlib' }));
+  const chip = el('span', { className: 'about-version', id: 'about-version-chip', textContent: '—' });
+  nameRow.appendChild(chip);
+  titleBox.appendChild(nameRow);
+  const sub = el('p', { className: 'about-sub', textContent: '' });
+  const display = String(info.display || '');
+  if (display && display !== info.version && display.includes('·')) {
+    sub.textContent = `版本 · ${display.split('·').slice(1).join('·').trim()}`;
+  } else {
+    sub.textContent = `版本 ${String(info.version || '').replace(/^toxlib\s+/i, '') || '—'}`;
+  }
+  titleBox.appendChild(sub);
+  head.appendChild(titleBox);
 
-  const row = el('div', { className: 'row' });
+  const headActions = el('div', { className: 'about-head-actions' });
   const check = el('button', {
     type: 'button',
     className: 'secondary',
+    id: 'about-update-check',
     textContent: term('shell.settings.about.check_update'),
   });
   const run = el('button', {
     type: 'button',
-    textContent: term('shell.settings.about.update_now'),
+    id: 'about-update-run',
+    textContent: app.msg('shell.settings.about.update_run_action', { version: '' }),
   });
-  run.disabled = true;
-  row.appendChild(check);
-  row.appendChild(run);
-  box.appendChild(row);
+  run.hidden = true;
+  headActions.appendChild(check);
+  headActions.appendChild(run);
+  head.appendChild(headActions);
+  card.appendChild(head);
 
-  const notes = el('p', { className: 'hint', textContent: '' });
-  box.appendChild(notes);
-  box.appendChild(el('p', { className: 'hint', textContent: helpText('shell.settings.about.check_update') }));
+  /* ---- 状态区 ---- */
+  const statusSection = el('div', { className: 'about-section about-status' });
+  const primary = el('p', { className: 'about-status-primary', id: 'about-status-primary', textContent: '' });
+  const secondary = el('p', { className: 'about-status-secondary', id: 'about-status-secondary', textContent: '' });
+  statusSection.appendChild(primary);
+  statusSection.appendChild(secondary);
+  card.appendChild(statusSection);
 
+  /* ---- 自动下载开关 ---- */
+  const switchSection = el('div', { className: 'about-section about-switch-row' });
+  const switchText = el('div', { className: 'about-switch-text' });
+  switchText.appendChild(
+    el('label', {
+      className: 'about-switch-title',
+      htmlFor: 'about-update-prefetch',
+      textContent: app.msg('shell.settings.about.auto_download'),
+    }),
+  );
+  switchText.appendChild(
+    el('p', {
+      className: 'about-switch-help',
+      textContent: app.msg('shell.settings.about.auto_download_help'),
+    }),
+  );
+  switchSection.appendChild(switchText);
   const prefetchChecked = (panel.settings.update || {}).prefetch !== false;
-  const prefetch = checkbox('settings-update-prefetch', prefetchChecked, async (checked) => {
+  const switchLabel = el('label', { className: 'switch', htmlFor: 'about-update-prefetch' });
+  const prefetchInput = el('input', {
+    type: 'checkbox',
+    id: 'about-update-prefetch',
+    checked: prefetchChecked,
+  });
+  switchLabel.appendChild(prefetchInput);
+  switchLabel.appendChild(el('span', { className: 'switch-track' }));
+  switchSection.appendChild(switchLabel);
+  card.appendChild(switchSection);
+
+  /* ---- 链接行 + 内联更新说明 ---- */
+  const linksSection = el('div', { className: 'about-section about-links' });
+  const openExternal = async (url) => {
     try {
-      await app.api('/api/settings', app.postOptions({ update: { prefetch: checked } }));
-      panel.settings.update = { ...(panel.settings.update || {}), prefetch: checked };
+      await app.api('/api/open-url', app.postOptions({ url }));
     } catch (err) {
       app.handleError(err);
     }
+  };
+  const linkRow = el('div', { className: 'row' });
+  const repoButton = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'about-link-repo',
+    textContent: app.msg('shell.settings.about.link_repo'),
   });
-  box.appendChild(
-    field(
-      'shell.settings.about.update_prefetch',
-      'settings-update-prefetch',
-      'shell.settings.about.update_prefetch',
-      prefetch,
-    ),
-  );
+  const releasesButton = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'about-link-releases',
+    textContent: app.msg('shell.settings.about.link_releases'),
+  });
+  const tutorialButton = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'about-link-tutorial',
+    textContent: app.msg('shell.settings.about.link_tutorial'),
+  });
+  repoButton.addEventListener('click', () => openExternal(UPDATE_REPO_URL));
+  releasesButton.addEventListener('click', () => openExternal(UPDATE_RELEASES_URL));
+  tutorialButton.addEventListener('click', () => openTourCatalog());
+  linkRow.appendChild(repoButton);
+  linkRow.appendChild(releasesButton);
+  linkRow.appendChild(tutorialButton);
+  linksSection.appendChild(linkRow);
 
-  /* b-694：重建 .app。更新器只换源码头，不碰薄壳；图标 / plist 模板改动后
-     需要在 Mac 本机重编薄壳并原子换入，重启应用才看到新图标。 */
-  /* b-921：「重建应用」是 Mac 专有（swiftc + .app），Windows 下不渲染。 */
+  const notes = el('details', { className: 'about-notes', id: 'about-update-notes' });
+  notes.appendChild(el('summary', { textContent: app.msg('shell.settings.about.notes_summary') }));
+  const notesBody = el('div', { className: 'about-notes-body', id: 'about-notes-body' });
+  notes.appendChild(notesBody);
+  linksSection.appendChild(notes);
+  card.appendChild(linksSection);
+
+  /* b-694：重建 .app（Mac 专有）。更新器只换源码头，不碰薄壳；图标 / plist
+     模板改动后需要在本机重编薄壳并原子换入。b-921：Windows 下不渲染。 */
   const isWindows = /Windows/i.test(
     (typeof navigator !== 'undefined' && navigator.userAgent) || '',
   );
@@ -734,21 +1382,61 @@ function renderUpdate(body) {
     className: 'secondary',
     textContent: term('shell.settings.about.rebuild_app'),
   });
-  const rebuildRow = el('div', { className: 'row' });
-  rebuildRow.appendChild(rebuild);
   if (!isWindows) {
-    box.appendChild(rebuildRow);
-    box.appendChild(
+    const rebuildSection = el('div', { className: 'about-section about-rebuild' });
+    const rebuildRow = el('div', { className: 'row' });
+    rebuildRow.appendChild(rebuild);
+    rebuildSection.appendChild(rebuildRow);
+    rebuildSection.appendChild(
       el('p', { className: 'hint', textContent: helpText('shell.settings.about.rebuild_app') }),
     );
+    card.appendChild(rebuildSection);
   }
+
+  /* ---- Star 横幅（可关闭，持久化在 /api/ui-state 的 about_star_dismissed） ---- */
+  const starBanner = el('div', { className: 'notice about-star-banner', id: 'about-star-banner' });
+  starBanner.hidden = true;
+  starBanner.appendChild(
+    el('span', {
+      className: 'about-star-text',
+      textContent: `★ ${app.msg('shell.settings.about.star_prompt')}`,
+    }),
+  );
+  const starAction = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'about-star-action',
+    textContent: app.msg('shell.settings.about.star_action'),
+  });
+  const starDismiss = el('button', {
+    type: 'button',
+    className: 'about-star-dismiss',
+    id: 'about-star-dismiss',
+    textContent: '×',
+  });
+  starDismiss.setAttribute('aria-label', app.msg('shell.settings.about.star_dismiss'));
+  starDismiss.title = app.msg('shell.settings.about.star_dismiss');
+  starAction.addEventListener('click', () => openExternal(UPDATE_REPO_URL));
+  starDismiss.addEventListener('click', async () => {
+    try {
+      await app.api('/api/ui-state', app.postOptions({ about_star_dismissed: true }));
+      starBanner.hidden = true;
+    } catch (err) {
+      app.handleError(err);
+    }
+  });
+  starBanner.appendChild(starAction);
+  starBanner.appendChild(starDismiss);
+  card.appendChild(starBanner);
+
+  body.appendChild(card);
 
   rebuild.addEventListener('click', async () => {
     rebuild.disabled = true;
     status(term('shell.settings.about.rebuild_app_progress'));
     try {
-      const body = await app.api('/api/app/rebuild', app.postOptions({}));
-      const data = body.data || {};
+      const result = await app.api('/api/app/rebuild', app.postOptions({}));
+      const data = result.data || {};
       status(
         data.restart_required
           ? term('shell.settings.about.update_restart')
@@ -762,27 +1450,164 @@ function renderUpdate(body) {
     }
   });
 
-  body.appendChild(box);
+  /* ---- 状态机（设计稿 §5 的 10 态矩阵） ---- */
+  let updateState = null;
+  let checking = false;
+  let restarting = false;
+  let activeJob = null; // { state, stage }
+  let lastError = null; // { code, message, hint }
+  let currentVersion = String(info.version || '').replace(/^toxlib\s+/i, '') || '—';
+  if (currentVersion !== '—') chip.textContent = currentVersion;
 
-  const setBusy = (busy) => {
-    check.disabled = busy;
-    run.disabled = busy || !(panel.updateInfo && panel.updateInfo.update_available);
-    rebuild.disabled = busy;
+  const errorHint = (code) => {
+    if (!code) return '';
+    const key = `shell.settings.about.err_hint.${code}`;
+    const messages = (app.state && app.state.messages) || {};
+    return messages[key] || code;
   };
 
-  const show = (data) => {
-    panel.updateInfo = data;
-    const latest = data.latest_version || '—';
-    /* 「当前」永远用运行中模块的版本，不用 last_result 里可能过期的快照。 */
-    info.textContent =
-      `${term('shell.settings.about.update_current')}：${current} · ` +
-      `${term('shell.settings.about.update_latest')}：${latest}`;
-    notes.textContent = data.release_notes
-      ? `${term('shell.settings.about.update_notes')}：${data.release_notes}`
-      : term('shell.settings.about.update_notes_empty');
-    run.disabled = !data.update_available;
-    refreshUpdateBadge(Boolean(data.update_available));
+  const paint = () => {
+    const state = updateState || {};
+    if (state.current_version) {
+      currentVersion = String(state.current_version);
+      chip.textContent = currentVersion;
+    }
+    const last = state.last_result || {};
+    const latest = last.latest_version || '';
+    const latestTag = latest ? `v${latest}` : '';
+    const latestNewer = Boolean(latest && isNewerVersion(latest, currentVersion));
+    const pre = state.predownload || null;
+    const staged = state.staged || null;
+    const lastStamp = state.last_check_at || last.checked_at || '';
+    const throttled = Boolean(lastStamp) && checkThrottled(lastStamp);
+    const checkedLine = app.msg('shell.settings.about.update_last_checked', {
+      time: relativeTime(lastStamp),
+    });
+    let primaryText = '';
+    let secondaryText = '';
+    let showRun = false;
+    let runLabel = '';
+    let runDisabled = false;
+    let checkDisabled = false;
+    let prefetchDisabled = false;
+
+    if (restarting) {
+      primaryText = app.msg('shell.settings.about.update_restarting');
+      showRun = true;
+      runDisabled = true;
+      checkDisabled = true;
+      prefetchDisabled = true;
+      if (!run.textContent) run.textContent = app.msg('shell.settings.about.update_restart_action');
+    } else if (activeJob && activeJob.state === 'running') {
+      primaryText = activeJob.stage
+        ? app.msg('shell.settings.about.update_stage', { stage: activeJob.stage })
+        : term('shell.settings.about.update_stage');
+      secondaryText = app.msg('shell.settings.about.update_running_hint');
+      showRun = true;
+      runDisabled = true;
+      checkDisabled = true;
+      prefetchDisabled = true;
+    } else if (checking) {
+      primaryText = app.msg('shell.settings.about.update_checking');
+      checkDisabled = true;
+    } else if (staged && isNewerVersion(staged.version || last.latest_version || '', currentVersion)) {
+      /* b-1025：staged 独立于 last_result——缺 last_result / update_available=false /
+        有 error 时也要显示「更新已就绪」并给「重启并更新」按钮。
+         b-1042：但 staged.version 必须高于当前版本；过期的旧暂存忽略。 */
+      const stagedVersion = String(staged.version || last.latest_version || '');
+      const stagedTag = stagedVersion ? `v${stagedVersion}` : '';
+      primaryText = stagedTag
+        ? app.msg('shell.settings.about.update_available', { version: stagedTag })
+        : app.msg('shell.settings.about.update_staged_ready');
+      secondaryText = app.msg('shell.settings.about.update_staged_ready');
+      runLabel = app.msg('shell.settings.about.update_restart_action');
+      showRun = true;
+    } else if (lastError) {
+      primaryText = app.msg('shell.settings.about.update_failed', {
+        message: lastError.message || lastError.code || app.msg('shell.settings.about.update_error_unknown'),
+      });
+      secondaryText = lastError.hint || errorHint(lastError.code);
+      /* 失败后主按钮恢复可用，可重试「更新到 vX」（无版本信息时退回「立即更新」）。 */
+      runLabel = latestNewer
+        ? app.msg('shell.settings.about.update_run_action', { version: latestTag })
+        : term('shell.settings.about.update_now');
+      showRun = true;
+    } else if (last.error) {
+      primaryText = app.msg('shell.settings.about.update_failed', {
+        message: last.message || last.error,
+      });
+      secondaryText = errorHint(last.error);
+      runLabel = latestNewer
+        ? app.msg('shell.settings.about.update_run_action', { version: latestTag })
+        : term('shell.settings.about.update_now');
+      showRun = true;
+    } else if (last.update_available && latest && latestNewer) {
+      primaryText = app.msg('shell.settings.about.update_available', { version: latestTag });
+      let baseSecondary = '';
+      if (pre && pre.state === 'downloaded' && String(pre.version) === String(latest)) {
+        baseSecondary = app.msg('shell.settings.about.update_downloaded', {
+          time: formatLocalDateTime(pre.at),
+        });
+      } else if (pre && pre.state === 'failed' && (!pre.version || String(pre.version) === String(latest))) {
+        baseSecondary = app.msg('shell.settings.about.update_prefetch_failed', {
+          message: pre.message || pre.error || app.msg('shell.settings.about.update_error_unknown'),
+        });
+      } else {
+        baseSecondary = app.msg('shell.settings.about.update_not_downloaded');
+      }
+      runLabel = app.msg('shell.settings.about.update_run_action', { version: latestTag });
+      secondaryText = throttled
+        ? `${baseSecondary}；${checkedLine}；${app.msg('shell.settings.about.update_throttle_hint')}`
+        : baseSecondary;
+      showRun = true;
+    } else if (lastStamp) {
+      primaryText = app.msg('shell.settings.about.update_up_to_date');
+      secondaryText = throttled
+        ? `${checkedLine}；${app.msg('shell.settings.about.update_throttle_hint')}`
+        : checkedLine;
+    } else {
+      primaryText = app.msg('shell.settings.about.update_never_checked');
+      secondaryText = app.msg('shell.settings.about.update_never_checked_hint');
+    }
+
+    primary.textContent = primaryText;
+    secondary.textContent = secondaryText;
+    secondary.hidden = !secondaryText;
+    run.hidden = !showRun;
+    run.disabled = runDisabled;
+    if (runLabel) run.textContent = runLabel;
+    check.disabled = checkDisabled;
+    prefetchInput.disabled = prefetchDisabled;
+    rebuild.disabled = restarting || Boolean(activeJob && activeJob.state === 'running');
+
+    const notesText = last.release_notes || state.release_notes || '';
+    notesBody.textContent = notesText || term('shell.settings.about.update_notes_empty');
+    refreshUpdateBadge(shouldShowUpdateBadge({ current_version: currentVersion, last_result: last }));
   };
+
+  const refreshState = async () => {
+    try {
+      const body = await app.api('/api/update/state');
+      updateState = body.data || {};
+      if (typeof updateState.prefetch === 'boolean') prefetchInput.checked = updateState.prefetch;
+      paint();
+      return updateState;
+    } catch (err) {
+      return null;
+    }
+  };
+
+  prefetchInput.addEventListener('change', async () => {
+    const checked = prefetchInput.checked;
+    try {
+      await app.api('/api/settings', app.postOptions({ update: { prefetch: checked } }));
+      panel.settings.update = { ...(panel.settings.update || {}), prefetch: checked };
+      await refreshState();
+    } catch (err) {
+      prefetchInput.checked = !checked;
+      app.handleError(err);
+    }
+  });
 
   const pollJob = async (jobId) => {
     const deadline = Date.now() + UPDATE_POLL_TIMEOUT;
@@ -796,16 +1621,16 @@ function renderUpdate(body) {
         return { restarting: true };
       }
       const data = body.data || {};
-      if (data.stage) {
-        status(`${term('shell.settings.about.update_progress')}：${data.stage}`);
-      }
+      activeJob = { state: data.state || 'running', stage: data.stage || '' };
+      paint();
       if (data.state === 'done' || data.state === 'failed') return data;
     }
-    throw new Error(term('shell.settings.about.update_failed'));
+    throw new Error(app.msg('shell.settings.about.update_error_unknown'));
   };
 
   const waitForRestart = async () => {
-    status(term('shell.settings.about.update_restart'));
+    restarting = true;
+    paint();
     await sleep(UPDATE_RESTART_GRACE);
     try {
       await pluginManager.waitForServer(app.api, { attempts: 120, interval: 1000 });
@@ -816,77 +1641,72 @@ function renderUpdate(body) {
   };
 
   check.addEventListener('click', async () => {
-    check.disabled = true;
-    status(term('shell.settings.about.update_progress'));
+    if (checking) return;
+    checking = true;
+    lastError = null;
+    paint();
     try {
-      const result = await app.api('/api/update/check');
-      show(result.data || {});
-      status(
-        panel.updateInfo && panel.updateInfo.update_available
-          ? term('shell.settings.about.update_available')
-          : term('shell.settings.about.up_to_date'),
-      );
+      await app.api('/api/update/check');
     } catch (err) {
-      status(term('shell.settings.about.update_failed'), true);
-      app.handleError(err);
+      const error = err.body && err.body.error ? err.body.error : null;
+      lastError = {
+        code: (error && error.code) || '',
+        message: (error && error.message) || err.message || '',
+        hint: (error && error.hint) || '',
+      };
     } finally {
-      setBusy(false);
+      checking = false;
     }
+    const refreshed = await refreshState();
+    if (!refreshed) paint();
   });
 
   run.addEventListener('click', async () => {
-    setBusy(true);
-    status(term('shell.settings.about.update_progress'));
+    if (activeJob) return;
+    lastError = null;
+    activeJob = { state: 'running', stage: '' };
+    paint();
     try {
-      const started = await app.api(
-        '/api/update/run',
-        app.postOptions({ source: panel.updateInfo ? panel.updateInfo.source : undefined }),
-      );
+      const started = await app.api('/api/update/run', app.postOptions({}));
       const jobId = (started.data || {}).job_id;
-      if (!jobId) throw new Error(term('shell.settings.about.update_failed'));
+      if (!jobId) throw new Error(app.msg('shell.settings.about.update_error_unknown'));
       const done = await pollJob(jobId);
       if (done && done.state === 'failed') {
-        const message = (done.result && done.result.message) || term('shell.settings.about.update_failed');
-        status(message, true);
+        const result = done.result || {};
+        activeJob = null;
+        lastError = { code: result.code || '', message: result.message || '', hint: result.hint || '' };
+        await refreshState();
         return;
       }
       if (done && (done.restarting || (done.result && done.result.pending_apply))) {
+        activeJob = null;
         await waitForRestart();
         return;
       }
-      show((done && done.result) || {});
-      status(term('shell.settings.about.up_to_date'));
+      activeJob = null;
+      await refreshState();
     } catch (err) {
-      status(term('shell.settings.about.update_failed'), true);
-      app.handleError(err);
-    } finally {
-      setBusy(false);
+      const error = err.body && err.body.error ? err.body.error : null;
+      activeJob = null;
+      lastError = {
+        code: (error && error.code) || '',
+        message: (error && error.message) || err.message || '',
+        hint: (error && error.hint) || '',
+      };
+      await refreshState();
     }
   });
 
-  /* 启动检查的结果：打开关于页就显示一行「有新版本」，不必再点检查。 */
-  app.api('/api/update/state').then((body) => {
-    const state = body.data || {};
-    const last = state.last_result || {};
-    if (!last.update_available || !last.latest_version) return;
-    /* b-674：只用真发布说明（state.release_notes 已是 last_result.release_notes），
-       不回退到可能含「有新版本：…」状态话术的字段。 */
-    const notesText = last.release_notes || state.release_notes || '';
-    panel.updateInfo = {
-      current_version: current,
-      latest_version: last.latest_version,
-      update_available: true,
-      release_notes: notesText,
-    };
-    info.textContent =
-      `${term('shell.settings.about.update_current')}：${current} · ` +
-      `${term('shell.settings.about.update_latest')}：${last.latest_version}`;
-    notes.textContent = notesText
-      ? `${term('shell.settings.about.update_notes')}：${notesText}`
-      : term('shell.settings.about.update_notes_empty');
-    run.disabled = false;
-    refreshUpdateBadge(true);
-  }).catch(() => { /* 状态读不到就保持被动按钮 */ });
+  /* b-1023 P2：启动检查结果已带 predownload；打开关于页即按状态机显示。 */
+  paint();
+  refreshState();
+
+  app.api('/api/ui-state').then((body) => {
+    const uiState = body.data || {};
+    starBanner.hidden = uiState.about_star_dismissed === true;
+  }).catch(() => {
+    starBanner.hidden = false;
+  });
 }
 
 /* ---------------- 插件装卸（b-538） ----------------
@@ -1060,6 +1880,37 @@ function renderShortcuts(body) {
   renderShortcutsBody();
 }
 
+function shortcutGroupTitle(scope) {
+  if (scope === 'global') return term('shell.settings.shortcuts.group.global', '通用');
+  if (scope === 'board') return term('shell.settings.shortcuts.group.board', '板编辑器');
+  if (scope === 'dialog') return term('shell.settings.shortcuts.group.dialog', '对话框');
+  if (scope.startsWith('view:')) {
+    const viewId = scope.slice(5);
+    if (hasView(viewId)) {
+      const desc = getView(viewId);
+      return app.term(desc.titleCode, viewId) || viewId;
+    }
+  }
+  return scope;
+}
+
+function shortcutGroupOrder() {
+  const scopes = commandRegistry.registeredScopes();
+  const fixed = ['global', 'board', 'dialog'].filter((scope) => scopes.includes(scope));
+  const viewOrder = registeredViews().map((view) => `view:${view.id}`);
+  const viewScopes = scopes
+    .filter((scope) => scope.startsWith('view:'))
+    .sort((a, b) => {
+      const ia = viewOrder.indexOf(a);
+      const ib = viewOrder.indexOf(b);
+      return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
+    });
+  const rest = scopes.filter(
+    (scope) => !fixed.includes(scope) && !scope.startsWith('view:'),
+  );
+  return [...fixed, ...viewScopes, ...rest];
+}
+
 function renderShortcutsBody() {
   const wrap = $('settings-shortcut-table');
   if (!wrap) return;
@@ -1082,7 +1933,7 @@ function renderShortcutsBody() {
   ]);
   const thead = el('thead', {}, [head]);
   const tbody = el('tbody');
-  rows.forEach((command) => {
+  const appendRow = (command) => {
     const tr = el('tr', { className: 'shortcut-row' });
     tr.dataset.command = command.id;
     tr.appendChild(el('td', { textContent: command.title }));
@@ -1131,6 +1982,30 @@ function renderShortcutsBody() {
     cell.appendChild(clear);
     tr.appendChild(cell);
     tbody.appendChild(tr);
+  };
+  const byScope = new Map();
+  rows.forEach((command) => {
+    const scope = command.scope || 'global';
+    if (!byScope.has(scope)) byScope.set(scope, []);
+    byScope.get(scope).push(command);
+  });
+  const order = shortcutGroupOrder();
+  const scopes = [
+    ...order.filter((scope) => byScope.has(scope)),
+    ...[...byScope.keys()].filter((scope) => !order.includes(scope)),
+  ];
+  scopes.forEach((scope) => {
+    const groupRows = byScope.get(scope) || [];
+    if (!groupRows.length) return;
+    const groupRow = el('tr', { className: 'shortcut-group-row' });
+    groupRow.dataset.scope = scope;
+    const header = el('th', {
+      colSpan: 5,
+      textContent: `${shortcutGroupTitle(scope)}（${groupRows.length}）`,
+    });
+    groupRow.appendChild(header);
+    tbody.appendChild(groupRow);
+    groupRows.forEach(appendRow);
   });
   table.appendChild(thead);
   table.appendChild(tbody);

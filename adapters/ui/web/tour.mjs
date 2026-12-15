@@ -609,41 +609,85 @@ export function openTourCatalog() {
     node('p', 'hint', '选一条教程，聚光灯会高亮对应的真实控件。也可以随时从「帮助 → 新手教程…」再打开。'),
   );
 
-  const groups = new Map();
-  TOUR_ORDER.forEach((id) => {
-    const tour = TOURS[id];
-    if (!tour) return;
-    const group = tour.group || '教程';
-    if (!groups.has(group)) groups.set(group, []);
-    groups.get(group).push(tour);
-  });
+  const searchField = node('div', 'field tour-catalog-search-field');
+  const searchLabel = node('label', 'sr-only', '搜索教程');
+  searchLabel.htmlFor = 'tour-catalog-search';
+  const search = document.createElement('input');
+  search.id = 'tour-catalog-search';
+  search.type = 'search';
+  search.placeholder = '搜索教程标题、描述或步骤…';
+  search.setAttribute('aria-label', '搜索教程');
+  searchField.appendChild(searchLabel);
+  searchField.appendChild(search);
+  dialog.appendChild(searchField);
 
-  groups.forEach((tours, groupName) => {
-    dialog.appendChild(node('h3', 'tour-catalog-group', groupName));
-    const list = node('ul', 'tour-catalog-list');
-    tours.forEach((tour) => {
-      const item = node('li');
-      const button = node('button', 'tour-catalog-item');
-      button.type = 'button';
-      button.dataset.tourId = tour.id;
-      button.appendChild(node('span', 'tour-catalog-name', tour.title));
-      button.appendChild(node('span', 'tour-catalog-meta', `${tour.steps.length} 步 · ${tour.view}`));
-      button.addEventListener('click', () => {
-        /* 原生 dialog 在 top layer，会压住自绘遮罩；必须先关目录再启动。 */
-        try {
-          dialog.close();
-        } catch (err) {
-          /* 已关闭 */
-        }
-        dialog.remove();
-        engine.catalog = null;
-        openTour(tour.id, { markSeen: false });
-      });
-      item.appendChild(button);
-      list.appendChild(item);
+  const listBox = node('div', 'tour-catalog-groups');
+  const empty = node('p', 'hint tour-catalog-empty', '没有匹配的教程。');
+  empty.hidden = true;
+  dialog.appendChild(listBox);
+  dialog.appendChild(empty);
+
+  const tourHit = (tour, query) => {
+    const needle = String(query || '').trim().toLowerCase();
+    if (!needle) return true;
+    const hay = [
+      tour.title,
+      tour.group || '',
+      tour.description || '',
+      ...(tour.steps || []).map((step) => step.title || ''),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(needle);
+  };
+
+  const renderGroups = (query) => {
+    listBox.innerHTML = '';
+    const groups = new Map();
+    let count = 0;
+    TOUR_ORDER.forEach((id) => {
+      const tour = TOURS[id];
+      if (!tour || !tourHit(tour, query)) return;
+      const group = tour.group || '教程';
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(tour);
+      count += 1;
     });
-    dialog.appendChild(list);
-  });
+    empty.hidden = count > 0;
+    if (!count && String(query || '').trim()) empty.textContent = '没有匹配的教程。';
+    groups.forEach((tours, groupName) => {
+      listBox.appendChild(node('h3', 'tour-catalog-group', groupName));
+      const list = node('ul', 'tour-catalog-list');
+      tours.forEach((tour) => {
+        const item = node('li');
+        const button = node('button', 'tour-catalog-item');
+        button.type = 'button';
+        button.dataset.tourId = tour.id;
+        button.appendChild(node('span', 'tour-catalog-name', tour.title));
+        if (tour.description) {
+          button.appendChild(node('span', 'tour-catalog-desc', tour.description));
+        }
+        button.appendChild(node('span', 'tour-catalog-meta', `${tour.steps.length} 步`));
+        button.addEventListener('click', () => {
+          /* 原生 dialog 在 top layer，会压住自绘遮罩；必须先关目录再启动。 */
+          try {
+            dialog.close();
+          } catch (err) {
+            /* 已关闭 */
+          }
+          dialog.remove();
+          engine.catalog = null;
+          openTour(tour.id, { markSeen: false });
+        });
+        item.appendChild(button);
+        list.appendChild(item);
+      });
+      listBox.appendChild(list);
+    });
+  };
+
+  search.addEventListener('input', () => renderGroups(search.value));
+  renderGroups('');
 
   const done = () => {
     dialog.remove();

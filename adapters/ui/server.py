@@ -25,6 +25,7 @@ import threading
 import time
 import uuid
 import zipfile
+from calendar import monthrange
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from html import escape as html_escape
@@ -227,6 +228,8 @@ from core.design.experiment_copy import (
     CopyConflict,
     CopySource,
     plan_copy,
+    referenced_compound_ids,
+    referenced_reagent_ids,
 )
 from core.design.project_package import summarize as summarize_package
 from core.design import registry_sources
@@ -295,6 +298,7 @@ from adapters.exposure_view import (
     method_payload,
 )
 from . import settings as settings_store
+from . import app_icon as app_icon_store
 from .render_svg import render_plate_svg
 
 from core.version import TOOL_VERSION
@@ -433,6 +437,8 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_UPDATE_STAGED": "打开「关于」点「立即更新」准备新版本",
     # b-672：CLI 在 app 运行时拒绝就地换目录。
     "E_UPDATE_APP_RUNNING": "关闭 toxlib 界面后重试",
+    # b-1023 P3：关于页外链只放行 toxlib 的 GitHub 地址。
+    "E_URL_NOT_ALLOWED": "检查链接地址",
 }
 
 def countable_assays() -> tuple[str, ...]:
@@ -461,6 +467,8 @@ _STATIC_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".mjs": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
+    # b-1023 P5：关于页应用图标（adapters/ui/web/app-icon.png）。
+    ".png": "image/png",
 }
 
 #: 插件目录（包外 ``<state_home>/plugins`` / 包内 ``<repo>/plugins``）可暴露的
@@ -654,6 +662,8 @@ UI_STATE_DEFAULTS: dict[str, Any] = {
     "recent_palette": [],
     # b-967：新手教程是否看过（每机器一次；与 web/shell.js 的 DEFAULT_UI_STATE 同名成对）
     "tutorial_seen": False,
+    # b-1023 P4：关于页 Star 横幅是否被关闭（每机器一次，存 ui-state.json）。
+    "about_star_dismissed": False,
 }
 
 #: 服务端持有的当前项目（13 §3：打开后由服务端记住，``GET /api/project`` 不带 path 时用它）。
@@ -1403,7 +1413,7 @@ def _valid_chord(chord: str) -> bool:
     if key in _CHORD_KEYS:
         return True
     if len(key) == 1:
-        return key.isascii() and (key.isalnum() or key in "`,-./\\[]=;'")
+        return key.isascii() and (key.isalnum() or key in "`,-./\\[]=;'?")
     return False
 
 
@@ -1525,7 +1535,7 @@ def settings_effective() -> tuple[Any, list]:
 
 def settings_save(payload: dict, *, dry_run: bool = False) -> tuple[Any, list]:
     updates: dict[str, Any] = {}
-    for section in ("general", "paths", "server", "acute"):
+    for section in ("general", "paths", "server", "acute", "update"):
         value = payload.get(section)
         if value is not None:
             if not isinstance(value, dict):
@@ -1837,12 +1847,26 @@ def _read_experiment_closure(source_root: Path, exp_id: str) -> CopySource:
             }
         )
 
+    payloads = [record.get("payload") or {} for record in records]
+    reagents: list[dict] = []
+    for reagent_id in referenced_reagent_ids(experiment_dict, payloads):
+        reagent = _reagent_repository(source_root).get(reagent_id)
+        if reagent is not None:
+            reagents.append(reagent.to_dict())
+    compounds: list[dict] = []
+    for compound_id in referenced_compound_ids(experiment_dict, payloads, reagents):
+        compound = _compound_repository(source_root).get(compound_id)
+        if compound is not None:
+            compounds.append(compound.to_dict())
+
     return CopySource(
         exp_id=exp_id,
         experiment=experiment_dict,
         plates=plates,
         records=records,
         analyses=list_analyses(source_root, experiment=exp_id),
+        reagents=reagents,
+        compounds=compounds,
     )
 
 
@@ -2013,8 +2037,12 @@ def _experiment_copy_plan(
     source = _read_experiment_closure(source_root, source_exp)
 
     taken = _target_project_ids(target_root)
-    available_reagents = {item.id for item in _reagent_repository(target_root).list()}
-    available_entities = {item.id for item in _compound_repository(target_root).list()}
+    existing_reagents = {
+        item.id: item.to_dict() for item in _reagent_repository(target_root).list()
+    }
+    existing_compounds = {
+        item.id: item.to_dict() for item in _compound_repository(target_root).list()
+    }
     plan = plan_copy(
         source,
         new_exp_id=new_exp,
@@ -2023,8 +2051,10 @@ def _experiment_copy_plan(
         taken_plates=taken["plates"],
         taken_records=taken["records"],
         taken_analyses=taken["analyses"],
-        available_reagents=available_reagents,
-        available_entities=available_entities,
+        available_reagents=set(existing_reagents),
+        available_entities=set(existing_compounds),
+        existing_reagents=existing_reagents,
+        existing_compounds=existing_compounds,
     )
     _annotate_raw_files(plan, source_root, target_root)
     _annotate_photo_files(plan, source_root, target_root)
@@ -2064,12 +2094,20 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
     created_analyses: list[str] = []
     created_raw: list[Path] = []
     created_photos: list[Path] = []
+    created_library: list[Path] = []
+    created_reagent_ids: list[str] = []
     experiment_path: Optional[Path] = None
     experiment_created = False
     try:
         with _write_session(str(target_root)) as (root, store):
             # 锁内重算一次目标 ID 集合：预览与写入之间目标项目可能新增对象。
             taken = _target_project_ids(root)
+            existing_reagents = {
+                item.id: item.to_dict() for item in _reagent_repository(root).list()
+            }
+            existing_compounds = {
+                item.id: item.to_dict() for item in _compound_repository(root).list()
+            }
             fresh = plan_copy(
                 source,
                 new_exp_id=new_exp,
@@ -2078,8 +2116,10 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
                 taken_plates=taken["plates"],
                 taken_records=taken["records"],
                 taken_analyses=taken["analyses"],
-                available_reagents={item.id for item in _reagent_repository(root).list()},
-                available_entities={item.id for item in _compound_repository(root).list()},
+                available_reagents=set(existing_reagents),
+                available_entities=set(existing_compounds),
+                existing_reagents=existing_reagents,
+                existing_compounds=existing_compounds,
             )
             _annotate_raw_files(fresh, source_root, root)
             _annotate_photo_files(fresh, source_root, root)
@@ -2115,6 +2155,33 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
                     title=experiment.title,
                 )
             )
+            for item in plan.compounds:
+                compound_id = str(item.get("id") or "").strip()
+                if not compound_id:
+                    raise ApiError("E_COPY_CONFLICT", "复制计划里的化合物缺少 id")
+                destination = resolve_inside(root, f"library/compounds/{compound_id}.json")
+                if destination.exists():
+                    raise ApiError(
+                        "E_COPY_CONFLICT", f"目标项目里已有同 ID 的化合物文件：{compound_id}"
+                    )
+                write_json_atomic(destination, dict(item))
+                created_library.append(destination)
+            reagent_refs = list(project.study.reagents or [])
+            for item in plan.reagents:
+                reagent_id = str(item.get("id") or "").strip()
+                if not reagent_id:
+                    raise ApiError("E_COPY_CONFLICT", "复制计划里的试剂缺少 id")
+                destination = resolve_inside(root, f"library/reagents/{reagent_id}.json")
+                if destination.exists():
+                    raise ApiError(
+                        "E_COPY_CONFLICT", f"目标项目里已有同 ID 的试剂文件：{reagent_id}"
+                    )
+                write_json_atomic(destination, dict(item))
+                created_library.append(destination)
+                created_reagent_ids.append(reagent_id)
+                if reagent_id not in reagent_refs:
+                    reagent_refs.append(reagent_id)
+            project.study.reagents = reagent_refs or None
             store.save(project)
             for record in plan.records:
                 from adapters.storage.dir_manifest.experiment_records import (
@@ -2197,6 +2264,11 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
                 photo_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        for library_path in created_library:
+            try:
+                library_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if experiment_created and experiment_path is not None:
             try:
                 experiment_path.unlink(missing_ok=True)
@@ -2210,7 +2282,16 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
             project.study.experiments = [
                 entry for entry in project.study.experiments if entry.exp_id != new_exp
             ]
-            if len(project.study.experiments) != before:
+            prior_reagents = list(project.study.reagents or [])
+            done_reagents = set(created_reagent_ids)
+            project.study.reagents = [
+                item for item in prior_reagents if str(item) not in done_reagents
+            ] or None
+            changed = (
+                len(project.study.experiments) != before
+                or len(project.study.reagents or []) != len(prior_reagents)
+            )
+            if changed:
                 store.save(project)
         except Exception:
             pass
@@ -2227,6 +2308,8 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
                 "plates": len(created_plates),
                 "records": len(created_records),
                 "analyses": len(created_analyses),
+                "reagents": len(plan.reagents),
+                "compounds": len(plan.compounds),
             },
         }
     )
@@ -8242,6 +8325,29 @@ def exposure_baseline_add(payload: dict) -> tuple[Any, list]:
     return {"baseline": baseline_payload(baseline), "layer": layer}, warnings
 
 
+def _sampled_range(value: str) -> Optional[tuple[date, date]]:
+    """把采样时间解析成日期闭区间：支持 YYYY / YYYY-MM / YYYY-MM-DD。
+
+    返回 ``(start, end)``；格式不认识或日期非法时返回 ``None``（调用方退回字符串比较）。
+    """
+    text = str(value or "").strip()
+    match = re.fullmatch(r"(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", text)
+    if not match:
+        return None
+    try:
+        year = int(match.group(1))
+        if match.group(2) is None:
+            return (date(year, 1, 1), date(year, 12, 31))
+        month = int(match.group(2))
+        if match.group(3) is None:
+            return (date(year, month, 1), date(year, month, monthrange(year, month)[1]))
+        day = int(match.group(3))
+        exact = date(year, month, day)
+        return (exact, exact)
+    except ValueError:
+        return None
+
+
 def exposure_baselines(
     path: Optional[str],
     site: Optional[str] = None,
@@ -8251,7 +8357,9 @@ def exposure_baselines(
     """列出环境基准（项目内 + 已配置共享库）；供 GUI 独立视图。
 
     ``site`` 子串匹配（不分大小写）；``sampled_after`` / ``sampled_before`` 是
-    采样时间闭区间（ISO 日期）；填了时间范围时没填 ``sampled_at`` 的基准不出现。
+    采样时间闭区间，支持 YYYY / YYYY-MM / YYYY-MM-DD 粒度（如 ``2014-12`` 与
+    ``2014-12-01`` 按整月区间比较，不会被误排除）；填了时间范围时没填
+    ``sampled_at`` 的基准不出现。
     """
     root = _root(path)
     repository = get_baseline_repository(
@@ -8260,6 +8368,8 @@ def exposure_baselines(
     needle = str(site or "").strip().casefold()
     after = str(sampled_after or "").strip()
     before = str(sampled_before or "").strip()
+    after_range = _sampled_range(after) if after else None
+    before_range = _sampled_range(before) if before else None
     items: list[dict] = []
     for item in repository.list():
         payload = baseline_payload(item)
@@ -8267,7 +8377,20 @@ def exposure_baselines(
             continue
         if after or before:
             sampled = str(payload.get("sampled_at") or "").strip()
-            if not sampled or (after and sampled < after) or (before and sampled > before):
+            if not sampled:
+                continue
+            sampled_range = _sampled_range(sampled)
+            if (
+                sampled_range is not None
+                and (not after or after_range is not None)
+                and (not before or before_range is not None)
+            ):
+                if after_range is not None and sampled_range[1] < after_range[0]:
+                    continue
+                if before_range is not None and sampled_range[0] > before_range[1]:
+                    continue
+            elif (after and sampled < after) or (before and sampled > before):
+                # 无法规范化到日期区间（如自定义自由文本）时保留旧的字符串闭区间口径。
                 continue
         items.append(payload)
     return items, []
@@ -9967,11 +10090,28 @@ _RESTART_REQUESTED = False
 #: ``__main__`` 在 pywebview 模式下注册「销毁窗口」回调；重启时先关服务再关窗口，
 #: ``webview.start()`` 才会返回，``__main__`` 才能切换版本并拉起新进程（b-670）。
 _RESTART_WINDOW_CLOSER: Optional[Callable[[], None]] = None
+#: 自定义应用图标写入 / 重置后的回调（__main__ 在窗口模式下注册，重刷 WM_SETICON）。
+_APP_ICON_REFRESHER: Optional[Callable[[], None]] = None
 
 
 def set_restart_window_closer(closer: Optional[Callable[[], None]]) -> None:
     global _RESTART_WINDOW_CLOSER
     _RESTART_WINDOW_CLOSER = closer
+
+
+def set_app_icon_refresher(refresher: Optional[Callable[[], None]]) -> None:
+    global _APP_ICON_REFRESHER
+    _APP_ICON_REFRESHER = refresher
+
+
+def _notify_app_icon_refreshed() -> None:
+    refresher = _APP_ICON_REFRESHER
+    if refresher is None:
+        return
+    try:
+        refresher()
+    except Exception:  # noqa: BLE001 - 刷新窗口图标失败不影响保存结果
+        pass
 
 
 def _default_restart() -> None:
@@ -10102,6 +10242,11 @@ MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 _POST_BODY_LIMITS = {
     "/api/assets/raw": MAX_UPLOAD_BYTES,
     "/api/records/photo": MAX_PHOTO_BYTES * 4 // 3 + 64 * 1024,
+    # b-1033：应用图标上传（主图 ≤5MB + 六张 ICO 源图合计 ≤2MB，base64 膨胀 + JSON 余量）。
+    "/api/app/icon": (
+        (app_icon_store.MAX_MAIN_PNG_BYTES + app_icon_store.MAX_ICO_BYTES) * 4 // 3
+        + 64 * 1024
+    ),
 }
 
 
@@ -10596,6 +10741,8 @@ _GET_ROUTES = {
     "/api/command-meta": lambda q: command_meta(),
     "/api/settings": lambda q: settings_get(),
     "/api/settings/effective": lambda q: settings_effective(),
+    # b-1033：自定义应用图标与 Windows 快捷方式现状。
+    "/api/app/icon": lambda q: app_icon_get(),
     "/api/exposure/baselines": lambda q: exposure_baselines(
         _param(q, "path"),
         _param(q, "site"),
@@ -10648,9 +10795,95 @@ _GET_ROUTES = {
 }
 
 
+#: b-1023 P3：关于页外链白名单前缀（含 /releases、/releases/tag/...）。
+OPEN_URL_ALLOWED_PREFIX = "https://github.com/likkj/toxlib"
+
+
+def _open_url_allowed(url: Any) -> bool:
+    """只放行 ``https://github.com/likkj/toxlib`` 下的地址（防前缀绕过）。
+
+    b-1025：路径先反复 percent-decode 再按段消解 ``.`` / ``..``，规范化后仍须落在
+    ``/likkj/toxlib`` 内；``/../..``、``%2e%2e`` 之类越出前缀的地址一律拒绝。
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in url) or "\\" in url:
+        return False
+    prefix = OPEN_URL_ALLOWED_PREFIX
+    if not (
+        url == prefix
+        or url.startswith(prefix + "/")
+        or url.startswith(prefix + "#")
+        or url.startswith(prefix + "?")
+    ):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if not (
+        parts.scheme == "https"
+        and parts.hostname == "github.com"
+        and parts.username is None
+        and parts.password is None
+        and parts.port is None
+    ):
+        return False
+    path = parts.path or ""
+    for _ in range(8):
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    else:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in path):
+        return False
+    resolved: list[str] = []
+    for segment in path.split("/"):
+        if not segment or segment == ".":
+            continue
+        if segment == "..":
+            if not resolved:
+                return False
+            resolved.pop()
+            continue
+        resolved.append(segment)
+    normalized = "/" + "/".join(resolved) if resolved else "/"
+    return normalized == "/likkj/toxlib" or normalized.startswith("/likkj/toxlib/")
+
+
+def open_url(payload: dict[str, Any]) -> tuple[Any, list]:
+    """``POST /api/open-url``：用系统默认浏览器打开白名单外链（b-1023 P3）。"""
+    url = payload.get("url")
+    if not _open_url_allowed(url):
+        raise ApiError(
+            "E_URL_NOT_ALLOWED",
+            "只允许打开 toxlib 的 GitHub 链接",
+            hint=f"仅支持 {OPEN_URL_ALLOWED_PREFIX} 开头的地址",
+        )
+    _dialog, reveal_port = get_host()
+    try:
+        opened = reveal_port.open_path(url)
+    except Exception:
+        opened = False
+    if not opened:
+        raise ApiError("E_IO", "无法打开链接")
+    return {"url": url, "opened": True}, []
+
+
 def update_check(query: dict[str, list[str]]) -> tuple[Any, list]:
-    """``GET /api/update/check``：只查版，登记检查时间供角标与 24h 节流。"""
-    from adapters.updater import UpdateError, check_update, record_check_result
+    """``GET /api/update/check``：查版，登记检查时间供角标与 24h 节流。
+
+    b-1023 P2：查到新版且「自动下载更新」开时也触发预下载（与启动检查共用
+    ``updater.prefetch_after_check``）；有更新 job 在跑时跳过，避免重复下载。
+    """
+    from adapters.updater import (
+        UpdateError,
+        check_update,
+        prefetch_after_check,
+        record_check_result,
+    )
 
     try:
         result = check_update(source=_param(query, "source"))
@@ -10662,34 +10895,97 @@ def update_check(query: dict[str, list[str]]) -> tuple[Any, list]:
         record_check_result(result)
     except Exception:  # noqa: BLE001 - 状态写失败不影响查版结果
         pass
+    if _running_update_job() is None:
+        try:
+            prefetch_after_check(result)
+        except Exception:  # noqa: BLE001 - 预下载失败不影响查版结果
+            pass
     return result, []
+
+
+def _canonical_version_text(value: Any) -> Optional[str]:
+    """把配置里的版本串归一成 ``1.2.0`` 形式（安装器 / 测试可能带 ``toxlib`` 前缀）。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from adapters.updater import parse_version
+
+    parts = parse_version(value)
+    if parts:
+        return ".".join(str(part) for part in parts)
+    return value.strip()
+
+
+def _update_current_version(config: dict[str, Any]) -> Optional[str]:
+    """当前版本：磁盘安装根与 installer.json 记录取较新者（b-1042）。
+
+    旧实现只读磁盘 ``install_dir``；安装根滞后（或 start-ui 跑工作树）时会把旧
+    1.1.0 当当前版本，更新卡 chip 与版本比较都跟着错。两处都缺时退回运行期版本。
+    """
+    from adapters.updater import is_newer, read_version_at
+    from core.version import TOOL_VERSION_NUMBER
+
+    disk = read_version_at(str(config.get("install_dir") or ""))
+    recorded = config.get("version")
+    chosen: Optional[str] = disk
+    if isinstance(recorded, str) and recorded:
+        if not chosen or is_newer(recorded, chosen):
+            chosen = recorded
+    install_dir = str(config.get("install_dir") or "")
+    if not chosen:
+        chosen = TOOL_VERSION_NUMBER
+    elif (
+        install_dir
+        and (Path(install_dir).expanduser() / "adapters" / "ui" / "server.py").is_file()
+        and is_newer(TOOL_VERSION_NUMBER, chosen)
+    ):
+        chosen = TOOL_VERSION_NUMBER
+    return _canonical_version_text(chosen)
 
 
 def update_state_endpoint() -> tuple[Any, list]:
     """``GET /api/update/state``：角标 / 预下载 / 暂存状态（只读）。"""
     from adapters.updater import (
+        is_newer,
         load_config,
         load_update_state,
         prefetch_enabled,
-        read_version_at,
         should_show_badge,
     )
 
     state = load_update_state()
     config = load_config()
-    current = read_version_at(str(config["install_dir"])) or config.get("version")
-    last = state.get("last_result") or {}
+    current = _update_current_version(config)
+    raw_last = state.get("last_result")
+    last: dict[str, Any] = dict(raw_last) if isinstance(raw_last, dict) else {}
+    # b-1042 / b-1045：旧 update-state.json 的 last_result / staged 可能落后于当前版本。
+    # 实际当前版本（运行期/磁盘/记录取较新者）是唯一比较基准；last_result.current_version
+    # 仅在实际值缺失时兜底。latest <= actual current 一律不算「有新版本」，过期暂存不对外
+    # 暴露（不删用户文件）。
+    last_current = current or last.get("current_version")
+    if (
+        last.get("update_available")
+        and last.get("latest_version")
+        and last_current
+        and not is_newer(last.get("latest_version"), last_current)
+    ):
+        last["update_available"] = False
+    staged = state.get("staged")
+    staged_version = staged.get("version") if isinstance(staged, dict) else None
+    if isinstance(staged, dict) and current:
+        if not staged_version or not is_newer(staged_version, current):
+            staged = None
+    badge_source = {"last_result": last}
     return (
         {
             "current_version": current,
-            "badge": should_show_badge(state),
+            "badge": should_show_badge(badge_source, current_version=current),
             "last_check_at": state.get("last_check_at"),
-            "last_result": state.get("last_result"),
+            "last_result": last or state.get("last_result"),
             # b-672 F2：启动检查拿到的发布说明也回传，关于页被动路径才能显示。
             # b-674：只取真发布说明，不回退到 notes（那里可能有状态话术）。
             "release_notes": last.get("release_notes") or "",
             "predownload": state.get("predownload"),
-            "staged": state.get("staged"),
+            "staged": staged,
             "prefetch": prefetch_enabled(),
         },
         [],
@@ -10866,13 +11162,161 @@ def app_rebuild(payload: dict[str, Any]) -> tuple[Any, list]:
     """
     from adapters.updater import UpdateError, rebuild_app
 
+    state_png = app_icon_store.png_path(settings_store.state_home())
+    icon = str(state_png) if state_png.is_file() else None
     try:
-        result = rebuild_app()
+        result = rebuild_app(icon=icon)
     except UpdateError as exc:
         raise ApiError(
             exc.code, exc.message, hint=exc.hint, details=exc.details
         ) from None
     return result, []
+
+
+
+def _app_icon_shortcut_exists(lnk: Optional[Path]) -> bool:
+    try:
+        return bool(lnk is not None and lnk.is_file())
+    except OSError:
+        return False
+
+
+def app_icon_get() -> tuple[Any, list]:
+    """``GET /api/app/icon``：自定义图标与 Windows 快捷方式现状（b-1033）。"""
+    home = settings_store.state_home()
+    png = app_icon_store.png_path(home)
+    ico = app_icon_store.ico_path(home)
+    state = app_icon_store.shortcut_state(ico)
+    return {
+        "custom": png.is_file(),
+        "has_ico": ico.is_file(),
+        "platform": app_icon_store.platform_name(),
+        "shortcut_exists": bool(state.get("exists")),
+        "shortcut_custom": bool(state.get("custom")),
+        "shortcut_path": state.get("path") or "",
+    }, []
+
+
+def app_icon_update(payload: dict[str, Any]) -> tuple[Any, list]:
+    """``POST /api/app/icon``：上传裁剪后的 PNG（+ 六尺寸 ICO 源图）或恢复默认（b-1033）。"""
+    home = settings_store.state_home()
+    png_file = app_icon_store.png_path(home)
+    ico_file = app_icon_store.ico_path(home)
+    platform = app_icon_store.platform_name()
+    lnk = app_icon_store.shortcut_path()
+
+    if payload.get("reset") is True:
+        removed = app_icon_store.remove_icons(home)
+        cleared = False
+        try:
+            result = app_icon_store.clear_shortcut_icon(ico_file)
+            cleared = bool(result.get("cleared"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _notify_app_icon_refreshed()
+        return {
+            "custom": False,
+            "has_ico": False,
+            "removed": removed,
+            "platform": platform,
+            "shortcut_exists": _app_icon_shortcut_exists(lnk),
+            "shortcut_custom": False,
+            "shortcut_cleared": cleared,
+        }, []
+
+    try:
+        png_bytes = app_icon_store.decode_base64(
+            payload.get("png_base64"),
+            max_bytes=app_icon_store.MAX_MAIN_PNG_BYTES,
+            label="主图",
+        )
+        app_icon_store.validate_main_png(png_bytes)
+        entries = app_icon_store.validate_ico_pngs(
+            payload.get("ico_pngs"), platform=platform
+        )
+        ico_bytes = app_icon_store.build_ico(entries) if entries else None
+    except ValueError as exc:
+        raise ApiError("E_USAGE", str(exc)) from None
+
+    app_icon_store.write_icons(home, png_bytes, ico_bytes)
+    shortcut_exists = False
+    shortcut_updated = False
+    shortcut_custom = False
+    if platform == "windows":
+        if ico_file.is_file():
+            try:
+                result = app_icon_store.update_shortcut_icon(ico_file)
+                shortcut_exists = bool(result.get("exists"))
+                shortcut_updated = bool(result.get("updated"))
+                # b-1035：只有 ico 实际存在且写入成功才报自定义。
+                shortcut_custom = bool(shortcut_updated and ico_file.is_file())
+            except (OSError, subprocess.SubprocessError):
+                shortcut_exists = _app_icon_shortcut_exists(lnk)
+        else:
+            shortcut_exists = _app_icon_shortcut_exists(lnk)
+    _notify_app_icon_refreshed()
+    return {
+        "custom": True,
+        "has_ico": ico_bytes is not None,
+        "platform": platform,
+        "shortcut_exists": shortcut_exists,
+        "shortcut_updated": shortcut_updated,
+        "shortcut_custom": shortcut_custom,
+    }, []
+
+
+def app_icon_shortcut(payload: dict[str, Any]) -> tuple[Any, list]:
+    """``POST /api/app/icon/shortcut``：显式创建 / 更新 Windows 桌面快捷方式（b-1033）。"""
+    if app_icon_store.platform_name() != "windows":
+        raise ApiError("E_USAGE", "只有 Windows 支持桌面快捷方式")
+    if payload.get("create") is not True:
+        raise ApiError("E_USAGE", "create 必须为 true")
+    home = settings_store.state_home()
+    ico_file = app_icon_store.ico_path(home)
+    ico_arg = ico_file if ico_file.is_file() else None
+    lnk = app_icon_store.shortcut_path()
+    if lnk is None:
+        raise ApiError("E_USAGE", "找不到桌面目录")
+    try:
+        if lnk.is_file():
+            # b-1035：没有实际存在的 app-icon.ico 时拒绝更新，并清掉可能残留的失效指向。
+            if not ico_file.is_file():
+                try:
+                    app_icon_store.clear_shortcut_icon(ico_file)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                raise ApiError(
+                    "E_USAGE",
+                    "还没有自定义图标，无法更新快捷方式图标",
+                    hint="先选择图片并保存应用图标",
+                )
+            result = app_icon_store.update_shortcut_icon(ico_file)
+            return {
+                "created": False,
+                "updated": bool(result.get("updated")),
+                "path": result.get("path") or str(lnk),
+                "shortcut_exists": True,
+                "shortcut_custom": bool(result.get("updated") and ico_file.is_file()),
+            }, []
+        exe = app_icon_store.resolve_launcher_exe()
+        if exe is None:
+            raise ApiError(
+                "E_USAGE",
+                "找不到当前安装的 toxlib.exe，无法创建快捷方式",
+                hint="先完成安装，或设置 TOXLIB_LAUNCHER",
+            )
+        result = app_icon_store.create_shortcut(exe, ico=ico_arg)
+        return {
+            "created": True,
+            "updated": False,
+            "path": result.get("path") or str(lnk),
+            "shortcut_exists": True,
+            "shortcut_custom": ico_arg is not None,
+        }, []
+    except ApiError:
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ApiError("E_IO", f"处理桌面快捷方式失败：{exc}") from None
 
 
 #: 返回原始字节（不是 JSON 信封）的 GET：产物下载。
@@ -10993,8 +11437,13 @@ _POST_ROUTES = {
     "/api/assets/raw": assets_raw_file,
     # b-663：执行更新（GUI「立即更新」）。
     "/api/update/run": update_run,
+    # b-1023 P3：关于页外链在默认浏览器打开（前缀白名单）。
+    "/api/open-url": open_url,
     # b-694：重建 ~/Applications/Toxlib.app（图标 / plist 变更需要重编薄壳）。
     "/api/app/rebuild": app_rebuild,
+    # b-1033：上传裁剪后的应用图标 / 恢复默认；显式创建桌面快捷方式。
+    "/api/app/icon": app_icon_update,
+    "/api/app/icon/shortcut": app_icon_shortcut,
 }
 
 
@@ -11171,6 +11620,15 @@ class _Handler(BaseHTTPRequestHandler):
         if target is None:
             self._send_bytes(b"not found", "text/plain; charset=utf-8", status=404)
             return
+        # b-1033：自定义应用图标（<state_home>/app-icon.png）存在时覆盖默认静态图。
+        if name == "app-icon.png":
+            try:
+                custom = app_icon_store.png_path(settings_store.state_home())
+                if custom.is_file():
+                    self._send_bytes(custom.read_bytes(), "image/png")
+                    return
+            except Exception:  # noqa: BLE001 - 读自定义图标失败回落默认静态图
+                pass
         body = target.read_bytes()
         if target.name == "index.html":
             # 服务端注入构建戳：脚本即使没跑，静态页也能显示服务端版本。
@@ -11304,4 +11762,5 @@ __all__ = [
     "restart_requested",
     "consume_restart_request",
     "set_restart_window_closer",
+    "set_app_icon_refresher",
 ]

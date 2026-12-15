@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "kind": "environmental_baseline",
+  "id": "env-dep-02-sediment-2014",
+  "compound": {
+    "id": "cmp-6781",
+    "name": "邻苯二甲酸二乙酯"
+  },
+  "medium": "sediment",
+  "site": "太湖流域（35 个沉积物点位）",
+  "sampled_at": "2014-12",
+  "concentration": 1.03,
+  "unit": "mg/kg dw",
+  "basis": "dry",
+  "source": {
+    "doi": "10.1016/j.ecoenv.2019.01.001",
+    "title": "Exposure and ecological risk of phthalate esters in the Taihu Lake basin, China",
+    "year": 2019
+  },
+  "doi_check": {
+    "doi": "10.1016/j.ecoenv.2019.01.001",
+    "verdict": "exists",
+    "checked_at": "2026-12-15T00:00:00Z",
+    "source": "crossref"
+  },
+  "notes": "Gao et al. (2019) Table 2：太湖流域 2014 年 12 月 35 个沉积物点位冻干沉积物（§2.3）DEP 算术均值 1.03 mg/kg dw，中位 0.920 mg/kg，范围 0.590–2.29 mg/kg；补充材料 Table S1 给出 Koc = 69 L/kg（换算时可直接填 Koc）。论文未报告沉积物实测 TOC/f_oc 与 logKow，示例不编造；示例项目用于环境暴露页教学演示。",
+  "archived": false
+}

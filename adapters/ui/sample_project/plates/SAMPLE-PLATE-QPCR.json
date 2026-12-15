@@ -3,54 +3,1171 @@
   "format": "96",
   "groups": [
     {
-      "id": "G1",
-      "name": "对照组",
-      "type": "SC",
-      "replicate_count": 3,
+      "id": "G1-Vtg",
+      "name": "G1 空白对照-Vtg",
+      "type": "样品",
+      "replicate_count": 6,
       "direction": "row_major",
       "members": [
         "A1",
         "A2",
-        "A3"
-      ]
+        "A3",
+        "A4",
+        "A5",
+        "A6"
+      ],
+      "design_group_id": "G1",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
     },
     {
-      "id": "G2",
-      "name": "处理组",
+      "id": "G1-GAPDH",
+      "name": "G1 空白对照-GAPDH",
       "type": "样品",
       "replicate_count": 3,
       "direction": "row_major",
       "members": [
+        "A7",
+        "A8",
+        "A9"
+      ],
+      "design_group_id": "G1",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G1-RPL13",
+      "name": "G1 空白对照-RPL13",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "A10",
+        "A11",
+        "A12"
+      ],
+      "design_group_id": "G1",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G2-Vtg",
+      "name": "G2 溶剂对照（DMSO）-Vtg",
+      "type": "样品",
+      "replicate_count": 6,
+      "direction": "row_major",
+      "members": [
         "B1",
         "B2",
-        "B3"
-      ]
+        "B3",
+        "B4",
+        "B5",
+        "B6"
+      ],
+      "calibrator": true,
+      "design_group_id": "G2",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G2-GAPDH",
+      "name": "G2 溶剂对照（DMSO）-GAPDH",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "B7",
+        "B8",
+        "B9"
+      ],
+      "calibrator": true,
+      "design_group_id": "G2",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G2-RPL13",
+      "name": "G2 溶剂对照（DMSO）-RPL13",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "B10",
+        "B11",
+        "B12"
+      ],
+      "calibrator": true,
+      "design_group_id": "G2",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G3-Vtg",
+      "name": "G3 低浓度 Low-Vtg",
+      "type": "样品",
+      "replicate_count": 6,
+      "direction": "row_major",
+      "members": [
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+        "C5",
+        "C6"
+      ],
+      "design_group_id": "G3",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G3-GAPDH",
+      "name": "G3 低浓度 Low-GAPDH",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "C7",
+        "C8",
+        "C9"
+      ],
+      "design_group_id": "G3",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G3-RPL13",
+      "name": "G3 低浓度 Low-RPL13",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "C10",
+        "C11",
+        "C12"
+      ],
+      "design_group_id": "G3",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G4-Vtg",
+      "name": "G4 中浓度 Medium-Vtg",
+      "type": "样品",
+      "replicate_count": 6,
+      "direction": "row_major",
+      "members": [
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
+        "D6"
+      ],
+      "design_group_id": "G4",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G4-GAPDH",
+      "name": "G4 中浓度 Medium-GAPDH",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "D7",
+        "D8",
+        "D9"
+      ],
+      "design_group_id": "G4",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G4-RPL13",
+      "name": "G4 中浓度 Medium-RPL13",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "D10",
+        "D11",
+        "D12"
+      ],
+      "design_group_id": "G4",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G5-Vtg",
+      "name": "G5 高浓度 High-Vtg",
+      "type": "样品",
+      "replicate_count": 6,
+      "direction": "row_major",
+      "members": [
+        "E1",
+        "E2",
+        "E3",
+        "E4",
+        "E5",
+        "E6"
+      ],
+      "design_group_id": "G5",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G5-GAPDH",
+      "name": "G5 高浓度 High-GAPDH",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "E7",
+        "E8",
+        "E9"
+      ],
+      "design_group_id": "G5",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "G5-RPL13",
+      "name": "G5 高浓度 High-RPL13",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "E10",
+        "E11",
+        "E12"
+      ],
+      "design_group_id": "G5",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "bio_repeats": 3,
+      "tech_repeats": 1,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "SC-Vtg",
+      "name": "SC-Vtg",
+      "type": "SC",
+      "replicate_count": 10,
+      "direction": "row_major",
+      "members": [
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F7",
+        "F8",
+        "F9",
+        "F10"
+      ],
+      "gene": "Vtg",
+      "well_type": "SC",
+      "bio_repeats": 5,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "SC-GAPDH",
+      "name": "SC-GAPDH",
+      "type": "SC",
+      "replicate_count": 10,
+      "direction": "row_major",
+      "members": [
+        "G1",
+        "G2",
+        "G3",
+        "G4",
+        "G5",
+        "G6",
+        "G7",
+        "G8",
+        "G9",
+        "G10"
+      ],
+      "gene": "GAPDH",
+      "well_type": "SC",
+      "bio_repeats": 5,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "SC-RPL13",
+      "name": "SC-RPL13",
+      "type": "SC",
+      "replicate_count": 10,
+      "direction": "row_major",
+      "members": [
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "H5",
+        "H6",
+        "H7",
+        "H8",
+        "H9",
+        "H10"
+      ],
+      "gene": "RPL13",
+      "well_type": "SC",
+      "bio_repeats": 5,
+      "tech_repeats": 2,
+      "order_within_group": "tech_first"
+    },
+    {
+      "id": "NTC",
+      "name": "NTC",
+      "type": "NTC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F11",
+        "G11",
+        "H11"
+      ],
+      "bio_repeats": 1,
+      "tech_repeats": 3
+    },
+    {
+      "id": "NRT",
+      "name": "NRT",
+      "type": "NRT",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F12",
+        "G12",
+        "H12"
+      ],
+      "bio_repeats": 1,
+      "tech_repeats": 3
     }
   ],
   "wells": [
     {
       "well": "A1",
-      "group_id": "G1"
+      "group_id": "G1-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；Vtg"
     },
     {
       "well": "A2",
-      "group_id": "G1"
+      "group_id": "G1-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；Vtg"
     },
     {
       "well": "A3",
-      "group_id": "G1"
+      "group_id": "G1-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；Vtg"
+    },
+    {
+      "well": "A4",
+      "group_id": "G1-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；Vtg"
+    },
+    {
+      "well": "A5",
+      "group_id": "G1-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；Vtg"
+    },
+    {
+      "well": "A6",
+      "group_id": "G1-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；Vtg"
+    },
+    {
+      "well": "A7",
+      "group_id": "G1-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；GAPDH"
+    },
+    {
+      "well": "A8",
+      "group_id": "G1-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；GAPDH"
+    },
+    {
+      "well": "A9",
+      "group_id": "G1-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；GAPDH"
+    },
+    {
+      "well": "A10",
+      "group_id": "G1-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；RPL13"
+    },
+    {
+      "well": "A11",
+      "group_id": "G1-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；RPL13"
+    },
+    {
+      "well": "A12",
+      "group_id": "G1-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G1 空白对照；RPL13"
     },
     {
       "well": "B1",
-      "group_id": "G2"
+      "group_id": "G2-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；Vtg"
     },
     {
       "well": "B2",
-      "group_id": "G2"
+      "group_id": "G2-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；Vtg"
     },
     {
       "well": "B3",
-      "group_id": "G2"
+      "group_id": "G2-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；Vtg"
+    },
+    {
+      "well": "B4",
+      "group_id": "G2-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；Vtg"
+    },
+    {
+      "well": "B5",
+      "group_id": "G2-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；Vtg"
+    },
+    {
+      "well": "B6",
+      "group_id": "G2-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；Vtg"
+    },
+    {
+      "well": "B7",
+      "group_id": "G2-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；GAPDH"
+    },
+    {
+      "well": "B8",
+      "group_id": "G2-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；GAPDH"
+    },
+    {
+      "well": "B9",
+      "group_id": "G2-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；GAPDH"
+    },
+    {
+      "well": "B10",
+      "group_id": "G2-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；RPL13"
+    },
+    {
+      "well": "B11",
+      "group_id": "G2-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；RPL13"
+    },
+    {
+      "well": "B12",
+      "group_id": "G2-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）；RPL13"
+    },
+    {
+      "well": "C1",
+      "group_id": "G3-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；Vtg"
+    },
+    {
+      "well": "C2",
+      "group_id": "G3-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；Vtg"
+    },
+    {
+      "well": "C3",
+      "group_id": "G3-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；Vtg"
+    },
+    {
+      "well": "C4",
+      "group_id": "G3-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；Vtg"
+    },
+    {
+      "well": "C5",
+      "group_id": "G3-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；Vtg"
+    },
+    {
+      "well": "C6",
+      "group_id": "G3-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；Vtg"
+    },
+    {
+      "well": "C7",
+      "group_id": "G3-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；GAPDH"
+    },
+    {
+      "well": "C8",
+      "group_id": "G3-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；GAPDH"
+    },
+    {
+      "well": "C9",
+      "group_id": "G3-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；GAPDH"
+    },
+    {
+      "well": "C10",
+      "group_id": "G3-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；RPL13"
+    },
+    {
+      "well": "C11",
+      "group_id": "G3-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；RPL13"
+    },
+    {
+      "well": "C12",
+      "group_id": "G3-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G3 低浓度 Low；RPL13"
+    },
+    {
+      "well": "D1",
+      "group_id": "G4-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；Vtg"
+    },
+    {
+      "well": "D2",
+      "group_id": "G4-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；Vtg"
+    },
+    {
+      "well": "D3",
+      "group_id": "G4-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；Vtg"
+    },
+    {
+      "well": "D4",
+      "group_id": "G4-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；Vtg"
+    },
+    {
+      "well": "D5",
+      "group_id": "G4-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；Vtg"
+    },
+    {
+      "well": "D6",
+      "group_id": "G4-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；Vtg"
+    },
+    {
+      "well": "D7",
+      "group_id": "G4-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；GAPDH"
+    },
+    {
+      "well": "D8",
+      "group_id": "G4-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；GAPDH"
+    },
+    {
+      "well": "D9",
+      "group_id": "G4-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；GAPDH"
+    },
+    {
+      "well": "D10",
+      "group_id": "G4-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；RPL13"
+    },
+    {
+      "well": "D11",
+      "group_id": "G4-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；RPL13"
+    },
+    {
+      "well": "D12",
+      "group_id": "G4-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium；RPL13"
+    },
+    {
+      "well": "E1",
+      "group_id": "G5-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；Vtg"
+    },
+    {
+      "well": "E2",
+      "group_id": "G5-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；Vtg"
+    },
+    {
+      "well": "E3",
+      "group_id": "G5-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；Vtg"
+    },
+    {
+      "well": "E4",
+      "group_id": "G5-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；Vtg"
+    },
+    {
+      "well": "E5",
+      "group_id": "G5-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；Vtg"
+    },
+    {
+      "well": "E6",
+      "group_id": "G5-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；Vtg"
+    },
+    {
+      "well": "E7",
+      "group_id": "G5-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；GAPDH"
+    },
+    {
+      "well": "E8",
+      "group_id": "G5-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；GAPDH"
+    },
+    {
+      "well": "E9",
+      "group_id": "G5-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；GAPDH"
+    },
+    {
+      "well": "E10",
+      "group_id": "G5-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；RPL13"
+    },
+    {
+      "well": "E11",
+      "group_id": "G5-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；RPL13"
+    },
+    {
+      "well": "E12",
+      "group_id": "G5-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "样品",
+      "note": "G5 高浓度 High；RPL13"
+    },
+    {
+      "well": "F1",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1×"
+    },
+    {
+      "well": "F2",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 1,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1×"
+    },
+    {
+      "well": "F3",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 10,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10×"
+    },
+    {
+      "well": "F4",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 10,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10×"
+    },
+    {
+      "well": "F5",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 100,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 100×"
+    },
+    {
+      "well": "F6",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 100,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 100×"
+    },
+    {
+      "well": "F7",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 1000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1000×"
+    },
+    {
+      "well": "F8",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 1000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1000×"
+    },
+    {
+      "well": "F9",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 10000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10000×"
+    },
+    {
+      "well": "F10",
+      "group_id": "SC-Vtg",
+      "gene": "Vtg",
+      "dilution": 10000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10000×"
+    },
+    {
+      "well": "G1",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1×"
+    },
+    {
+      "well": "G2",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1×"
+    },
+    {
+      "well": "G3",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 10,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10×"
+    },
+    {
+      "well": "G4",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 10,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10×"
+    },
+    {
+      "well": "G5",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 100,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 100×"
+    },
+    {
+      "well": "G6",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 100,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 100×"
+    },
+    {
+      "well": "G7",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1000×"
+    },
+    {
+      "well": "G8",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 1000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1000×"
+    },
+    {
+      "well": "G9",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 10000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10000×"
+    },
+    {
+      "well": "G10",
+      "group_id": "SC-GAPDH",
+      "gene": "GAPDH",
+      "dilution": 10000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10000×"
+    },
+    {
+      "well": "H1",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1×"
+    },
+    {
+      "well": "H2",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 1,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1×"
+    },
+    {
+      "well": "H3",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 10,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10×"
+    },
+    {
+      "well": "H4",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 10,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10×"
+    },
+    {
+      "well": "H5",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 100,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 100×"
+    },
+    {
+      "well": "H6",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 100,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 100×"
+    },
+    {
+      "well": "H7",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 1000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1000×"
+    },
+    {
+      "well": "H8",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 1000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 1000×"
+    },
+    {
+      "well": "H9",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 10000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10000×"
+    },
+    {
+      "well": "H10",
+      "group_id": "SC-RPL13",
+      "gene": "RPL13",
+      "dilution": 10000,
+      "well_type": "SC",
+      "note": "标准曲线稀释度 10000×"
+    },
+    {
+      "well": "F11",
+      "group_id": "NTC",
+      "gene": "Vtg",
+      "well_type": "NTC",
+      "note": "无模板对照（Undetermined，零扩增）"
+    },
+    {
+      "well": "G11",
+      "group_id": "NTC",
+      "gene": "GAPDH",
+      "well_type": "NTC",
+      "note": "无模板对照（Undetermined，零扩增）"
+    },
+    {
+      "well": "H11",
+      "group_id": "NTC",
+      "gene": "RPL13",
+      "well_type": "NTC",
+      "note": "无模板对照（Undetermined，零扩增）"
+    },
+    {
+      "well": "F12",
+      "group_id": "NRT",
+      "gene": "Vtg",
+      "well_type": "NRT",
+      "note": "无逆转录对照"
+    },
+    {
+      "well": "G12",
+      "group_id": "NRT",
+      "gene": "GAPDH",
+      "well_type": "NRT",
+      "note": "无逆转录对照"
+    },
+    {
+      "well": "H12",
+      "group_id": "NRT",
+      "gene": "RPL13",
+      "well_type": "NRT",
+      "note": "无逆转录对照"
     }
   ],
   "name": "qPCR 示例板",

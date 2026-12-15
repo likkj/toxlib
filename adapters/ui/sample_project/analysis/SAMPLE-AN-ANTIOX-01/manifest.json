@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "analysis_id": "SAMPLE-AN-ANTIOX-01",
-  "created_at": "2026-12-14T07:56:17+00:00",
+  "created_at": "2026-12-01T08:00:00+00:00",
   "method": "describe",
   "method_version": "1.0.0",
   "experiment": "SAMPLE-ANTIOX-01",
@@ -17,14 +17,14 @@
     {
       "name": "stats.json",
       "path": "stats.json",
-      "sha256": "a82a10b247adfe26e12221e13d6865352959149b67e67e4fc53ea96a2b707fec",
-      "size": 760
+      "sha256": "e2b984db0b6a923c23b913bec2d6e53eee0371a75a555219b28708eab892655a",
+      "size": 1147
     },
     {
       "name": "figure.svg",
       "path": "figure.svg",
-      "sha256": "00060e4c612f79ea94ccf2d1966dc2a0cacbc7953ca3efc202eb18750c746acc",
-      "size": 12211
+      "sha256": "e7d1b2d8f996b8e5a90f98b23f78a6d668ba95196a2e3785660ad9e1a891024f",
+      "size": 13097
     }
   ]
 }

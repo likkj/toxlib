@@ -4654,8 +4654,316 @@ function memberCheckbox(member, checked, onChange) {
 
 function checkedKeysIn(container) {
   return Array.from(container.querySelectorAll('input[type="checkbox"]'))
-    .filter((input) => input.checked)
+    .filter((input) => input.dataset.key && input.checked)
     .map((input) => input.dataset.key);
+}
+
+/* 导出树（b-1036）：按实验分组 + 类型子组；显式勾选集合 ∪ 依赖闭包，与后端 expand_closure 同义。 */
+const EXPORT_MEMBER_ORDER = ['experiment', 'plate', 'record', 'analysis', 'asset'];
+let exportTreeState = null;
+
+function buildExportTree(members) {
+  const expMembers = new Map();
+  members.forEach((member) => {
+    if (member.type === 'experiment') expMembers.set(member.id, member);
+  });
+  const ownerOf = (member) => {
+    if (member.type === 'experiment') return member.id;
+    if (member.type === 'plate') {
+      for (const dep of member.deps || []) {
+        if (dep.startsWith('experiment:')) {
+          const id = dep.slice('experiment:'.length);
+          if (expMembers.has(id)) return id;
+        }
+      }
+      return member.experiment || null;
+    }
+    if (member.experiment) return member.experiment;
+    if (member.type === 'asset') {
+      for (const other of members) {
+        if (other.type === 'asset') continue;
+        if (!(other.deps || []).includes(member.key)) continue;
+        if (other.experiment) return other.experiment;
+        for (const dep of other.deps || []) {
+          if (dep.startsWith('experiment:')) return dep.slice('experiment:'.length);
+        }
+      }
+    }
+    return null;
+  };
+  const groups = new Map();
+  members.forEach((member) => {
+    const owner = ownerOf(member);
+    const key = owner && expMembers.has(owner) ? owner : '';
+    if (!groups.has(key)) groups.set(key, new Map());
+    const types = groups.get(key);
+    if (!types.has(member.type)) types.set(member.type, []);
+    types.get(member.type).push(member);
+  });
+  const makeGroup = (id, label, types) => ({
+    id,
+    label,
+    children: EXPORT_MEMBER_ORDER.filter((type) => types.has(type)).map((type) => ({
+      id: `${id}:${type}`,
+      label: MEMBER_TYPE_LABEL[type] || type,
+      children: types.get(type).map((member) => ({ id: member.key, member })),
+    })),
+  });
+  const out = [];
+  members.forEach((member) => {
+    if (member.type !== 'experiment') return;
+    if (!expMembers.has(member.id)) return;
+    if (out.some((group) => group.id === `export-group:exp:${member.id}`)) return;
+    const types = groups.get(member.id);
+    if (!types) return;
+    out.push(makeGroup(`export-group:exp:${member.id}`, member.title || member.id, types));
+  });
+  const unassigned = groups.get('');
+  if (unassigned) {
+    out.push(
+      makeGroup(
+        'export-group:unassigned',
+        msg('shell.project_export.unassigned'),
+        unassigned,
+      ),
+    );
+  }
+  return out;
+}
+
+function renderExportTree(box, members, onChange) {
+  box.innerHTML = '';
+  const byKey = new Map(members.map((member) => [member.key, member]));
+  const reverse = new Map();
+  members.forEach((member) => {
+    (member.deps || []).forEach((dep) => {
+      if (!byKey.has(dep)) return;
+      if (!reverse.has(dep)) reverse.set(dep, []);
+      reverse.get(dep).push(member.key);
+    });
+  });
+  const explicit = new Set(members.map((member) => member.key));
+  const expanded = new Set();
+  const leafInputs = new Map();
+  const groupRecords = [];
+  const groups = buildExportTree(members);
+  const keyExpTitle = new Map();
+  groups.forEach((group) => {
+    group.children.forEach((subgroup) => {
+      subgroup.children.forEach((leaf) => keyExpTitle.set(leaf.id, group.label));
+    });
+  });
+  let matchKeys = new Set(byKey.keys());
+
+  const expandClosure = () => {
+    const out = new Set();
+    const visit = (key) => {
+      if (out.has(key) || !byKey.has(key)) return;
+      out.add(key);
+      (byKey.get(key).deps || []).forEach(visit);
+    };
+    explicit.forEach(visit);
+    return out;
+  };
+  const isRequired = (key, closure) =>
+    (reverse.get(key) || []).some((dependent) => closure.has(dependent));
+
+  const makeGroupNode = (group, parentEl) => {
+    expanded.add(group.id);
+    const wrap = document.createElement('div');
+    wrap.className = 'export-tree-group';
+    const row = document.createElement('div');
+    row.className = 'export-tree-row';
+    const twisty = document.createElement('button');
+    twisty.type = 'button';
+    twisty.className = 'export-tree-twisty';
+    twisty.setAttribute('aria-label', group.label);
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    const label = document.createElement('span');
+    label.className = 'export-tree-label';
+    label.textContent = group.label;
+    row.appendChild(twisty);
+    row.appendChild(input);
+    row.appendChild(label);
+    const childrenEl = document.createElement('div');
+    childrenEl.className = 'export-tree-children';
+    wrap.appendChild(row);
+    wrap.appendChild(childrenEl);
+    parentEl.appendChild(wrap);
+    const leafKeys = [];
+    group.children.forEach((subgroup) => {
+      const subWrap = document.createElement('div');
+      subWrap.className = 'export-tree-group export-tree-subgroup';
+      const subRow = document.createElement('div');
+      subRow.className = 'export-tree-row';
+      const subTwisty = document.createElement('button');
+      subTwisty.type = 'button';
+      subTwisty.className = 'export-tree-twisty';
+      subTwisty.setAttribute('aria-label', subgroup.label);
+      const subInput = document.createElement('input');
+      subInput.type = 'checkbox';
+      const subLabel = document.createElement('span');
+      subLabel.className = 'export-tree-label';
+      subLabel.textContent = subgroup.label;
+      subRow.appendChild(subTwisty);
+      subRow.appendChild(subInput);
+      subRow.appendChild(subLabel);
+      const subChildren = document.createElement('div');
+      subChildren.className = 'export-tree-children';
+      subWrap.appendChild(subRow);
+      subWrap.appendChild(subChildren);
+      childrenEl.appendChild(subWrap);
+      const subKeys = [];
+      expanded.add(subgroup.id);
+      subgroup.children.forEach((leaf) => {
+        const member = leaf.member;
+        const leafEl = document.createElement('label');
+        leafEl.className = 'export-tree-leaf';
+        leafEl.dataset.key = member.key;
+        const leafInput = document.createElement('input');
+        leafInput.type = 'checkbox';
+        leafInput.dataset.key = member.key;
+        leafInput.dataset.type = member.type;
+        if (member.type === 'asset') leafInput.dataset.asset = '1';
+        const leafText = document.createElement('span');
+        leafText.textContent = memberLabel(member);
+        leafEl.appendChild(leafInput);
+        leafEl.appendChild(leafText);
+        leafInput.addEventListener('change', () => {
+          if (leafInput.disabled) {
+            refresh();
+            return;
+          }
+          if (leafInput.checked) explicit.add(member.key);
+          else explicit.delete(member.key);
+          refresh();
+        });
+        subChildren.appendChild(leafEl);
+        leafInputs.set(member.key, { input: leafInput, leafEl });
+        subKeys.push(member.key);
+        leafKeys.push(member.key);
+      });
+      const toggleSub = () => {
+        if (expanded.has(subgroup.id)) expanded.delete(subgroup.id);
+        else expanded.add(subgroup.id);
+        applyOpen();
+      };
+      subTwisty.addEventListener('click', toggleSub);
+      subLabel.addEventListener('click', toggleSub);
+      subInput.addEventListener('change', () => {
+        applyGroupToggle(subKeys, subKeys, subInput);
+      });
+      groupRecords.push({
+        id: subgroup.id,
+        input: subInput,
+        wrap: subWrap,
+        childrenEl: subChildren,
+        leafKeys: subKeys,
+      });
+    });
+    const toggleGroup = () => {
+      if (expanded.has(group.id)) expanded.delete(group.id);
+      else expanded.add(group.id);
+      applyOpen();
+    };
+    twisty.addEventListener('click', toggleGroup);
+    label.addEventListener('click', toggleGroup);
+    input.addEventListener('change', () => {
+      applyGroupToggle(leafKeys, leafKeys, input);
+    });
+    groupRecords.push({
+      id: group.id,
+      input,
+      wrap,
+      childrenEl,
+      leafKeys,
+    });
+  };
+
+  groups.forEach((group) => makeGroupNode(group, box));
+
+  const applyOpen = () => {
+    const forcing = matchKeys.size !== byKey.size;
+    groupRecords.forEach((record) => {
+      const hasMatch = record.leafKeys.some((key) => matchKeys.has(key));
+      const open = expanded.has(record.id) || (forcing && hasMatch);
+      record.childrenEl.hidden = !open;
+      const twisty = record.wrap.querySelector('.export-tree-twisty');
+      if (twisty) twisty.textContent = open ? '▾' : '▸';
+      record.wrap.hidden = forcing && !hasMatch;
+    });
+  };
+
+  const applyGroupToggle = (allKeys, keys, input) => {
+    const closure = expandClosure();
+    const visible = keys.filter((key) => matchKeys.has(key));
+    const allChecked = visible.length > 0 && visible.every((key) => closure.has(key));
+    if (allChecked) {
+      visible.forEach((key) => explicit.delete(key));
+    } else {
+      visible.forEach((key) => explicit.add(key));
+    }
+    refresh();
+  };
+
+  const refresh = () => {
+    const closure = expandClosure();
+    const forcing = matchKeys.size !== byKey.size;
+    leafInputs.forEach(({ input, leafEl }, key) => {
+      const required = isRequired(key, closure);
+      input.checked = closure.has(key);
+      input.disabled = required;
+      input.title = required ? msg('shell.project_export.dep_required') : '';
+      leafEl.classList.toggle('disabled', required);
+      leafEl.hidden = forcing && !matchKeys.has(key);
+    });
+    groupRecords.forEach((record) => {
+      const visible = record.leafKeys.filter((key) => matchKeys.has(key) || !forcing);
+      const checkedCount = visible.filter((key) => closure.has(key)).length;
+      record.input.checked = visible.length > 0 && checkedCount === visible.length;
+      record.input.indeterminate = checkedCount > 0 && checkedCount < visible.length;
+    });
+    applyOpen();
+    const empty = $('export-project-empty');
+    if (empty) {
+      const noMatch = forcing && matchKeys.size === 0;
+      empty.hidden = !noMatch;
+      if (noMatch) empty.textContent = msg('shell.project_export.no_match');
+    }
+    onChange(closure);
+  };
+
+  refresh();
+  return {
+    setQuery(query) {
+      const needle = String(query || '').trim().toLowerCase();
+      if (!needle) {
+        matchKeys = new Set(byKey.keys());
+      } else {
+        const next = new Set();
+        members.forEach((member) => {
+          const haystack = [
+            memberLabel(member),
+            member.title || '',
+            member.id || '',
+            member.experiment || '',
+            member.kind || '',
+            keyExpTitle.get(member.key) || '',
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (haystack.includes(needle)) next.add(member.key);
+        });
+        matchKeys = next;
+      }
+      refresh();
+    },
+    selection() {
+      const closure = expandClosure();
+      return members.filter((member) => closure.has(member.key)).map((member) => member.key);
+    },
+  };
 }
 
 export async function openExportProjectDialog() {
@@ -4663,8 +4971,16 @@ export async function openExportProjectDialog() {
   const box = $('export-project-members');
   const status = $('export-project-status');
   const confirm = $('export-project-confirm');
+  const search = $('export-project-search');
+  const empty = $('export-project-empty');
   box.innerHTML = '';
-  status.textContent = '正在读取可导出内容…';
+  if (empty) {
+    empty.hidden = true;
+    empty.textContent = '';
+  }
+  if (search) search.value = '';
+  exportTreeState = null;
+  status.textContent = msg('shell.project_export.loading');
   confirm.disabled = true;
   $('export-project-confirm').onclick = confirmExportProject;
   $('export-project-cancel').onclick = () => $('export-project-dialog').close();
@@ -4673,14 +4989,24 @@ export async function openExportProjectDialog() {
     const body = await api(withQuery('/api/project/export/preview', { path: state.project }));
     const members = (body.data && body.data.members) || [];
     if (!members.length) {
-      status.textContent = '这个项目没有可导出的内容。';
+      status.textContent = msg('shell.project_export.empty');
       return;
     }
-    const refresh = () => {
-      confirm.disabled = checkedKeysIn(box).length === 0;
+    let controller = null;
+    const onChange = (closure) => {
+      status.textContent = msg('shell.project_export.status_count', {
+        total: members.length,
+        selected: closure.size,
+      });
+      confirm.disabled = closure.size === 0;
     };
-    members.forEach((member) => box.appendChild(memberCheckbox(member, true, refresh)));
-    status.textContent = `共 ${members.length} 项，默认全选。`;
+    controller = renderExportTree(box, members, onChange);
+    exportTreeState = controller;
+    if (search) {
+      search.oninput = () => {
+        if (exportTreeState) exportTreeState.setQuery(search.value);
+      };
+    }
     confirm.disabled = false;
   } catch (err) {
     handleError(err);
@@ -4689,10 +5015,12 @@ export async function openExportProjectDialog() {
 }
 
 async function confirmExportProject() {
-  const selection = checkedKeysIn($('export-project-members'));
+  const selection = exportTreeState
+    ? exportTreeState.selection()
+    : checkedKeysIn($('export-project-members'));
   if (!selection.length) return;
   const status = $('export-project-status');
-  status.textContent = '正在打包…';
+  status.textContent = msg('shell.project_export.packing');
   try {
     const body = await api(
       '/api/project/export-save',

@@ -49,6 +49,8 @@ from core.design.experiment_copy import (
     CopyConflict,
     CopySource,
     plan_copy,
+    referenced_compound_ids,
+    referenced_reagent_ids,
 )
 from core.design.objects import AssetRef, Experiment, ExperimentIndex, Plate
 from core.design.ports import get_project_store
@@ -78,6 +80,8 @@ PLATES_DIR = "plates"
 RECORDS_DIR = "records"
 ANALYSIS_DIR = "analysis"
 EXPERIMENTS_DIR = "experiments"
+REAGENTS_DIR = "library/reagents"
+COMPOUNDS_DIR = "library/compounds"
 
 
 class PackageError(StorageError):
@@ -136,6 +140,61 @@ def _asset_deps(record: Mapping[str, Any]) -> list[str]:
     return assets
 
 
+def _project_library(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """读项目层 ``library/{reagents,compounds}`` → ``(reagents, compounds)`` 映射。"""
+    reagents: dict[str, dict[str, Any]] = {}
+    compounds: dict[str, dict[str, Any]] = {}
+    for directory, target in (
+        (root / REAGENTS_DIR, reagents),
+        (root / COMPOUNDS_DIR, compounds),
+    ):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("id"):
+                target[str(data["id"])] = data
+    return reagents, compounds
+
+
+def _library_file_rels(
+    root: Path,
+    experiment: Mapping[str, Any],
+    record_payloads: list[Mapping[str, Any]],
+    *,
+    reagents: Mapping[str, Mapping[str, Any]],
+    compounds: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    """实验 / 记录引用、且项目里实际存在的 library 文件（项目内相对路径）。"""
+    reagent_dicts = [reagents[rid] for rid in referenced_reagent_ids(experiment, record_payloads) if rid in reagents]
+    rels: list[str] = []
+    for reagent_id in referenced_reagent_ids(experiment, record_payloads):
+        rel = f"{REAGENTS_DIR}/{reagent_id}.json"
+        if reagent_id in reagents and (root / rel).is_file() and rel not in rels:
+            rels.append(rel)
+    for compound_id in referenced_compound_ids(experiment, record_payloads, reagent_dicts):
+        rel = f"{COMPOUNDS_DIR}/{compound_id}.json"
+        if compound_id in compounds and (root / rel).is_file() and rel not in rels:
+            rels.append(rel)
+    return rels
+
+
+def _existing_library_ids(target: Path) -> tuple[set[str], set[str]]:
+    """目标项目已有的试剂 / 化合物 id：避免把正常的引用误报成悬空。"""
+    try:
+        reagents = {item.id for item in get_reagent_repository(target).list()}
+    except Exception:
+        reagents = set()
+    try:
+        compounds = {item.id for item in get_compound_repository(target).list()}
+    except Exception:
+        compounds = set()
+    return reagents, compounds
+
+
 def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[str]], list[str]]:
     """扫描项目，返回 ``(manifest, files_by_key, warnings)``。
 
@@ -158,6 +217,7 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
     records = list_experiment_records(root_path)
     records_by_id = {str(item["record_id"]): item for item in records}
     analyses = list_analyses(root_path)
+    library_reagents, library_compounds = _project_library(root_path)
 
     used_assets: dict[str, str] = {}
     for record in records:
@@ -179,6 +239,16 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
             warnings.append(f"实验文件不是对象，跳过：{entry_index.file}")
             continue
         experiments.append(exp)
+        exp_files = [f"{EXPERIMENTS_DIR}/{exp_id}.toxj"]
+        for rel in _library_file_rels(
+            root_path,
+            exp,
+            [],
+            reagents=library_reagents,
+            compounds=library_compounds,
+        ):
+            if rel not in exp_files:
+                exp_files.append(rel)
         member = {
             "key": member_key("experiment", exp_id),
             "type": "experiment",
@@ -189,7 +259,7 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
                 for pid in (exp.get("plate_ids") or [])
                 if str(pid) in plates_by_id
             ],
-            "files": [f"{EXPERIMENTS_DIR}/{exp_id}.toxj"],
+            "files": exp_files,
         }
         members.append(member)
         files_by_key[member["key"]] = list(member["files"])
@@ -234,8 +304,18 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
         for rid in refs.get("records") or []:
             if str(rid) in records_by_id:
                 deps.append(member_key("record", str(rid)))
-        for rel in _asset_deps(payload):
+        for rel in _asset_deps(detail):
             deps.append(member_key("asset", rel))
+        record_files = _file_list_for_record(root_path, record_id)
+        for rel in _library_file_rels(
+            root_path,
+            {},
+            [payload],
+            reagents=library_reagents,
+            compounds=library_compounds,
+        ):
+            if rel not in record_files:
+                record_files.append(rel)
         member = {
             "key": member_key("record", record_id),
             "type": "record",
@@ -243,7 +323,7 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
             "kind": record.get("kind"),
             "experiment": str(exp_id) if exp_id else None,
             "deps": deps,
-            "files": _file_list_for_record(root_path, record_id),
+            "files": record_files,
         }
         members.append(member)
         files_by_key[member["key"]] = list(member["files"])
@@ -636,12 +716,50 @@ def _read_source(unpacked: Path, exp_id: str, selection: set[str], manifest: Map
                     _safe_id("record", str(rid), f"分析 {item['id']} 的记录引用")
                 analyses.append(data)
 
+    selected_files: set[str] = set()
+    for key in selection:
+        item = members.get(key)
+        if not item:
+            continue
+        selected_files.update(str(rel) for rel in item.get("files") or [])
+    payloads = [record.get("payload") or {} for record in records]
+    reagents: list[dict[str, Any]] = []
+    for reagent_id in referenced_reagent_ids(experiment, payloads):
+        if not OBJECT_ID_RE.fullmatch(reagent_id):
+            continue
+        rel = f"{REAGENTS_DIR}/{reagent_id}.json"
+        if rel not in selected_files:
+            continue
+        path = _source_path(unpacked, rel, f"试剂 {reagent_id}")
+        if not path.is_file():
+            continue
+        data = _read_json(path)
+        if isinstance(data, dict):
+            data.setdefault("id", reagent_id)
+            reagents.append(data)
+    compounds: list[dict[str, Any]] = []
+    for compound_id in referenced_compound_ids(experiment, payloads, reagents):
+        if not OBJECT_ID_RE.fullmatch(compound_id):
+            continue
+        rel = f"{COMPOUNDS_DIR}/{compound_id}.json"
+        if rel not in selected_files:
+            continue
+        path = _source_path(unpacked, rel, f"化合物 {compound_id}")
+        if not path.is_file():
+            continue
+        data = _read_json(path)
+        if isinstance(data, dict):
+            data.setdefault("id", compound_id)
+            compounds.append(data)
+
     return CopySource(
         exp_id=exp_id,
         experiment=experiment,
         plates=plates,
         records=records,
         analyses=analyses,
+        reagents=reagents,
+        compounds=compounds,
     )
 
 
@@ -665,6 +783,26 @@ def _available_ids(target: Path) -> tuple[set[str], set[str]]:
         compounds = {item.id for item in get_compound_repository(target).list()}
     except Exception:
         compounds = set()
+    return reagents, compounds
+
+
+def _existing_library(target: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """目标项目已有 library JSON（含共享 / 内置层 id 占位）用于内容比对与去重。"""
+    reagents, compounds = _project_library(target)
+    try:
+        reagent_repo = get_reagent_repository(target)
+        for item in reagent_repo.list():
+            if item.id not in reagents:
+                reagents[item.id] = item.to_dict()
+    except Exception:
+        pass
+    try:
+        compound_repo = get_compound_repository(target)
+        for item in compound_repo.list():
+            if item.id not in compounds:
+                compounds[item.id] = item.to_dict()
+    except Exception:
+        pass
     return reagents, compounds
 
 
@@ -846,7 +984,9 @@ def plan_import(
     conflicts: list[CopyConflict] = []
     experiments: list[dict[str, Any]] = []
     all_assets: list[dict[str, Any]] = []
-    available_reagents, available_entities = _available_ids(target)
+    existing_reagents, existing_compounds = _existing_library(target)
+    shared_reagent_ids: dict[str, str] = {}
+    shared_compound_ids: dict[str, str] = {}
     exp_members = [
         item for item in members.values() if item["type"] == "experiment" and item["key"] in closure
     ]
@@ -907,9 +1047,21 @@ def plan_import(
             taken_plates=taken["plates"],
             taken_records=taken["records"],
             taken_analyses=taken["analyses"],
-            available_reagents=available_reagents,
-            available_entities=available_entities,
+            available_reagents=set(existing_reagents),
+            available_entities=set(existing_compounds),
+            existing_reagents=existing_reagents,
+            existing_compounds=existing_compounds,
+            reagent_id_map=shared_reagent_ids,
+            compound_id_map=shared_compound_ids,
         )
+        # 同批多条实验共享 library：按源 id → 目标 id 的共享映射复用，避免每个
+        # 实验各自重映射出多个同内容副本（目标已有同 id 不同内容时尤其明显）。
+        shared_compound_ids.update(plan.compound_ids)
+        shared_reagent_ids.update(plan.reagent_ids)
+        for item in plan.compounds:
+            existing_compounds[str(item["id"])] = item
+        for item in plan.reagents:
+            existing_reagents[str(item["id"])] = item
         # 预留新 ID，避免同一批里的两条实验互相撞名。
         taken["experiments"].add(requested)
         taken["plates"].update(plan.plate_ids.values())
@@ -986,15 +1138,21 @@ def commit_import(
         "records": [],
         "analyses": [],
         "assets": [],
+        "reagents": [],
+        "compounds": [],
     }
     written_counts = {key: 0 for key in written}
-    available_reagents, available_entities = _available_ids(target)
+    existing_reagents, existing_compounds = _existing_library(target)
+    shared_reagent_ids: dict[str, str] = {}
+    shared_compound_ids: dict[str, str] = {}
     created = {
         "experiments": [],
         "plates": [],
         "records": [],
         "analyses": [],
         "assets": [],
+        "reagents": [],
+        "compounds": [],
     }
     # 记录照片的 AssetRef 在全部对象落盘成功后统一登记（失败回滚时不会留下悬空引用）。
     photo_asset_refs: list[AssetRef] = []
@@ -1019,11 +1177,21 @@ def commit_import(
                 taken_plates=taken["plates"],
                 taken_records=taken["records"],
                 taken_analyses=taken["analyses"],
-                available_reagents=available_reagents,
-                available_entities=available_entities,
+                available_reagents=set(existing_reagents),
+                available_entities=set(existing_compounds),
+                existing_reagents=existing_reagents,
+                existing_compounds=existing_compounds,
+                reagent_id_map=shared_reagent_ids,
+                compound_id_map=shared_compound_ids,
             )
             if plan.blocking:
                 raise PackageError("; ".join(item.message for item in plan.blocking))
+            shared_compound_ids.update(plan.compound_ids)
+            shared_reagent_ids.update(plan.reagent_ids)
+            for item in plan.compounds:
+                existing_compounds[str(item["id"])] = item
+            for item in plan.reagents:
+                existing_reagents[str(item["id"])] = item
             # 附件冲突先按逐项动作定下来（rename 会重写记录引用），再写记录。
             assets, asset_conflicts, reused_assets = _resolve_assets(
                 plan,
@@ -1060,6 +1228,26 @@ def commit_import(
                     title=experiment.title,
                 )
             )
+            for item in plan.compounds:
+                compound_id = _safe_id("reagent", item.get("id"), "化合物 id")
+                rel = safe_member_path(f"{COMPOUNDS_DIR}/{compound_id}.json")
+                destination = resolve_inside(target, rel)
+                if destination.exists():
+                    raise PackageError(f"化合物文件已存在：{compound_id}")
+                write_json_atomic(destination, dict(item))
+                created["compounds"].append(compound_id)
+            reagent_refs = list(project.study.reagents or [])
+            for item in plan.reagents:
+                reagent_id = _safe_id("reagent", item.get("id"), "试剂 id")
+                rel = safe_member_path(f"{REAGENTS_DIR}/{reagent_id}.json")
+                destination = resolve_inside(target, rel)
+                if destination.exists():
+                    raise PackageError(f"试剂文件已存在：{reagent_id}")
+                write_json_atomic(destination, dict(item))
+                created["reagents"].append(reagent_id)
+                if reagent_id not in reagent_refs:
+                    reagent_refs.append(reagent_id)
+            project.study.reagents = reagent_refs or None
             store.save(project)
             for record in plan.records:
                 tables = record.get("tables") or []
@@ -1146,6 +1334,8 @@ def commit_import(
         "plates": created["plates"],
         "records": created["records"],
         "analyses": created["analyses"],
+        "reagents": created["reagents"],
+        "compounds": created["compounds"],
     }
 
 
@@ -1195,6 +1385,18 @@ def _remove_tree_force(path: Path) -> None:
 
 
 def _rollback(target: Path, store: Any, created: Mapping[str, list[Any]]) -> None:
+    for reagent_id in created.get("reagents") or []:
+        try:
+            resolved = resolve_inside(target, f"{REAGENTS_DIR}/{reagent_id}.json")
+            resolved.unlink(missing_ok=True)
+        except (OSError, StorageError, PathEscape):
+            pass
+    for compound_id in created.get("compounds") or []:
+        try:
+            resolved = resolve_inside(target, f"{COMPOUNDS_DIR}/{compound_id}.json")
+            resolved.unlink(missing_ok=True)
+        except (OSError, StorageError, PathEscape):
+            pass
     for path in created.get("assets") or []:
         try:
             Path(path).unlink(missing_ok=True)
@@ -1216,12 +1418,21 @@ def _rollback(target: Path, store: Any, created: Mapping[str, list[Any]]) -> Non
             pass
     try:
         project = store.load()
-        before = len(project.study.experiments)
+        before_exps = len(project.study.experiments)
         done = set(created.get("experiments") or [])
         project.study.experiments = [
             entry for entry in project.study.experiments if entry.exp_id not in done
         ]
-        if len(project.study.experiments) != before:
+        done_reagents = set(created.get("reagents") or [])
+        prior_reagents = list(project.study.reagents or [])
+        project.study.reagents = [
+            item for item in prior_reagents if str(item) not in done_reagents
+        ] or None
+        changed = (
+            len(project.study.experiments) != before_exps
+            or len(project.study.reagents or []) != len(prior_reagents)
+        )
+        if changed:
             store.save(project)
     except Exception:
         pass

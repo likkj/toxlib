@@ -5,6 +5,10 @@ registerView({
   id: 'settings',
   sectionId: 'view-settings',
   titleCode: 'shell.tab.settings',
+  habits: [
+    'habit.settings.record',
+    'habit.settings.search',
+  ],
   actions: [
     { action: 'settings', ignoreForceNew: true },
     { action: 'about', tab: 'about', ignoreForceNew: true },

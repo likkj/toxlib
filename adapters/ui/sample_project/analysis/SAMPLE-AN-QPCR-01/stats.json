@@ -1,36 +1,74 @@
 {
-  "source": "record",
-  "raw_files": [],
+  "source": "record+xls",
+  "raw_files": [
+    "SAMPLE-QPCR-01_qpcr_raw.xls"
+  ],
   "relative_expression": {
     "reference_genes": [
       "GAPDH",
       "RPL13"
     ],
     "calibrators": [
-      "对照组"
+      "G2 溶剂对照（DMSO）"
     ],
     "groups": [
       {
-        "group": "对照组",
-        "calibrator": true,
-        "genes": [
-          {
-            "gene": "Vtg",
-            "n": 3,
-            "mean": 1.006807777360285,
-            "sem": 0.08102977503179037
-          }
-        ]
-      },
-      {
-        "group": "处理组",
+        "group": "G1 空白对照",
         "calibrator": false,
         "genes": [
           {
             "gene": "Vtg",
-            "n": 3,
-            "mean": 3.3372512342031357,
-            "sem": 0.20034248791902307
+            "n": 6,
+            "mean": 0.9514602373559123,
+            "sem": 0.019773977659458892
+          }
+        ]
+      },
+      {
+        "group": "G2 溶剂对照（DMSO）",
+        "calibrator": true,
+        "genes": [
+          {
+            "gene": "Vtg",
+            "n": 6,
+            "mean": 1.0006674467705146,
+            "sem": 0.016413351391418946
+          }
+        ]
+      },
+      {
+        "group": "G3 低浓度 Low",
+        "calibrator": false,
+        "genes": [
+          {
+            "gene": "Vtg",
+            "n": 6,
+            "mean": 2.033966523226045,
+            "sem": 0.03336193994501738
+          }
+        ]
+      },
+      {
+        "group": "G4 中浓度 Medium",
+        "calibrator": false,
+        "genes": [
+          {
+            "gene": "Vtg",
+            "n": 6,
+            "mean": 4.153408966992591,
+            "sem": 0.06812589044195592
+          }
+        ]
+      },
+      {
+        "group": "G5 高浓度 High",
+        "calibrator": false,
+        "genes": [
+          {
+            "gene": "Vtg",
+            "n": 6,
+            "mean": 8.520644743154163,
+            "sem": 0.1397590545212455
           }
         ]
       }
@@ -39,30 +77,55 @@
   "comparison": {
     "aggregate_caliber": [
       {
-        "group": "对照组",
+        "group": "G1 空白对照",
         "gene": "Vtg",
-        "per_well_mean": 1.006807777360285,
-        "aggregate_rel_expr": 1.0,
-        "relative_diff": 0.006807777360285039
+        "per_well_mean": 0.9514602373559123,
+        "aggregate_rel_expr": 0.9504,
+        "relative_diff": 0.0011155696084936017
       },
       {
-        "group": "处理组",
+        "group": "G2 溶剂对照（DMSO）",
         "gene": "Vtg",
-        "per_well_mean": 3.3372512342031357,
-        "aggregate_rel_expr": 3.41,
-        "relative_diff": 0.02133394891403648
+        "per_well_mean": 1.0006674467705146,
+        "aggregate_rel_expr": 1.0,
+        "relative_diff": 0.000667446770514557
+      },
+      {
+        "group": "G3 低浓度 Low",
+        "gene": "Vtg",
+        "per_well_mean": 2.033966523226045,
+        "aggregate_rel_expr": 2.0326,
+        "relative_diff": 0.0006723030729337477
+      },
+      {
+        "group": "G4 中浓度 Medium",
+        "gene": "Vtg",
+        "per_well_mean": 4.153408966992591,
+        "aggregate_rel_expr": 4.1506,
+        "relative_diff": 0.0006767616712260423
+      },
+      {
+        "group": "G5 高浓度 High",
+        "gene": "Vtg",
+        "per_well_mean": 8.520644743154163,
+        "aggregate_rel_expr": 8.515,
+        "relative_diff": 0.0006629175753567132
       }
     ],
-    "max_abs_relative_diff": 0.02133394891403648
+    "max_abs_relative_diff": 0.0011155696084936017
   },
   "melt": {
-    "valid_wells": 0,
-    "points_per_well": []
+    "valid_wells": 90,
+    "points_per_well": [
+      116
+    ]
   },
   "amplification": {
-    "valid_wells": 0,
-    "thresholds": [],
-    "ct_count": 0
+    "valid_wells": 90,
+    "thresholds": [
+      0.076136
+    ],
+    "ct_count": 90
   },
   "figure_names": [
     "relative_expression",

@@ -1,21 +1,28 @@
 {
   "schema_version": "1.0",
-  "record_id": "SAMPLE-REC-ACUTE-01",
-  "created_at": "2026-12-14T07:56:17Z",
-  "updated_at": "2026-12-14T07:56:17Z",
+  "record_id": "SAMPLE-REC-ACUTE-02-48H",
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
   "experiment": "SAMPLE-ACUTE-01",
   "kind": "general",
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "acute_toxicity",
-  "summary": "急性毒性预试：对照 + 3 个浓度 × 2 重复，记录死亡率。",
+  "summary": "急性毒性 48 h 观察：空白/溶剂对照 + 0.1/1/10 mg/L 处理组 × 3 重复，记录死亡率。",
+  "timepoint": 2,
   "notes": "示例项目自带记录；可整体复制到自己的项目。",
   "refs": {
     "plates": [
       "SAMPLE-PLATE-ACUTE"
     ],
-    "reagents": [],
-    "entities": [],
+    "reagents": [
+      "DEP-WORKING-1MGML",
+      "DMSO-VEHICLE-1PCT"
+    ],
+    "entities": [
+      "cmp-6781",
+      "cmp-679"
+    ],
     "samples": []
   },
   "data": {
@@ -29,7 +36,7 @@
       "sample",
       "note"
     ],
-    "rows": 8,
+    "rows": 15,
     "series": [
       "死亡率"
     ]

@@ -1720,7 +1720,7 @@ async function openForm(host, detail, preferredKind) {
     </div>
     <div class="field" id="records-grid-wrap">
       <label for="records-grid"></label>
-      <div id="records-grid" class="record-grid">
+      <div id="records-grid" class="record-grid" data-tour="tour-records-grid">
         <div id="records-tables-bar" class="record-tables-bar">
           <div id="records-tables-tabs" class="record-table-tabs" role="tablist"></div>
           <button type="button" id="records-table-add" class="secondary mini-btn"></button>

@@ -1,12 +1,14 @@
 {
   "schema_version": 1,
   "analysis_id": "SAMPLE-AN-ACUTE-01",
-  "created_at": "2026-12-14T07:56:17+00:00",
+  "created_at": "2026-12-01T08:00:00+00:00",
   "method": "describe",
   "method_version": "1.0.0",
   "experiment": "SAMPLE-ACUTE-01",
   "record_ids": [
-    "SAMPLE-REC-ACUTE-01"
+    "SAMPLE-REC-ACUTE-01-24H",
+    "SAMPLE-REC-ACUTE-02-48H",
+    "SAMPLE-REC-ACUTE-03-96H"
   ],
   "params": {
     "series": "死亡率"
@@ -17,14 +19,14 @@
     {
       "name": "stats.json",
       "path": "stats.json",
-      "sha256": "5b9588c30d23a5c88f29d41789242e244b82211d40ea5bc0b91a1a82ac592fd7",
-      "size": 1452
+      "sha256": "f2ecc8e9f2a9fbab6bbce61590a424715124bc74f898f8c1dc47a2921bb5261c",
+      "size": 1151
     },
     {
       "name": "figure.svg",
       "path": "figure.svg",
-      "sha256": "7b372f066bac0eb80befd11bcefa15cfd2e42d7bf876f3413b0a74a01752c6e7",
-      "size": 15665
+      "sha256": "bb25f61969113f0f50c9f330df9f405716cff687cc97b9f15206b2e4b28d9eeb",
+      "size": 11702
     }
   ]
 }

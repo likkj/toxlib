@@ -1,21 +1,27 @@
 {
   "schema_version": "1.0",
   "record_id": "SAMPLE-REC-OTHER-01",
-  "created_at": "2026-12-14T07:56:17Z",
-  "updated_at": "2026-12-14T07:56:17Z",
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
   "experiment": "SAMPLE-OTHER-01",
   "kind": "general",
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "other",
-  "summary": "其他目的示例：记录运动距离（自由文本目的）。",
+  "summary": "其他目的示例：空白对照 / 溶剂对照（DMSO）/ 低中高浓度处理组共 5 组各 3 重复，记录运动距离（自由文本目的）。",
   "notes": "示例项目自带记录；可整体复制到自己的项目。",
   "refs": {
     "plates": [
       "SAMPLE-PLATE-OTHER"
     ],
-    "reagents": [],
-    "entities": [],
+    "reagents": [
+      "DEP-WORKING-1MGML",
+      "DMSO-VEHICLE-1PCT"
+    ],
+    "entities": [
+      "cmp-6781",
+      "cmp-679"
+    ],
     "samples": []
   },
   "data": {
@@ -29,7 +35,7 @@
       "sample",
       "note"
     ],
-    "rows": 4,
+    "rows": 15,
     "series": [
       "运动距离"
     ]

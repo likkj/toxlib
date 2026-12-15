@@ -7,20 +7,20 @@
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "antioxidant_capacity",
-  "summary": "抗氧化能力：对照 / 处理各 2 重复，测 MDA 与 SOD。",
+  "summary": "抗氧化能力：空白对照 / 溶剂对照（DMSO）/ 低中高浓度处理组共 5 组各 3 重复，BCA 蛋白定量 + MDA + SOD（3 块板孔位与记录 1:1）。",
   "timepoint": null,
-  "created_at": "2026-12-14T07:56:17Z",
-  "updated_at": "2026-12-14T07:56:17Z",
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
   "supersedes": null,
-  "row_count": 8,
+  "row_count": 45,
   "artifacts": [
     {
       "path": "record.json",
-      "sha256": "76a1b41cb367737c3e45bc3b21d5b01536217003ba18653f109afdb9c30a8016"
+      "sha256": "2244a6fccc2b60120f8c79782a8ed4fc2b81d22e6d1c665a2d6e6602d35e7e5a"
     },
     {
       "path": "data.csv",
-      "sha256": "f200bb9d28fc3f63462983ba17a3a99a8b4bab6fa21c2a09fd47080b32fcaba6"
+      "sha256": "aa95a44005c1c7aabc4108395dc5d76070bcfd47c3fd2bab7b70d52dd0822947"
     }
   ]
 }

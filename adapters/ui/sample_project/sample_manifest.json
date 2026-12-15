@@ -3,7 +3,7 @@
   "kind": "toxlib-sample-manifest",
   "study_id": "SAMPLE-PROJECT",
   "title": "示例项目：5 个实验目的各一条实验",
-  "note": "每条示例实验自包含：板与记录都在本目录内，不引用示例项目之外的对象。后续「从整条示例实验开始」按此清单复制并重映射 id。",
+  "note": "每条示例实验自包含：板、记录、分析、试剂与化合物都在本目录内，不引用示例项目之外的对象。后续「从整条示例实验开始」按此清单复制并重映射 id（library/reagents 与 library/compounds 随实验携带）。5 条示例统一 5 组设计（空白对照 / 溶剂对照（DMSO）/ Low / Medium / High）；qPCR 另含 RNA 测量记录；library/environments 含两条 DEP 环境暴露基准（Gao 2019）。",
   "experiments": [
     {
       "exp_id": "SAMPLE-ACUTE-01",
@@ -14,13 +14,28 @@
         "SAMPLE-PLATE-ACUTE"
       ],
       "records": [
-        "SAMPLE-REC-ACUTE-01"
+        "SAMPLE-REC-ACUTE-01-24H",
+        "SAMPLE-REC-ACUTE-02-48H",
+        "SAMPLE-REC-ACUTE-03-96H"
+      ],
+      "analysis_records": [
+        "SAMPLE-REC-ACUTE-01-24H",
+        "SAMPLE-REC-ACUTE-02-48H",
+        "SAMPLE-REC-ACUTE-03-96H"
       ],
       "analyses": [
         "SAMPLE-AN-ACUTE-01"
       ],
-      "compounds": [],
-      "reagents": [],
+      "compounds": [
+        "cmp-6781",
+        "cmp-679"
+      ],
+      "reagents": [
+        "DEP-STOCK-10MGML",
+        "DEP-WORKING-1MGML",
+        "DMSO-STOCK",
+        "DMSO-VEHICLE-1PCT"
+      ],
       "external_refs": []
     },
     {
@@ -29,16 +44,29 @@
       "title": "示例：抗氧化能力（MDA / SOD）",
       "file": "experiments/SAMPLE-ANTIOX-01.toxj",
       "plates": [
-        "SAMPLE-PLATE-ANTIOX"
+        "SAMPLE-PLATE-ANTIOX",
+        "SAMPLE-PLATE-ANTIOX-MDA",
+        "SAMPLE-PLATE-ANTIOX-SOD"
       ],
       "records": [
+        "SAMPLE-REC-ANTIOX-01"
+      ],
+      "analysis_records": [
         "SAMPLE-REC-ANTIOX-01"
       ],
       "analyses": [
         "SAMPLE-AN-ANTIOX-01"
       ],
-      "compounds": [],
-      "reagents": [],
+      "compounds": [
+        "cmp-6781",
+        "cmp-679"
+      ],
+      "reagents": [
+        "DEP-STOCK-10MGML",
+        "DEP-WORKING-1MGML",
+        "DMSO-STOCK",
+        "DMSO-VEHICLE-1PCT"
+      ],
       "external_refs": []
     },
     {
@@ -50,13 +78,25 @@
         "SAMPLE-PLATE-QPCR"
       ],
       "records": [
+        "SAMPLE-REC-RNA-01",
+        "SAMPLE-REC-QPCR-01"
+      ],
+      "analysis_records": [
         "SAMPLE-REC-QPCR-01"
       ],
       "analyses": [
         "SAMPLE-AN-QPCR-01"
       ],
-      "compounds": [],
-      "reagents": [],
+      "compounds": [
+        "cmp-6781",
+        "cmp-679"
+      ],
+      "reagents": [
+        "DEP-STOCK-10MGML",
+        "DEP-WORKING-1MGML",
+        "DMSO-STOCK",
+        "DMSO-VEHICLE-1PCT"
+      ],
       "external_refs": []
     },
     {
@@ -70,11 +110,22 @@
       "records": [
         "SAMPLE-REC-OTHER-01"
       ],
+      "analysis_records": [
+        "SAMPLE-REC-OTHER-01"
+      ],
       "analyses": [
         "SAMPLE-AN-OTHER-01"
       ],
-      "compounds": [],
-      "reagents": [],
+      "compounds": [
+        "cmp-6781",
+        "cmp-679"
+      ],
+      "reagents": [
+        "DEP-STOCK-10MGML",
+        "DEP-WORKING-1MGML",
+        "DMSO-STOCK",
+        "DMSO-VEHICLE-1PCT"
+      ],
       "external_refs": []
     },
     {
@@ -86,13 +137,30 @@
         "SAMPLE-PLATE-CHRONIC"
       ],
       "records": [
-        "SAMPLE-REC-CHRONIC-01"
+        "SAMPLE-REC-CHRONIC-01-D0",
+        "SAMPLE-REC-CHRONIC-02-D7",
+        "SAMPLE-REC-CHRONIC-03-D14",
+        "SAMPLE-REC-CHRONIC-04-D21"
+      ],
+      "analysis_records": [
+        "SAMPLE-REC-CHRONIC-01-D0",
+        "SAMPLE-REC-CHRONIC-02-D7",
+        "SAMPLE-REC-CHRONIC-03-D14",
+        "SAMPLE-REC-CHRONIC-04-D21"
       ],
       "analyses": [
         "SAMPLE-AN-CHRONIC-01"
       ],
-      "compounds": [],
-      "reagents": [],
+      "compounds": [
+        "cmp-6781",
+        "cmp-679"
+      ],
+      "reagents": [
+        "DEP-STOCK-10MGML",
+        "DEP-WORKING-1MGML",
+        "DMSO-STOCK",
+        "DMSO-VEHICLE-1PCT"
+      ],
       "external_refs": []
     }
   ]

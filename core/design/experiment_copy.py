@@ -17,6 +17,9 @@ zip 导入后续复用同一套 ``plan_copy`` / ``remap_*`` 函数，只是把�
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional
@@ -83,6 +86,9 @@ class CopySource:
     records: list[dict[str, Any]] = field(default_factory=list)
     #: 分析 manifest 列表（``analysis/<id>/manifest.json``）。
     analyses: list[dict[str, Any]] = field(default_factory=list)
+    #: 源项目 library 里被实验 / 记录引用的试剂与化合物 JSON（纯数据快照）。
+    reagents: list[dict[str, Any]] = field(default_factory=list)
+    compounds: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -103,6 +109,12 @@ class CopyPlan:
     #: 记录 ``photos`` 指向的项目内相对路径 + sha256（``[{path, sha256}]``，按 path 去重）；
     #: 宿主负责一并复制字节并在目标项目登记 AssetRef。
     photo_files: list[dict[str, str]] = field(default_factory=list)
+    #: 复制到目标项目 library 的试剂 / 化合物 JSON（仅新增或重命名后的条目）。
+    reagents: list[dict[str, Any]] = field(default_factory=list)
+    compounds: list[dict[str, Any]] = field(default_factory=list)
+    #: 源 id → 目标 id（复用 / 新 ID 重映射）。
+    reagent_ids: dict[str, str] = field(default_factory=dict)
+    compound_ids: dict[str, str] = field(default_factory=dict)
     conflicts: list[CopyConflict] = field(default_factory=list)
 
     @property
@@ -120,7 +132,11 @@ class CopyPlan:
                 "plates": len(self.plates),
                 "records": len(self.records),
                 "analyses": len(self.analyses),
+                "reagents": len(self.reagents),
+                "compounds": len(self.compounds),
             },
+            "reagent_ids": dict(self.reagent_ids),
+            "compound_ids": dict(self.compound_ids),
             "raw_files": list(self.raw_files),
             "photo_files": [dict(item) for item in self.photo_files],
             "conflicts": [item.to_dict() for item in self.conflicts],
@@ -144,21 +160,103 @@ def _string_ids(value: Any) -> list[str]:
     return [str(item) for item in value if str(item).strip()]
 
 
-def _experiment_reagent_ids(experiment: Mapping[str, Any]) -> list[str]:
-    """实验层引用到的试剂 id：``reagents_used`` + 设计组 ``reagent_refs[].id``。"""
+def referenced_reagent_ids(
+    experiment: Mapping[str, Any],
+    records: Iterable[Mapping[str, Any]] = (),
+) -> list[str]:
+    """实验 + 记录引用到的试剂 id（按首次出现顺序去重）。
+
+    扫描面：``experiment.reagents_used``、``design.reagent_refs[]``（含快照里的
+    ``parent_id``）、``design.groups[].reagent_refs[]``（含 ``parent_id``）与每条
+    记录 ``refs.reagents``。``records`` 既接受 ``{payload, ...}`` 闭包项，也接受
+    裸 payload。
+    """
     ids: list[str] = []
-    for reagent_id in _string_ids(experiment.get("reagents_used")):
-        if reagent_id not in ids:
-            ids.append(reagent_id)
-    design = experiment.get("design")
-    groups = design.get("groups") if isinstance(design, Mapping) else None
-    for group in groups or []:
-        if not isinstance(group, Mapping):
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+
+    if isinstance(experiment, Mapping):
+        for reagent_id in _string_ids(experiment.get("reagents_used")):
+            add(reagent_id)
+        design = experiment.get("design")
+        if isinstance(design, Mapping):
+            for ref in design.get("reagent_refs") or []:
+                if isinstance(ref, Mapping):
+                    add(ref.get("id"))
+                    add(ref.get("parent_id"))
+                else:
+                    add(ref)
+            for group in design.get("groups") or []:
+                if not isinstance(group, Mapping):
+                    continue
+                for ref in group.get("reagent_refs") or []:
+                    if isinstance(ref, Mapping):
+                        add(ref.get("id"))
+                        add(ref.get("parent_id"))
+                    else:
+                        add(ref)
+    for record in records or []:
+        payload = (
+            record.get("payload")
+            if isinstance(record, Mapping) and record.get("payload") is not None
+            else record
+        )
+        if not isinstance(payload, Mapping):
             continue
-        for ref in group.get("reagent_refs") or []:
-            reagent_id = str(ref.get("id") if isinstance(ref, Mapping) else ref or "").strip()
-            if reagent_id and reagent_id not in ids:
-                ids.append(reagent_id)
+        refs = payload.get("refs")
+        if isinstance(refs, Mapping):
+            for reagent_id in _string_ids(refs.get("reagents")):
+                add(reagent_id)
+    return ids
+
+
+def referenced_compound_ids(
+    experiment: Mapping[str, Any],
+    records: Iterable[Mapping[str, Any]] = (),
+    reagents: Iterable[Mapping[str, Any]] = (),
+) -> list[str]:
+    """实验 / 记录 / 试剂引用到的化合物 id（按首次出现顺序去重）。
+
+    来源：``design.vehicle.entity_id``、顶层 ``compound.entity_id``、各试剂条目
+    ``entity_id`` 与记录 ``refs.entities``。
+    """
+    ids: list[str] = []
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip()
+        if text and text not in ids:
+            ids.append(text)
+
+    if isinstance(experiment, Mapping):
+        design = experiment.get("design")
+        if isinstance(design, Mapping):
+            vehicle = design.get("vehicle")
+            if isinstance(vehicle, Mapping):
+                add(vehicle.get("entity_id"))
+        compound = experiment.get("compound")
+        if isinstance(compound, Mapping):
+            add(compound.get("entity_id"))
+        solvent = experiment.get("solvent")
+        if isinstance(solvent, Mapping):
+            add(solvent.get("entity_id"))
+    for reagent in reagents or []:
+        if isinstance(reagent, Mapping):
+            add(reagent.get("entity_id"))
+    for record in records or []:
+        payload = (
+            record.get("payload")
+            if isinstance(record, Mapping) and record.get("payload") is not None
+            else record
+        )
+        if not isinstance(payload, Mapping):
+            continue
+        refs = payload.get("refs")
+        if isinstance(refs, Mapping):
+            for compound_id in _string_ids(refs.get("entities")):
+                add(compound_id)
     return ids
 
 
@@ -167,15 +265,67 @@ def remap_experiment(
     new_exp_id: str,
     title: Optional[str],
     plate_map: Mapping[str, str],
+    *,
+    reagent_map: Optional[Mapping[str, str]] = None,
+    compound_map: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
-    """实验对象：改 ``exp_id`` / ``title``，把 ``plate_ids`` 换成新板 ID。"""
-    out = dict(experiment)
+    """实验对象：改 ``exp_id`` / ``title``，重写板与试剂 / 化合物引用。"""
+    reagent_ids = dict(reagent_map or {})
+    compound_ids = dict(compound_map or {})
+    out = copy.deepcopy(dict(experiment))
     out["exp_id"] = new_exp_id
     if title is not None:
         out["title"] = title
     out["plate_ids"] = [
         plate_map[pid] for pid in _string_ids(experiment.get("plate_ids")) if pid in plate_map
     ]
+    if reagent_ids and isinstance(out.get("reagents_used"), (list, tuple)):
+        out["reagents_used"] = [
+            reagent_ids.get(str(item), str(item))
+            for item in _string_ids(out.get("reagents_used"))
+        ]
+    if compound_ids:
+        compound = out.get("compound")
+        if isinstance(compound, dict) and compound.get("entity_id") is not None:
+            compound["entity_id"] = compound_ids.get(
+                str(compound["entity_id"]), compound["entity_id"]
+            )
+        solvent = out.get("solvent")
+        if isinstance(solvent, dict) and solvent.get("entity_id") is not None:
+            solvent["entity_id"] = compound_ids.get(
+                str(solvent["entity_id"]), solvent["entity_id"]
+            )
+    design = out.get("design")
+    if isinstance(design, dict) and (reagent_ids or compound_ids):
+        def remap_refs(refs: Any) -> list[Any]:
+            mapped: list[Any] = []
+            for ref in refs or []:
+                if isinstance(ref, Mapping):
+                    item = copy.deepcopy(dict(ref))
+                    if item.get("id") is not None:
+                        item["id"] = reagent_ids.get(str(item["id"]), item["id"])
+                    if item.get("parent_id") is not None:
+                        item["parent_id"] = reagent_ids.get(
+                            str(item["parent_id"]), item["parent_id"]
+                        )
+                    mapped.append(item)
+                else:
+                    text = str(ref)
+                    mapped.append(reagent_ids.get(text, text))
+            return mapped
+
+        if isinstance(design.get("reagent_refs"), list):
+            design["reagent_refs"] = remap_refs(design.get("reagent_refs"))
+        groups = design.get("groups")
+        if isinstance(groups, list):
+            for group in groups:
+                if isinstance(group, dict) and isinstance(group.get("reagent_refs"), list):
+                    group["reagent_refs"] = remap_refs(group.get("reagent_refs"))
+        vehicle = design.get("vehicle")
+        if isinstance(vehicle, dict) and vehicle.get("entity_id") is not None:
+            vehicle["entity_id"] = compound_ids.get(
+                str(vehicle["entity_id"]), vehicle["entity_id"]
+            )
     return out
 
 
@@ -195,6 +345,8 @@ def remap_record_meta(
     record_map: Mapping[str, str],
     available_reagents: Iterable[str] = (),
     available_entities: Iterable[str] = (),
+    reagent_map: Optional[Mapping[str, str]] = None,
+    compound_map: Optional[Mapping[str, str]] = None,
     conflicts: Optional[list[CopyConflict]] = None,
 ) -> dict[str, Any]:
     """记录过程信息：换 ``record_id`` / ``experiment``，重写 ``refs``。
@@ -227,9 +379,12 @@ def remap_record_meta(
         plates.append(mapped)
     remapped["plates"] = plates
 
+    reagent_ids = dict(reagent_map or {})
+    compound_ids = dict(compound_map or {})
     for key in ("reagents", "entities", "samples"):
         values = _string_ids(refs.get(key))
         if key == "reagents":
+            values = [reagent_ids.get(value, value) for value in values]
             known = {str(item) for item in available_reagents}
             for value in values:
                 if value not in known:
@@ -241,6 +396,7 @@ def remap_record_meta(
                         )
                     )
         elif key == "entities":
+            values = [compound_ids.get(value, value) for value in values]
             known = {str(item) for item in available_entities}
             for value in values:
                 if value not in known:
@@ -297,6 +453,191 @@ def remap_analysis(
     return out
 
 
+def _unique_compound_id(
+    old_id: str, payload: Mapping[str, Any], taken: set[str]
+) -> str:
+    """为重名不同内容的化合物生成确定的 ``cmp-<8hex>`` 新 ID。"""
+    seed = old_id + json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+    for index in range(1000):
+        digest = hashlib.sha256(f"{seed}:{index}".encode("utf-8")).hexdigest()[:8]
+        candidate = f"cmp-{digest}"
+        if candidate not in taken:
+            return candidate
+    raise RuntimeError(f"无法为化合物 {old_id} 分配新 ID")
+
+
+def _library_plans(
+    source: CopySource,
+    conflicts: list[CopyConflict],
+    *,
+    new_exp_id: str,
+    available_reagents: Iterable[str],
+    available_entities: Iterable[str],
+    existing_reagents: Optional[Mapping[str, Mapping[str, Any]]],
+    existing_compounds: Optional[Mapping[str, Mapping[str, Any]]],
+    reagent_id_map: Optional[Mapping[str, str]] = None,
+    compound_id_map: Optional[Mapping[str, str]] = None,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, str],
+    dict[str, str],
+]:
+    """收集源闭包引用的试剂 / 化合物，决定复用或重映射并生成待写入条目。"""
+    existing_reagent_map = {
+        str(key): dict(value)
+        for key, value in (existing_reagents or {}).items()
+        if isinstance(value, Mapping)
+    }
+    existing_compound_map = {
+        str(key): dict(value)
+        for key, value in (existing_compounds or {}).items()
+        if isinstance(value, Mapping)
+    }
+    source_reagents: dict[str, dict[str, Any]] = {}
+    for item in source.reagents:
+        if isinstance(item, Mapping) and item.get("id"):
+            source_reagents.setdefault(str(item["id"]), copy.deepcopy(dict(item)))
+    source_compounds: dict[str, dict[str, Any]] = {}
+    for item in source.compounds:
+        if isinstance(item, Mapping) and item.get("id"):
+            source_compounds.setdefault(str(item["id"]), copy.deepcopy(dict(item)))
+    preset_reagent_map = {
+        str(key): str(value)
+        for key, value in (reagent_id_map or {}).items()
+        if str(key) and str(value)
+    }
+    preset_compound_map = {
+        str(key): str(value)
+        for key, value in (compound_id_map or {}).items()
+        if str(key) and str(value)
+    }
+
+    taken_reagents = {str(item) for item in available_reagents} | set(existing_reagent_map)
+    taken_compounds = {str(item) for item in available_entities} | set(existing_compound_map)
+
+    record_payloads = [
+        record.get("payload") or {}
+        for record in source.records
+    ]
+    reagent_refs = referenced_reagent_ids(source.experiment, record_payloads)
+    # 快照里的 parent_id 也必须在闭包内（母液 → 工作液链）。
+    index = 0
+    while index < len(reagent_refs):
+        parent = source_reagents.get(reagent_refs[index], {}).get("parent_id")
+        parent_text = str(parent or "").strip()
+        if parent_text and parent_text not in reagent_refs:
+            reagent_refs.append(parent_text)
+        index += 1
+    source_reagent_dicts = [
+        source_reagents[rid] for rid in reagent_refs if rid in source_reagents
+    ]
+    compound_refs = referenced_compound_ids(
+        source.experiment, record_payloads, source_reagent_dicts
+    )
+
+    compound_map: dict[str, str] = {}
+    compounds_out: list[dict[str, Any]] = []
+    for compound_id in compound_refs:
+        if compound_id in preset_compound_map:
+            compound_map[compound_id] = preset_compound_map[compound_id]
+            continue
+        payload = source_compounds.get(compound_id)
+        if payload is None:
+            if compound_id in taken_compounds:
+                compound_map[compound_id] = compound_id
+            else:
+                conflicts.append(
+                    CopyConflict(
+                        "compound",
+                        compound_id,
+                        f"实验 / 记录引用的化合物 {compound_id} 不在源项目库也不在目标项目中，保留为悬空引用",
+                    )
+                )
+            continue
+        if compound_id in taken_compounds:
+            existing = existing_compound_map.get(compound_id)
+            if existing is not None and existing != payload:
+                new_id = _unique_compound_id(compound_id, payload, taken_compounds)
+                taken_compounds.add(new_id)
+                cloned = copy.deepcopy(payload)
+                cloned["id"] = new_id
+                compounds_out.append(cloned)
+                compound_map[compound_id] = new_id
+                conflicts.append(
+                    CopyConflict(
+                        "compound",
+                        compound_id,
+                        f"目标项目已有同名但内容不同的化合物 {compound_id}；复制使用新 ID {new_id}",
+                    )
+                )
+            else:
+                compound_map[compound_id] = compound_id
+        else:
+            cloned = copy.deepcopy(payload)
+            cloned["id"] = compound_id
+            compounds_out.append(cloned)
+            compound_map[compound_id] = compound_id
+            taken_compounds.add(compound_id)
+
+    reagent_map: dict[str, str] = {}
+    reagents_out: list[dict[str, Any]] = []
+    planned_reagents: list[tuple[str, dict[str, Any]]] = []
+    for reagent_id in reagent_refs:
+        if reagent_id in preset_reagent_map:
+            reagent_map[reagent_id] = preset_reagent_map[reagent_id]
+            continue
+        payload = source_reagents.get(reagent_id)
+        if payload is None:
+            if reagent_id in taken_reagents:
+                reagent_map[reagent_id] = reagent_id
+            else:
+                conflicts.append(
+                    CopyConflict(
+                        "reagent",
+                        reagent_id,
+                        f"实验 / 记录引用的试剂 {reagent_id} 不在源项目库也不在目标项目中，保留为悬空引用",
+                    )
+                )
+            continue
+        if reagent_id in taken_reagents:
+            existing = existing_reagent_map.get(reagent_id)
+            if existing is not None and existing != payload:
+                new_id = _unique(f"{new_exp_id}-{reagent_id}", taken_reagents)
+                cloned = copy.deepcopy(payload)
+                cloned["id"] = new_id
+                reagents_out.append(cloned)
+                planned_reagents.append((reagent_id, cloned))
+                reagent_map[reagent_id] = new_id
+                conflicts.append(
+                    CopyConflict(
+                        "reagent",
+                        reagent_id,
+                        f"目标项目已有同名但内容不同的试剂 {reagent_id}；复制使用新 ID {new_id}",
+                    )
+                )
+            else:
+                reagent_map[reagent_id] = reagent_id
+        else:
+            cloned = copy.deepcopy(payload)
+            cloned["id"] = reagent_id
+            reagents_out.append(cloned)
+            planned_reagents.append((reagent_id, cloned))
+            reagent_map[reagent_id] = reagent_id
+            taken_reagents.add(reagent_id)
+
+    for _old_id, item in planned_reagents:
+        if item.get("parent_id") is not None:
+            item["parent_id"] = reagent_map.get(
+                str(item["parent_id"]), item["parent_id"]
+            )
+        if item.get("entity_id") is not None:
+            item["entity_id"] = compound_map.get(
+                str(item["entity_id"]), item["entity_id"]
+            )
+    return compounds_out, reagents_out, compound_map, reagent_map
+
+
 def plan_copy(
     source: CopySource,
     *,
@@ -308,11 +649,17 @@ def plan_copy(
     taken_analyses: Iterable[str] = (),
     available_reagents: Iterable[str] = (),
     available_entities: Iterable[str] = (),
+    existing_reagents: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    existing_compounds: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    reagent_id_map: Optional[Mapping[str, str]] = None,
+    compound_id_map: Optional[Mapping[str, str]] = None,
 ) -> CopyPlan:
     """分配新 ID、重写引用，返回可落盘的 ``CopyPlan``（纯函数）。
 
     调用方（UI / 将来的 zip 导入）只需把源闭包读成 ``CopySource``，再把目标项目
     已有的 ID 集合传进来；干跑（预览冲突）与真正写入用的是**同一份计划**。
+    源闭包里的 ``reagents`` / ``compounds`` 随实验携带：目标已有同 id 同内容则复用，
+    同 id 不同内容则分配新 ID 并重写所有引用（实验设计 / 记录 / 试剂 entity_id）。
     """
     conflicts: list[CopyConflict] = []
 
@@ -403,16 +750,35 @@ def plan_copy(
                 )
             )
 
-    experiment = remap_experiment(source.experiment, new_exp_id, title, plate_map)
-    for reagent_id in _experiment_reagent_ids(source.experiment):
-        if reagent_id not in {str(item) for item in available_reagents}:
-            conflicts.append(
-                CopyConflict(
-                    "reagent",
-                    reagent_id,
-                    f"实验 {source.exp_id} 引用的试剂 {reagent_id} 不在目标项目中，保留为悬空引用",
-                )
-            )
+    compounds_out, reagents_out, compound_map, reagent_map = _library_plans(
+        source,
+        conflicts,
+        new_exp_id=str(new_exp_id),
+        available_reagents=available_reagents,
+        available_entities=available_entities,
+        existing_reagents=existing_reagents,
+        existing_compounds=existing_compounds,
+        reagent_id_map=reagent_id_map,
+        compound_id_map=compound_id_map,
+    )
+    experiment = remap_experiment(
+        source.experiment,
+        new_exp_id,
+        title,
+        plate_map,
+        reagent_map=reagent_map,
+        compound_map=compound_map,
+    )
+    known_reagents = (
+        {str(item) for item in available_reagents}
+        | set((existing_reagents or {}).keys())
+        | set(reagent_map.values())
+    )
+    known_entities = (
+        {str(item) for item in available_entities}
+        | set((existing_compounds or {}).keys())
+        | set(compound_map.values())
+    )
     plates = [
         remap_plate(plate, plate_map[str(plate.get("id"))])
         for plate in source.plates
@@ -431,8 +797,10 @@ def plan_copy(
             new_exp_id=new_exp_id,
             plate_map=plate_map,
             record_map=record_map,
-            available_reagents=available_reagents,
-            available_entities=available_entities,
+            available_reagents=known_reagents,
+            available_entities=known_entities,
+            reagent_map=reagent_map,
+            compound_map=compound_map,
             conflicts=conflicts,
         )
         entry = {
@@ -524,6 +892,10 @@ def plan_copy(
         analyses=analyses,
         raw_files=raw_files,
         photo_files=photo_files,
+        reagents=reagents_out,
+        compounds=compounds_out,
+        reagent_ids=reagent_map,
+        compound_ids=compound_map,
         conflicts=conflicts,
     )
 
@@ -538,6 +910,8 @@ __all__ = [
     "SEVERITY_BLOCKING",
     "SEVERITY_WARNING",
     "plan_copy",
+    "referenced_compound_ids",
+    "referenced_reagent_ids",
     "remap_analysis",
     "remap_experiment",
     "remap_plate",

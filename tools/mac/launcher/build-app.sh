@@ -4,6 +4,7 @@
 #   sh tools/mac/launcher/build-app.sh [输出目录，默认 <仓库>/dist]
 #   sh tools/mac/launcher/build-app.sh --output DIR [--app-name NAME]
 #                                      [--version V] [--install-dir DIR]
+#                                      [--icon PATH]
 #
 # 产物：<输出目录>/<app-name，默认 Toxlib.app>
 #   Contents/MacOS/toxlib         ← swiftc 编的 Mach-O（脚本壳会被 Launch Constraint 拒）
@@ -28,6 +29,7 @@ OUT="$ROOT/dist"
 APP_NAME="Toxlib.app"
 VERSION=""
 INSTALL_DIR=""
+ICON_ARG=""
 
 usage() {
     sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
@@ -43,6 +45,8 @@ while [ $# -gt 0 ]; do
         --version=*)   VERSION=${1#*=}; shift ;;
         --install-dir) [ $# -ge 2 ] || { echo "--install-dir 需要目录" >&2; exit 2; }; INSTALL_DIR=$2; shift 2 ;;
         --install-dir=*) INSTALL_DIR=${1#*=}; shift ;;
+        --icon)        [ $# -ge 2 ] || { echo "--icon 需要图片路径" >&2; exit 2; }; ICON_ARG=$2; shift 2 ;;
+        --icon=*)      ICON_ARG=${1#*=}; shift ;;
         -h|--help)     usage; exit 0 ;;
         -*)            echo "未知参数：$1" >&2; exit 2 ;;
         *)             OUT=$1; shift ;;
@@ -74,7 +78,7 @@ swiftc -O -swift-version 5 -framework Foundation \
 # 缺工具时降级为直接拷 PNG；连 PNG 都没有就跳过（不建图标，不失败）。
 # ---------------------------------------------------------------------------
 ICON_FILE=""
-ICON_SRC="$HERE/AppIcon.png"
+ICON_SRC="${ICON_ARG:-$HERE/AppIcon.png}"
 ICON_DST="$APP/Contents/Resources"
 if [ -f "$ICON_SRC" ]; then
     cp "$ICON_SRC" "$ICON_DST/AppIcon.png"

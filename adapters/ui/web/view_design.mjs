@@ -17,6 +17,10 @@ registerView({
     'chronic.period', 'chronic.duration_days', 'chronic.dosing_frequency',
     'chronic.observation_timepoints', 'chronic.endpoints',
   ],
+  habits: [
+    'habit.design.undo',
+    'habit.design.redo',
+  ],
   restorable: true,
   designEditor: true,
   onShow(tab, host) {

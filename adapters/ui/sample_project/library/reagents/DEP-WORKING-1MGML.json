@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "kind": "reagent",
+  "id": "DEP-WORKING-1MGML",
+  "reagent_type": "working",
+  "entity_id": "cmp-6781",
+  "target_conc": 1.0,
+  "target_unit": "mg/ml",
+  "solvent": {
+    "name": "DMSO"
+  },
+  "volume_ml": 50.0,
+  "batch": "B20261201",
+  "prepared_on": "2026-12-01",
+  "expires_on": "2026-12-31"
+}

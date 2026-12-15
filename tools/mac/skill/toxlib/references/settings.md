@@ -59,8 +59,14 @@ toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/inst
 | 「检查更新」 | 只查版，显示当前 / 最新版本 |
 | 「立即更新」 | 下载并安装；完成后重启 |
 | 「重建应用」 | **只重建 `~/Applications/Toxlib.app`**，不动源码与 venv；换新图标 / 新 plist 后必须点一次，重启后生效 |
+| 「选择图片…」/「恢复默认」 | 设置应用图标：选 PNG → 1:1 裁剪对话框（拖拽平移 / 滚轮或滑块缩放 1–4 倍 / 预览）→ 确认写 `<state_home>/app-icon.png` 与 `app-icon.ico`；「恢复默认」删除两文件（`POST /api/app/icon`，`reset:true`） |
+| 「创建桌面快捷方式」/「更新快捷方式」（仅 Windows，无自定义图标时隐藏） | 桌面 `toxlib.lnk` 不存在时创建（`POST /api/app/icon/shortcut {create:true}`）；已有则上传图标时自动改 `IconLocation`；重置会清空指向我们的 IconLocation 并 `SHChangeNotify`；没有实际存在的 `app-icon.ico` 时拒绝更新 |
 
 - 「重建应用」走 `POST /api/app/rebuild` → `updater.rebuild_app()`；**没有 CLI 等价子命令**。
+- 自定义应用图标没有 CLI 等价子命令：`GET /api/app/icon` 查状态，`POST /api/app/icon` 上传
+  （`png_base64` + Windows 必需的 `ico_pngs` 六尺寸）或 `{reset:true}` 恢复默认；Mac 保存后
+  仍要点「重建应用」，此时 `server.app_rebuild` 会把 `<state_home>/app-icon.png` 作为
+  `build-app.sh --icon` 传入；`state_home` 复制迁移白名单含 `app-icon.png` / `app-icon.ico`。
 - 重建需要本机 `swiftc`（Xcode Command Line Tools）；缺了报 `E_APP_REBUILD`，
   先 `xcode-select --install`。失败保留旧 `.app`（临时 bundle → 原子换入，不会留半成品）。
 

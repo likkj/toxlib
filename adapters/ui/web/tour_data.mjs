@@ -28,6 +28,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'welcome',
     title: '打开与新建项目',
+    description: '打开已有项目或从研究编号新建空项目，熟悉欢迎页的最近项目入口。',
     steps: [
       {
         title: '打开已有项目',
@@ -50,6 +51,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'board',
     title: '新建实验',
+    description: '在已有项目里新建实验，选择实验目的与检测指标，创建后可切换实验。',
     steps: [
       {
         title: '先有项目',
@@ -76,6 +78,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'board',
     title: '新建板与画板',
+    description: '为选中的实验新建板，并在 96 孔网格里点选或拖选孔位赋予组别。',
     steps: [
       {
         title: '先选实验',
@@ -103,6 +106,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'design',
     title: '设计组',
+    description: '在设计组表格里按组填写剂量与重复，分清组内动物数与生物学重复。',
     steps: [
       {
         title: '每组一行',
@@ -138,12 +142,22 @@ export const TOURS = {
     group: '基础操作',
     view: 'records',
     title: '录入数据',
+    description: '为实验新建记录、导入酶标仪数据并保存，保存后的记录不可直接修改。',
     steps: [
       {
         title: '新建记录',
-        body: ['「新建记录」打开长表表单；列名是 group / series / value / unit / replicate / sample / note。'],
+        body: ['「新建记录」打开记录表单：上半是过程信息，下半是记录表（数据表）；旧长表文本收在「高级：批量粘贴」里。'],
         targets: ['tour-records-create'],
         missingCallout: '先选中一个实验；记录列表由页面动态渲染。',
+      },
+      {
+        title: '记录表（数据表）',
+        body: [
+          '新建记录表单里默认是网格「数据表」：列按所属实验的设计组带出，可切「列表 / XY / 分组」三种列定义，双击列标题可改名。',
+          '单击选格直接打字或双击编辑；Tab / Enter 移动（末行 Enter 自动加行），Ctrl+V 粘贴 Excel 区域，点行号打开行详情。',
+        ],
+        targets: ['tour-records-grid'],
+        missingCallout: '先点「新建记录」打开表单，记录表会出现在表单中部；教程遮罩会挡住按钮，可先关掉教程或另开一次。',
       },
       {
         title: '导入酶标仪数据',
@@ -165,6 +179,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'analysis',
     title: '创建表格',
+    description: '在分析页添加数据表、勾选记录运行分析，并回看历史分析结果。',
     steps: [
       {
         title: '添加数据表',
@@ -192,6 +207,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'solution',
     title: '计算配液',
+    description: '使用溶液配制计算器选择计算模式、填写参数计算并保存结果。',
     steps: [
       {
         title: '选计算模式',
@@ -219,6 +235,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'trash',
     title: '删除实验与回收站',
+    description: '从树或菜单删除实验，在回收站恢复误删实验或彻底删除释放空间。',
     steps: [
       {
         title: '删除入口',
@@ -244,6 +261,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'welcome',
     title: '反馈问题',
+    description: '从帮助菜单进入反馈问题，写清现象与复现步骤并可附上截图发送。',
     steps: [
       {
         title: '从帮助菜单进入',
@@ -271,6 +289,7 @@ export const TOURS = {
     group: '基础操作',
     view: 'board',
     title: '导出数据',
+    description: '了解板编辑器里的四个导出位置，并把板数据导出为 CSV 等文件。',
     steps: [
       {
         title: '四个导出位置',
@@ -295,6 +314,7 @@ export const TOURS = {
     group: '实验流程',
     view: 'design',
     title: '急性毒性流程',
+    description: '自动打开示例项目并切到急性示例实验，按示例填设计组并继续急性设计录入。',
     project: '@sample',
     sample: 'SAMPLE-ACUTE-01',
     related: ['design', 'acute', 'records', 'analysis'],
@@ -340,6 +360,7 @@ export const TOURS = {
     group: '实验流程',
     view: 'reagent',
     title: '抗氧化流程',
+    description: '自动打开示例项目并切到抗氧化示例实验，设置处理数与重复并计算试剂。',
     project: '@sample',
     sample: 'SAMPLE-ANTIOX-01',
     related: ['design', 'reagent', 'board', 'records'],
@@ -385,6 +406,7 @@ export const TOURS = {
     group: '实验流程',
     view: 'qpcr',
     title: 'qPCR 流程',
+    description: '自动打开示例项目并切到 qPCR 示例实验，查看工具栏、板图核对、分组与 QC。',
     project: '@sample',
     sample: 'SAMPLE-QPCR-01',
     related: ['design', 'reagent', 'rna', 'qpcr', 'records'],
@@ -430,6 +452,7 @@ export const TOURS = {
     group: '实验流程',
     view: 'overview',
     title: '其他目的流程',
+    description: '自动打开示例项目并切到其他目的示例实验，先看概览再运行并记录设计。',
     project: '@sample',
     sample: 'SAMPLE-OTHER-01',
     related: ['design', 'records', 'analysis'],
@@ -475,6 +498,7 @@ export const TOURS = {
     group: '实验流程',
     view: 'design',
     title: '慢性毒性流程',
+    description: '自动打开示例项目并切到慢性示例实验，按示例填设计组后继续录入观察数据。',
     project: '@sample',
     sample: 'SAMPLE-CHRONIC-01',
     related: ['design', 'records', 'analysis'],
@@ -520,6 +544,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'welcome',
     title: '欢迎页',
+    description: '欢迎页提供打开已有项目、新建项目、常用工具卡片与最近项目列表入口。',
     steps: [
       {
         title: '打开已有项目',
@@ -538,7 +563,10 @@ export const TOURS = {
       },
       {
         title: '最近项目',
-        body: ['打开过的项目列在这里，点一下即可回到上次的工作。'],
+        body: [
+          '打开过的项目列在这里，点一下即可回到上次的工作。',
+          '左键点按入口覆盖当前标签；Ctrl+左键或长按左树节点拖到主编辑区在新标签打开；Ctrl+T 新开标签（浏览器模式可能被浏览器占用，可在设置改键）。',
+        ],
         targets: ['tour-welcome-recent'],
       },
     ],
@@ -549,6 +577,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'board',
     title: '板编辑器',
+    description: '板编辑器里先选实验与板，再按孔选孔赋组，或使用工具栏导出板数据。',
     steps: [
       {
         title: '先选实验',
@@ -582,6 +611,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'overview',
     title: '实验概览',
+    description: '实验概览页展示设计摘要、实验单元与运行状态，可直接发起一次运行。',
     steps: [
       {
         title: '设计摘要',
@@ -603,6 +633,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'project',
     title: '项目信息',
+    description: '项目信息页查看并编辑研究编号、标题、受试物等字段，保存后写回文件。',
     steps: [
       {
         title: '项目字段',
@@ -624,6 +655,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'design',
     title: '实验设计',
+    description: '实验设计页用表格维护设计组，可添加设计组、设置重复并保存设计。',
     steps: [
       {
         title: '设计组表格',
@@ -657,6 +689,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'acute',
     title: '急性设计',
+    description: '急性设计页维护浓度列表并运行判据检查，确认设计是否符合急性毒性要求。',
     steps: [
       {
         title: '浓度列表',
@@ -678,6 +711,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'qpcr',
     title: 'qPCR 分析',
+    description: 'qPCR 分析页展示工具栏、状态板图、分组聚合与 QC 口径，核对孔位与结果。',
     steps: [
       {
         title: '工具栏',
@@ -711,6 +745,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'rna',
     title: 'RNA 结果录入',
+    description: 'RNA 结果录入页先选定实验，再逐条录入 RNA 测量结果并查看已录列表。',
     steps: [
       {
         title: '选定实验',
@@ -738,6 +773,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'run',
     title: '运行详情',
+    description: '运行详情页展示一次历史运行的时间、状态、摘要与当时的计划参数。',
     steps: [
       {
         title: '一次历史运行',
@@ -759,6 +795,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'reagent',
     title: '试剂计划',
+    description: '试剂计划页设置处理数与重复，计算试剂用量，并把结果保存为运行记录。',
     steps: [
       {
         title: '处理数与重复',
@@ -788,6 +825,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'reagents',
     title: '试剂列表',
+    description: '试剂列表页可新增试剂、从溶液导入试剂，并在试剂表里查看与维护。',
     steps: [
       {
         title: '新增试剂',
@@ -812,6 +850,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'assets',
     title: '素材列表',
+    description: '素材列表页展示项目素材与素材表，方便查看记录引用的照片和原始文件。',
     steps: [
       {
         title: '项目素材',
@@ -831,6 +870,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'trash',
     title: '回收站',
+    description: '回收站页列出已删除实验，可恢复误删实验或彻底删除不再需要的实验。',
     steps: [
       {
         title: '恢复',
@@ -851,6 +891,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'reference',
     title: '参考文档',
+    description: '参考文档页支持搜索文档、浏览目录树并阅读文档正文内容。',
     steps: [
       {
         title: '搜索文档',
@@ -875,6 +916,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'entities',
     title: '化合物库',
+    description: '化合物库页支持导入化合物、搜索化合物并查看化合物详情与归档。',
     steps: [
       {
         title: '导入化合物',
@@ -899,6 +941,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'solution',
     title: '溶液配制',
+    description: '溶液配制页提供三种计算模式，填写参数计算后查看结果并保存。',
     steps: [
       {
         title: '三种模式',
@@ -925,25 +968,110 @@ export const TOURS = {
     id: 'exposure',
     group: '标签页教程',
     view: 'exposure',
-    title: '环境暴露基准',
+    title: '环境暴露数据库',
+    description: '环境暴露数据库页按点位与采样时间筛选基准，点一行查看详情。',
     steps: [
       {
-        title: '登记基准',
-        body: ['把实测环境浓度按介质登记成基准，可附点位、采样时间与文献 DOI。'],
+        title: '筛选',
+        body: ['点位按子串匹配，采样时间支持 YYYY-MM 与 YYYY-MM-DD；默认留空不限，点「清空筛选」恢复全部。'],
+        targets: ['tour-exposure-filter'],
+        missingCallout: '先打开「环境暴露数据库」页（左树环境暴露分组下）。',
+      },
+      {
+        title: '基准列表',
+        body: ['列表展示命中的全部基准：化合物、介质、浓度、点位、采样时间与 DOI 状态。'],
+        targets: ['tour-exposure-list'],
+        missingCallout: '先打开「环境暴露数据库」页并在有基准的项目中查看。',
+      },
+      {
+        title: '详情',
+        body: ['点一行查看该基准详情：名称、介质、浓度单位、basis、点位、采样时间、DOI 状态与说明。'],
+        targets: ['tour-exposure-db-detail'],
+        missingCallout: '先打开「环境暴露数据库」页并点列表中的一行。',
+      },
+    ],
+  },
+
+  'exposure-register': {
+    id: 'exposure-register',
+    group: '标签页教程',
+    view: 'exposure-register',
+    title: '环境暴露登记',
+    description: '环境暴露登记页填写化合物、介质、浓度与点位，把基准写入共享库。',
+    steps: [
+      {
+        title: '登记字段',
+        body: ['填化合物编号 / 名称、实测介质、浓度与单位、点位、采样时间与文献 DOI；共享库未配置时页面顶部会提示去设置。'],
+        targets: ['tour-exposure-register-form'],
+        missingCallout: '先打开「环境暴露登记」页（左树环境暴露分组下）。',
+      },
+      {
+        title: '提交登记',
+        body: ['点「登记基准」写入共享库；同一项目共用这份基准库。'],
         targets: ['tour-exposure-add'],
-        missingCallout: '先打开「环境暴露基准」页（欢迎页工具卡或菜单均可）。',
+        missingCallout: '先打开「环境暴露登记」页并等待表单加载。',
       },
       {
-        title: '换算',
-        body: ['选一条基准，填有机碳分数、Koc / logKow 等参数后「换算」。'],
+        title: '登记结果',
+        body: ['成功后会显示基准编号、写入层与 DOI 校验警告，并可点「去数据库」查看。'],
+        targets: ['tour-exposure-register-result'],
+        missingCallout: '先打开「环境暴露登记」页；登记结果区随页就绪。',
+      },
+    ],
+  },
+
+  'exposure-convert': {
+    id: 'exposure-convert',
+    group: '标签页教程',
+    view: 'exposure-convert',
+    title: '环境暴露换算',
+    description: '环境暴露换算页选基准并填写参数，换算后查看统一口径与建议倍数。',
+    steps: [
+      {
+        title: '选择基准',
+        body: ['从基准下拉选一条环境基准；默认沿用数据库当前选中的基准，或取首条。'],
+        targets: ['tour-exposure-convert-baseline'],
+        missingCallout: '先打开「环境暴露换算」页（左树环境暴露分组下）。',
+      },
+      {
+        title: '填参数换算',
+        body: ['沉积物 / 土壤要填有机碳分数 f_oc 与 Koc（或选 logKoc 经验式 + logKow）；水体基准可直接换算。'],
         targets: ['tour-exposure-convert'],
-        missingCallout: '先打开「环境暴露基准」页，并在「环境基准」下拉里选一条。',
+        missingCallout: '先打开「环境暴露换算」页并等待基准列表加载。',
       },
       {
-        title: '结果',
-        body: ['换算给出统一口径下的基准与建议倍数；经验式会标出处与适用域，超范围会提示。'],
+        title: '换算结果',
+        body: ['结果给出统一口径浓度与四档建议倍数；经验式会标出处与适用域，超范围会提示。'],
         targets: ['tour-exposure-detail'],
         missingCallout: '先选一条基准并点「换算」，结果区才有内容。',
+      },
+    ],
+  },
+
+  'exposure-reference': {
+    id: 'exposure-reference',
+    group: '标签页教程',
+    view: 'exposure-reference',
+    title: '环境暴露引用',
+    description: '环境暴露引用页把选中的基准引用到实验或项目，并记录引用时快照。',
+    steps: [
+      {
+        title: '选基准',
+        body: ['从基准下拉选一条环境基准；默认沿用数据库当前选中的基准。'],
+        targets: ['tour-exposure-ref-baseline'],
+        missingCallout: '先打开「环境暴露引用」页（左树环境暴露分组下）。',
+      },
+      {
+        title: '选实验并引用',
+        body: ['实验下拉列出本项目实验；点「引用到实验」存实验级快照，点「引用到项目」存项目级快照。'],
+        targets: ['tour-exposure-ref-actions'],
+        missingCallout: '先打开「环境暴露引用」页并等待基准与实验下拉加载。',
+      },
+      {
+        title: '引用结果',
+        body: ['结果显示引用对象与基准浓度快照；重复引用会被服务端拒绝。'],
+        targets: ['tour-exposure-ref-result'],
+        missingCallout: '先打开「环境暴露引用」页并等待结果区就绪。',
       },
     ],
   },
@@ -953,6 +1081,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'settings',
     title: '设置',
+    description: '设置页包含多个页签，当前页内容可修改并保存，影响界面与本机行为。',
     steps: [
       {
         title: '页签',
@@ -977,12 +1106,22 @@ export const TOURS = {
     group: '标签页教程',
     view: 'records',
     title: '实验记录',
+    description: '实验记录页可新建记录、按条件筛选已存记录并查看记录详情。',
     steps: [
       {
         title: '新建记录',
-        body: ['记录是一条长表，列名 group / series / value / unit / replicate / sample / note。'],
+        body: ['「新建记录」打开记录表单：上半是过程信息，下半是记录表（数据表）；旧长表文本收在「高级：批量粘贴」里。'],
         targets: ['tour-records-create'],
         missingCallout: '先选中一个实验；记录列表由页面动态渲染。',
+      },
+      {
+        title: '记录表（数据表）',
+        body: [
+          '新建记录表单里默认是网格「数据表」：列按所属实验的设计组带出，可切「列表 / XY / 分组」三种列定义，双击列标题可改名。',
+          '单击选格直接打字或双击编辑；Tab / Enter 移动（末行 Enter 自动加行），Ctrl+V 粘贴 Excel 区域，点行号打开行详情。',
+        ],
+        targets: ['tour-records-grid'],
+        missingCallout: '先点「新建记录」打开表单，记录表会出现在表单中部；教程遮罩会挡住按钮，可先关掉教程或另开一次。',
       },
       {
         title: '筛选',
@@ -1004,6 +1143,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'analysis',
     title: '分析',
+    description: '分析页可选择分析方法、添加数据表并勾选记录，查看历史分析。',
     steps: [
       {
         title: '分析…',
@@ -1031,6 +1171,7 @@ export const TOURS = {
     group: '标签页教程',
     view: 'analysis-result',
     title: '分析结果',
+    description: '分析结果页以结果标签页组织图表与统计内容，可回看并导出结果。',
     steps: [
       {
         title: '结果标签页',
@@ -1083,6 +1224,9 @@ export const TOUR_ORDER = [
   'entities',
   'solution',
   'exposure',
+  'exposure-register',
+  'exposure-convert',
+  'exposure-reference',
   'settings',
   'records',
   'analysis',

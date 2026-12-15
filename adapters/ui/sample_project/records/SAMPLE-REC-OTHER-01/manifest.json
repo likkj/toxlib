@@ -7,20 +7,20 @@
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "other",
-  "summary": "其他目的示例：记录运动距离（自由文本目的）。",
+  "summary": "其他目的示例：空白对照 / 溶剂对照（DMSO）/ 低中高浓度处理组共 5 组各 3 重复，记录运动距离（自由文本目的）。",
   "timepoint": null,
-  "created_at": "2026-12-14T07:56:17Z",
-  "updated_at": "2026-12-14T07:56:17Z",
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
   "supersedes": null,
-  "row_count": 4,
+  "row_count": 15,
   "artifacts": [
     {
       "path": "record.json",
-      "sha256": "2a8095ca822bffbdfe293a5eed202f3cad71e76a69f38ddf061cbfd3c48c119c"
+      "sha256": "ea5f1af83e70521020150c2a2e17deff2046d42dad87321f795e2c7385dff2f0"
     },
     {
       "path": "data.csv",
-      "sha256": "f5897b0c2a818610c50c6d712f5ca71a4211ce42018366b0f90b5b414fda671b"
+      "sha256": "3cbff5187f2bc1fbceaf63cab280d07454716c7958a9adb640da48394cb2d155"
     }
   ]
 }

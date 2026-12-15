@@ -7,20 +7,20 @@
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "qpcr",
-  "summary": "qPCR：Vtg 相对表达量（内参 GAPDH，校准组=对照组）。",
+  "summary": "qPCR（MIQE 风格）：Vtg 相对表达量（双内参 GAPDH/RPL13，校准组=G2 溶剂对照（DMSO））；5 组 × 3 生物学重复，96 孔板与 Ct 行 1:1，含 NTC/NRT/标准曲线 SC 与合成原始 .xls。",
   "timepoint": null,
-  "created_at": "2026-12-14T07:56:17Z",
-  "updated_at": "2026-12-14T07:56:17Z",
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
   "supersedes": null,
-  "row_count": 20,
+  "row_count": 116,
   "artifacts": [
     {
       "path": "record.json",
-      "sha256": "17f6746e6fed07cc95e06821b0d13f6a4d53b8953cb24d74c684244e0ffa04a8"
+      "sha256": "20042a5b0dc67870f3d318627ff5857bc1fa290f8e4f8b8511288b70332fc7e9"
     },
     {
       "path": "data.csv",
-      "sha256": "20008e8a6e467f78757767d446754439b6b7a86bdf2d9603734efbd140716feb"
+      "sha256": "6e276a765ab8f22a855ad07ef932ba92366edab9b6060170ecd70bb0152cf6a2"
     }
   ]
 }

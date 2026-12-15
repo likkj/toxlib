@@ -550,7 +550,7 @@ def _migrate_changed_paths(before: dict[str, Any], after: dict[str, Any]) -> lis
     logs: list[dict] = []
     pairs = (
         ("shared_library", None),
-        ("state_home", ("recent.json", "ui-state.json")),
+        ("state_home", ("recent.json", "ui-state.json", "app-icon.png", "app-icon.ico")),
         ("cache_home", None),
     )
     for key, only in pairs:

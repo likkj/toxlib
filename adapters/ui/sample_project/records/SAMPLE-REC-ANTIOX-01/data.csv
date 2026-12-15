@@ -1,9 +1,46 @@
 group,series,value,unit,replicate,sample,note
-对照组,MDA,1.02,nmol/mg,1,A1,
-对照组,MDA,1.08,nmol/mg,2,A2,
-处理组,MDA,0.61,nmol/mg,1,B1,
-处理组,MDA,0.66,nmol/mg,2,B2,
-对照组,SOD,82.4,U/mg,1,A3,
-对照组,SOD,85.1,U/mg,2,A4,
-处理组,SOD,118.7,U/mg,1,B3,
-处理组,SOD,121.3,U/mg,2,B4,
+G1 空白对照,BCA,1.23,mg/mL,1,,板=SAMPLE-PLATE-ANTIOX；孔位=A1
+G1 空白对照,BCA,1.25,mg/mL,2,,板=SAMPLE-PLATE-ANTIOX；孔位=A2
+G1 空白对照,BCA,1.24,mg/mL,3,,板=SAMPLE-PLATE-ANTIOX；孔位=A3
+G2 溶剂对照（DMSO）,BCA,1.22,mg/mL,1,,板=SAMPLE-PLATE-ANTIOX；孔位=B1
+G2 溶剂对照（DMSO）,BCA,1.24,mg/mL,2,,板=SAMPLE-PLATE-ANTIOX；孔位=B2
+G2 溶剂对照（DMSO）,BCA,1.23,mg/mL,3,,板=SAMPLE-PLATE-ANTIOX；孔位=B3
+G3 低浓度 Low,BCA,1.16,mg/mL,1,,板=SAMPLE-PLATE-ANTIOX；孔位=C1
+G3 低浓度 Low,BCA,1.19,mg/mL,2,,板=SAMPLE-PLATE-ANTIOX；孔位=C2
+G3 低浓度 Low,BCA,1.17,mg/mL,3,,板=SAMPLE-PLATE-ANTIOX；孔位=C3
+G4 中浓度 Medium,BCA,1.08,mg/mL,1,,板=SAMPLE-PLATE-ANTIOX；孔位=D1
+G4 中浓度 Medium,BCA,1.11,mg/mL,2,,板=SAMPLE-PLATE-ANTIOX；孔位=D2
+G4 中浓度 Medium,BCA,1.09,mg/mL,3,,板=SAMPLE-PLATE-ANTIOX；孔位=D3
+G5 高浓度 High,BCA,1,mg/mL,1,,板=SAMPLE-PLATE-ANTIOX；孔位=E1
+G5 高浓度 High,BCA,1.03,mg/mL,2,,板=SAMPLE-PLATE-ANTIOX；孔位=E2
+G5 高浓度 High,BCA,1.01,mg/mL,3,,板=SAMPLE-PLATE-ANTIOX；孔位=E3
+G1 空白对照,MDA,1.04,nmol/mg,1,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=A1
+G1 空白对照,MDA,1.08,nmol/mg,2,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=A2
+G1 空白对照,MDA,1.06,nmol/mg,3,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=A3
+G2 溶剂对照（DMSO）,MDA,1.02,nmol/mg,1,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=B1
+G2 溶剂对照（DMSO）,MDA,1.06,nmol/mg,2,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=B2
+G2 溶剂对照（DMSO）,MDA,1.04,nmol/mg,3,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=B3
+G3 低浓度 Low,MDA,0.91,nmol/mg,1,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=C1
+G3 低浓度 Low,MDA,0.94,nmol/mg,2,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=C2
+G3 低浓度 Low,MDA,0.92,nmol/mg,3,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=C3
+G4 中浓度 Medium,MDA,0.74,nmol/mg,1,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=D1
+G4 中浓度 Medium,MDA,0.78,nmol/mg,2,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=D2
+G4 中浓度 Medium,MDA,0.76,nmol/mg,3,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=D3
+G5 高浓度 High,MDA,0.58,nmol/mg,1,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=E1
+G5 高浓度 High,MDA,0.62,nmol/mg,2,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=E2
+G5 高浓度 High,MDA,0.6,nmol/mg,3,,板=SAMPLE-PLATE-ANTIOX-MDA；孔位=E3
+G1 空白对照,SOD,83.1,U/mg,1,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=A1
+G1 空白对照,SOD,85,U/mg,2,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=A2
+G1 空白对照,SOD,84.2,U/mg,3,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=A3
+G2 溶剂对照（DMSO）,SOD,82.4,U/mg,1,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=B1
+G2 溶剂对照（DMSO）,SOD,84.3,U/mg,2,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=B2
+G2 溶剂对照（DMSO）,SOD,83.5,U/mg,3,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=B3
+G3 低浓度 Low,SOD,91.5,U/mg,1,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=C1
+G3 低浓度 Low,SOD,94,U/mg,2,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=C2
+G3 低浓度 Low,SOD,92.8,U/mg,3,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=C3
+G4 中浓度 Medium,SOD,103.6,U/mg,1,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=D1
+G4 中浓度 Medium,SOD,106.4,U/mg,2,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=D2
+G4 中浓度 Medium,SOD,105,U/mg,3,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=D3
+G5 高浓度 High,SOD,118.2,U/mg,1,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=E1
+G5 高浓度 High,SOD,121.5,U/mg,2,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=E2
+G5 高浓度 High,SOD,119.8,U/mg,3,,板=SAMPLE-PLATE-ANTIOX-SOD；孔位=E3

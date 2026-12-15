@@ -6,7 +6,7 @@
  * （`palette.alias` / `palette.group`），由 shell.js 取好后传进来，本模块保持纯函数。
  * 例：别名 `'tool:entities': ['化合物', '实体']` 仍在 options.json，只是不再硬编码在源码。 */
 
-export const GROUP_ORDER = { tool: 0, object: 1, run: 2 };
+export const GROUP_ORDER = { tool: 0, object: 1, run: 2, tour: 3 };
 
 const SEPARATORS = /[\s\-_/\\.,;:!?·、，。；：（）()\[\]{}「」《》<>"'`]/;
 

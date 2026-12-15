@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "kind": "compound",
+  "id": "cmp-6781",
+  "name": {
+    "zh": "邻苯二甲酸二乙酯",
+    "en": "Diethyl Phthalate"
+  },
+  "iupac_name": "diethyl benzene-1,2-dicarboxylate",
+  "cas": "84-66-2",
+  "formula": "C12H14O4",
+  "mw": 222.24,
+  "pubchem": {
+    "cid": 6781,
+    "inchikey": "FLKPEMZONWLCSK-UHFFFAOYSA-N",
+    "smiles": "CCOC(=O)C1=CC=CC=C1C(=O)OCC"
+  },
+  "properties": {
+    "xlogp3": 3.8,
+    "density": 1.12,
+    "melting_point": -40.5,
+    "boiling_point": 298.9,
+    "solubility": {
+      "value": 1000000,
+      "unit": "mg/L"
+    },
+    "hbd": 0,
+    "hba": 4
+  },
+  "provenance": {
+    "source_file": "Diethyl Phthalate _ C12H14O4 _ CID 6781 - PubChem.html",
+    "parsed_at": "2026-12-03T12:00:00+08:00",
+    "sha256": "e8c616e42bbca8b66981fa390361464ceb7940c06cfc58e9d26a39fc49827266"
+  },
+  "archived": false
+}

@@ -17,6 +17,15 @@ registerView({
     'records.rows',
     'records.refs',
   ],
+  habits: [
+    'habit.records.cell',
+    'habit.records.navigate',
+    'habit.records.selection',
+    'habit.records.paste',
+    'habit.records.row_detail',
+    'habit.records.photo',
+    'habit.records.open',
+  ],
   tool: {
     order: 8,
     labelCode: 'shell.tool.records',

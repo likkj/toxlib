@@ -14,7 +14,7 @@ import * as qpcrView from './qpcr.js';
 import * as rnaView from './rna.js';
 import { renderRecordsView } from './records.js';
 import { fillUnitOptions, mountUnitField } from './unit_field.js';
-import { buildForest, filterTree, renderTree, defaultExpanded, treePrefix, projectNodeId } from './tree.js';
+import { buildForest, filterTree, renderTree, defaultExpanded, treePrefix, projectNodeId, currentTreeNodeId } from './tree.js';
 import {
   highlightHtml,
   rankPaletteEntries,
@@ -29,6 +29,7 @@ import {
   toolGate,
   glossaryHtml,
 } from './views.mjs';
+import { habitsHtml } from './habits_data.mjs';
 import {
   getView,
   hasView,
@@ -55,6 +56,7 @@ import {
 import { configureSlotHost, mountSlotHosts, navigate, readOnlyState } from './slot_host.mjs';
 import { loadPluginFrontends } from './plugin_frontends.mjs';
 import { configureTour, openTour, openTourCatalog } from './tour.mjs';
+import { TOURS, TOUR_ORDER } from './tour_data.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -387,6 +389,41 @@ function bindGlossarySearch(host) {
   }
 }
 
+/** 当前视图对应的标签页教程（b-1048）：只认 group==='标签页教程'，每个视图至多一条。 */
+function tabTourForView(view) {
+  for (const id of TOUR_ORDER) {
+    const tour = TOURS[id];
+    if (tour && tour.group === '标签页教程' && tour.view === view) return tour;
+  }
+  return null;
+}
+
+/** 名词索引标题右侧的当前页教程按钮（b-1048）：不改 glossaryHtml 纯函数输出。 */
+function attachGlossaryTourButton(summary, tour) {
+  const title = document.createElement('span');
+  title.className = 'glossary-title';
+  while (summary.firstChild) title.appendChild(summary.firstChild);
+  summary.appendChild(title);
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.id = 'right-terms-tour';
+  button.className = 'glossary-tour-btn mini-btn secondary';
+  button.dataset.glossaryTour = tour.id;
+  const entry = app.state.labels['shell.glossary.tour'];
+  button.textContent = app.term('shell.glossary.tour', '本页教程');
+  button.setAttribute(
+    'aria-label',
+    (entry && entry.definition) || '打开当前标签页的新手教程',
+  );
+  button.title = (entry && entry.help) || '查看当前页的分步引导';
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openTour(tour.id, { markSeen: false });
+  });
+  summary.appendChild(button);
+}
+
 function renderRightTerms(view) {
   const host = $('right-terms-host');
   if (!host) return;
@@ -401,10 +438,24 @@ function renderRightTerms(view) {
   const details = host.querySelector('details');
   const remembered = shell.glossaryOpen[view];
   if (details && remembered !== undefined) details.open = Boolean(remembered);
+  const summary = details && details.querySelector('summary');
+  const tour = html && summary ? tabTourForView(view) : null;
+  if (summary && tour) attachGlossaryTourButton(summary, tour);
   bindGlossarySearch(host);
   const empty = $('right-terms-empty');
   if (empty) empty.hidden = Boolean(html);
   renderRightInfo(view);
+  renderRightHabits(view);
+}
+
+/** 右栏「通用习惯 / 本页习惯」（b-1054）：独立 host，不占用名词索引节点。 */
+function renderRightHabits(view) {
+  const host = $('right-habits-host');
+  if (!host) return;
+  const desc = hasView(view) ? getView(view) : null;
+  const viewCodes = (desc && desc.habits) || [];
+  host.innerHTML = habitsHtml(view, app.state.labels, viewCodes);
+  host.dataset.habitsView = view;
 }
 
 /** 当前活动视图的描述符；未知视图返回 null。 */
@@ -458,6 +509,7 @@ export function onViewShown(view, tab) {
     : view !== 'welcome' && view !== 'empty';
   if (persistEditor) persist({ last_editor: view });
   renderRightTerms(view);
+  syncTreeCurrent();
   updateStatus();
   applyMenuContext();
 }
@@ -717,6 +769,16 @@ function expandedForProject(path) {
   return flat.map((key) => `${treePrefix(path)}${key}`);
 }
 
+/** b-1051：顶层共享入口（shared:*）的展开态独立存 __shared__ 桶，跨项目共用。
+ *  没有这个桶时返回 null，调用方回落到 defaultExpanded 的默认展开。 */
+function expandedShared() {
+  const raw = shell.uiState.tree_expanded;
+  if (!raw || typeof raw !== 'object') return null;
+  const bucket = raw.__shared__;
+  if (!bucket || typeof bucket !== 'object') return null;
+  return Object.keys(bucket).filter((key) => bucket[key]);
+}
+
 async function applyProject(data) {
   shell.projectData = data;
   app.state.project = data.root;
@@ -743,6 +805,11 @@ async function applyProject(data) {
     ...defaultExpanded(app.state.exp, treePrefix(app.state.project)),
     ...expandedForProject(app.state.project),
   ]);
+  const sharedStored = expandedShared();
+  if (sharedStored !== null) {
+    shell.expanded.delete('shared:exposure');
+    sharedStored.forEach((id) => shell.expanded.add(id));
+  }
   await refreshTree();
   await restoreEditor();
   refreshRunsList();
@@ -822,7 +889,28 @@ async function collectTreeData() {
   return { platesByExp, latestCalc };
 }
 
+/** 当前活动视图对应的树节点 id（b-1048）：按当前实验 / 板上下文推导，不改选中态。 */
+function currentTreeId() {
+  return currentTreeNodeId(shell.treeNodes, shell.activeView, {
+    expId: app.state.exp || null,
+    plateId: app.state.plate || null,
+    selectedNodeId: shell.selectedNodeId,
+  });
+}
+
+/** 切换视图时只在现有 DOM 上轻量同步 .current / aria-current（不重拉树）。 */
+function syncTreeCurrent() {
+  const currentId = currentTreeId();
+  document.querySelectorAll('#tree .tree-row').forEach((row) => {
+    const match = Boolean(currentId) && row.dataset.nodeId === currentId;
+    row.classList.toggle('current', match);
+    if (match) row.setAttribute('aria-current', 'page');
+    else row.removeAttribute('aria-current');
+  });
+}
+
 async function refreshTree() {
+  resetTreeDrag();
   const tree = $('tree');
   const empty = $('explorer-empty');
   const treeEmpty = $('tree-empty');
@@ -869,6 +957,7 @@ async function refreshTree() {
   renderTree($('tree'), visible, {
     expanded: shell.expanded,
     selectedId: shell.selectedNodeId,
+    currentId: currentTreeId(),
     onActivate: handleNodeActivate,
     onToggle: handleNodeToggle,
     onContext: showContextMenu,
@@ -925,7 +1014,16 @@ export function applyMenuContext() {
 }
 
 /** 树里只是「分组展开」的节点 kind，不打开视图。 */
-const TREE_GROUP_KINDS = new Set(['projects', 'project', 'experiments', 'plates', 'reagents', 'assets']);
+const TREE_GROUP_KINDS = new Set([
+  'projects',
+  'project',
+  'projects_other',
+  'experiments',
+  'plates',
+  'reagents',
+  'assets',
+  'exposure_group',
+]);
 
 /** 树节点激活的宿主上下文（b-522）：节点 → 视图的分派来自描述符。 */
 function treeHost(desc, forceNew) {
@@ -4886,6 +4984,8 @@ const NON_VIEW_ACTIONS = {
   },
   'palette-open': () => openCommandPalette(),
   'tab-close': () => closeActiveTab(),
+  /* b-1057：Ctrl+T 新开一个欢迎标签页（复用 welcome 视图，不新增视图/教程）。 */
+  'open-tab': () => activateView('welcome', { forceNew: true }),
   'document-save': () => {
     if (activeDescriptor() && activeDescriptor().designEditor && app.state.project && app.state.exp) {
       saveDesign();
@@ -4916,6 +5016,15 @@ const NON_VIEW_ACTIONS = {
     app.requestDialogClose();
   },
   'board-command': (event, command) => app.handleBoardCommand(command.id),
+  /* b-1054：实验记录视图专属命令（scope=view:records）点现有 DOM 按钮，不另开入口。 */
+  'records-open-form': () => {
+    const button = $('records-create');
+    if (button) button.click();
+  },
+  'records-open-import': () => {
+    const button = $('records-import-instrument');
+    if (button) button.click();
+  },
 };
 
 function runAction(action, forceNew) {
@@ -5020,10 +5129,15 @@ function persistTree() {
   if (app.state.project) {
     const bucket = {};
     shell.expanded.forEach((id) => {
-      bucket[id] = true;
+      if (!id.startsWith('shared:')) bucket[id] = true;
     });
     all[app.state.project] = bucket;
   }
+  const sharedBucket = {};
+  shell.expanded.forEach((id) => {
+    if (id.startsWith('shared:')) sharedBucket[id] = true;
+  });
+  all.__shared__ = sharedBucket;
   persist({ tree_expanded: all });
 }
 
@@ -5164,8 +5278,34 @@ function paletteRunItems() {
   });
 }
 
+/* b-1036：教程条目（私有，不新增 shell 导出面）。运行时走 openTour，不改 tutorial_seen。 */
+function paletteTourItems() {
+  return TOUR_ORDER.filter((id) => TOURS[id]).map((id) => {
+    const tour = TOURS[id];
+    return {
+      id: `tour:${tour.id}`,
+      group: 'tour',
+      name: tour.title,
+      desc: tour.description || '',
+      aliases: [
+        tour.id,
+        tour.group || '',
+        tour.description || '',
+        ...(tour.steps || []).map((step) => step.title || ''),
+      ],
+      commandId: null,
+      run: () => openTour(tour.id, { markSeen: false }),
+    };
+  });
+}
+
 function paletteAllItems() {
-  return [...paletteFunctionItems(), ...paletteObjectItems(), ...paletteRunItems()];
+  return [
+    ...paletteFunctionItems(),
+    ...paletteObjectItems(),
+    ...paletteRunItems(),
+    ...paletteTourItems(),
+  ];
 }
 
 function recentPaletteItems(all) {
@@ -5186,7 +5326,7 @@ function paletteSections(query) {
     if (recent.length) {
       sections.push({ label: app.term('shell.l5031_0'), items: recent.map((item) => ({ item, match: null })) });
     }
-    ['tool', 'object', 'run'].forEach((group) => {
+    ['tool', 'object', 'run', 'tour'].forEach((group) => {
       const items = all
         .filter((item) => item.group === group && !recentIds.has(item.id))
         .map((item) => ({ item, match: null }));
@@ -5196,7 +5336,7 @@ function paletteSections(query) {
   }
   const ranked = rankPaletteEntries(all, query);
   const sections = [];
-  ['tool', 'object', 'run'].forEach((group) => {
+  ['tool', 'object', 'run', 'tour'].forEach((group) => {
     const items = ranked.filter((entry) => entry.item.group === group);
     if (items.length) sections.push({ label: app.opt('palette.group', group), items });
   });
@@ -5453,7 +5593,8 @@ function activeScope() {
   for (const [scope, isActive] of KEY_CONTEXTS) {
     if (isActive()) return scope;
   }
-  return BASE_SCOPE;
+  /* b-1054：当前标签页专属作用域（view:<id>），未注册时 dispatchScopes 自动回落 global。 */
+  return shell.activeView ? `view:${shell.activeView}` : BASE_SCOPE;
 }
 
 /** 该命令的 action 是否真的有人接管（没人接管就继续找外层 scope，保持旧语义）。 */
@@ -5504,7 +5645,152 @@ function focusFirstField(dialog) {
   if (target) target.focus();
 }
 
+/* ---------------- b-1057：左树行鼠标左键长按拖到主编辑区 → 新标签打开 ----------------
+ * 复用现有 forceNew 链路（handleNodeActivate(node, { ctrlKey: true })）；pointer events、
+ * 无第三方库、不改 tree.js 事件结构。只在 #tree 上做一次委托，不按行重复绑定。 */
+const TREE_DRAG_DELAY = 100;
+const TREE_DRAG_SLOP = 6;
+const treeDrag = {
+  pointerId: null,
+  node: null,
+  row: null,
+  startX: 0,
+  startY: 0,
+  timer: null,
+  armed: false,
+  dragging: false,
+  suppressClick: false,
+  suppressTimer: null,
+};
+
+function findTreeNode(id) {
+  if (!id) return null;
+  let found = null;
+  const walk = (list) => {
+    for (const node of list || []) {
+      if (found) return;
+      if (!node) continue;
+      if (node.id === id) {
+        found = node;
+        return;
+      }
+      if (node.children && node.children.length) walk(node.children);
+    }
+  };
+  walk(shell.treeNodes || []);
+  return found;
+}
+
+function clearTreeDragMarks() {
+  const area = document.querySelector('.editor-area');
+  if (area) area.classList.remove('drop-target');
+  if (treeDrag.row) treeDrag.row.classList.remove('drag-armed');
+}
+
+function resetTreeDrag() {
+  if (treeDrag.timer) clearTimeout(treeDrag.timer);
+  clearTreeDragMarks();
+  treeDrag.pointerId = null;
+  treeDrag.node = null;
+  treeDrag.row = null;
+  treeDrag.startX = 0;
+  treeDrag.startY = 0;
+  treeDrag.timer = null;
+  treeDrag.armed = false;
+  treeDrag.dragging = false;
+}
+
+function suppressTreeDragClick() {
+  treeDrag.suppressClick = true;
+  if (treeDrag.suppressTimer) clearTimeout(treeDrag.suppressTimer);
+  treeDrag.suppressTimer = setTimeout(() => {
+    treeDrag.suppressClick = false;
+    treeDrag.suppressTimer = null;
+  }, 400);
+}
+
+function treeDropAreaAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el && el.closest ? el.closest('.editor-area') : null;
+}
+
+function onTreePointerDown(event) {
+  if (event.button !== 0) return;
+  if (event.pointerType === 'touch') return;
+  const target = event.target;
+  if (!target || !target.closest) return;
+  if (target.closest('.tree-twisty')) return;
+  const row = target.closest('.tree-row');
+  if (!row) return;
+  const node = findTreeNode(row.dataset.nodeId);
+  if (!node || node.disabled) return;
+  if (TREE_GROUP_KINDS.has(node.kind)) return;
+  if (node.kind === 'project' && node.projectPath && node.projectPath !== app.state.project) return;
+  resetTreeDrag();
+  treeDrag.pointerId = event.pointerId;
+  treeDrag.node = node;
+  treeDrag.row = row;
+  treeDrag.startX = event.clientX;
+  treeDrag.startY = event.clientY;
+  treeDrag.timer = setTimeout(() => {
+    treeDrag.timer = null;
+    if (!treeDrag.node || !treeDrag.row) return;
+    treeDrag.armed = true;
+    treeDrag.row.classList.add('drag-armed');
+  }, TREE_DRAG_DELAY);
+}
+
+function onTreePointerMove(event) {
+  if (!treeDrag.node) return;
+  if (treeDrag.pointerId !== null && event.pointerId !== treeDrag.pointerId) return;
+  const dist = Math.hypot(event.clientX - treeDrag.startX, event.clientY - treeDrag.startY);
+  if (!treeDrag.armed) {
+    if (dist > TREE_DRAG_SLOP) resetTreeDrag();
+    return;
+  }
+  if (!treeDrag.dragging) {
+    if (dist <= TREE_DRAG_SLOP) return;
+    treeDrag.dragging = true;
+  }
+  const area = document.querySelector('.editor-area');
+  if (area) area.classList.toggle('drop-target', Boolean(treeDropAreaAt(event.clientX, event.clientY)));
+}
+
+function finishTreeDrag(event) {
+  if (!treeDrag.node) return;
+  if (event && treeDrag.pointerId !== null && event.pointerId !== treeDrag.pointerId) return;
+  const node = treeDrag.node;
+  const dragging = treeDrag.dragging;
+  const dropped = Boolean(
+    dragging
+    && event
+    && event.type === 'pointerup'
+    && treeDropAreaAt(event.clientX, event.clientY),
+  );
+  resetTreeDrag();
+  if (dragging) suppressTreeDragClick();
+  if (dropped) void handleNodeActivate(node, { ctrlKey: true });
+}
+
 function bindShellEvents() {
+  /* b-1057：左树行长按拖动到主编辑区 → 新标签打开（委托 + 一次性 click 抑制）。 */
+  const treeBox = $('tree');
+  if (treeBox) treeBox.addEventListener('pointerdown', onTreePointerDown);
+  document.addEventListener('pointermove', onTreePointerMove);
+  document.addEventListener('pointerup', finishTreeDrag);
+  document.addEventListener('pointercancel', () => resetTreeDrag());
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('blur', () => resetTreeDrag());
+  }
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') resetTreeDrag();
+  }, true);
+  document.addEventListener('click', (event) => {
+    if (!treeDrag.suppressClick) return;
+    treeDrag.suppressClick = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
   document.querySelectorAll('.activity-btn').forEach((button) => {
     button.addEventListener('click', (event) => {
       const activity = button.dataset.activity;
@@ -5843,6 +6129,16 @@ async function boot() {
   configureTour({
     activateView: (view) => {
       tourView = view;
+      const currentTab = shell.tabs.find((item) => item.id === shell.activeTabId);
+      /* b-1048：带 key 的标签（run / analysis-result）已是目标视图时不重新激活——
+         openTab 找不到同 key 标签会替换当前标签；无 key 视图仍走 activateView，
+         以便 onShow 刷新（如回收站教程需要重载回收站表）。 */
+      if (
+        shell.activeView === view
+        && currentTab
+        && currentTab.view === view
+        && currentTab.key
+      ) return;
       activateView(view);
     },
     /* b-976：教程可要求先打开某个项目；b-998 增加 '@sample'（随包示例）。

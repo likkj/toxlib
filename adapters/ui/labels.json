@@ -3068,9 +3068,30 @@
   },
   {
     "code": "shell.view.exposure",
-    "zh": "环境暴露基准",
-    "definition": "环境暴露基准视图",
-    "help": "实测环境浓度换到统一口径",
+    "zh": "环境暴露数据库",
+    "definition": "环境暴露数据库视图",
+    "help": "只读浏览与筛选环境基准",
+    "unit": null
+  },
+  {
+    "code": "shell.view.exposure_register",
+    "zh": "环境暴露登记",
+    "definition": "环境暴露基准登记视图",
+    "help": "登记实测环境基准",
+    "unit": null
+  },
+  {
+    "code": "shell.view.exposure_convert",
+    "zh": "环境暴露换算",
+    "definition": "环境暴露换算视图",
+    "help": "基准浓度换算与建议倍数",
+    "unit": null
+  },
+  {
+    "code": "shell.view.exposure_reference",
+    "zh": "环境暴露引用",
+    "definition": "环境暴露基准引用视图",
+    "help": "引用基准到实验或项目",
     "unit": null
   },
   {
@@ -3078,6 +3099,104 @@
     "zh": "环境暴露基准",
     "definition": "资源管理器里的环境基准入口",
     "help": "打开环境暴露基准视图",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.entities",
+    "zh": "化合物库",
+    "definition": "资源管理器里的化合物库入口",
+    "help": "打开化合物库视图",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.exposure_group",
+    "zh": "环境暴露",
+    "definition": "资源管理器里的环境暴露分组",
+    "help": "登记、浏览、换算与引用环境基准",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.exposure_register",
+    "zh": "环境暴露登记",
+    "definition": "环境暴露分组的登记入口",
+    "help": "登记实测环境基准",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.exposure_database",
+    "zh": "环境暴露数据库",
+    "definition": "环境暴露分组的数据库入口",
+    "help": "浏览与筛选环境基准",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.exposure_convert",
+    "zh": "环境暴露换算",
+    "definition": "环境暴露分组的换算入口",
+    "help": "基准浓度换算与建议倍数",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.exposure_ref",
+    "zh": "环境暴露引用",
+    "definition": "环境暴露分组的引用入口",
+    "help": "引用基准到实验或项目",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.register",
+    "zh": "登记基准",
+    "definition": "提交登记表单写入共享库",
+    "help": "按介质与环境基准落盘",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.convert",
+    "zh": "换算",
+    "definition": "按所选基准换算建议倍数",
+    "help": "计算统一口径与四档浓度",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.reference_exp",
+    "zh": "引用到实验",
+    "definition": "把选中的环境基准引用到实验",
+    "help": "写入实验的引用快照",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.reference_project",
+    "zh": "引用到项目",
+    "definition": "把选中的环境基准引用到项目",
+    "help": "写入项目级引用快照",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.clear_filter",
+    "zh": "清空筛选",
+    "definition": "清空点位与采样时间筛选",
+    "help": "恢复显示全部环境基准",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.go_database",
+    "zh": "去数据库",
+    "definition": "跳转到环境暴露数据库页",
+    "help": "打开环境暴露数据库",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.go_settings",
+    "zh": "去设置",
+    "definition": "打开设置中的存储位置页",
+    "help": "选择跨项目共享库位置",
+    "unit": null
+  },
+  {
+    "code": "exposure.action.reload",
+    "zh": "重新读取",
+    "definition": "重新加载环境基准与估算方法",
+    "help": "刷新当前页数据",
     "unit": null
   },
   {
@@ -3167,15 +3286,15 @@
   {
     "code": "exposure.filter.after",
     "zh": "采样时间从",
-    "definition": "采样时间范围的下界",
-    "help": "ISO 日期，含当天",
+    "definition": "采样时间范围的下界，支持 YYYY-MM 或 YYYY-MM-DD",
+    "help": "YYYY-MM 或 YYYY-MM-DD，留空不限",
     "unit": null
   },
   {
     "code": "exposure.filter.before",
     "zh": "采样时间到",
-    "definition": "采样时间范围的上界",
-    "help": "ISO 日期，含当天",
+    "definition": "采样时间范围的上界，支持 YYYY-MM 或 YYYY-MM-DD",
+    "help": "YYYY-MM 或 YYYY-MM-DD，留空不限",
     "unit": null
   },
   {
@@ -6470,9 +6589,9 @@
   },
   {
     "code": "shell.settings.about.update_available",
-    "zh": "有新版本",
-    "definition": "发布源版本比本机新",
-    "help": "可更新到发布源最新版",
+    "zh": "检测到新版本",
+    "definition": "发布源版本比本机新时的主状态前缀",
+    "help": "主状态显示新版本号",
     "unit": null
   },
   {
@@ -6539,12 +6658,6 @@
     "unit": null
   },
   {
-    "code": "shell.settings.about.update_prefetch",
-    "zh": "自动预下载",
-    "definition": "启动检查有新版后自动下载安装包",
-    "help": "关闭后点更新时再下载"
-  },
-  {
     "code": "shell.settings.about.update_notes_empty",
     "zh": "无更新说明",
     "definition": "发布清单没有附带更新说明时的提示",
@@ -6581,6 +6694,83 @@
     "help": "重启 Toxlib 后生效"
   },
   {
+    "code": "shell.settings.about.app_icon",
+    "zh": "应用图标",
+    "definition": "自定义应用图标用于快捷方式与窗口",
+    "help": "选择 PNG 按方形裁剪",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_choose",
+    "zh": "选择图片",
+    "definition": "选择一张 PNG 图片作为应用图标",
+    "help": "打开裁剪对话框",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_reset",
+    "zh": "恢复默认",
+    "definition": "删除自定义图标并回到默认图标",
+    "help": "不影响项目数据",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_shortcut",
+    "zh": "更新快捷方式",
+    "definition": "把桌面快捷方式图标改为自定义图标",
+    "help": "只改已有快捷方式",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_shortcut_create",
+    "zh": "创建桌面快捷方式",
+    "definition": "在桌面创建 toxlib 快捷方式",
+    "help": "指向当前安装的程序",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_crop_title",
+    "zh": "裁剪应用图标",
+    "definition": "把所选图片裁剪成 1:1 正方形",
+    "help": "拖动平移，滚轮或滑块缩放",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_zoom",
+    "zh": "缩放",
+    "definition": "调整图片在取景框里的缩放比例",
+    "help": "1 到 4 倍",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_preview",
+    "zh": "预览",
+    "definition": "裁剪结果的小尺寸预览",
+    "help": "确认后生成 1024 图标",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_crop_reset",
+    "zh": "重置裁剪",
+    "definition": "把平移与缩放恢复到初始状态",
+    "help": "不删除已保存图标",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_cancel",
+    "zh": "取消",
+    "definition": "放弃本次裁剪，不修改图标",
+    "help": "关闭对话框不发请求",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.app_icon_confirm",
+    "zh": "使用此图标",
+    "definition": "按当前取景框生成并保存图标",
+    "help": "保存后立即生效",
+    "unit": null
+  },
+  {
     "code": "shell.glossary.search",
     "zh": "搜索术语",
     "definition": "输入关键词过滤右栏术语",
@@ -6599,6 +6789,13 @@
     "zh": "无匹配",
     "definition": "没有匹配的术语，清空搜索即可恢复",
     "help": "清空搜索恢复全部",
+    "unit": null
+  },
+  {
+    "code": "shell.glossary.tour",
+    "zh": "本页教程",
+    "definition": "打开当前标签页的新手教程",
+    "help": "查看当前页的分步引导",
     "unit": null
   },
   {
@@ -10172,6 +10369,503 @@
     "zh": "未记录",
     "definition": "未记录",
     "help": "未记录",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.auto_download",
+    "zh": "自动下载更新",
+    "definition": "开启后启动检查发现新版本会自动下载；关闭时点「更新」再下载",
+    "help": "关闭时点更新再下载",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.auto_download_help",
+    "zh": "下载说明",
+    "definition": "开启后启动检查发现新版本会自动下载；关闭时点「更新」再下载",
+    "help": "开关下方的说明文案",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_checking",
+    "zh": "正在检查更新…",
+    "definition": "手动或自动查询发布源时的瞬态主状态",
+    "help": "查询发布源最新版本",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_up_to_date",
+    "zh": "已是最新版本",
+    "definition": "当前版本与发布源一致时的主状态",
+    "help": "当前无需更新",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_downloaded",
+    "zh": "已下载完毕",
+    "definition": "安装包已下载到缓存并校验完成",
+    "help": "显示下载完成时间",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_not_downloaded",
+    "zh": "尚未下载安装包",
+    "definition": "发现新版本但还没有下载安装包",
+    "help": "等待下载或点更新",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_prefetch_failed",
+    "zh": "下载失败",
+    "definition": "后台预下载失败时的次状态",
+    "help": "点更新重试下载",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_stage",
+    "zh": "更新中",
+    "definition": "更新任务运行中的主状态前缀",
+    "help": "显示当前更新阶段",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_restarting",
+    "zh": "正在重启…",
+    "definition": "更新已就绪、等待进程重启时的主状态",
+    "help": "不要关闭窗口",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_last_checked",
+    "zh": "上次检查",
+    "definition": "最近一次查版时间",
+    "help": "按相对时间显示",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_throttle_hint",
+    "zh": "检查频率",
+    "definition": "启动检查每 24 小时一次，手动检查不受限",
+    "help": "启动检查节流说明",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.link_repo",
+    "zh": "GitHub仓库",
+    "definition": "打开 toxlib 的 GitHub 仓库",
+    "help": "在浏览器打开仓库页",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.link_releases",
+    "zh": "更新日志",
+    "definition": "打开 GitHub Releases 页",
+    "help": "查看历史版本",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.link_tutorial",
+    "zh": "使用教程",
+    "definition": "在应用内重新打开教程目录",
+    "help": "应用内教程入口",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.notes_summary",
+    "zh": "更新说明",
+    "definition": "折叠展示最新版本的发布说明",
+    "help": "点击展开更新说明",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.star_prompt",
+    "zh": "欢迎点 Star",
+    "definition": "如果 toxlib 帮到了你，欢迎在 GitHub 点个 Star。",
+    "help": "GitHub Star 邀请",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.star_action",
+    "zh": "去点 Star",
+    "definition": "打开发布仓库去点 Star",
+    "help": "在浏览器打开仓库页",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.star_dismiss",
+    "zh": "关闭",
+    "definition": "关闭 Star 横幅并不再显示",
+    "help": "关闭后不再出现",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_never_checked",
+    "zh": "尚未检查更新",
+    "definition": "还没有检查过更新时的主状态",
+    "help": "启动后会自动检查",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_never_checked_hint",
+    "zh": "自动检查说明",
+    "definition": "启动后会自动检查；也可手动检查",
+    "help": "说明检查时机",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_running_hint",
+    "zh": "请勿关闭窗口",
+    "definition": "更新进行中时的次状态提示",
+    "help": "更新过程中不要关闭",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_staged_ready",
+    "zh": "更新已就绪",
+    "definition": "更新已就绪，重启后生效",
+    "help": "重启后生效",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_restart_action",
+    "zh": "重启并更新",
+    "definition": "主按钮在已暂存时改为重启并更新",
+    "help": "走现有重启流程",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_run_action",
+    "zh": "更新到新版",
+    "definition": "主按钮文案模板：更新到 {version}",
+    "help": "带上目标版本号",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.about.update_error_unknown",
+    "zh": "未知错误",
+    "definition": "错误码没有映射时的兜底",
+    "help": "查看错误码",
+    "unit": null
+  },
+  {
+    "code": "shell.project_export.search",
+    "zh": "搜索成员",
+    "definition": "导出对话框内按名称筛选可导出成员",
+    "help": "按名称、编号或类型筛选",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.other_projects",
+    "zh": "其他项目",
+    "definition": "非活动项目的折叠分组",
+    "help": "展开查看其他项目",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.projects",
+    "zh": "项目",
+    "definition": "左栏项目森林根节点",
+    "help": "包含当前与其他项目",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.project_missing",
+    "zh": "项目目录不存在",
+    "definition": "注册表记录的项目目录已不存在",
+    "help": "重新打开或移出列表",
+    "unit": null
+  },
+  {
+    "code": "shell.habits.global",
+    "zh": "通用习惯",
+    "definition": "所有页面通用的按键与操作",
+    "help": "所有页面通用的按键与操作",
+    "unit": null
+  },
+  {
+    "code": "shell.habits.view",
+    "zh": "本页习惯",
+    "definition": "当前标签页专属的操作习惯",
+    "help": "当前标签页专属的操作习惯",
+    "unit": null
+  },
+  {
+    "code": "shell.habits.empty",
+    "zh": "暂无习惯",
+    "definition": "当前页暂无专属习惯",
+    "help": "当前页没有专属习惯",
+    "unit": null
+  },
+  {
+    "code": "habit.global.command_palette",
+    "zh": "命令面板",
+    "definition": "焦点不在资源管理器时打开命令面板；在树内聚焦筛选框",
+    "help": "Ctrl+F",
+    "unit": null
+  },
+  {
+    "code": "habit.global.open_settings",
+    "zh": "打开设置",
+    "definition": "打开设置面板",
+    "help": "Ctrl+,",
+    "unit": null
+  },
+  {
+    "code": "habit.global.toggle_explorer",
+    "zh": "切换资源管理器",
+    "definition": "显示或隐藏左侧项目树",
+    "help": "Ctrl+Shift+E",
+    "unit": null
+  },
+  {
+    "code": "habit.global.toggle_panel",
+    "zh": "切换底部面板",
+    "definition": "展开或收起问题与输出面板",
+    "help": "Ctrl+`",
+    "unit": null
+  },
+  {
+    "code": "habit.global.open_folder",
+    "zh": "打开文件夹",
+    "definition": "选择含 study.toxproj 的项目目录",
+    "help": "Ctrl+O",
+    "unit": null
+  },
+  {
+    "code": "habit.global.new_experiment",
+    "zh": "新建实验",
+    "definition": "在项目里新建实验",
+    "help": "Ctrl+N",
+    "unit": null
+  },
+  {
+    "code": "habit.global.save",
+    "zh": "保存",
+    "definition": "设计页立即保存一次；其他页面提示已自动保存",
+    "help": "Ctrl+S",
+    "unit": null
+  },
+  {
+    "code": "habit.global.close_tab",
+    "zh": "关闭标签",
+    "definition": "关闭当前编辑器标签；关闭最后一页回到空视图",
+    "help": "Ctrl+W",
+    "unit": null
+  },
+  {
+    "code": "habit.global.new_tab",
+    "zh": "新建标签",
+    "definition": "新开一个欢迎标签页；浏览器模式下可能被浏览器占用，可在设置改键",
+    "help": "Ctrl+T",
+    "unit": null
+  },
+  {
+    "code": "habit.global.design_undo",
+    "zh": "设计撤销重做",
+    "definition": "设计快照回退与重做，输入框内不拦截原生撤销",
+    "help": "Ctrl+Z / Ctrl+Shift+Z",
+    "unit": null
+  },
+  {
+    "code": "habit.global.dismiss",
+    "zh": "关闭浮层",
+    "definition": "关闭菜单、上下文菜单、确认面板与关联下拉；对话框内取消关闭",
+    "help": "Esc",
+    "unit": null
+  },
+  {
+    "code": "habit.global.palette_nav",
+    "zh": "面板导航",
+    "definition": "命令面板上下选择、Enter 执行、Ctrl+Enter 新标签、Esc 关闭",
+    "help": "↑ / ↓ / Enter",
+    "unit": null
+  },
+  {
+    "code": "habit.global.tree_keys",
+    "zh": "树节点操作",
+    "definition": "Ctrl+点击或中键新标签打开、右键菜单、左右方向键展开收起",
+    "help": "Ctrl+点击 / 中键",
+    "unit": null
+  },
+  {
+    "code": "habit.global.tree_click_replace",
+    "zh": "覆盖当前标签",
+    "definition": "左键单击左树节点或入口在当前标签页覆盖打开；同类已开则切回已有标签",
+    "help": "左键点按",
+    "unit": null
+  },
+  {
+    "code": "habit.global.tree_click_new",
+    "zh": "新标签打开",
+    "definition": "按住 Ctrl 左键点按左树节点或入口在新标签页打开；板内 Ctrl+左键仍用于选区内孔逐位编辑",
+    "help": "Ctrl+左键",
+    "unit": null
+  },
+  {
+    "code": "habit.global.tree_drag_new",
+    "zh": "拖动开标签",
+    "definition": "鼠标左键长按左树节点并拖到主编辑区，在新标签页打开；不做主区分栏",
+    "help": "长按拖动",
+    "unit": null
+  },
+  {
+    "code": "habit.global.tour_keys",
+    "zh": "教程导航",
+    "definition": "新手教程左右方向键上一步下一步、Esc 关闭、Tab 卡片内循环",
+    "help": "← / → / Esc",
+    "unit": null
+  },
+  {
+    "code": "habit.board.select",
+    "zh": "选孔",
+    "definition": "单击选孔、拖拽框选、Shift+点击或拖拽扩选",
+    "help": "单击 / 拖拽 / Shift",
+    "unit": null
+  },
+  {
+    "code": "habit.board.segment_edit",
+    "zh": "逐位编辑",
+    "definition": "Ctrl+左键点选区内孔打开逐位统一编辑，可改组前缀与孔类型，不改选区",
+    "help": "Ctrl+左键选区内孔",
+    "unit": null
+  },
+  {
+    "code": "habit.board.copy_paste",
+    "zh": "复制粘贴",
+    "definition": "板内复制与粘贴选区，隐式新组，不写系统剪贴板",
+    "help": "Ctrl+C / Ctrl+V",
+    "unit": null
+  },
+  {
+    "code": "habit.board.undo_redo",
+    "zh": "板级撤销重做",
+    "definition": "板级撤销与重做粘贴快照",
+    "help": "Ctrl+Z / Ctrl+Shift+Z",
+    "unit": null
+  },
+  {
+    "code": "habit.board.delete",
+    "zh": "删除选中孔",
+    "definition": "批量删除选中孔，两层组部分选中扩整组",
+    "help": "Delete / Backspace",
+    "unit": null
+  },
+  {
+    "code": "habit.board.focus",
+    "zh": "焦点与扩选",
+    "definition": "Enter/Space 切换选中、方向键移动、Shift+方向键扩选、Esc 清空选区",
+    "help": "Enter / Space / 方向键",
+    "unit": null
+  },
+  {
+    "code": "habit.board.row_col",
+    "zh": "选整行整列",
+    "definition": "点行头或列头选整行整列，Shift/Ctrl 并集",
+    "help": "点击行头 / 列头",
+    "unit": null
+  },
+  {
+    "code": "habit.board.context",
+    "zh": "右键菜单",
+    "definition": "板内右键只拦浏览器默认菜单，不弹自定义框",
+    "help": "右键",
+    "unit": null
+  },
+  {
+    "code": "habit.records.cell",
+    "zh": "选格与编辑",
+    "definition": "单击选格、Shift+点击扩选、双击编辑、双击列标题改名",
+    "help": "单击 / 双击",
+    "unit": null
+  },
+  {
+    "code": "habit.records.navigate",
+    "zh": "网格移动",
+    "definition": "Tab 左右移动、Enter 切子列、Ctrl+Enter 下一行同列、末行末格自动加行",
+    "help": "Tab / Enter / Ctrl+Enter",
+    "unit": null
+  },
+  {
+    "code": "habit.records.selection",
+    "zh": "选区与清值",
+    "definition": "方向键移动、Shift+方向键扩选、Delete 清值、Shift+Space 整行、Ctrl+Space 整列、Ctrl+A 整表",
+    "help": "Shift+方向键 / Shift+Space",
+    "unit": null
+  },
+  {
+    "code": "habit.records.paste",
+    "zh": "粘贴区域",
+    "definition": "粘贴 Excel 区域：从当前格作左上角，首行疑似标题会询问",
+    "help": "Ctrl+V",
+    "unit": null
+  },
+  {
+    "code": "habit.records.row_detail",
+    "zh": "行详情",
+    "definition": "点行号或行首打开行详情弹层，Esc 或点 × 关闭",
+    "help": "点行号",
+    "unit": null
+  },
+  {
+    "code": "habit.records.photo",
+    "zh": "照片粘贴",
+    "definition": "表单照片区拖放或 Ctrl+V 粘贴截图或图片路径",
+    "help": "Ctrl+V / 拖放",
+    "unit": null
+  },
+  {
+    "code": "habit.records.open",
+    "zh": "打开记录",
+    "definition": "记录列表行点击或 Enter/Space 打开详情",
+    "help": "点击 / Enter",
+    "unit": null
+  },
+  {
+    "code": "habit.settings.record",
+    "zh": "录制按键",
+    "definition": "录制后按键、Esc 取消、单字符拒绝、Ctrl+W 需二次确认",
+    "help": "点击录制后按键",
+    "unit": null
+  },
+  {
+    "code": "habit.settings.search",
+    "zh": "搜索过滤",
+    "definition": "快捷键搜索框按命令名或按键即时过滤",
+    "help": "输入关键词",
+    "unit": null
+  },
+  {
+    "code": "habit.design.undo",
+    "zh": "快照回退",
+    "definition": "设计态回退到上一份自动保存快照，输入框内不拦截原生撤销",
+    "help": "Ctrl+Z",
+    "unit": null
+  },
+  {
+    "code": "habit.design.redo",
+    "zh": "快照前滚",
+    "definition": "撤销上一次快照回退，先确认再写盘",
+    "help": "Ctrl+Shift+Z",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.shortcuts.group.global",
+    "zh": "通用",
+    "definition": "所有标签页都生效的快捷键",
+    "help": "跨页面通用命令",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.shortcuts.group.board",
+    "zh": "板编辑器",
+    "definition": "焦点在板编辑器时的专用快捷键",
+    "help": "板内按键优先于通用",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.shortcuts.group.dialog",
+    "zh": "对话框",
+    "definition": "有对话框打开时的专用快捷键",
+    "help": "对话框内优先于通用",
     "unit": null
   }
 ]

@@ -31,6 +31,7 @@ from .server import (
     _build_stamp,
     consume_restart_request,
     make_server,
+    set_app_icon_refresher,
     set_restart_window_closer,
 )
 
@@ -282,11 +283,16 @@ def _windows_icon_candidates() -> list[str]:
     b-962：安装布局里没有 ``dist/``（``pack_dist`` 排除）也没有根级 ico，
     所以再加一条 ``tools/win/Toxlib.ico``——它是仓内文件、随源码包交付，
     首装解包与软件内更新（整根换新）后都会落到 ``<安装根>\\tools\\win\\``。
+    b-1033：自定义应用图标（``<state_home>/app-icon.ico``）插在环境变量之后、构建产物之前。
     """
     candidates: list[str] = []
     env = os.environ.get("TOXLIB_ICON")
     if env:
         candidates.append(env)
+    try:
+        candidates.append(str(settings_store.state_home() / "app-icon.ico"))
+    except Exception:  # noqa: BLE001 - 读状态目录失败不能阻断候选链
+        pass
     root = str(bundle_root())
     candidates += [
         os.path.join(root, "dist", "Toxlib.ico"),
@@ -306,6 +312,8 @@ def _windows_icon_candidates() -> list[str]:
 
 #: 载入的 HICON 句柄要保持存活，否则窗口会退回默认图标。
 _WINDOW_ICON_HANDLES: list[int] = []
+#: 串行化图标句柄登记与 WM_SETICON 发送（启动设置与上传后刷新可能并发）。
+_WINDOW_ICON_LOCK = threading.Lock()
 
 
 def _apply_windows_window_icon(title: str = "toxlib", timeout: float = 15.0) -> None:
@@ -361,12 +369,13 @@ def _apply_windows_window_icon(title: str = "toxlib", timeout: float = 15.0) -> 
             big = user32.LoadImageW(
                 None, icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE
             )
-            if small:
-                _WINDOW_ICON_HANDLES.append(small)
-                user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small)
-            if big:
-                _WINDOW_ICON_HANDLES.append(big)
-                user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big)
+            with _WINDOW_ICON_LOCK:
+                if small:
+                    _WINDOW_ICON_HANDLES.append(small)
+                    user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small)
+                if big:
+                    _WINDOW_ICON_HANDLES.append(big)
+                    user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, big)
         except Exception:  # noqa: BLE001 - 设图标失败必须静默，不能影响开窗
             pass
 
@@ -480,6 +489,10 @@ def main(argv: list[str] | None = None) -> int:
             # b-670：重启时先关服务再关窗口，webview.start() 才会返回，
             # 主线程才能切换暂存版本并拉起新进程。
             set_restart_window_closer(lambda: window.destroy())
+            # b-1033：上传 / 重置应用图标后重刷窗口图标（WM_SETICON）。
+            set_app_icon_refresher(
+                lambda: _apply_windows_window_icon("toxlib", timeout=1.0)
+            )
             _apply_windows_window_icon("toxlib")
             webview.start()
         except KeyboardInterrupt:

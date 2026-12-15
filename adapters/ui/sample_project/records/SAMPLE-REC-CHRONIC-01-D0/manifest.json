@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "kind": "experiment_record",
+  "record_id": "SAMPLE-REC-CHRONIC-01-D0",
+  "experiment": "SAMPLE-CHRONIC-01",
+  "record_kind": "general",
+  "date": "2026-12-01",
+  "operator": "示例数据",
+  "purpose": "chronic_toxicity",
+  "summary": "慢性毒性（水生 21 天，OECD 211 风格）第 0 天基线：记录体长。",
+  "timepoint": 0,
+  "created_at": "2026-12-01T08:00:00Z",
+  "updated_at": "2026-12-01T08:00:00Z",
+  "supersedes": null,
+  "row_count": 15,
+  "artifacts": [
+    {
+      "path": "record.json",
+      "sha256": "199d12ebf633b978d50ab320f86680ad9898f6418801f293ba25826bc23e7065"
+    },
+    {
+      "path": "data.csv",
+      "sha256": "63e8f6112acd752710d1e67a17fd0af272ac451ac969829b812902086573f41a"
+    }
+  ]
+}

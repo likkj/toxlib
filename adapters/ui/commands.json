@@ -99,6 +99,15 @@
     "action": "tab-close"
   },
   {
+    "id": "open-tab",
+    "title": "新建标签页",
+    "category": "视图",
+    "default": "Ctrl+T",
+    "scope": "global",
+    "description": "新开一个欢迎标签页；浏览器模式下可能被浏览器占用，可在设置改键",
+    "action": "open-tab"
+  },
+  {
     "id": "save",
     "title": "保存",
     "category": "文件",
@@ -241,5 +250,68 @@
     "scope": "dialog",
     "description": "取消并关闭当前对话框",
     "action": "dialog-close"
+  },
+  {
+    "id": "open-help",
+    "title": "打开帮助",
+    "category": "帮助",
+    "default": "Ctrl+?",
+    "scope": "global",
+    "description": "打开新手教程目录",
+    "action": "tour-help"
+  },
+  {
+    "id": "open-feedback",
+    "title": "打开反馈",
+    "category": "帮助",
+    "default": "Ctrl+Shift+F",
+    "scope": "global",
+    "description": "打开展示问题与建议的反馈对话框",
+    "action": "feedback"
+  },
+  {
+    "id": "open-about",
+    "title": "关于 toxlib",
+    "category": "帮助",
+    "default": null,
+    "scope": "global",
+    "description": "打开设置里的关于页签",
+    "action": "about"
+  },
+  {
+    "id": "open-shortcuts",
+    "title": "快捷键设置",
+    "category": "设置",
+    "default": null,
+    "scope": "global",
+    "description": "打开设置里的快捷键页签",
+    "action": "shortcuts"
+  },
+  {
+    "id": "open-welcome",
+    "title": "欢迎",
+    "category": "文件",
+    "default": null,
+    "scope": "global",
+    "description": "打开欢迎页",
+    "action": "welcome"
+  },
+  {
+    "id": "records-new",
+    "title": "新建记录",
+    "category": "实验记录",
+    "default": null,
+    "scope": "view:records",
+    "description": "打开实验记录里的新建记录表单",
+    "action": "records-open-form"
+  },
+  {
+    "id": "records-import",
+    "title": "导入酶标仪",
+    "category": "实验记录",
+    "default": null,
+    "scope": "view:records",
+    "description": "打开实验记录里的导入酶标仪数据",
+    "action": "records-open-import"
   }
 ]
