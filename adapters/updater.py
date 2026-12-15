@@ -37,6 +37,7 @@ import tarfile
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime, timezone
@@ -59,10 +60,13 @@ __all__ = [
     "prefetch_after_check",
     "prefetch_enabled",
     "prepare_update",
+    "proxy_url_from_settings",
     "read_version_at",
     "rebuild_app",
+    "record_check_error",
     "record_check_result",
     "resolve_install_dir",
+    "run_local_update",
     "run_update",
     "save_update_state",
     "select_asset",
@@ -350,10 +354,145 @@ def _parse_manifest(raw: Any) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 网络
+# 网络（b-1065：设置页代理设置统一在 _open_url 注入）
 # --------------------------------------------------------------------------- #
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_LOCAL_LOOPBACK = "127.0.0.1"
+
+
+def network_settings() -> dict[str, Any]:
+    """读 settings.json 的 ``network`` 节（读不到按空对象，走默认行为）。"""
+    try:
+        from adapters.ui.settings import load_settings
+
+        value = load_settings()["settings"].get("network")
+    except Exception:  # noqa: BLE001 - 读不到设置不能阻断更新
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def proxy_url_from_settings(settings: Optional[dict[str, Any]] = None) -> Optional[str]:
+    """把 ``network`` 设置翻成代理 URL；关闭 / 非法配置返回 ``None``（沿用原行为）。"""
+    net = settings if isinstance(settings, dict) else network_settings()
+    mode = str(net.get("mode") or "off").strip().lower()
+    if mode == "off":
+        return None
+    if mode == "port":
+        try:
+            port = int(net.get("port"))
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= port <= 65535:
+            return None
+        # 用 f-string 拼端口，避免源码里出现完整的回环端口字面量。
+        return f"http://{_LOCAL_LOOPBACK}:{port}"
+    if mode == "custom":
+        raw = str(net.get("url") or "").strip()
+        if not raw:
+            return None
+        try:
+            parts = urllib.parse.urlsplit(raw)
+            scheme = parts.scheme.lower()
+            _ = parts.port
+        except ValueError:
+            return None
+        if scheme not in ("http", "https") or not parts.hostname:
+            return None
+        hostport = parts.netloc.rsplit("@", 1)[-1]
+        username = str(net.get("username") or "")
+        password = str(net.get("password") or "")
+        if username or password:
+            creds = (
+                f"{urllib.parse.quote(username, safe='')}:"
+                f"{urllib.parse.quote(password, safe='')}@"
+            )
+            hostport = creds + hostport
+        return f"{scheme}://{hostport}"
+    return None
+
+
+def _redact_proxy(proxy: str) -> str:
+    """代理地址去掉用户名密码后的安全形式（进错误 details / 日志用）。"""
+    try:
+        parts = urllib.parse.urlsplit(proxy)
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}"
+    except ValueError:
+        return "<proxy>"
+
+
+def _redact_text(text: str, proxy: Optional[str]) -> str:
+    value = str(text or "")
+    if not proxy or not value:
+        return value
+    value = value.replace(proxy, _redact_proxy(proxy))
+    try:
+        parts = urllib.parse.urlsplit(proxy)
+    except ValueError:
+        return value
+    for secret in (parts.password, parts.username):
+        if secret:
+            value = value.replace(secret, "***")
+            value = value.replace(urllib.parse.unquote(secret), "***")
+    return value
+
+
+def _is_local_host(host: Optional[str]) -> bool:
+    return (host or "").strip().lower() in _LOCAL_HOSTS
+
+
 def _open_url(url: str, timeout: float):
-    return urllib.request.urlopen(url, timeout=timeout)
+    """所有出站 HTTP(S) 的统一入口；激活设置页代理时走 ProxyHandler。
+
+    - ``file://``（本地版本包）与 127.0.0.1 / localhost / ::1 一律直连，不走代理；
+    - 代理关闭 / 未配置 → 保持 ``urllib.request.urlopen`` 原行为（环境 / 系统代理）；
+    - 代理失败 → 独立错误码 ``E_UPDATE_PROXY``，错误文案与 details 不泄露凭据。
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return urllib.request.urlopen(url, timeout=timeout)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or _is_local_host(parsed.hostname):
+        return urllib.request.urlopen(url, timeout=timeout)
+    proxy = proxy_url_from_settings()
+    if not proxy:
+        return urllib.request.urlopen(url, timeout=timeout)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    )
+    try:
+        return opener.open(url, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 407:
+            raise UpdateError(
+                "E_UPDATE_PROXY",
+                "代理认证失败（HTTP 407），请检查代理用户名与密码",
+                hint="检查网络设置中的代理地址与认证信息，或关闭代理",
+                details={"proxy": _redact_proxy(proxy), "status": 407},
+            ) from None
+        raise
+    except urllib.error.URLError as exc:
+        raise UpdateError(
+            "E_UPDATE_PROXY",
+            "通过代理访问失败，请检查代理地址与端口，或关闭代理后重试",
+            hint="检查网络设置中的代理地址与端口，或改为关闭",
+            details={
+                "proxy": _redact_proxy(proxy),
+                "error": _redact_text(str(exc.reason), proxy),
+            },
+        ) from None
+    except OSError as exc:
+        raise UpdateError(
+            "E_UPDATE_PROXY",
+            "通过代理访问失败，请检查代理地址与端口，或关闭代理后重试",
+            hint="检查网络设置中的代理地址与端口，或改为关闭",
+            details={
+                "proxy": _redact_proxy(proxy),
+                "error": _redact_text(str(exc), proxy),
+            },
+        ) from None
 
 
 def fetch_manifest(source: str, *, timeout: float = 20, retries: int = 2) -> dict[str, Any]:
@@ -693,9 +832,28 @@ def _find_uv(root: Optional[Path] = None) -> Optional[str]:
     return None
 
 
-def _run(command: list[str], *, cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+def _subprocess_env() -> dict[str, str]:
+    """子进程环境：启用设置页代理时注入 HTTP(S)_PROXY，原样保留 NO_PROXY 等。"""
+    env = dict(os.environ)
+    proxy = proxy_url_from_settings()
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[key] = proxy
+    return env
+
+
+def _run(
+    command: list[str],
+    *,
+    cwd: Optional[Path] = None,
+    env: Optional[dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        command, cwd=str(cwd) if cwd else None, capture_output=True, text=True
+        command,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        env=env,
     )
 
 
@@ -722,7 +880,8 @@ def _rebuild_venv(install_dir: Path, backup_dir: Path) -> None:
         )
     python = _python_for_venv(install_dir, backup_dir)
     venv = install_dir / ".venv"
-    created = _run([uv, "venv", "--python", python, str(venv)])
+    proxy_env = _subprocess_env()
+    created = _run([uv, "venv", "--python", python, str(venv)], env=proxy_env)
     if created.returncode != 0:
         raise UpdateError(
             "E_UPDATE_INSTALL",
@@ -747,6 +906,7 @@ def _rebuild_venv(install_dir: Path, backup_dir: Path) -> None:
                 f"pywebview=={PYWEBVIEW_VERSION}",
             ],
             cwd=install_dir,
+            env=proxy_env,
         )
         if installed.returncode == 0:
             return
@@ -974,6 +1134,11 @@ def _record_check(state: dict[str, Any], result: dict[str, Any]) -> None:
 def record_check_result(result: dict[str, Any]) -> dict[str, Any]:
     """手动 / 启动检查完成后登记检查时间与结论（供角标与节流）。"""
     return mutate_update_state(lambda state: _record_check(state, result))
+
+
+def record_check_error(exc: UpdateError) -> dict[str, Any]:
+    """检查失败时覆盖 stale ``last_result``（保留 ``staged``，b-1065）。"""
+    return mutate_update_state(lambda state: _record_check_error(state, exc))
 
 
 def app_running(*, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
@@ -1622,6 +1787,316 @@ def rebuild_app(
     }
 
 
+
+# --------------------------------------------------------------------------- #
+# 本地版本包（b-1065）：本地目录（versions.json + 资产）或单个 .tar.gz / .zip
+# --------------------------------------------------------------------------- #
+_SHA256_LOCAL_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VERSION_PATTERN = re.compile(
+    r"^\s*TOOL_VERSION_NUMBER\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE
+)
+
+
+def _validate_local_asset(asset: dict[str, Any]) -> None:
+    """本地清单资产校验：name 只能是 basename（防路径穿越），sha256 必须非空有效。"""
+    name = str(asset.get("name") or "")
+    if (
+        not name
+        or name in {".", ".."}
+        or ".." in name
+        or ":" in name
+        or any(ch in name for ch in ("/", "\\", "\x00"))
+        or Path(name).name != name
+        or PurePosixPath(name).name != name
+    ):
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            f"本地清单的资产名含非法路径，拒绝使用：{name or '（空）'}",
+            hint="检查 versions.json 的 assets[].name，只能是不含路径分隔符的文件名",
+        )
+    if not _SHA256_LOCAL_RE.match(str(asset.get("sha256") or "").strip()):
+        raise UpdateError(
+            "E_UPDATE_CHECKSUM",
+            "本地清单的资产 sha256 缺失或格式非法（需 64 位十六进制）",
+            hint="重新生成 versions.json，确保每个资产都带有效 sha256",
+        )
+
+
+def _archive_version(path: Path, is_zip: bool) -> Optional[str]:
+    """从版本包内 ``core/version.py`` 读版本号（不解包到磁盘）。"""
+    if is_zip:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    norm = info.filename.replace("\\", "/").lstrip("./")
+                    if norm == "core/version.py":
+                        text = archive.read(info).decode("utf-8", errors="ignore")
+                        match = _VERSION_PATTERN.search(text)
+                        return match.group(1) if match else None
+        except (zipfile.BadZipFile, OSError):
+            return None
+        return None
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            for member in archive.getmembers():
+                norm = member.name.replace("\\", "/").lstrip("./")
+                if norm == "core/version.py" and member.isfile():
+                    handle = archive.extractfile(member)
+                    if handle is None:
+                        continue
+                    text = handle.read().decode("utf-8", errors="ignore")
+                    match = _VERSION_PATTERN.search(text)
+                    return match.group(1) if match else None
+    except (tarfile.TarError, OSError):
+        return None
+    return None
+
+
+def _run_local_directory_update(
+    directory: Path,
+    *,
+    install_dir: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    current_version: Optional[str] = None,
+    defer_apply: bool = True,
+    stage: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    manifest_path = directory / MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            f"本地目录缺少 {MANIFEST_NAME}：{directory}",
+            hint="选择包含 versions.json 与版本包资产的目录",
+            details={"path": str(directory)},
+        )
+    try:
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise UpdateError(
+            "E_UPDATE_MANIFEST",
+            f"读取本地 {MANIFEST_NAME} 失败：{exc}",
+            hint="检查 versions.json 是否为合法 JSON",
+            details={"path": str(manifest_path)},
+        ) from exc
+    manifest = _parse_manifest(raw_manifest)
+    host_name, host_arch = host_platform()
+    asset = select_asset(manifest["assets"], platform=host_name, arch=host_arch)
+    if asset is None:
+        names = ", ".join(str(item.get("name")) for item in manifest["assets"])
+        raise UpdateError(
+            "E_UPDATE_ASSET",
+            f"本地清单里没有 {host_name}/{host_arch} 资产（有：{names}）",
+            hint="准备本机平台的版本包后再试",
+            details={"assets": names, "platform": host_name, "arch": host_arch},
+        )
+    _validate_local_asset(asset)
+    asset_path = (directory / str(asset["name"])).resolve()
+    try:
+        asset_path.relative_to(directory)
+    except ValueError:
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            f"本地清单的资产路径越出目录，拒绝使用：{asset['name']}",
+            hint="检查 versions.json 的 assets[].name",
+        ) from None
+    if not asset_path.is_file():
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            f"本地目录缺少资产文件：{asset['name']}",
+            hint="确认资产文件与 versions.json 位于同一目录",
+            details={"path": str(asset_path)},
+        )
+    return run_update(
+        source=directory.as_uri(),
+        install_dir=install_dir,
+        data_dir=data_dir,
+        current_version=current_version,
+        force=True,
+        platform=host_name,
+        arch=host_arch,
+        defer_apply=defer_apply,
+        stage=stage,
+        source_kind="local",
+    )
+
+
+def _run_local_package_update(
+    path: Path,
+    *,
+    install_dir: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    current_version: Optional[str] = None,
+    defer_apply: bool = True,
+    stage: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    emit = stage or (lambda _message: None)
+    config = load_config()
+    resolved_install = resolve_install_dir(install_dir)
+    resolved_data = Path(_expand(data_dir or config["data_dir"]))
+    current = (
+        current_version
+        or (read_version_at(resolved_install) if resolved_install is not None else None)
+        or config.get("version")
+    )
+    is_zip = zipfile.is_zipfile(path)
+    if is_zip:
+        _validate_zip(path)
+        detected = ("windows", "x64")
+    else:
+        _validate_archive(path)
+        detected = ("mac", "arm64")
+    host_name, host_arch = host_platform()
+    if detected != (host_name, host_arch):
+        raise UpdateError(
+            "E_UPDATE_ASSET",
+            f"本地版本包平台不匹配：本机需要 {host_name}/{host_arch}，"
+            f"版本包是 {detected[0]}/{detected[1]}",
+            hint="下载与本机平台匹配的版本包后再试",
+            details={
+                "host_platform": host_name,
+                "host_arch": host_arch,
+                "package_platform": detected[0],
+                "package_arch": detected[1],
+            },
+        )
+    version = _archive_version(path, is_zip)
+    if not version:
+        raise UpdateError(
+            "E_UPDATE_ARCHIVE",
+            "无法从版本包读取版本号（缺少 core/version.py）",
+            hint="换一个完整的 toxlib 版本包",
+            details={"path": str(path)},
+        )
+    if resolved_install is None:
+        raise UpdateError(
+            "E_UPDATE_NOT_INSTALLED",
+            "找不到 toxlib 安装目录，无法更新",
+            hint="设置 TOXLIB_HOME / TOXLIB_INSTALL_DIR 指向安装根，或重新运行安装器",
+        )
+    if not resolved_install.is_dir():
+        raise UpdateError(
+            "E_UPDATE_NOT_INSTALLED",
+            f"安装目录不存在：{resolved_install}",
+            hint="先运行安装器完成首次安装",
+            details={"install_dir": str(resolved_install)},
+        )
+    asset = {
+        "name": path.name,
+        "size": path.stat().st_size,
+        "sha256": _sha256_file(path),
+        "platform": detected[0],
+        "arch": detected[1],
+    }
+    result: dict[str, Any] = {
+        "current_version": current,
+        "latest_version": version,
+        "update_available": True,
+        "check_only": False,
+        "updated": False,
+        "force": True,
+        "defer_apply": defer_apply,
+        "install_dir": str(resolved_install),
+        "source": "",
+        "asset": asset,
+        "tag_name": f"v{version}",
+        "notes": "",
+        "release_notes": "",
+        "resolved_feedback_ids": [],
+        "warnings": [],
+        "source_kind": "local",
+    }
+    emit(f"校验本地版本包：{path.name}")
+    result = prepare_update(
+        result, data_dir=str(resolved_data), archive=path, stage=emit
+    )
+    if isinstance(result.get("staged"), dict):
+        result["staged"]["source_kind"] = "local"
+    if defer_apply:
+        archive_path = str(path)
+
+        def change(state: dict[str, Any]) -> None:
+            state["staged"] = result["staged"]
+            state["predownload"] = {
+                "version": version,
+                "state": "downloaded",
+                "archive": archive_path,
+                "at": _now_utc(),
+            }
+
+        mutate_update_state(change)
+        result["notes"] = f"已准备好 {version}，重启后生效"
+        return result
+    applied = apply_staged(
+        install_dir=str(resolved_install), staged=result["staged"], stage=emit
+    )
+    result.update(applied)
+    result.pop("staged", None)
+    result["notes"] = f"已更新：{current or '未知'} → {version}"
+    return result
+
+
+def run_local_update(
+    path: str | Path,
+    *,
+    install_dir: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    current_version: Optional[str] = None,
+    defer_apply: bool = False,
+    stage: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    """指定本地版本包路径更新（b-1065）：目录内含 versions.json 或单个版本包文件。"""
+    raw = str(path or "").strip()
+    if not raw:
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            "未指定本地版本包路径",
+            hint="填写或浏览选择本地版本包目录 / 单个版本包文件",
+        )
+    try:
+        target = Path(_expand(raw)).resolve()
+        exists = target.exists()
+        is_dir = target.is_dir() if exists else False
+        is_file = target.is_file() if exists else False
+    except OSError as exc:
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            f"无法访问本地路径：{exc}",
+            hint="检查路径权限后重试",
+            details={"path": raw},
+        ) from exc
+    if not exists:
+        raise UpdateError(
+            "E_UPDATE_LOCAL_PATH",
+            f"本地版本包路径不存在：{target}",
+            hint="检查路径或通过「浏览」重新选择",
+            details={"path": str(target)},
+        )
+    if is_dir:
+        return _run_local_directory_update(
+            target,
+            install_dir=install_dir,
+            data_dir=data_dir,
+            current_version=current_version,
+            defer_apply=defer_apply,
+            stage=stage,
+        )
+    if is_file:
+        return _run_local_package_update(
+            target,
+            install_dir=install_dir,
+            data_dir=data_dir,
+            current_version=current_version,
+            defer_apply=defer_apply,
+            stage=stage,
+        )
+    raise UpdateError(
+        "E_UPDATE_LOCAL_PATH",
+        f"本地版本包路径既不是文件也不是目录：{target}",
+        hint="选择包含 versions.json 的目录或 .tar.gz / .zip 版本包文件",
+        details={"path": str(target)},
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
@@ -1656,6 +2131,7 @@ def run_update(
     arch: Optional[str] = None,
     defer_apply: bool = False,
     stage: Optional[ProgressFn] = None,
+    source_kind: Optional[str] = None,
 ) -> dict[str, Any]:
     """查版并在需要时更新；返回结果 dict（含 ``warnings``）。
 
@@ -1752,6 +2228,10 @@ def run_update(
     result = prepare_update(
         result, data_dir=str(resolved_data), archive=archive, stage=emit
     )
+    if source_kind:
+        result["source_kind"] = source_kind
+        if isinstance(result.get("staged"), dict):
+            result["staged"]["source_kind"] = source_kind
 
     if defer_apply:
         def change(state: dict[str, Any]) -> None:

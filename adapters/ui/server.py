@@ -328,6 +328,13 @@ PUBGUIDE_IMAGES = {
 }
 #: 正文里的 ``images/<文件名>`` → 图片端点参数（``name``）。只认这两张。
 PUBGUIDE_IMAGE_KEYS = {path.name: key for key, path in PUBGUIDE_IMAGES.items()}
+#: 《网络代理与本地版本包说明》（b-1065）：设置 → 网络页可读入口，形态同 PubChem 引导。
+NETWORK_GUIDE_PATH = resource_path("docs", "architecture", "网络代理与本地版本包说明.md")
+NETWORK_GUIDE_FILENAME = "网络代理与本地版本包说明.md"
+NETWORK_GUIDE_IMAGES = {
+    "port": resource_path("docs", "architecture", "images", "clash-verge-port.png"),
+}
+NETWORK_GUIDE_IMAGE_KEYS = {path.name: key for key, path in NETWORK_GUIDE_IMAGES.items()}
 ROWS = "ABCDEFGH"
 COLS = 12
 
@@ -437,6 +444,9 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_UPDATE_STAGED": "打开「关于」点「立即更新」准备新版本",
     # b-672：CLI 在 app 运行时拒绝就地换目录。
     "E_UPDATE_APP_RUNNING": "关闭 toxlib 界面后重试",
+    # b-1065：代理连接 / 认证失败与本地版本包路径错误。
+    "E_UPDATE_PROXY": "检查代理设置或关闭代理",
+    "E_UPDATE_LOCAL_PATH": "检查或重新选择本地版本包路径",
     # b-1023 P3：关于页外链只放行 toxlib 的 GitHub 地址。
     "E_URL_NOT_ALLOWED": "检查链接地址",
 }
@@ -1535,7 +1545,7 @@ def settings_effective() -> tuple[Any, list]:
 
 def settings_save(payload: dict, *, dry_run: bool = False) -> tuple[Any, list]:
     updates: dict[str, Any] = {}
-    for section in ("general", "paths", "server", "acute", "update"):
+    for section in ("general", "paths", "server", "acute", "update", "network"):
         value = payload.get(section)
         if value is not None:
             if not isinstance(value, dict):
@@ -4894,6 +4904,36 @@ def pubchem_guide_image(query: dict[str, list[str]]) -> tuple[bytes, str, str]:
     path = PUBGUIDE_IMAGES.get(name)
     if path is None or not path.is_file():
         raise ApiError("E_NOT_FOUND", f"引导截图不存在：{name or '（未指定）'}")
+    return path.read_bytes(), "image/png", f'inline; filename="{name}.png"'
+
+
+def _network_guide_image_url(src: str) -> str:
+    """说明正文图片地址 → 内联读取端点；不在白名单的路径返回空串。"""
+    key = NETWORK_GUIDE_IMAGE_KEYS.get(PurePosixPath(src).name)
+    return f"/api/reference/network-guide-image?name={key}" if key else ""
+
+
+def network_guide(query: dict[str, list[str]] | None = None) -> tuple[bytes, str, str | None]:
+    """《网络代理与本地版本包说明》（b-1065）：默认原样下载；``?format=html`` 渲染正文。"""
+    if not NETWORK_GUIDE_PATH.is_file():
+        raise ApiError("E_NOT_FOUND", f"网络与本地版本包说明不存在：{NETWORK_GUIDE_FILENAME}")
+    if (_param(query or {}, "format") or "").strip().lower() == "html":
+        markdown = NETWORK_GUIDE_PATH.read_text(encoding="utf-8")
+        body = minimd.to_html(markdown, image_src=_network_guide_image_url)
+        return body.encode("utf-8"), "text/html; charset=utf-8", None
+    disposition = (
+        'attachment; filename="network-guide.md"; '
+        f"filename*=UTF-8''{quote(NETWORK_GUIDE_FILENAME)}"
+    )
+    return NETWORK_GUIDE_PATH.read_bytes(), "text/markdown; charset=utf-8", disposition
+
+
+def network_guide_image(query: dict[str, list[str]]) -> tuple[bytes, str, str]:
+    """说明里的 Clash Verge 截图：``name=port``（内联返回，白名单只有这一张）。"""
+    name = _param(query, "name") or ""
+    path = NETWORK_GUIDE_IMAGES.get(name)
+    if path is None or not path.is_file():
+        raise ApiError("E_NOT_FOUND", f"说明截图不存在：{name or '（未指定）'}")
     return path.read_bytes(), "image/png", f'inline; filename="{name}.png"'
 
 
@@ -10882,12 +10922,17 @@ def update_check(query: dict[str, list[str]]) -> tuple[Any, list]:
         UpdateError,
         check_update,
         prefetch_after_check,
+        record_check_error,
         record_check_result,
     )
 
     try:
         result = check_update(source=_param(query, "source"))
     except UpdateError as exc:
+        try:
+            record_check_error(exc)
+        except Exception:  # noqa: BLE001 - 状态写失败不影响返回错误
+            pass
         raise ApiError(
             exc.code, exc.message, hint=exc.hint, details=exc.details
         ) from None
@@ -10904,7 +10949,7 @@ def update_check(query: dict[str, list[str]]) -> tuple[Any, list]:
 
 
 def _canonical_version_text(value: Any) -> Optional[str]:
-    """把配置里的版本串归一成 ``1.2.0`` 形式（安装器 / 测试可能带 ``toxlib`` 前缀）。"""
+    """把配置里的版本串归一成 ``1.2.1`` 形式（安装器 / 测试可能带 ``toxlib`` 前缀）。"""
     if not isinstance(value, str) or not value.strip():
         return None
     from adapters.updater import parse_version
@@ -10972,7 +11017,10 @@ def update_state_endpoint() -> tuple[Any, list]:
     staged = state.get("staged")
     staged_version = staged.get("version") if isinstance(staged, dict) else None
     if isinstance(staged, dict) and current:
-        if not staged_version or not is_newer(staged_version, current):
+        # b-1065：显式本地版本包（source_kind=local）允许降级 / 同版本，不按「必须更新」过滤。
+        if staged.get("source_kind") != "local" and (
+            not staged_version or not is_newer(staged_version, current)
+        ):
             staged = None
     badge_source = {"last_result": last}
     return (
@@ -11057,35 +11105,58 @@ def update_run(payload: dict[str, Any]) -> tuple[Any, list]:
     真正的下载 / 校验 / 解包 / 重建 venv 在后台线程做（``defer_apply=True``），
     运行目录不动；完成后由后台线程请求重启，``__main__`` 退出前切换版本。
     """
+    source = payload.get("source")
+    force = bool(payload.get("force"))
+    local_path = payload.get("local_path")
+    if local_path is not None:
+        if not isinstance(local_path, str) or not local_path.strip():
+            raise ApiError(
+                "E_UPDATE_LOCAL_PATH",
+                "未指定本地版本包路径",
+                hint="填写或浏览选择本地版本包目录 / 单个版本包文件",
+            )
+        local_path = local_path.strip()
     existing = _running_update_job()
     if existing is not None:
         return {"job_id": existing, "state": "running", "reused": True}, []
     job_id = uuid.uuid4().hex
     _update_job_register(job_id)
-    source = payload.get("source")
-    force = bool(payload.get("force"))
     threading.Thread(
         target=_run_update_job,
-        args=(job_id, source, force),
+        args=(job_id, source, force, local_path),
         name="toxlib-update-job",
         daemon=True,
     ).start()
     return {"job_id": job_id, "state": "running"}, []
 
 
-def _run_update_job(job_id: str, source: Any, force: bool) -> None:
-    from adapters.updater import UpdateError, record_check_result, run_update
+def _run_update_job(
+    job_id: str, source: Any, force: bool, local_path: Optional[str] = None
+) -> None:
+    from adapters.updater import (
+        UpdateError,
+        record_check_result,
+        run_local_update,
+        run_update,
+    )
 
     def stage(message: str) -> None:
         _update_job_stage(job_id, message)
 
     try:
-        result = run_update(
-            source=source if isinstance(source, str) else None,
-            force=force,
-            defer_apply=True,
-            stage=stage,
-        )
+        if local_path:
+            result = run_local_update(
+                local_path,
+                defer_apply=True,
+                stage=stage,
+            )
+        else:
+            result = run_update(
+                source=source if isinstance(source, str) else None,
+                force=force,
+                defer_apply=True,
+                stage=stage,
+            )
     except UpdateError as exc:
         _update_job_finish(
             job_id,
@@ -11334,6 +11405,9 @@ _RAW_GET_ROUTES = {
     #: 化合物库导入引导原文与截图（b-695）：「参考」栏固定条目。
     "/api/reference/pubchem-guide": lambda q: pubchem_guide(q),
     "/api/reference/pubchem-guide-image": lambda q: pubchem_guide_image(q),
+    #: b-1065：网络代理与本地版本包说明原文与 Clash Verge 截图。
+    "/api/reference/network-guide": lambda q: network_guide(q),
+    "/api/reference/network-guide-image": lambda q: network_guide_image(q),
     #: 项目内照片预览（b-794）：内联返回图片字节，供应用内弹窗。
     "/api/photo": lambda q: photo_preview(q),
     #: 使用体验反馈导出 zip（b-647）：附件下载，不暴露成静态文件。

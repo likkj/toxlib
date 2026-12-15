@@ -24,6 +24,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from adapters.storage.dir_manifest.atomic import write_json_atomic
 
@@ -64,6 +65,15 @@ DEFAULTS: dict[str, Any] = {
     # b-670：更新体验。``prefetch`` = 启动查到新版本后后台预下载（默认开）。
     "update": {
         "prefetch": True,
+    },
+    # b-1065：网络代理设置。mode = off（沿用系统/环境代理）/ port（默认模式，
+    # 用本机回环 http://127.0.0.1:<port>）/ custom（自定义 http 或 https 代理 + 可选认证）。
+    "network": {
+        "mode": "off",
+        "port": 7897,
+        "url": "",
+        "username": "",
+        "password": "",
     },
 }
 
@@ -127,7 +137,7 @@ def _read_raw() -> dict[str, Any]:
 def _merge(base: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
     """只按已知节合并；``keybindings`` 是平表。"""
     merged = copy.deepcopy(base)
-    for section in ("general", "paths", "server", "acute", "update"):
+    for section in ("general", "paths", "server", "acute", "update", "network"):
         incoming = raw.get(section)
         if isinstance(incoming, dict):
             for key in merged[section]:
@@ -163,7 +173,7 @@ def _merge(base: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
 
 def _sources(raw: dict[str, Any]) -> dict[str, str]:
     sources: dict[str, str] = {}
-    for section in ("general", "paths", "server", "acute", "update"):
+    for section in ("general", "paths", "server", "acute", "update", "network"):
         incoming = raw.get(section) if isinstance(raw.get(section), dict) else {}
         for key in DEFAULTS[section]:
             sources[f"{section}.{key}"] = "user" if key in incoming else "default"
@@ -287,6 +297,57 @@ def validate(updates: dict[str, Any]) -> None:
             raise ValueError("更新设置必须是对象")
         if "prefetch" in update and not isinstance(update["prefetch"], bool):
             raise ValueError("「后台预下载」必须是开关")
+    network = updates.get("network")
+    if network is not None:
+        if not isinstance(network, dict):
+            raise ValueError("网络设置必须是对象")
+        mode = str(network.get("mode") or "off").strip().lower()
+        if mode not in ("off", "port", "custom"):
+            raise ValueError("代理模式只能是关闭 / 默认 / 高级")
+        network["mode"] = mode
+        if "port" in network:
+            raw_port = network["port"]
+            if raw_port is None or (isinstance(raw_port, str) and not raw_port.strip()):
+                if mode == "port":
+                    raise ValueError("默认模式必须填写代理端口（1–65535）")
+                network["port"] = DEFAULTS["network"]["port"]
+            else:
+                try:
+                    port = int(raw_port)
+                except (TypeError, ValueError):
+                    raise ValueError("代理端口必须是 1–65535 的整数") from None
+                if not 1 <= port <= 65535:
+                    raise ValueError("代理端口必须是 1–65535 的整数")
+                network["port"] = port
+        elif mode == "port":
+            raise ValueError("默认模式必须填写代理端口（1–65535）")
+        if "url" in network:
+            network["url"] = str(network["url"] or "").strip()
+        if "username" in network:
+            network["username"] = str(network["username"] or "")
+        if "password" in network:
+            network["password"] = str(network["password"] or "")
+        if mode == "custom":
+            url = str(network.get("url") or "").strip()
+            if not url:
+                raise ValueError("高级模式必须填写 http 或 https 代理地址")
+            parts = urlsplit(url)
+            scheme = parts.scheme.lower()
+            if scheme in ("socks", "socks4", "socks5", "socks5h"):
+                raise ValueError(
+                    "不支持 SOCKS 代理（socks5 等），请改用 http 或 https 代理"
+                )
+            if scheme not in ("http", "https"):
+                raise ValueError("代理地址只支持 http:// 或 https:// 开头")
+            if not parts.hostname:
+                raise ValueError("代理地址缺少主机名")
+            try:
+                parsed_port = parts.port
+            except ValueError:
+                raise ValueError("代理地址端口必须是 1–65535 的整数") from None
+            if parsed_port is not None and not 1 <= parsed_port <= 65535:
+                raise ValueError("代理地址端口必须是 1–65535 的整数")
+            network["url"] = url
     choices = updates.get("registry_choices")
     if choices is not None:
         if not isinstance(choices, dict):
@@ -344,7 +405,7 @@ def save_settings(payload: dict[str, Any], *, dry_run: bool = False) -> dict[str
     raw = _read_raw()
 
     updates: dict[str, Any] = {}
-    for section in ("general", "paths", "server", "acute", "update"):
+    for section in ("general", "paths", "server", "acute", "update", "network"):
         if isinstance(payload.get(section), dict):
             updates[section] = copy.deepcopy(payload[section])
     if isinstance(payload.get("keybindings"), dict):
@@ -358,7 +419,7 @@ def save_settings(payload: dict[str, Any], *, dry_run: bool = False) -> dict[str
 
     # 只把用户明确提交的键写回文件；默认值不落盘。
     saved_raw = copy.deepcopy(raw)
-    for section in ("general", "paths", "server", "acute", "update"):
+    for section in ("general", "paths", "server", "acute", "update", "network"):
         if section not in updates:
             continue
         existing = saved_raw.get(section)

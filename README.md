@@ -42,12 +42,13 @@ Windows 也可以双击 `start-ui.bat` 启动。
 | `plugins/` | 内置插件 |
 | `tools/mac/` | macOS 侧安装与启动资产 |
 | `tools/win/` | Windows 侧薄壳与首装下载器 |
-| `docs/` | 插件制作与 PubChem 导入说明 |
+| `docs/` | 插件制作、PubChem 导入与网络代理说明 |
 
 ## 插件与导入
 
 - 插件制作见 `docs/插件制作指南.md`。
 - 化合物库 PubChem 导入见 `docs/architecture/化合物库PubChem导入引导.md`。
+- 网络代理与本地版本包见 `docs/architecture/网络代理与本地版本包说明.md`。
 
 ## 许可证
 

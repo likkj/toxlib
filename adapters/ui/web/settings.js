@@ -129,6 +129,7 @@ async function save() {
     paths: panel.draft.paths,
     server: panel.draft.server,
     acute: panel.draft.acute,
+    network: panel.draft.network || clone(panel.defaults.network || {}),
     keybindings: { ...panel.overrides },
     migrate: panel.migrate,
   };
@@ -303,6 +304,7 @@ export function render() {
   else if (panel.tab === 'shortcuts') renderShortcuts(body);
   else if (panel.tab === 'storage') renderStorage(body);
   else if (panel.tab === 'run') renderRun(body);
+  else if (panel.tab === 'network') renderNetwork(body);
   else if (panel.tab === 'plugins') renderPlugins(body);
   else if (panel.tab === 'about') renderAbout(body);
 }
@@ -558,6 +560,168 @@ function renderRun(body) {
       }),
     ),
   );
+}
+
+/* ---------------- 网络代理（b-1065） ---------------- */
+let networkGuideBound = false;
+
+async function openNetworkGuide() {
+  const dialog = $('network-guide-dialog');
+  const body = $('network-guide-body');
+  if (!dialog || !body) return;
+  if (!networkGuideBound) {
+    networkGuideBound = true;
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+    const closeButton = $('network-guide-close');
+    if (closeButton) closeButton.addEventListener('click', () => dialog.close());
+  }
+  if (!dialog.open) dialog.showModal();
+  body.textContent = app.msg('shell.settings.network.guide_loading');
+  try {
+    const response = await fetch('/api/reference/network-guide?format=html');
+    const type = response.headers.get('content-type') || '';
+    if (!response.ok || !type.includes('text/html')) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    body.innerHTML = await response.text();
+  } catch (err) {
+    body.textContent = app.msg('shell.settings.network.guide_failed', {
+      message: err.message || err,
+    });
+  }
+}
+
+function renderNetwork(body) {
+  const defaults = { mode: 'off', port: 7897, url: '', username: '', password: '' };
+  const base = { ...defaults, ...(panel.defaults.network || {}) };
+  if (!panel.draft.network) panel.draft.network = clone(base);
+  const draft = panel.draft.network;
+  Object.keys(defaults).forEach((key) => {
+    if (draft[key] === undefined || draft[key] === null) draft[key] = base[key];
+  });
+
+  const modeSelect = el('select', { id: 'settings-network-mode' });
+  [
+    ['off', 'shell.settings.network.mode_off'],
+    ['port', 'shell.settings.network.mode_port'],
+    ['custom', 'shell.settings.network.mode_custom'],
+  ].forEach(([value, code]) => {
+    const option = el('option', { value, textContent: app.msg(code) });
+    if (draft.mode === value) option.selected = true;
+    modeSelect.appendChild(option);
+  });
+  modeSelect.addEventListener('change', () => {
+    draft.mode = modeSelect.value;
+    panel.dirty = true;
+    render();
+  });
+  body.appendChild(
+    field(
+      'shell.settings.network.mode',
+      'settings-network-mode',
+      'shell.settings.network.mode',
+      modeSelect,
+    ),
+  );
+
+  if (draft.mode === 'port') {
+    const portInput = el('input', {
+      id: 'settings-network-port',
+      type: 'number',
+      min: '1',
+      max: '65535',
+      value: String(draft.port === undefined || draft.port === null ? '' : draft.port),
+    });
+    portInput.addEventListener('input', () => {
+      draft.port = portInput.value;
+      panel.dirty = true;
+    });
+    const box = field(
+      'shell.settings.network.port',
+      'settings-network-port',
+      'shell.settings.network.port',
+      portInput,
+    );
+    box.appendChild(
+      el('p', { className: 'hint', textContent: app.msg('shell.settings.network.port_help') }),
+    );
+    body.appendChild(box);
+  }
+
+  if (draft.mode === 'custom') {
+    const urlInput = el('input', {
+      id: 'settings-network-url',
+      type: 'text',
+      value: draft.url || '',
+      placeholder: app.msg('shell.settings.network.url_placeholder'),
+    });
+    urlInput.addEventListener('input', () => {
+      draft.url = urlInput.value.trim();
+      panel.dirty = true;
+      if (/^socks/i.test(draft.url)) {
+        status(app.msg('shell.settings.network.socks_blocked'), true);
+      }
+    });
+    const urlBox = field(
+      'shell.settings.network.url',
+      'settings-network-url',
+      'shell.settings.network.url',
+      urlInput,
+    );
+    urlBox.appendChild(
+      el('p', { className: 'hint', textContent: app.msg('shell.settings.network.custom_help') }),
+    );
+    body.appendChild(urlBox);
+
+    const userInput = textInput('settings-network-username', draft.username, (value) => {
+      draft.username = value;
+      panel.dirty = true;
+    });
+    body.appendChild(
+      field(
+        'shell.settings.network.username',
+        'settings-network-username',
+        'shell.settings.network.username',
+        userInput,
+      ),
+    );
+    const passInput = el('input', {
+      id: 'settings-network-password',
+      type: 'password',
+      value: draft.password || '',
+    });
+    passInput.addEventListener('input', () => {
+      draft.password = passInput.value;
+      panel.dirty = true;
+    });
+    body.appendChild(
+      field(
+        'shell.settings.network.password',
+        'settings-network-password',
+        'shell.settings.network.password',
+        passInput,
+      ),
+    );
+  }
+
+  if (draft.mode === 'off') {
+    body.appendChild(
+      el('p', { className: 'hint', textContent: app.msg('shell.settings.network.off_help') }),
+    );
+  }
+
+  const guideRow = el('div', { className: 'row' });
+  const guideButton = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'settings-network-guide',
+    textContent: app.msg('shell.settings.network.guide_open'),
+  });
+  guideButton.addEventListener('click', () => openNetworkGuide());
+  guideRow.appendChild(guideButton);
+  body.appendChild(guideRow);
 }
 
 function renderAbout(body) {
@@ -1372,6 +1536,47 @@ function renderUpdate(body) {
   linksSection.appendChild(notes);
   card.appendChild(linksSection);
 
+  /* ---- 指定本地版本包路径（b-1065）：目录含 versions.json+资产，或单个 .tar.gz/.zip ---- */
+  const localSection = el('div', { className: 'about-section about-local-package' });
+  const localLabel = el('label', {
+    htmlFor: 'about-local-path',
+    textContent: app.msg('shell.settings.about.local_title'),
+  });
+  localSection.appendChild(localLabel);
+  const localRow = el('div', { className: 'row' });
+  const localInput = el('input', {
+    id: 'about-local-path',
+    type: 'text',
+    placeholder: app.msg('shell.settings.about.local_placeholder'),
+    value: '',
+  });
+  const localBrowseDir = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'about-local-browse-dir',
+    textContent: app.msg('shell.settings.about.local_browse_dir'),
+  });
+  const localBrowseFile = el('button', {
+    type: 'button',
+    className: 'secondary',
+    id: 'about-local-browse-file',
+    textContent: app.msg('shell.settings.about.local_browse_file'),
+  });
+  const localRun = el('button', {
+    type: 'button',
+    id: 'about-local-run',
+    textContent: app.msg('shell.settings.about.local_run'),
+  });
+  localRow.appendChild(localInput);
+  localRow.appendChild(localBrowseDir);
+  localRow.appendChild(localBrowseFile);
+  localRow.appendChild(localRun);
+  localSection.appendChild(localRow);
+  localSection.appendChild(
+    el('p', { className: 'hint', id: 'about-local-hint', textContent: app.msg('shell.settings.about.local_help') }),
+  );
+  card.appendChild(localSection);
+
   /* b-694：重建 .app（Mac 专有）。更新器只换源码头，不碰薄壳；图标 / plist
      模板改动后需要在本机重编薄壳并原子换入。b-921：Windows 下不渲染。 */
   const isWindows = /Windows/i.test(
@@ -1510,15 +1715,20 @@ function renderUpdate(body) {
     } else if (checking) {
       primaryText = app.msg('shell.settings.about.update_checking');
       checkDisabled = true;
-    } else if (staged && isNewerVersion(staged.version || last.latest_version || '', currentVersion)) {
+    } else if (staged && (staged.source_kind === 'local' || isNewerVersion(staged.version || last.latest_version || '', currentVersion))) {
       /* b-1025：staged 独立于 last_result——缺 last_result / update_available=false /
         有 error 时也要显示「更新已就绪」并给「重启并更新」按钮。
-         b-1042：但 staged.version 必须高于当前版本；过期的旧暂存忽略。 */
+         b-1042：但 staged.version 必须高于当前版本；过期的旧暂存忽略。
+         b-1065：显式本地版本包（source_kind=local）允许降级/同版本，放行展示。 */
       const stagedVersion = String(staged.version || last.latest_version || '');
       const stagedTag = stagedVersion ? `v${stagedVersion}` : '';
-      primaryText = stagedTag
-        ? app.msg('shell.settings.about.update_available', { version: stagedTag })
-        : app.msg('shell.settings.about.update_staged_ready');
+      if (staged.source_kind === 'local' && stagedTag) {
+        primaryText = app.msg('shell.settings.about.local_staged', { version: stagedTag });
+      } else {
+        primaryText = stagedTag
+          ? app.msg('shell.settings.about.update_available', { version: stagedTag })
+          : app.msg('shell.settings.about.update_staged_ready');
+      }
       secondaryText = app.msg('shell.settings.about.update_staged_ready');
       runLabel = app.msg('shell.settings.about.update_restart_action');
       showRun = true;
@@ -1661,13 +1871,13 @@ function renderUpdate(body) {
     if (!refreshed) paint();
   });
 
-  run.addEventListener('click', async () => {
+  const startJob = async (payload) => {
     if (activeJob) return;
     lastError = null;
     activeJob = { state: 'running', stage: '' };
     paint();
     try {
-      const started = await app.api('/api/update/run', app.postOptions({}));
+      const started = await app.api('/api/update/run', app.postOptions(payload || {}));
       const jobId = (started.data || {}).job_id;
       if (!jobId) throw new Error(app.msg('shell.settings.about.update_error_unknown'));
       const done = await pollJob(jobId);
@@ -1695,6 +1905,48 @@ function renderUpdate(body) {
       };
       await refreshState();
     }
+  };
+
+  run.addEventListener('click', () => startJob({}));
+
+  localBrowseDir.addEventListener('click', async () => {
+    try {
+      const picked = await app.api(
+        '/api/dialog/folder',
+        app.postOptions({ initial: localInput.value.trim() }),
+      );
+      if (picked.data && picked.data.path) localInput.value = picked.data.path;
+    } catch (err) {
+      app.handleError(err);
+    }
+  });
+
+  localBrowseFile.addEventListener('click', async () => {
+    try {
+      const picked = await app.api(
+        '/api/dialog/files',
+        app.postOptions({
+          initial: localInput.value.trim(),
+          filetypes: [
+            { label: app.msg('shell.settings.about.local_filetype'), pattern: '*.tar.gz *.zip *.tgz' },
+            { label: app.msg('shell.settings.about.local_all_files'), pattern: '*.*' },
+          ],
+        }),
+      );
+      const paths = (picked.data && picked.data.paths) || [];
+      if (paths.length) localInput.value = paths[0];
+    } catch (err) {
+      app.handleError(err);
+    }
+  });
+
+  localRun.addEventListener('click', async () => {
+    const localPath = localInput.value.trim();
+    if (!localPath) {
+      status(app.msg('shell.settings.about.local_empty'), true);
+      return;
+    }
+    await startJob({ local_path: localPath });
   });
 
   /* b-1023 P2：启动检查结果已带 predownload；打开关于页即按状态机显示。 */
@@ -2103,6 +2355,8 @@ function resetTab() {
     panel.migrate = false;
   } else if (panel.tab === 'run') {
     panel.draft.server = clone(panel.defaults.server || {});
+  } else if (panel.tab === 'network') {
+    panel.draft.network = clone(panel.defaults.network || {});
   }
   panel.dirty = true;
   status(app.msg('settings.l1216_0'));

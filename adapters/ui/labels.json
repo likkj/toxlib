@@ -1128,6 +1128,48 @@
     "unit": null
   },
   {
+    "code": "shell.settings.tab.network",
+    "zh": "网络",
+    "definition": "代理与网络连接设置",
+    "help": "关闭、默认或高级代理模式",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.network.mode",
+    "zh": "代理模式",
+    "definition": "更新请求使用的代理模式",
+    "help": "关闭、默认或高级模式",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.network.port",
+    "zh": "代理端口",
+    "definition": "本机代理监听的端口号",
+    "help": "只填本机代理端口号",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.network.url",
+    "zh": "代理地址",
+    "definition": "高级模式的自定义代理地址",
+    "help": "http 或 https 代理地址",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.network.username",
+    "zh": "代理用户名",
+    "definition": "代理认证的可选用户名",
+    "help": "可选：代理认证用户名",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.network.password",
+    "zh": "代理密码",
+    "definition": "代理认证的可选密码",
+    "help": "可选：代理认证密码",
+    "unit": null
+  },
+  {
     "code": "shell.settings.tab.about",
     "zh": "关于",
     "definition": "版本、位置与界面状态",
