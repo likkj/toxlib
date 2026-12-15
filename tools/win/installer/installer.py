@@ -56,7 +56,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.2.1"
+INSTALLER_VERSION = "1.2.2"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -475,13 +475,26 @@ def extract_zip(path: Path, target: Path) -> None:
                 shutil.copyfileobj(src, out)
 
 
+def _tar_executable() -> str:
+    """优先用 Windows 自带 ``%SystemRoot%\\System32\\tar.exe``，不存在再回退 PATH。"""
+    system_root = os.environ.get("SystemRoot")
+    if system_root:
+        candidate = Path(system_root) / "System32" / "tar.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("tar") or "tar"
+
+
 def extract_tar_gz(path: Path, target: Path, strip: int = 1) -> None:
     """用 Windows 自带 bsdtar 解 tar.gz（System32\\tar.exe，Win10 1803+）。
 
     先 ``tar -tzf`` 列表并逐条做与 zip 相同的路径安全检查，再解包。
+    不依赖 PATH 上的裸 ``tar``：优先 ``%SystemRoot%\\System32\\tar.exe``，
+    不存在才回退 ``shutil.which("tar")``（b-1071）。
     """
     target.mkdir(parents=True, exist_ok=True)
-    rc, listing = _run_capture(["tar", "-tzf", str(path)])
+    tar = _tar_executable()
+    rc, listing = _run_capture([tar, "-tzf", str(path)])
     if rc != 0:
         raise InstallerError(f"无法读取 Python 安装包：{listing[-400:]}")
     for line in listing.splitlines():
@@ -489,7 +502,7 @@ def extract_tar_gz(path: Path, target: Path, strip: int = 1) -> None:
         if name:
             _check_member(name, "Python 包")
     rc = _run(
-        ["tar", "-xzf", str(path), "-C", str(target), "--strip-components", str(strip)]
+        [tar, "-xzf", str(path), "-C", str(target), "--strip-components", str(strip)]
     )
     if rc != 0:
         raise InstallerError(f"解包 Python 运行时失败（tar 退出码 {rc}）")
@@ -508,6 +521,7 @@ def _run(command: list[str], *, cwd: Path | None = None, timeout: float = 600) -
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
         raise InstallerError(f"找不到命令：{command[0]}（{exc}）") from exc
@@ -515,7 +529,15 @@ def _run(command: list[str], *, cwd: Path | None = None, timeout: float = 600) -
         raise InstallerError(f"命令超时（{timeout:.0f}s）：{command[0]}") from exc
     if result.returncode != 0:
         detail = _tail((result.stderr or "") + (result.stdout or ""), 1200)
-        raise InstallerError(f"命令失败（退出码 {result.returncode}）：{command[0]}\n{detail}")
+        notes: list[str] = []
+        if not detail:
+            notes.append("无输出")
+        if result.returncode == 0xC000013A:
+            notes.append("进程可能被控制台窗口关闭、Ctrl+C 或安全软件终止")
+        note = f"\n（{'；'.join(notes)}）" if notes else ""
+        raise InstallerError(
+            f"命令失败（退出码 {result.returncode}）：{command[0]}\n{detail}{note}"
+        )
     return result.returncode
 
 
@@ -529,6 +551,7 @@ def _run_capture(command: list[str], *, cwd: Path | None = None, timeout: float 
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
         raise InstallerError(f"找不到命令：{command[0]}（{exc}）") from exc

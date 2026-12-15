@@ -10949,7 +10949,7 @@ def update_check(query: dict[str, list[str]]) -> tuple[Any, list]:
 
 
 def _canonical_version_text(value: Any) -> Optional[str]:
-    """把配置里的版本串归一成 ``1.2.1`` 形式（安装器 / 测试可能带 ``toxlib`` 前缀）。"""
+    """把配置里的版本串归一成 ``1.2.2`` 形式（安装器 / 测试可能带 ``toxlib`` 前缀）。"""
     if not isinstance(value, str) or not value.strip():
         return None
     from adapters.updater import parse_version
