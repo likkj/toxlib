@@ -52,9 +52,38 @@ guard let root = repoRoot else {
     fail("找不到 toxlib 源码目录（试过 TOXLIB_HOME / app 内 installdir / ~/toxlib）")
 }
 
-let python = environment["TOXLIB_PYTHON"] ?? root + "/.venv/bin/python"
-guard FileManager.default.isExecutableFile(atPath: python) else {
-    fail("找不到 Python 解释器 \(python)；按《23_Mac安装与更新》建 .venv，或设 TOXLIB_PYTHON")
+func settingsPath() -> String {
+    if let raw = ProcessInfo.processInfo.environment["TOXLIB_SETTINGS"], !raw.isEmpty {
+        return NSString(string: raw).expandingTildeInPath
+    }
+    return NSHomeDirectory() + "/Library/Application Support/toxlib/settings.json"
+}
+
+func selectedPython() -> String? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: settingsPath())),
+          let raw = try? JSONSerialization.jsonObject(with: data),
+          let root = raw as? [String: Any],
+          let deps = root["dependencies"] as? [String: Any],
+          let value = deps["python"] as? String, !value.isEmpty else {
+        return nil
+    }
+    let path = NSString(string: value).expandingTildeInPath
+    return FileManager.default.fileExists(atPath: path) ? path : nil
+}
+
+func resolvePython() -> String? {
+    if let override = environment["TOXLIB_PYTHON"], !override.isEmpty {
+        return FileManager.default.fileExists(atPath: override) ? override : nil
+    }
+    let venv = root + "/.venv/bin/python"
+    if FileManager.default.isExecutableFile(atPath: venv) { return venv }
+    if let selected = selectedPython() { return selected }
+    let bundled = root + "/.python/bin/python3"
+    return FileManager.default.isExecutableFile(atPath: bundled) ? bundled : nil
+}
+
+guard let python = resolvePython() else {
+    fail("找不到 Python 解释器 \(root)/.venv/bin/python；按《23_Mac安装与更新》建 .venv，或设 TOXLIB_PYTHON")
 }
 
 let process = Process()

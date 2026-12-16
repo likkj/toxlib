@@ -18,4 +18,4 @@ registerView({
     const tab = ctx.shell.tabs.find((item) => item.id === ctx.shell.activeTabId);
     return `${ctx.term('shell.view.runs', '运行记录')}：${tab ? tab.title : '—'}`;
   },
-});
+}, { builtin: true });

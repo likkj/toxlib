@@ -36,6 +36,8 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,10 +49,13 @@ from typing import Any, Callable, Optional
 __all__ = [
     "DEFAULT_SOURCE",
     "UpdateError",
+    "append_update_log",
     "app_running",
     "apply_staged",
     "check_update",
+    "finalize_applied_update",
     "host_platform",
+    "inspect_staged_update",
     "is_newer",
     "join_url",
     "load_update_state",
@@ -63,6 +68,8 @@ __all__ = [
     "proxy_url_from_settings",
     "read_version_at",
     "rebuild_app",
+    "record_apply_failure",
+    "record_apply_failure_from_result",
     "record_check_error",
     "record_check_result",
     "resolve_install_dir",
@@ -72,6 +79,9 @@ __all__ = [
     "select_asset",
     "should_check_for_update",
     "should_show_badge",
+    "spawn_windows_apply_helper",
+    "set_state_home_override",
+    "update_log_path",
     "update_state_path",
 ]
 
@@ -89,7 +99,7 @@ LEGACY_SOURCE_SHA256 = (
 MANIFEST_NAME = "versions.json"
 MANIFEST_SCHEMA = "toxlib.dist/1"
 DEFAULT_INSTALL_DIR = "~/toxlib"
-DEFAULT_DATA_DIR = "~/.toxlocal"
+DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
 #: 判断一个目录是不是 toxlib 安装根（与 Windows 薄壳 ``ToxlibLauncher.py`` 同一判据）。
 INSTALL_ROOT_MARKER = Path("adapters") / "ui" / "server.py"
@@ -102,6 +112,17 @@ ALIYUN_PYPI = "https://mirrors.aliyun.com/pypi/simple"
 
 #: 本机更新状态（上次检查、预下载、暂存版本）；放 ``state_home()``，不放安装目录。
 UPDATE_STATE_NAME = "update-state.json"
+#: b-1081：持久更新日志（JSON Lines）；放 ``state_home()``，不依赖控制台 stderr。
+UPDATE_LOG_NAME = "update.log"
+#: b-1081/b-1082：日志大小上限与轮转份数（超过上限先轮转 ``update.log.1``…）。
+UPDATE_LOG_MAX_BYTES = 2 * 1024 * 1024
+UPDATE_LOG_MAX_ENTRY_CHARS = 16000
+UPDATE_LOG_BACKUP_COUNT = 2
+#: b-1081：Windows 外部切换 helper 的临时目录前缀（必须在安装目录之外）。
+UPDATE_HELPER_PREFIX = "toxlib-update-helper-"
+#: b-1082：helper 单实例锁文件（state_home 下）与陈旧判定。
+UPDATE_HELPER_LOCK_NAME = "update-helper.lock"
+UPDATE_HELPER_LOCK_STALE_SECONDS = 600
 #: 启动检查节流：24 小时内只查一次。
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 #: ``last_check_at`` 比现在晚超过这个量 → 视为时钟回拨 / 手改，按损坏重查。
@@ -938,14 +959,101 @@ def _write_config_version(version: str) -> None:
 # --------------------------------------------------------------------------- #
 # 本机更新状态（b-670）
 # --------------------------------------------------------------------------- #
-def state_home_dir() -> Path:
-    """状态文件所在目录：沿用 ``adapters.ui.settings.state_home()`` 的优先级。"""
-    try:
-        from adapters.ui.settings import state_home
+_STATE_HOME_OVERRIDE: Optional[Path] = None
+_STATE_HOME_ENV = "TOXLIB_UI_HOME"
+_SETTINGS_PATH_ENV = "TOXLIB_SETTINGS"
 
-        return state_home()
-    except Exception:  # noqa: BLE001 - 状态目录读不到也不能阻断更新
-        return Path.home() / ".toxlocal"
+
+def set_state_home_override(path: Optional[Path | str]) -> None:
+    """进程内显式锁定 state_home（helper finalize 用，避免子进程设置漂移）。"""
+    global _STATE_HOME_OVERRIDE
+    _STATE_HOME_OVERRIDE = Path(path).expanduser() if path else None
+
+
+def _default_settings_path_pure() -> Path:
+    """与 ``adapters.ui.settings.settings_path()`` 同口径，但不导入 UI / 分析依赖。"""
+    raw = os.environ.get(_SETTINGS_PATH_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
+        return root / "toxlib" / "settings.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "toxlib" / "settings.json"
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base else Path.home() / ".config") / "toxlib" / "settings.json"
+
+
+def _settings_paths_pure() -> dict[str, Any]:
+    """纯标准库读 settings.json 的 ``paths`` 节（绕过 adapters.ui 的导入链）。"""
+    try:
+        raw = json.loads(_default_settings_path_pure().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    paths = raw.get("paths")
+    return dict(paths) if isinstance(paths, dict) else {}
+
+
+def state_home_dir() -> Path:
+    """状态文件所在目录：与 settings.state_home() 同优先级，但不导入 UI/分析依赖。
+
+    b-1082：旧实现 ``from adapters.ui.settings import state_home`` 会先执行
+    ``adapters/ui/__init__.py`` → server → analysis → matplotlib；在只有独立
+    ``.python`` 的 finalize 进程里触发 ImportError 后静默回退 ``~/.toxlocal``，
+    导致活跃 ``update-state.json`` 不更新、日志写错目录。现在纯标准库读
+    settings.json + 复用纯标准库 ``adapters.data_root`` 契约。
+    """
+    if _STATE_HOME_OVERRIDE is not None:
+        return _STATE_HOME_OVERRIDE
+    paths = _settings_paths_pure()
+    env_state = os.environ.get(_STATE_HOME_ENV)
+    try:
+        from adapters import data_root as data_root_contract
+
+        resolved = data_root_contract.resolve_data_paths(
+            paths,
+            env_data_root=os.environ.get(data_root_contract.DATA_ROOT_ENV),
+            env_state_home=env_state,
+        )
+        return resolved["state_home"]
+    except Exception:  # noqa: BLE001 - 纯标准库兜底，仍按显式覆盖 → 数据根契约
+        explicit_state = env_state or paths.get("state_home")
+        if explicit_state:
+            return Path(str(explicit_state)).expanduser()
+        home = Path.home()
+        default_root = home / ".toxlib"
+        legacy = home / ".toxlocal"
+
+        def _norm(path: Path) -> str:
+            return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+        def _has_content(path: Path) -> bool:
+            try:
+                if not path.exists():
+                    return False
+                if path.is_dir():
+                    return next(path.iterdir(), None) is not None
+                return True
+            except OSError:
+                return True
+
+        explicit_root = os.environ.get("TOXLIB_DATA_ROOT") or paths.get("data_root")
+        if explicit_root:
+            root = Path(str(explicit_root)).expanduser()
+            if _norm(root) == _norm(legacy):
+                return legacy
+            if _norm(root) == _norm(default_root):
+                candidate = root / "state"
+                if legacy.exists() and not _has_content(candidate):
+                    return legacy
+            return root / "state"
+        candidate = default_root / "state"
+        if legacy.exists() and not _has_content(candidate):
+            return legacy
+        return candidate
 
 
 def update_state_path() -> Path:
@@ -954,6 +1062,105 @@ def update_state_path() -> Path:
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def update_log_path() -> Path:
+    """持久更新日志路径：``<state_home>/update.log``（b-1081）。"""
+    return state_home_dir() / UPDATE_LOG_NAME
+
+
+def _exception_details(error: Any) -> tuple[str, str]:
+    """``(error_type, traceback_text)``；接受异常实例或字符串错误类型。"""
+    if isinstance(error, BaseException):
+        text = "".join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        ).strip()
+        return type(error).__name__, text
+    if error:
+        return str(error), ""
+    return "", ""
+
+
+def _truncate_text(value: str, limit: int) -> str:
+    if limit <= 0 or len(value) <= limit:
+        return value
+    return value[:limit] + "\n...[truncated]"
+
+
+def _rotate_update_log_if_needed(target: Path, incoming_bytes: int) -> None:
+    """超过上限时轮转 ``update.log`` → ``update.log.1`` → ``.2``（b-1082）。"""
+    try:
+        if not target.is_file():
+            return
+        if target.stat().st_size + incoming_bytes <= UPDATE_LOG_MAX_BYTES:
+            return
+        backups = max(0, int(UPDATE_LOG_BACKUP_COUNT))
+        for index in range(backups, 1, -1):
+            source = target.with_name(f"{target.name}.{index - 1}")
+            destination = target.with_name(f"{target.name}.{index}")
+            if source.exists():
+                os.replace(source, destination)
+        if backups >= 1:
+            os.replace(target, target.with_name(f"{target.name}.1"))
+        else:
+            target.unlink()
+    except OSError:
+        pass
+
+
+def append_update_log(
+    phase: str,
+    event: str,
+    *,
+    version: Optional[str] = None,
+    error: Any = None,
+    message: str = "",
+    traceback_text: Optional[str] = None,
+    details: Optional[dict[str, Any]] = None,
+    path: Optional[Path | str] = None,
+) -> Optional[Path]:
+    """追加一条 JSONL 更新日志（时间 / 阶段 / 版本 / 错误类型 / 堆栈）。
+
+    b-1082：单条 message/traceback 截断，整文件超过 ``UPDATE_LOG_MAX_BYTES``
+    先轮转再写；写失败绝不抛出——更新主流程不能被日志权限/磁盘满阻断。
+    """
+    error_type, exc_traceback = _exception_details(error)
+    record: dict[str, Any] = {
+        "time": _now_utc(),
+        "phase": str(phase or ""),
+        "event": str(event or ""),
+        "version": str(version) if version is not None else None,
+        "pid": os.getpid(),
+    }
+    if message:
+        record["message"] = _truncate_text(str(message), min(UPDATE_LOG_MAX_ENTRY_CHARS, 4000))
+    elif isinstance(error, BaseException):
+        record["message"] = _truncate_text(
+            str(error), min(UPDATE_LOG_MAX_ENTRY_CHARS, 4000)
+        )
+    if error_type:
+        record["error_type"] = error_type
+        winerror = getattr(error, "winerror", None)
+        if winerror is not None:
+            record["winerror"] = winerror
+    final_traceback = traceback_text if traceback_text is not None else exc_traceback
+    if final_traceback:
+        record["traceback"] = _truncate_text(
+            str(final_traceback), UPDATE_LOG_MAX_ENTRY_CHARS
+        )
+    if details:
+        record["details"] = details
+    target = Path(path) if path is not None else update_log_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        line_bytes = len(line.encode("utf-8"))
+        _rotate_update_log_if_needed(target, line_bytes)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+        return target
+    except OSError:
+        return None
 
 
 def _parse_utc(text: Any) -> Optional[datetime]:
@@ -1406,7 +1613,7 @@ def _relocate_venv(venv: Path, old_prefix: Path, new_prefix: Path) -> None:
                 pass
 
 
-def prepare_update(
+def _prepare_update_impl(
     result: dict[str, Any],
     *,
     data_dir: Optional[str] = None,
@@ -1438,6 +1645,16 @@ def prepare_update(
     latest = str(result.get("latest_version") or "")
     root = staging_root(install)
     target = root / _safe_label(latest)
+    append_update_log(
+        "prepare",
+        "start",
+        version=latest or None,
+        details={
+            "install_dir": str(install),
+            "staged_path": str(target),
+            "current_version": result.get("current_version"),
+        },
+    )
     emit("准备暂存目录")
     root.mkdir(parents=True, exist_ok=True)
     _prune_staging(root, target)
@@ -1481,20 +1698,1223 @@ def prepare_update(
     }
     result["pending_apply"] = True
     result["updated"] = False
+    append_update_log(
+        "prepare",
+        "staged",
+        version=latest or None,
+        details={"staged_path": str(target), "staging_root": str(root)},
+    )
     return result
 
 
-def apply_staged(
+def prepare_update(
+    result: dict[str, Any],
+    *,
+    data_dir: Optional[str] = None,
+    archive: Optional[Path] = None,
+    stage: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    """下载/校验/解包/重建 venv 到暂存目录；任何失败都写 ``update.log`` 再抛。"""
+    try:
+        return _prepare_update_impl(
+            result, data_dir=data_dir, archive=archive, stage=stage
+        )
+    except Exception as exc:
+        append_update_log(
+            "prepare",
+            "failed",
+            version=(
+                str(result.get("latest_version"))
+                if isinstance(result, dict) and result.get("latest_version")
+                else None
+            ),
+            error=exc,
+        )
+        raise
+
+
+# --------------------------------------------------------------------------- #
+# b-1081：更新失败落盘、普通启动消费 staged、Windows 外部 helper 切换
+# --------------------------------------------------------------------------- #
+def record_apply_failure(
+    *,
+    version: Optional[str] = None,
+    staged_path: Optional[str] = None,
+    error_type: str = "",
+    message: str = "",
+    traceback_text: str = "",
+    error: Optional[BaseException] = None,
+    log: bool = True,
+) -> dict[str, Any]:
+    """记录一次应用/切换失败：写 ``update.log`` + ``update-state.json.last_apply_error``。
+
+    只增诊断信息，不改 ``staged`` / ``last_applied`` / 安装根：旧版本仍可用、
+    已暂存的新版本仍保留，用户可重试。
+    """
+    exc_type, exc_traceback = _exception_details(error)
+    resolved_type = error_type or exc_type or "UpdateError"
+    resolved_traceback = traceback_text or exc_traceback
+    if not message and isinstance(error, BaseException):
+        message = str(error)
+    entry: dict[str, Any] = {
+        "time": _now_utc(),
+        "version": str(version) if version is not None else None,
+        "path": str(staged_path) if staged_path is not None else None,
+        "error_type": resolved_type,
+        "message": str(message or resolved_type),
+        "traceback": str(resolved_traceback or ""),
+    }
+    log_file: Optional[Path] = None
+    if log:
+        log_file = append_update_log(
+            "apply",
+            "failed",
+            version=entry["version"],
+            error=resolved_type,
+            message=entry["message"],
+            traceback_text=entry["traceback"],
+            details={"staged_path": entry["path"]},
+        )
+    entry["log_path"] = str(log_file) if log_file is not None else str(update_log_path())
+    try:
+        mutate_update_state(lambda state: state.__setitem__("last_apply_error", entry))
+    except Exception as state_exc:  # noqa: BLE001 - 失败记录本身不能再次中断恢复路径
+        append_update_log(
+            "apply",
+            "state_write_failed",
+            version=entry["version"],
+            error=state_exc,
+            message="写入 last_apply_error 失败",
+        )
+    return entry
+
+
+def _launch_process(
+    command: Any,
+    cwd: Any = None,
+    *,
+    phase: str = "launch",
+    version: Optional[str] = None,
+) -> Optional[int]:
+    """在 helper/finalize 进程里另起新版本或回退旧版；不抛异常，只写日志。"""
+    if not isinstance(command, (list, tuple)) or not command:
+        return None
+    argv = [str(item) for item in command if str(item)]
+    if not argv:
+        return None
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd else None,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        # 不用 DETACHED_PROCESS：实测 Windows 上带 DETACHED_PROCESS 的 PowerShell
+        # 子进程会立即以 0 退出而不执行；CREATE_NO_WINDOW + 新进程组即可隐藏并存活。
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - 启动失败只记日志，版本切换本身已完成
+        append_update_log(
+            phase,
+            "launch_failed",
+            version=version,
+            error=exc,
+            details={"command": argv},
+        )
+        return None
+    append_update_log(
+        phase,
+        "launched",
+        version=version,
+        message=f"pid={proc.pid}",
+        details={"command": argv, "cwd": kwargs["cwd"]},
+    )
+    return proc.pid
+
+
+def record_apply_failure_from_result(
+    config: dict[str, Any], result: dict[str, Any]
+) -> dict[str, Any]:
+    """helper 失败模式调用：登记失败详情并尝试拉起回退后的旧版本。"""
+    payload = result if isinstance(result, dict) else {}
+    entry = record_apply_failure(
+        version=payload.get("version") or config.get("staged_version"),
+        staged_path=payload.get("staged_path") or config.get("staged_path"),
+        error_type=str(payload.get("error_type") or "HelperError"),
+        message=str(payload.get("message") or "更新切换失败"),
+        traceback_text=str(payload.get("traceback") or ""),
+    )
+    _launch_process(
+        config.get("launch_command"),
+        config.get("launch_cwd") or config.get("install_dir"),
+        phase="failure",
+        version=str(config.get("staged_version") or ""),
+    )
+    return entry
+
+
+def inspect_staged_update(install_dir: Optional[str] = None) -> dict[str, Any]:
+    """检查 ``update-state.json`` 里的 staged 是否可安全应用（只读，不碰目录）。
+
+    返回 ``state``：``none``（无 staged）/ ``ready``（可应用）/ ``invalid``（缺失、
+    版本不符或过期）；``ready`` 时附带 ``staged`` 原始记录，供 helper / apply 使用。
+    """
+    staged = load_update_state().get("staged")
+    if not isinstance(staged, dict) or not staged:
+        return {"state": "none"}
+    version = str(staged.get("version") or "")
+    raw_path = str(staged.get("path") or "")
+    path = Path(raw_path) if raw_path else None
+    base: dict[str, Any] = {
+        "state": "invalid",
+        "version": version,
+        "path": raw_path,
+        "staged": staged,
+    }
+    if not version or path is None or not path.is_dir():
+        base["reason"] = "staged_missing"
+        base["message"] = "暂存目录不存在或不完整"
+        return base
+    disk_version = read_version_at(path)
+    if not disk_version:
+        base["reason"] = "staged_version_missing"
+        base["message"] = "暂存目录缺少 core/version.py"
+        return base
+    if disk_version != version:
+        base["reason"] = "staged_version_mismatch"
+        base["message"] = f"暂存目录版本 {disk_version} 与状态记录 {version} 不一致"
+        return base
+    install = resolve_install_dir(install_dir)
+    if install is None or not install.is_dir():
+        base["reason"] = "install_missing"
+        base["message"] = "找不到 toxlib 安装目录"
+        return base
+    current = read_version_at(install)
+    is_local = staged.get("source_kind") == "local"
+    if current and not is_local and not is_newer(version, current):
+        base["reason"] = "stale"
+        base["message"] = f"暂存版本 {version} 不高于当前版本 {current}"
+        base["current_version"] = current
+        return base
+    return {
+        "state": "ready",
+        "version": version,
+        "path": str(path),
+        "disk_version": disk_version,
+        "current_version": current,
+        "install_dir": str(install),
+        "staged": staged,
+    }
+
+
+def _restore_file_bytes(path: Path, old: Optional[bytes]) -> None:
+    try:
+        if old is None:
+            if path.exists():
+                path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(old)
+    except OSError:
+        pass
+
+
+def _commit_applied_version(
+    version: str,
+    *,
+    resolved_feedback_ids: Optional[list[Any]] = None,
+    log_phase: str = "apply",
+) -> list[str]:
+    """切换成功后落 ``installer.json`` 与 ``update-state.json``（失败则回滚配置）。
+
+    两处都只在目录切换 + venv 路径重写成功之后调用；状态写失败时把 installer.json
+    恢复原字节，避免再次出现记录版本与安装根 ``core/version.py`` 不一致。
+    """
+    config_file = config_path()
+    try:
+        old_config: Optional[bytes] = config_file.read_bytes()
+    except OSError:
+        old_config = None
+    _write_config_version(str(version))
+    stamp = _now_utc()
+
+    def change(state: dict[str, Any]) -> None:
+        state.pop("staged", None)
+        state.pop("predownload", None)
+        state.pop("last_apply_error", None)
+        state["last_applied"] = {"version": str(version), "applied_at": stamp}
+        # b-672 F1：更新成功后清掉「有新版本」结论，否则角标常亮、关于页一直显示
+        # 旧 current_version（重启后的 24h 节流还会挡住自动重查）。
+        state["last_result"] = {
+            "current_version": str(version),
+            "latest_version": str(version),
+            "update_available": False,
+            "notes": "",
+            "release_notes": "",
+            "checked_at": stamp,
+        }
+
+    try:
+        mutate_update_state(change)
+    except Exception:
+        _restore_file_bytes(config_file, old_config)
+        raise
+
+    # b-712：新版本清单可能带「已解决反馈 id」——切换成功后按 id 自动标。
+    # 字段缺失（老包 / 老清单）或标记失败都静默跳过：版本已经切好了，不能因此判失败。
+    marked: list[str] = []
+    if isinstance(resolved_feedback_ids, list) and resolved_feedback_ids:
+        try:
+            marked = mark_feedback_resolved(resolved_feedback_ids)["updated"]
+        except Exception:  # noqa: BLE001 - 反馈标记失败不阻断更新
+            marked = []
+    append_update_log(
+        log_phase,
+        "state_committed",
+        version=str(version),
+        details={"marked_feedback": len(marked)},
+    )
+    return marked
+
+
+def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
+    """Windows helper 完成目录交换后调用（跑在新安装根之外的临时 Python 脚本里）。
+
+    校验安装根 ``core/version.py`` → 重写 venv 路径（staging → install）→ 仅在
+    成功后写 installer.json 与 update-state → 清理空 staging 根 → 拉起新版本。
+    任何一步抛错都会让 PowerShell helper 把目录回滚并把暂存版本挪回原 staged 路径。
+    """
+    install = Path(str(config.get("install_dir") or ""))
+    staged_path = Path(str(config.get("staged_path") or ""))
+    latest = str(config.get("staged_version") or "")
+    if not install.is_dir():
+        raise UpdateError(
+            "E_UPDATE_INSTALL", f"安装目录不存在：{install}", details={"install_dir": str(install)}
+        )
+    installed = read_version_at(install)
+    if not installed:
+        raise UpdateError(
+            "E_UPDATE_INSTALL",
+            "安装目录缺少 core/version.py，无法确认新版本",
+            details={"install_dir": str(install)},
+        )
+    if latest and installed != latest:
+        raise UpdateError(
+            "E_UPDATE_VERSION_MISMATCH",
+            f"安装目录版本 {installed} 与暂存版本 {latest} 不一致",
+            details={"install_dir": str(install), "installed_version": installed, "staged_version": latest},
+        )
+    append_update_log("finalize", "start", version=installed, details={"install_dir": str(install)})
+    _relocate_venv(install / ".venv", staged_path, install)
+    append_update_log("finalize", "venv_relocated", version=installed)
+    resolved_ids = config.get("resolved_feedback_ids")
+    if not isinstance(resolved_ids, list):
+        staged_state = load_update_state().get("staged")
+        resolved_ids = (
+            staged_state.get("resolved_feedback_ids")
+            if isinstance(staged_state, dict)
+            else None
+        )
+    marked = _commit_applied_version(
+        str(installed), resolved_feedback_ids=resolved_ids, log_phase="finalize"
+    )
+    try:
+        staging_root(install).rmdir()
+    except OSError:
+        pass
+    _launch_process(
+        config.get("launch_command"),
+        config.get("launch_cwd") or str(install),
+        phase="launch",
+        version=str(installed),
+    )
+    return {
+        "updated": True,
+        "version": str(installed),
+        "backup_dir": config.get("backup_dir"),
+        "pending_apply": False,
+        "resolved_feedback_ids": marked,
+    }
+
+
+_WINDOWS_HELPER_PS1 = r'''param(
+    [Parameter(Mandatory = $true)][string]$ConfigPath
+)
+
+$ErrorActionPreference = 'Stop'
+$script:LogPath = ''
+$script:LogMaxBytes = 2097152
+$script:BundleDir = ''
+$script:LockPath = ''
+$script:Version = ''
+$script:Config = $null
+
+function Write-UpdateLog {
+    param(
+        [string]$Phase,
+        [string]$Event,
+        [string]$Message = '',
+        [string]$ErrorType = '',
+        [string]$Traceback = ''
+    )
+    try {
+        $entry = [ordered]@{
+            time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            phase = $Phase
+            event = $Event
+            version = $script:Version
+            pid = $PID
+        }
+        if ($Message) { $entry.message = $Message }
+        if ($ErrorType) { $entry.error_type = $ErrorType }
+        if ($Traceback) { $entry.traceback = $Traceback }
+        if ($script:LogPath) {
+            $line = ($entry | ConvertTo-Json -Compress -Depth 6) + "`n"
+            $lineBytes = (New-Object System.Text.UTF8Encoding($false)).GetByteCount($line)
+            try {
+                if (Test-Path -LiteralPath $script:LogPath -PathType Leaf) {
+                    $item = Get-Item -LiteralPath $script:LogPath -ErrorAction Stop
+                    if (($item.Length + $lineBytes) -gt $script:LogMaxBytes) {
+                        for ($index = 2; $index -gt 1; $index--) {
+                            $src = $script:LogPath + '.' + ($index - 1)
+                            $dst = $script:LogPath + '.' + $index
+                            if (Test-Path -LiteralPath $src) {
+                                Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction SilentlyContinue
+                            }
+                        }
+                        Move-Item -LiteralPath $script:LogPath -Destination ($script:LogPath + '.1') -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            } catch { }
+            [System.IO.File]::AppendAllText(
+                $script:LogPath,
+                $line,
+                (New-Object System.Text.UTF8Encoding($false))
+            )
+        }
+    } catch { }
+}
+
+function Move-DirectoryWithRetry {
+    param(
+        [string]$Source,
+        [string]$Destination,
+        [int]$TimeoutSeconds = 60
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $delay = 200
+    while ($true) {
+        try {
+            [System.IO.Directory]::Move($Source, $Destination)
+            return
+        } catch {
+            if ((Get-Date) -ge $deadline) { throw }
+            Start-Sleep -Milliseconds $delay
+            if ($delay -lt 2000) { $delay = $delay * 2 }
+        }
+    }
+}
+
+function Remove-PathWithRetry {
+    param(
+        [string]$Target,
+        [int]$TimeoutSeconds = 60
+    )
+    if (-not (Test-Path -LiteralPath $Target)) { return }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $delay = 200
+    while ($true) {
+        try {
+            Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction Stop
+            return
+        } catch {
+            if ((Get-Date) -ge $deadline) { throw }
+            Start-Sleep -Milliseconds $delay
+            if ($delay -lt 2000) { $delay = $delay * 2 }
+        }
+    }
+}
+
+function Get-InstallPython {
+    param([string]$Root)
+    # b-1082：优先 .venv（已装 matplotlib 等分析依赖），裸 .python 只作兜底。
+    $candidates = @(
+        (Join-Path $Root '.venv\Scripts\python.exe'),
+        (Join-Path $Root '.python\python.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+function Get-DirectoryVersion {
+    param([string]$Root)
+    $versionFile = Join-Path $Root 'core\version.py'
+    if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) { return '' }
+    try {
+        $text = [System.IO.File]::ReadAllText($versionFile, [System.Text.Encoding]::UTF8)
+        if ($text -match 'TOOL_VERSION_NUMBER\s*=\s*["'']([^"'']+)["'']') {
+            return [string]$Matches[1]
+        }
+    } catch { }
+    return ''
+}
+
+function Remove-HelperLock {
+    if ($script:LockPath) {
+        try {
+            if (Test-Path -LiteralPath $script:LockPath -PathType Leaf) {
+                Remove-Item -LiteralPath $script:LockPath -Force -ErrorAction SilentlyContinue
+            }
+        } catch { }
+    }
+}
+
+function Cleanup-HelperBundle {
+    if ($script:BundleDir) {
+        try {
+            Remove-PathWithRetry -Target $script:BundleDir -TimeoutSeconds 15
+        } catch { }
+    }
+}
+
+function Invoke-Finalizer {
+    param(
+        [string]$Mode,
+        [string]$Root,
+        [string]$ResultPath
+    )
+    $candidates = @()
+    if ($script:Config.python_exe_override) {
+        $overridePath = [string]$script:Config.python_exe_override
+        if (Test-Path -LiteralPath $overridePath -PathType Leaf) {
+            $candidates += $overridePath
+        }
+    }
+    foreach ($relative in @('.venv\Scripts\python.exe', '.python\python.exe')) {
+        $candidatePath = Join-Path $Root $relative
+        if ((Test-Path -LiteralPath $candidatePath -PathType Leaf) -and ($candidates -notcontains $candidatePath)) {
+            $candidates += $candidatePath
+        }
+    }
+    if ($candidates.Count -eq 0) {
+        Write-UpdateLog 'finalize' 'python_missing' ("root=" + $Root)
+        return -1
+    }
+    $lastCode = 1
+    foreach ($python in $candidates) {
+        $argsList = @('-I', [string]$script:Config.finalize_script, $Mode, $ConfigPath)
+        if ($ResultPath) { $argsList += $ResultPath }
+        $previous = $ErrorActionPreference
+        $code = 1
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $python @argsList 2>&1 | Out-Null
+            $code = $LASTEXITCODE
+        } catch {
+            Write-UpdateLog 'finalize' 'python_error' $_.Exception.Message $_.Exception.GetType().FullName $_.Exception.ToString()
+            $code = 1
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($code -eq 0) { return 0 }
+        $lastCode = $code
+        if (($Mode -eq 'apply') -and (Test-Path -LiteralPath ([string]$script:Config.result_path) -PathType Leaf)) {
+            return $code
+        }
+        Write-UpdateLog 'finalize' 'python_failed' ("python=" + $python + ";code=" + $code)
+    }
+    return $lastCode
+}
+
+try {
+    $rawConfig = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+    $script:Config = $rawConfig | ConvertFrom-Json
+} catch {
+    exit 2
+}
+
+$script:LogPath = [string]$script:Config.log_path
+if ($script:Config.log_max_bytes) { $script:LogMaxBytes = [int]$script:Config.log_max_bytes }
+$script:BundleDir = [string]$script:Config.bundle_dir
+$script:LockPath = [string]$script:Config.lock_path
+$script:Version = [string]$script:Config.staged_version
+$install = [string]$script:Config.install_dir
+$staged = [string]$script:Config.staged_path
+$versions = [string]$script:Config.versions_dir
+$backup = [string]$script:Config.backup_dir
+$failed = [string]$script:Config.failed_dir
+$resultPath = [string]$script:Config.result_path
+$oldPid = 0
+if ($script:Config.pid) { $oldPid = [int]$script:Config.pid }
+
+Write-UpdateLog 'helper' 'start' ("config=" + $ConfigPath)
+
+$installedVersion = Get-DirectoryVersion -Root $install
+if ((-not (Test-Path -LiteralPath $staged)) -and ($installedVersion -eq $script:Version)) {
+    Write-UpdateLog 'helper' 'already_applied' ("install=" + $install + ";version=" + $installedVersion)
+    Remove-HelperLock
+    Cleanup-HelperBundle
+    exit 0
+}
+
+if ($oldPid -gt 0) {
+    $timeout = 120
+    if ($script:Config.wait_timeout_seconds) {
+        $timeout = [int]$script:Config.wait_timeout_seconds
+    }
+    $deadline = (Get-Date).AddSeconds($timeout)
+    Write-UpdateLog 'helper' 'wait_pid' ("pid=" + $oldPid)
+    while ($true) {
+        $proc = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+        if (-not $proc) { break }
+        if ((Get-Date) -ge $deadline) {
+            Write-UpdateLog 'helper' 'failed' 'timeout waiting for old process' 'TimeoutError'
+            Remove-HelperLock
+            Cleanup-HelperBundle
+            exit 3
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    Start-Sleep -Milliseconds 400
+}
+
+$movedOld = $false
+$movedNew = $false
+
+try {
+    Write-UpdateLog 'swap' 'start' ("install=" + $install + ";staged=" + $staged + ";backup=" + $backup)
+    if (Test-Path -LiteralPath $versions) {
+        $versionsItem = Get-Item -LiteralPath $versions -Force
+        if ($versionsItem.PSIsContainer) {
+            $children = @(Get-ChildItem -LiteralPath $versions -Force)
+            foreach ($child in $children) {
+                Remove-PathWithRetry -Target $child.FullName
+            }
+        } else {
+            Remove-PathWithRetry -Target $versions
+        }
+    }
+    if (-not (Test-Path -LiteralPath $versions -PathType Container)) {
+        [System.IO.Directory]::CreateDirectory($versions) | Out-Null
+    }
+    if (Test-Path -LiteralPath $backup) {
+        Remove-PathWithRetry -Target $backup
+    }
+    Move-DirectoryWithRetry -Source $install -Destination $backup -TimeoutSeconds 60
+    $movedOld = $true
+    Write-UpdateLog 'swap' 'old_moved' ("backup=" + $backup)
+    Move-DirectoryWithRetry -Source $staged -Destination $install -TimeoutSeconds 60
+    $movedNew = $true
+    Write-UpdateLog 'swap' 'staged_moved' ("install=" + $install)
+    $code = Invoke-Finalizer -Mode 'apply' -Root $install -ResultPath ''
+    Write-UpdateLog 'finalize' 'exit' ("code=" + $code)
+    if ($code -ne 0) {
+        $detailMessage = "finalize failed with exit code " + $code
+        $detailType = 'FinalizeError'
+        $detailTraceback = ''
+        if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
+            try {
+                $detail = [System.IO.File]::ReadAllText($resultPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($detail.message) { $detailMessage = [string]$detail.message }
+                if ($detail.error_type) { $detailType = [string]$detail.error_type }
+                if ($detail.traceback) { $detailTraceback = [string]$detail.traceback }
+            } catch { }
+        }
+        Write-UpdateLog 'finalize' 'failed' $detailMessage $detailType $detailTraceback
+        throw ("finalize failed with exit code " + $code + ": " + $detailMessage)
+    }
+    Write-UpdateLog 'helper' 'done' 'update applied'
+    Remove-HelperLock
+    Cleanup-HelperBundle
+    exit 0
+} catch {
+    $err = $_
+    $errorMessage = $err.Exception.Message
+    $errorType = $err.Exception.GetType().FullName
+    $errorTraceback = $err.Exception.ToString()
+    Write-UpdateLog 'swap' 'failed' $errorMessage $errorType $errorTraceback
+}
+
+if ($movedNew -and (Test-Path -LiteralPath $install)) {
+    try {
+        $stagedParent = Split-Path -Parent $staged
+        if ($stagedParent -and (-not (Test-Path -LiteralPath $stagedParent))) {
+            [System.IO.Directory]::CreateDirectory($stagedParent) | Out-Null
+        }
+        if (Test-Path -LiteralPath $staged) {
+            Remove-PathWithRetry -Target $staged
+        }
+        Move-DirectoryWithRetry -Source $install -Destination $staged -TimeoutSeconds 60
+        Write-UpdateLog 'rollback' 'staged_restored' ("path=" + $staged)
+    } catch {
+        $rb = $_
+        Write-UpdateLog 'rollback' 'staged_restore_failed' $rb.Exception.Message $rb.Exception.GetType().FullName $rb.Exception.ToString()
+        try {
+            if (Test-Path -LiteralPath $failed) {
+                Remove-PathWithRetry -Target $failed
+            }
+            Move-DirectoryWithRetry -Source $install -Destination $failed -TimeoutSeconds 60
+            Write-UpdateLog 'rollback' 'new_moved_to_failed' ("path=" + $failed)
+        } catch {
+            $rb2 = $_
+            Write-UpdateLog 'rollback' 'failed_move_failed' $rb2.Exception.Message $rb2.Exception.GetType().FullName $rb2.Exception.ToString()
+        }
+    }
+}
+
+if ($movedOld) {
+    try {
+        if (Test-Path -LiteralPath $install) {
+            Write-UpdateLog 'rollback' 'install_still_exists' ("path=" + $install)
+        } else {
+            Move-DirectoryWithRetry -Source $backup -Destination $install -TimeoutSeconds 60
+            Write-UpdateLog 'rollback' 'old_restored' ("path=" + $install)
+        }
+    } catch {
+        $rb3 = $_
+        Write-UpdateLog 'rollback' 'old_restore_failed' $rb3.Exception.Message $rb3.Exception.GetType().FullName $rb3.Exception.ToString()
+    }
+}
+
+if (-not (Test-Path -LiteralPath $resultPath)) {
+    try {
+        $failureRecord = [ordered]@{
+            ok = $false
+            error_type = $errorType
+            message = $errorMessage
+            traceback = $errorTraceback
+            version = $script:Version
+            staged_path = $staged
+        }
+        [System.IO.File]::WriteAllText(
+            $resultPath,
+            ($failureRecord | ConvertTo-Json -Depth 8),
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+    } catch {
+        Write-UpdateLog 'helper' 'result_write_failed' $_.Exception.Message $_.Exception.GetType().FullName $_.Exception.ToString()
+    }
+}
+
+$failureRoot = $install
+if (-not (Test-Path -LiteralPath $failureRoot)) {
+    if (Test-Path -LiteralPath $backup) { $failureRoot = $backup }
+}
+$failureCode = Invoke-Finalizer -Mode 'failure' -Root $failureRoot -ResultPath $resultPath
+Write-UpdateLog 'helper' 'failure_recorded' ("code=" + $failureCode)
+Remove-HelperLock
+Cleanup-HelperBundle
+exit 1
+'''
+
+
+_FINALIZE_PY = r'''import json
+import sys
+import traceback
+from pathlib import Path
+
+
+def _write_result(path, payload):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def main():
+    if len(sys.argv) < 3:
+        return 2
+    mode = sys.argv[1]
+    config_path = Path(sys.argv[2])
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return 2
+    result_path = Path(str(config.get("result_path") or ""))
+    install = Path(str(config.get("install_dir") or ""))
+    sys.path.insert(0, str(install))
+    try:
+        from adapters import updater
+    except Exception as exc:
+        _write_result(
+            result_path,
+            {
+                "ok": False,
+                "error_type": type(exc).__name__,
+                "message": "导入更新器失败：" + str(exc),
+                "traceback": traceback.format_exc(),
+                "version": config.get("staged_version"),
+                "staged_path": config.get("staged_path"),
+            },
+        )
+        return 1
+    try:
+        if config.get("state_home") and hasattr(updater, "set_state_home_override"):
+            updater.set_state_home_override(config.get("state_home"))
+    except Exception:
+        pass
+    if mode == "apply":
+        try:
+            outcome = updater.finalize_applied_update(config)
+        except BaseException as exc:
+            tb = traceback.format_exc()
+            try:
+                updater.append_update_log(
+                    "finalize",
+                    "failed",
+                    version=config.get("staged_version"),
+                    error=type(exc).__name__,
+                    message=str(exc),
+                    traceback_text=tb,
+                )
+            except Exception:
+                pass
+            _write_result(
+                result_path,
+                {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback": tb,
+                    "version": config.get("staged_version"),
+                    "staged_path": config.get("staged_path"),
+                },
+            )
+            return 1
+        _write_result(
+            result_path,
+            {
+                "ok": True,
+                "version": config.get("staged_version"),
+                "staged_path": config.get("staged_path"),
+                "result": outcome,
+            },
+        )
+        return 0
+    if mode == "failure":
+        source = Path(sys.argv[3]) if len(sys.argv) > 3 else result_path
+        try:
+            payload = json.loads(source.read_text(encoding="utf-8"))
+        except Exception:
+            payload = {
+                "error_type": "HelperError",
+                "message": "更新切换失败且没有错误详情",
+                "traceback": "",
+                "version": config.get("staged_version"),
+                "staged_path": config.get("staged_path"),
+            }
+        try:
+            updater.record_apply_failure_from_result(config, payload)
+        except Exception as exc:
+            try:
+                updater.append_update_log(
+                    "failure",
+                    "record_failed",
+                    version=config.get("staged_version"),
+                    error=exc,
+                )
+            except Exception:
+                pass
+            return 1
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _find_powershell() -> Optional[str]:
+    system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidates = [
+        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        Path(system_root) / "Sysnative" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+    ]
+    for name in ("powershell.exe", "pwsh.exe", "pwsh"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def _helper_lock_path() -> Path:
+    return state_home_dir() / UPDATE_HELPER_LOCK_NAME
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程是否仍在运行（b-1082：释放陈旧 helper 锁用）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            kernel32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001 - 查不到按不存活处理，交给时间宽限
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _helper_lock_is_stale(lock_path: Path) -> bool:
+    try:
+        stat = lock_path.stat()
+    except OSError:
+        return True
+    age = time.time() - stat.st_mtime
+    if age > UPDATE_HELPER_LOCK_STALE_SECONDS:
+        return True
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return age > 2.0
+    if not isinstance(data, dict):
+        return age > 2.0
+    pid = data.get("helper_pid") or data.get("spawn_pid")
+    if not pid:
+        return age > 2.0
+    if _pid_alive(int(pid)):
+        return False
+    return age > 2.0
+
+
+def _acquire_helper_lock(lock_path: Path) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"spawn_pid": os.getpid(), "time": _now_utc()}
+    for attempt in range(2):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if attempt == 0 and _helper_lock_is_stale(lock_path):
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                continue
+            raise UpdateError(
+                "E_UPDATE_HELPER_BUSY",
+                "已有更新切换 helper 正在运行，拒绝重复启动",
+                hint=f"等待当前更新完成；如确认卡死可删除锁文件 {lock_path}",
+                details={"lock_path": str(lock_path)},
+            ) from None
+        try:
+            os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        finally:
+            os.close(fd)
+        return
+
+
+def _update_helper_lock(lock_path: Path, payload: dict[str, Any]) -> None:
+    try:
+        lock_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _release_helper_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
+def _write_helper_bundle(
+    install: Path,
+    staged: dict[str, Any],
+    current_version: str,
+    *,
+    launch_command: Optional[list[str]],
+    launch_cwd: Optional[str],
+    old_pid: Optional[int],
+    python_exe: Optional[str] = None,
+    lock_path: Optional[Path] = None,
+) -> tuple[Path, Path, Path]:
+    """在安装目录之外写 helper 脚本 / finalize 脚本 / 配置，返回 (config, script, bundle)。"""
+    install_resolved = install.resolve()
+    temp_root = Path(tempfile.gettempdir())
+    try:
+        temp_root.resolve().relative_to(install_resolved)
+        raise UpdateError(
+            "E_UPDATE_HELPER",
+            "临时目录位于安装目录内，无法放置外部更新 helper",
+            hint="把 TEMP/TMP 指到安装目录之外",
+            details={"temp_dir": str(temp_root), "install_dir": str(install_resolved)},
+        )
+    except ValueError:
+        pass
+    bundle = Path(tempfile.mkdtemp(prefix=UPDATE_HELPER_PREFIX, dir=str(temp_root)))
+    try:
+        bundle.resolve().relative_to(install_resolved)
+        raise UpdateError(
+            "E_UPDATE_HELPER",
+            "更新 helper 临时目录落在安装目录内，拒绝继续",
+            details={"bundle": str(bundle), "install_dir": str(install_resolved)},
+        )
+    except ValueError:
+        pass
+
+    staged_path = Path(str(staged.get("path") or ""))
+    staged_version = str(staged.get("version") or "")
+    versions = versions_dir(install)
+    backup = versions / _safe_label(current_version)
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    failed = versions / f"failed-{_safe_label(current_version)}-{stamp}"
+    ps1_path = bundle / "apply_update.ps1"
+    finalize_path = bundle / "finalize_update.py"
+    config_path = bundle / "config.json"
+    result_path = bundle / "result.json"
+    resolved_ids = staged.get("resolved_feedback_ids")
+    if not isinstance(resolved_ids, list):
+        resolved_ids = []
+    config = {
+        "install_dir": str(install),
+        "staged_path": str(staged_path),
+        "staged_version": staged_version,
+        "current_version": current_version,
+        "versions_dir": str(versions),
+        "backup_dir": str(backup),
+        "failed_dir": str(failed),
+        "pid": int(old_pid) if old_pid else 0,
+        "wait_timeout_seconds": 120,
+        "log_path": str(update_log_path()),
+        "log_max_bytes": int(UPDATE_LOG_MAX_BYTES),
+        "bundle_dir": str(bundle),
+        "lock_path": str(lock_path or _helper_lock_path()),
+        "state_home": str(state_home_dir()),
+        "finalize_script": str(finalize_path),
+        "result_path": str(result_path),
+        "launch_command": [str(item) for item in (launch_command or [])],
+        "launch_cwd": str(launch_cwd) if launch_cwd else str(install),
+        "python_exe_override": str(python_exe) if python_exe else "",
+        "resolved_feedback_ids": resolved_ids,
+    }
+    try:
+        ps1_path.write_text(_WINDOWS_HELPER_PS1, encoding="utf-8-sig")
+        finalize_path.write_text(_FINALIZE_PY, encoding="utf-8")
+        config_path.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    except Exception:
+        shutil.rmtree(bundle, ignore_errors=True)
+        raise
+    return config_path, ps1_path, bundle
+
+
+def spawn_windows_apply_helper(
     *,
     install_dir: Optional[str] = None,
     staged: Optional[dict[str, Any]] = None,
-    stage: Optional[ProgressFn] = None,
+    launch_command: Optional[list[str]] = None,
+    launch_cwd: Optional[str] = None,
+    old_pid: Optional[int] = None,
+    python_exe: Optional[str] = None,
+    wait: bool = False,
 ) -> dict[str, Any]:
-    """进程退出后调用：把暂存目录 rename 成安装目录，旧目录移入 ``-versions``。
+    """在安装目录外启动 PowerShell helper：等旧 PID 退出 → 交换目录 → 回滚/拉起。
 
-    运行中**不要**调用（会换掉自身源码目录）；只在 ``__main__`` 关掉服务后、
-    重新拉起之前执行。
+    运行中进程绝不自己 rename 安装根。``wait=True`` 仅用于测试（等待 helper 退出），
+    生产路径立即返回，由 helper 独立完成切换并拉起新版本。
     """
+    if os.name != "nt":
+        raise UpdateError(
+            "E_UPDATE_HELPER", "外部更新 helper 仅在 Windows 上使用"
+        )
+    config = load_config()
+    install = resolve_install_dir(install_dir)
+    if install is None or not install.is_dir():
+        raise UpdateError(
+            "E_UPDATE_NOT_INSTALLED",
+            "找不到 toxlib 安装目录，无法启动更新切换 helper",
+            hint="设置 TOXLIB_HOME / TOXLIB_INSTALL_DIR 指向安装根，或重新运行安装器",
+        )
+    if staged is None:
+        staged = inspect_staged_update(str(install)).get("staged") or {}
+    if not isinstance(staged, dict) or not staged:
+        raise UpdateError(
+            "E_UPDATE_STAGED",
+            "没有可应用的暂存更新",
+            hint="先在设置 → 关于里点「立即更新」",
+        )
+    staged_path = Path(str(staged.get("path") or ""))
+    staged_version = str(staged.get("version") or "")
+    if not staged_version or not staged_path.is_dir():
+        raise UpdateError(
+            "E_UPDATE_STAGED",
+            "暂存更新目录不存在或缺少版本号",
+            details={"staged": staged},
+        )
+    staged_disk_version = read_version_at(staged_path)
+    if not staged_disk_version or staged_disk_version != staged_version:
+        raise UpdateError(
+            "E_UPDATE_STAGED",
+            f"暂存目录版本 {staged_disk_version or '缺失'} 与记录 {staged_version} 不一致",
+            hint="重新在设置 → 关于里点「立即更新」",
+            details={"staged": staged, "disk_version": staged_disk_version},
+        )
+    powershell = _find_powershell()
+    if not powershell:
+        raise UpdateError(
+            "E_UPDATE_HELPER",
+            "找不到 PowerShell，无法启动外部更新切换 helper",
+            hint="确认系统自带 Windows PowerShell 可用",
+        )
+    lock_path = _helper_lock_path()
+    _acquire_helper_lock(lock_path)
+    bundle: Optional[Path] = None
+    launched = False
+    try:
+        current_version = read_version_at(install) or str(config.get("version") or "unknown")
+        config_path, script_path, bundle = _write_helper_bundle(
+            install,
+            staged,
+            current_version,
+            launch_command=launch_command,
+            launch_cwd=launch_cwd,
+            old_pid=old_pid,
+            python_exe=python_exe,
+            lock_path=lock_path,
+        )
+        append_update_log(
+            "helper",
+            "spawn",
+            version=staged_version,
+            details={
+                "install_dir": str(install),
+                "staged_path": str(staged_path),
+                "old_pid": int(old_pid) if old_pid else 0,
+                "helper": str(script_path),
+            },
+        )
+        command = [
+            powershell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(script_path),
+            str(config_path),
+        ]
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=str(Path(tempfile.gettempdir())),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creationflags,
+            )
+        except Exception as exc:
+            append_update_log(
+                "helper",
+                "spawn_failed",
+                version=staged_version,
+                error=exc,
+                details={"helper": str(script_path)},
+            )
+            raise UpdateError(
+                "E_UPDATE_HELPER",
+                f"启动外部更新切换 helper 失败：{exc}",
+                hint=f"确认临时目录可写并查看更新日志 {update_log_path()}",
+                details={"error": str(exc), "helper": str(script_path)},
+            ) from exc
+        launched = True
+        _update_helper_lock(
+            lock_path,
+            {
+                "spawn_pid": os.getpid(),
+                "helper_pid": proc.pid,
+                "version": staged_version,
+                "time": _now_utc(),
+            },
+        )
+        if wait:
+            try:
+                proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                pass
+        append_update_log(
+            "helper",
+            "spawned",
+            version=staged_version,
+            message=f"pid={proc.pid}",
+            details={"helper": str(script_path), "config": str(config_path)},
+        )
+        return {
+            "spawned": True,
+            "pid": proc.pid,
+            "version": staged_version,
+            "helper": str(script_path),
+            "config": str(config_path),
+            "bundle": str(bundle),
+            "lock": str(lock_path),
+            "result": str(Path(config_path).with_name("result.json")),
+            "log": str(update_log_path()),
+        }
+    except Exception:
+        if not launched:
+            _release_helper_lock(lock_path)
+            if bundle is not None:
+                shutil.rmtree(bundle, ignore_errors=True)
+        raise
+
+
+def _apply_staged_inner(
+    *,
+    install_dir: Optional[str],
+    staged: Optional[dict[str, Any]],
+    stage: Optional[ProgressFn],
+) -> dict[str, Any]:
     emit = stage or (lambda _message: None)
     config = load_config()
     install = resolve_install_dir(install_dir)
@@ -1526,6 +2946,7 @@ def apply_staged(
     backup = versions / _safe_label(current)
     emit("切换版本")
     moved = False
+    restored_staged = False
     # b-925：本进程 CWD 被改动前的原值（None = 从未改动）。finally 里恢复——
     # CLI 调用方在 apply 之后还要继续跑，不能把它的 CWD 留在临时目录。
     cwd_before: Optional[str] = None
@@ -1561,15 +2982,28 @@ def apply_staged(
         moved = True
         rename_dir(target, install)
         _relocate_venv(install / ".venv", target, install)
-        _write_config_version(str(latest))
+        marked = _commit_applied_version(
+            str(latest),
+            resolved_feedback_ids=(
+                staged.get("resolved_feedback_ids") if isinstance(staged, dict) else None
+            ),
+        )
     except Exception as exc:  # noqa: BLE001 - 统一回滚后按 UpdateError 抛
         if moved:
             emit("切换失败，回滚到旧版本")
             # 新根先挪开（不删除：万一它里面有锁，删除会再失败一次），再把旧版挪回。
+            # b-1081：优先把新根挪回原暂存路径，保证暂存目录不被破坏、可直接重试；
+            # 原路径也移不动时才落到 -versions/failed-<旧版> 保留现场。
             failed = versions / f"failed-{_safe_label(current)}"
             try:
                 if install.exists():
-                    rename_dir(install, failed)
+                    try:
+                        rename_dir(install, target)
+                        restored_staged = True
+                    except Exception:  # noqa: BLE001 - 回退到失败目录留存现场
+                        if failed.exists():
+                            shutil.rmtree(failed, ignore_errors=True)
+                        rename_dir(install, failed)
                 rename_dir(backup, install)
             except Exception as rollback_error:  # noqa: BLE001
                 raise UpdateError(
@@ -1583,6 +3017,7 @@ def apply_staged(
                         "failed_dir": str(failed),
                         "error": str(exc),
                         "rollback_error": str(rollback_error),
+                        "staged_restored": restored_staged,
                     },
                 ) from exc
             # 只有真回滚成功才允许说「已回滚」。
@@ -1591,7 +3026,7 @@ def apply_staged(
             raise UpdateError(
                 "E_UPDATE_INSTALL",
                 f"切换版本失败，已回滚：{exc}",
-                details={"error": str(exc)},
+                details={"error": str(exc), "staged_restored": restored_staged},
             ) from exc
         # moved=False：旧安装根原封未动（rename 失败，或 _prune_versions 就失败了）。
         if isinstance(exc, UpdateError):
@@ -1609,31 +3044,6 @@ def apply_staged(
                 # 原 CWD 落在被换掉的旧根子目录里 → 退回临时目录，不让调用方卡死。
                 os.chdir(tempfile.gettempdir())
 
-    def change(state: dict[str, Any]) -> None:
-        state.pop("staged", None)
-        state.pop("predownload", None)
-        state["last_applied"] = {"version": str(latest), "applied_at": _now_utc()}
-        # b-672 F1：更新成功后清掉「有新版本」结论，否则角标常亮、关于页一直显示
-        # 旧 current_version（重启后的 24h 节流还会挡住自动重查）。
-        state["last_result"] = {
-            "current_version": str(latest),
-            "latest_version": str(latest),
-            "update_available": False,
-            "notes": "",
-            "release_notes": "",
-            "checked_at": _now_utc(),
-        }
-
-    mutate_update_state(change)
-    # b-712：新版本清单可能带「已解决反馈 id」——切换成功后按 id 自动标。
-    # 字段缺失（老包 / 老清单）或标记失败都静默跳过：版本已经切好了，不能因此判失败。
-    marked: list[str] = []
-    resolved_ids = staged.get("resolved_feedback_ids") if isinstance(staged, dict) else None
-    if isinstance(resolved_ids, list) and resolved_ids:
-        try:
-            marked = mark_feedback_resolved(resolved_ids)["updated"]
-        except Exception:  # noqa: BLE001 - 反馈标记失败不阻断更新
-            marked = []
     try:
         staging_root(install).rmdir()
     except OSError:
@@ -1645,6 +3055,57 @@ def apply_staged(
         "pending_apply": False,
         "resolved_feedback_ids": marked,
     }
+
+
+def apply_staged(
+    *,
+    install_dir: Optional[str] = None,
+    staged: Optional[dict[str, Any]] = None,
+    stage: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    """进程退出后调用：把暂存目录 rename 成安装目录，旧目录移入 ``-versions``。
+
+    Windows 上运行中的软件内更新不再直接调用本函数改名自身安装根，而是由
+    :func:`spawn_windows_apply_helper` 放在安装目录外的 PowerShell helper 执行；
+    本函数保留给 POSIX 路径、CLI / 测试与 helper 失败模式下的核心切换语义。
+    """
+    staged_for_log = staged
+    if staged_for_log is None:
+        raw = load_update_state().get("staged")
+        if isinstance(raw, dict):
+            staged_for_log = raw
+    log_version = (
+        str(staged_for_log.get("version"))
+        if isinstance(staged_for_log, dict) and staged_for_log.get("version")
+        else None
+    )
+    log_path = (
+        str(staged_for_log.get("path"))
+        if isinstance(staged_for_log, dict) and staged_for_log.get("path")
+        else None
+    )
+    append_update_log(
+        "apply",
+        "start",
+        version=log_version,
+        details={"install_dir": str(install_dir or ""), "staged_path": log_path or ""},
+    )
+    try:
+        result = _apply_staged_inner(install_dir=install_dir, staged=staged, stage=stage)
+    except Exception as exc:
+        record_apply_failure(
+            version=log_version,
+            staged_path=log_path,
+            error=exc,
+        )
+        raise
+    append_update_log(
+        "apply",
+        "success",
+        version=result.get("version"),
+        details={"backup_dir": result.get("backup_dir")},
+    )
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -1920,6 +3381,69 @@ def _run_local_directory_update(
     )
 
 
+def _path_within(child: Path, root: Path) -> bool:
+    try:
+        child.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_self_install(install: Path) -> bool:
+    """当前进程的代码/解释器是否就在目标安装根内（b-1082，Windows CLI 判断）。
+
+    只有进程自己跑在安装根里才必须把切换交给外部 helper；源码仓测试 / 从
+    别处对另一安装根操作仍走原 apply_staged。
+    """
+    candidates: list[Path] = [Path(__file__).resolve()]
+    try:
+        if sys.executable:
+            candidates.append(Path(sys.executable).resolve())
+    except OSError:
+        pass
+    try:
+        candidates.append(Path(sys.prefix).resolve())
+    except OSError:
+        pass
+    return any(_path_within(candidate, install) for candidate in candidates)
+
+
+def _persist_staged_before_helper(
+    staged: dict[str, Any], version: str, archive: Optional[Path | str] = None
+) -> None:
+    """启动 helper 前把 staged 落进活跃 update-state（失败时状态/重试仍可见）。"""
+
+    def change(state: dict[str, Any]) -> None:
+        state["staged"] = staged
+        state.pop("last_apply_error", None)
+        if archive is not None:
+            state["predownload"] = {
+                "version": version,
+                "state": "downloaded",
+                "archive": str(archive),
+                "at": _now_utc(),
+            }
+
+    mutate_update_state(change)
+
+
+def _spawn_self_install_helper(
+    install: Path,
+    staged: dict[str, Any],
+    version: str,
+    archive: Optional[Path | str] = None,
+) -> dict[str, Any]:
+    """Windows 进程内自更新（CLI 等）改走外部 helper：先落 staged 再起 helper。"""
+    _persist_staged_before_helper(staged, version, archive=archive)
+    return spawn_windows_apply_helper(
+        install_dir=str(install),
+        staged=staged,
+        launch_command=[],
+        launch_cwd=str(install),
+        old_pid=os.getpid(),
+    )
+
+
 def _run_local_package_update(
     path: Path,
     *,
@@ -2016,6 +3540,7 @@ def _run_local_package_update(
 
         def change(state: dict[str, Any]) -> None:
             state["staged"] = result["staged"]
+            state.pop("last_apply_error", None)
             state["predownload"] = {
                 "version": version,
                 "state": "downloaded",
@@ -2025,6 +3550,21 @@ def _run_local_package_update(
 
         mutate_update_state(change)
         result["notes"] = f"已准备好 {version}，重启后生效"
+        return result
+    if os.name == "nt" and _is_self_install(resolved_install):
+        helper = _spawn_self_install_helper(
+            resolved_install, result["staged"], version, archive=path
+        )
+        result.update(
+            {
+                "updated": False,
+                "pending_apply": True,
+                "defer_apply": False,
+                "helper": helper,
+                "notes": f"已准备好 {version}，将由外部 helper 在当前进程退出后切换",
+            }
+        )
+        result.pop("staged", None)
         return result
     applied = apply_staged(
         install_dir=str(resolved_install), staged=result["staged"], stage=emit
@@ -2236,6 +3776,7 @@ def run_update(
     if defer_apply:
         def change(state: dict[str, Any]) -> None:
             state["staged"] = result["staged"]
+            state.pop("last_apply_error", None)
             state["predownload"] = {
                 "version": latest,
                 "state": "downloaded",
@@ -2245,6 +3786,22 @@ def run_update(
 
         mutate_update_state(change)
         result["notes"] = f"已准备好 {latest}，重启后生效"
+        return result
+
+    if os.name == "nt" and _is_self_install(resolved_install):
+        helper = _spawn_self_install_helper(
+            resolved_install, result["staged"], latest, archive=archive
+        )
+        result.update(
+            {
+                "updated": False,
+                "pending_apply": True,
+                "defer_apply": False,
+                "helper": helper,
+                "notes": f"已准备好 {latest}，将由外部 helper 在当前进程退出后切换",
+            }
+        )
+        result.pop("staged", None)
         return result
 
     applied = apply_staged(install_dir=str(resolved_install), staged=result["staged"], stage=emit)

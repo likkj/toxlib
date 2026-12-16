@@ -17,4 +17,4 @@ registerView({
   onShow(tab, host) {
     host.settingsPanel.open();
   },
-});
+}, { builtin: true });

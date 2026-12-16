@@ -10,8 +10,8 @@ Rscript 定位顺序（不把路径硬编进 core）：
 2. ``TOXLIB_R_HOME`` / ``R_HOME`` 下的 ``bin/x64/Rscript.exe`` → ``bin/Rscript.exe``；
 3. **随包** ``Path(sys.executable).parent / "r_portable"``（onedir 下 exe 在根，
    ``_internal`` 是依赖目录，不能拿它当基准）；
-4. **本机状态根** ``<state_home>/r_portable``（开发态把随包那份放在数据盘，
-   仓库不放大数据；``state_home`` 见 ``adapters.ui.settings``）；
+4. **本机数据根** ``<data_root>/r_portable``（默认 ``~/.toxlib/r_portable``，b-1084；
+   并兼容旧 ``~/.toxlocal/r_portable`` 与显式 ``<state_home>/r_portable`` 布局）；
 5. 系统 R（Windows 扫描 ``%ProgramFiles%/R/R-*``；macOS 试 Homebrew / R.framework
    的绝对路径，因为 Finder 与非交互 ssh 的 PATH 里通常没有 ``/opt/homebrew/bin``）；
    最后 ``PATH`` 上的 ``Rscript``。
@@ -63,12 +63,14 @@ def _r_home_candidates() -> list[Path]:
     if env:
         homes.append(Path(env))
     homes.append(executable_dir() / "r_portable")
-    # 开发态：随包 R 放在本机状态根（``<DATA>/<项目>/r_portable``），不进仓库。
+    # 本机数据根（默认 ``~/.toxlib/r_portable``，兼容旧 ``~/.toxlocal/r_portable``
+    # 与显式 state_home 布局）。口径统一见 ``adapters.data_root``。
     # 懒 import，避免与 adapters.ui 形成导入环（与 plugins.manager 同一做法）。
     try:
         from adapters.ui import settings as _settings
 
-        homes.append(_settings.state_home() / "r_portable")
+        for candidate in _settings.r_portable_candidates():
+            homes.append(candidate)
     except Exception:  # 设置读不出来不该让 R 定位整个失败，继续找系统 R
         pass
     if os.name == "nt":
@@ -114,8 +116,61 @@ def _is_executable(path: Path, *, windows: bool | None = None) -> bool:
     return os.access(path, os.X_OK)
 
 
+#: 各 r_portable 候选目录下要尝试的相对路径（b-1086 增加 Windows 私有库 shim，
+#: 复用外部 R 时由 ``<data_root>/r_portable/bin/x64/Rscript.cmd`` 注入 R_LIBS）。
+_RSCRIPT_RELS = (
+    "bin/x64/Rscript.exe",
+    "bin/Rscript.exe",
+    "bin/Rscript",
+    "bin/x64/Rscript.cmd",
+    "bin/Rscript.cmd",
+)
+
+
+def _selected_rscript() -> Path | None:
+    """设置页保存的 R 选择（``settings.dependencies.r``）；读不到/不可用则 None。"""
+    try:
+        from adapters.ui import settings as _settings
+
+        raw = _settings.load_settings()["settings"].get("dependencies", {})
+        value = raw.get("r") if isinstance(raw, dict) else None
+        if not value:
+            return None
+        path = Path(str(value)).expanduser()
+        return path if _is_executable(path) else None
+    except Exception:
+        return None
+
+
+def r_library_dirs() -> list[Path]:
+    """私有库目录候选（data_root/state_home/legacy 下的 ``r_portable/library``）。"""
+    dirs: list[Path] = []
+    try:
+        from adapters.ui import settings as _settings
+
+        for base in _settings.r_portable_candidates():
+            lib = base / "library"
+            if lib.is_dir():
+                dirs.append(lib)
+    except Exception:
+        pass
+    return dirs
+
+
+def _r_env() -> dict[str, str]:
+    """外部调用的 R 环境：把私有库放进 ``R_LIBS``（不污染系统 R）。"""
+    libs = r_library_dirs()
+    if not libs:
+        return {}
+    existing = os.environ.get("R_LIBS", "")
+    parts = [str(item) for item in libs]
+    if existing:
+        parts.append(existing)
+    return {"R_LIBS": os.pathsep.join(parts)}
+
+
 def locate_rscript() -> Path | None:
-    """按「显式 → 随包 → 系统 R → macOS 常见路径 → PATH」定位 Rscript。
+    """按「显式 → 设置选择 → 随包/数据根 → 系统 R → macOS 常见路径 → PATH」定位 Rscript。
 
     找不到返回 ``None``。
     """
@@ -123,8 +178,11 @@ def locate_rscript() -> Path | None:
     if explicit:
         path = Path(explicit).expanduser()
         return path if _is_executable(path) else None
+    selected = _selected_rscript()
+    if selected is not None:
+        return selected
     for home in _r_home_candidates():
-        for rel in ("bin/x64/Rscript.exe", "bin/Rscript.exe", "bin/Rscript"):
+        for rel in _RSCRIPT_RELS:
             candidate = home / rel
             if _is_executable(candidate):
                 return candidate
@@ -132,7 +190,11 @@ def locate_rscript() -> Path | None:
         for candidate in MACOS_RSCRIPT_CANDIDATES:
             if _is_executable(candidate):
                 return candidate
-    found = shutil.which("Rscript") or shutil.which("Rscript.exe")
+    found = (
+        shutil.which("Rscript")
+        or shutil.which("Rscript.exe")
+        or shutil.which("Rscript.cmd")
+    )
     return Path(found) if found else None
 
 
@@ -165,6 +227,7 @@ def _probe_drc(workdir: Path, rscript: Path, timeout: float) -> tuple[bool, str]
         workdir=str(workdir),
         timeout=max(1.0, min(float(timeout), 60.0)),
         expect=("drc_probe.txt",),
+        env=_r_env(),
     )
     try:
         validate_external(call)
@@ -492,6 +555,7 @@ class DoseResponseBackend:
                     workdir=str(workdir),
                     timeout=timeout,
                     expect=("out.json",),
+                    env=_r_env(),
                 )
                 validate_external(call)
             except ExternalRequestInvalid as exc:
@@ -559,4 +623,5 @@ __all__ = [
     "drc_available",
     "locate_rscript",
     "r_available",
+    "r_library_dirs",
 ]

@@ -1,8 +1,8 @@
 """注册来源追踪与「同一 key 多实现」裁决（b-603 阶段 2c）。
 
-**为什么需要**：后端有 11 个「二选一」型扩展点（assay / experiment_type /
+**为什么需要**：后端有 12 个「二选一」型扩展点（assay / experiment_type /
 calculator / exporter / koc_method / run_artifact / record_channel / doi_checker /
-external_tool / analysis / figure_renderer），内置与插件可能注册同一个 key。以前 ``register_*`` 只有
+external_tool / analysis / figure_renderer / service），内置与插件可能注册同一个 key。以前 ``register_*`` 只有
 ``replace`` 一个开关、且不留来源，冲突既看不见也无法让用户选。
 
 **本模块只做簿记与裁决，不碰 IO、不 import adapters**（原则 1 判据④）。用户选择
@@ -45,8 +45,9 @@ from typing import Any, Iterator, Mapping, Optional
 #: 内置来源标识。插件来源标识用 ``plugin_id``（见 :class:`RegistrationSource`）。
 BUILTIN_SOURCE = "builtin"
 
-#: 纳入选择机制的 11 个后端扩展点。前端 slot / command / context_menu 是「并存」型，
+#: 纳入选择机制的 12 个后端扩展点。前端 slot / command / context_menu 是「并存」型，
 #: 不同 id 挂同一 host 是合法扩展，不参与本机制（见插件制作指南 §9.1）。
+#: b-1092 起 ``service`` 加入：key 是服务键（design.read / reagent.library / ...）。
 REGISTRY_NAMES: tuple[str, ...] = (
     "assay",
     "experiment_type",
@@ -59,6 +60,7 @@ REGISTRY_NAMES: tuple[str, ...] = (
     "external_tool",
     "analysis",
     "figure_renderer",
+    "service",
 )
 
 #: :func:`adjudicate` 的返回值闭集。
@@ -296,6 +298,34 @@ def snapshot() -> dict[str, Any]:
     }
 
 
+def snapshot_state(registry: str) -> dict[str, Any]:
+    """截取单个注册表的候选 / 生效者簿记（b-1092 attempt-2：用于失败回滚）。"""
+    return {
+        "candidates": {
+            key: dict(bucket)
+            for key, bucket in _candidates.items()
+            if key[0] == registry
+        },
+        "active": {
+            key: value
+            for key, value in _active.items()
+            if key[0] == registry
+        },
+    }
+
+
+def restore_state(state: Mapping[str, Any], registry: str) -> None:
+    """把单个注册表的候选 / 生效者簿记还原成 :func:`snapshot_state` 的快照。"""
+    for key in [key for key in _candidates if key[0] == registry]:
+        del _candidates[key]
+    for key, bucket in (state.get("candidates") or {}).items():
+        _candidates[key] = dict(bucket)
+    for key in [key for key in _active if key[0] == registry]:
+        del _active[key]
+    for key, value in (state.get("active") or {}).items():
+        _active[key] = value
+
+
 def reset() -> None:
     """清空追踪状态（**不动各注册表字典本身**；测试隔离用）。"""
     _candidates.clear()
@@ -321,5 +351,7 @@ __all__ = [
     "candidates_for",
     "conflicts",
     "snapshot",
+    "snapshot_state",
+    "restore_state",
     "reset",
 ]

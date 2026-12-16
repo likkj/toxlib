@@ -42,4 +42,4 @@ registerView({
       `${ctx.term('shell.overview.run_calc', '计算器版本')}：${ctx.shell.calcVersion || '—'}`
     );
   },
-});
+}, { builtin: true });

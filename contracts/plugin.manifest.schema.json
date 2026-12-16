@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tox-workspace.local/contracts/plugin.manifest.schema.json",
   "title": "plugin manifest (plugin.json)",
-  "description": "插件包根目录的 plugin.json。产品侧真源是 core/plugins/manifest.py 的 validate_manifest（未知字段一律拒绝，错误带字段路径）；本 schema 供 AI / 人写包时参考，draft 2020-12。entry 是包内相对 POSIX 路径（不得绝对 / .. / 反斜杠），provides[].registry 只能是扩展点（core/plugins/catalog.py）。",
+  "description": "插件包根目录的 plugin.json。产品侧真源是 core/plugins/manifest.py 的 validate_manifest（未知字段一律拒绝，错误带字段路径）；本 schema 供 AI / 人写包时参考，draft 2020-12。entry 是包内相对 POSIX 路径（不得绝对 / .. / 反斜杠），provides[].registry 只能是扩展点（core/plugins/catalog.py）。contributions 可选，只承载壳层声明数据；逐项引用 / 唯一性等跨字段规则由 validate_manifest 强制。",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -30,7 +30,7 @@
     "host_api_version": {
       "type": "string",
       "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
-      "description": "声明兼容的宿主接口版本；MAJOR 必须与宿主一致（当前宿主为 1.2.3，见 core/version.py 的 HOST_API_VERSION）。"
+      "description": "声明兼容的宿主接口版本；MAJOR 必须与宿主一致（当前宿主为 1.3.0，见 core/version.py 的 HOST_API_VERSION）。"
     },
     "description": { "type": "string" },
     "author": { "type": "string" },
@@ -69,13 +69,57 @@
               "external_tool",
               "analysis",
               "figure_renderer",
+              "service",
               "command",
               "slot",
-              "context_menu"
+              "context_menu",
+              "view",
+              "menu",
+              "menu_item",
+              "activity_bar",
+              "layout_control",
+              "tree_node",
+              "action",
+              "declareSlotHost"
             ]
           },
           "key": { "type": "string", "minLength": 1 },
           "replace": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "contributions": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "可选：声明壳层 UI 入口（菜单 / 菜单项 / 活动栏 / 布局按钮 / 视图 / 树节点 / 命令）。被前端读取时为纯数据；渲染函数与 handler 仍由运行时注册。",
+      "properties": {
+        "menus": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionMenu" }
+        },
+        "menuItems": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionMenuItem" }
+        },
+        "activityBar": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionActivityBar" }
+        },
+        "layoutControls": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionLayoutControl" }
+        },
+        "views": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionView" }
+        },
+        "tree": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionTreeNode" }
+        },
+        "commands": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/contributionCommand" }
         }
       }
     }
@@ -85,6 +129,162 @@
       "type": "string",
       "minLength": 1,
       "description": "包内相对 POSIX 路径（如 plugin.py / web/plugin.js）；不得绝对路径、.. 或反斜杠。"
+    },
+    "contributionId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "同一 contributions 子键内唯一。"
+    },
+    "whenToken": {
+      "type": "string",
+      "enum": [
+        "always",
+        "project",
+        "experiment",
+        "calculator",
+        "plan",
+        "plate",
+        "plate_groups",
+        "selected"
+      ],
+      "description": "复用前端 evaluateContext 的上下文 token。"
+    },
+    "iconValue": {
+      "type": "string",
+      "minLength": 1,
+      "description": "字形字符串（如 ▤）或包内静态图片相对路径（后缀仅 .png / .jpg / .jpeg / .webp）。"
+    },
+    "contributionMenu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contributionId" },
+        "title": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer" },
+        "when": { "$ref": "#/$defs/whenToken" },
+        "icon": { "$ref": "#/$defs/iconValue" }
+      }
+    },
+    "contributionMenuItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "menu", "command"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contributionId" },
+        "menu": { "type": "string", "minLength": 1 },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "必须在本 manifest contributions.commands 或内置 commands.json 中存在。"
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1,
+          "description": "当前不消费：仅原样保存到描述符（registeredMenuItems / getMenuItem 可见），菜单渲染未按 group 分组或排序；预留字段（b-1088 attempt-2 明确标注）。"
+        },
+        "order": { "type": "integer" },
+        "when": { "$ref": "#/$defs/whenToken" },
+        "icon": { "$ref": "#/$defs/iconValue" }
+      }
+    },
+    "contributionActivityBar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "icon"],
+      "description": "必须且只能声明 view 或 command 之一（由 validate_manifest 强制）。",
+      "properties": {
+        "id": { "$ref": "#/$defs/contributionId" },
+        "title": { "type": "string", "minLength": 1 },
+        "icon": { "$ref": "#/$defs/iconValue" },
+        "order": { "type": "integer" },
+        "location": { "enum": ["top", "bottom"] },
+        "view": { "type": "string", "minLength": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "when": { "$ref": "#/$defs/whenToken" }
+      }
+    },
+    "contributionLayoutControl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "icon", "command"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contributionId" },
+        "title": { "type": "string", "minLength": 1 },
+        "icon": { "$ref": "#/$defs/iconValue" },
+        "order": { "type": "integer" },
+        "command": { "type": "string", "minLength": 1 }
+      }
+    },
+    "contributionViewTree": {
+      "type": ["boolean", "object"],
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "kinds": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "activate": { "type": "boolean" }
+      }
+    },
+    "contributionView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contributionId" },
+        "title": { "type": "string", "minLength": 1 },
+        "titleCode": { "type": "string", "minLength": 1 },
+        "icon": { "$ref": "#/$defs/iconValue" },
+        "order": { "type": "integer" },
+        "when": { "$ref": "#/$defs/whenToken" },
+        "tree": { "$ref": "#/$defs/contributionViewTree" }
+      }
+    },
+    "contributionTreeNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "parent", "kind"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contributionId" },
+        "parent": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "label_code": { "type": "string", "minLength": 1 },
+        "icon": { "$ref": "#/$defs/iconValue" },
+        "order": { "type": "integer" },
+        "opens": { "type": "string", "minLength": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "when": { "$ref": "#/$defs/whenToken" }
+      }
+    },
+    "contributionCommand": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "不得与内置 commands.json 的命令 id 重复；不同插件之间也不得重复（先按 plugin_id 排序保留首个）。"
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "category": { "type": "string" },
+        "description": { "type": "string" },
+        "scope": { "type": "string", "minLength": 1, "description": "缺省 global。" },
+        "default": {
+          "type": ["string", "null"],
+          "description": "快捷键组合字符串或 null；缺省 null。"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "description": "执行动作名；缺省等于命令 id。"
+        }
+      }
     }
   }
 }

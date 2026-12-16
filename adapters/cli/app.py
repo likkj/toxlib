@@ -28,6 +28,7 @@ from adapters import miniyaml
 from adapters import reference as reference_docs
 from adapters.json_safe import json_safe
 import adapters.citation.doi  # noqa: F401  # 导入即注册默认 DoiChecker（b-503）
+import adapters.services  # noqa: F401  # 导入即注册内置服务 provider（b-1092）
 from adapters.exposure_view import (
     baseline_payload,
     conversion_payload,

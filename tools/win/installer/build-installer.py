@@ -43,6 +43,7 @@ UNINSTALLER_ENTRY = HERE / "uninstaller.py"
 ICON_SRC = ROOT / "tools" / "mac" / "launcher" / "AppIcon.png"
 ICO_GEN = ROOT / "tools" / "win" / "ico_gen.py"
 LAUNCHER_DIR = DIST / "toxlib"
+DEPENDENCY_PROBE = ROOT / "adapters" / "dependency_probe.py"
 UV_EXE = DIST / "uv.exe"
 UV_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple/uv/"
 UV_WHEEL_PATTERN = re.compile(
@@ -294,6 +295,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if not DEPENDENCY_PROBE.is_file():
+        print(f"缺少依赖探测模块：{DEPENDENCY_PROBE}", file=sys.stderr)
+        return 2
     uv = _ensure_uv()
     if uv is None:
         print("无法准备 uv.exe（构建所需），终止。", file=sys.stderr)
@@ -340,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
         f"{uninstaller}{os.pathsep}.",
         "--add-data",
         f"{launcher}{os.pathsep}toxlib",
+        # b-1086：依赖探测模块（纯标准库）随安装器内嵌，首装前即可扫描本机 Python/R。
+        "--add-data",
+        f"{DEPENDENCY_PROBE}{os.pathsep}.",
     ]
     if has_icon:
         command += ["--icon", str(icon)]
@@ -361,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  size={exe.stat().st_size}")
     print(f"  version={version}")
     print(f"  icon={'toxlib-installer.ico' if has_icon else '默认'}")
-    print(f"  embedded=[uv.exe, uninstaller.exe, toxlib/]")
+    print("  embedded=[uv.exe, uninstaller.exe, toxlib/, dependency_probe.py]")
     return 0
 
 

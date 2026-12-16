@@ -54,4 +54,4 @@ registerView({
       host.activateSelf({ forceNew: host.forceNew, recordKind: node.recordKind });
     },
   },
-});
+}, { builtin: true });

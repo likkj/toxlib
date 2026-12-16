@@ -69,4 +69,4 @@ registerView({
       return host.openBoard(node.expId, node.plateId, { forceNew: host.forceNew });
     },
   },
-});
+}, { builtin: true });

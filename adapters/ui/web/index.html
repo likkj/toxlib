@@ -20,86 +20,14 @@
     <div class="titlebar-left">
       <span class="brand">toxlib</span>
       <span id="title-project" class="title-project">未打开项目</span>
-      <nav class="menubar" aria-label="主菜单">
-      <div class="menu">
-        <button type="button" class="menu-trigger" data-tour="tour-menu-file" data-menu="file" aria-haspopup="true" aria-expanded="false">文件</button>
-        <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitem" data-action="welcome" data-context="always">欢迎</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="open-folder" data-context="always">打开文件夹…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="new-project" data-context="always">新建项目…</button></li>
-          <li class="menu-separator" role="separator"></li>
-          <li role="none"><button type="button" role="menuitem" data-action="import-project" data-context="always">导入项目包…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="export-project" data-context="project">导出项目包…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="close-project" data-context="project">关闭项目</button></li>
-        </ul>
-      </div>
-      <div class="menu">
-        <button type="button" class="menu-trigger" data-menu="edit" aria-haspopup="true" aria-expanded="false">编辑</button>
-        <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitem" data-action="focus-grid" data-context="plate">选中网格</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="clear-selection" data-context="plate">清空选区</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="unassign" data-context="plate">移出选中孔</button></li>
-        </ul>
-      </div>
-      <div class="menu">
-        <button type="button" class="menu-trigger" data-menu="view" aria-haspopup="true" aria-expanded="false">视图</button>
-        <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="true" data-action="toggle-explorer" data-context="always">资源管理器</button></li>
-          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-right-panel" data-context="always">右侧栏</button></li>
-          <li role="none"><button type="button" role="menuitemcheckbox" aria-checked="false" data-action="toggle-panel" data-context="always">底部面板</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="welcome" data-context="always">欢迎</button></li>
-        </ul>
-      </div>
-      <div class="menu">
-        <button type="button" class="menu-trigger" data-tour="tour-menu-experiment" data-menu="experiment" aria-haspopup="true" aria-expanded="false">实验</button>
-        <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitem" data-action="new-experiment" data-context="project">新建实验…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="new-plate" data-context="experiment">新建板…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="run" data-context="experiment">运行</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="overview" data-context="experiment">实验概览</button></li>
-          <li class="menu-separator" role="separator"></li>
-          <li role="none"><button type="button" role="menuitem" data-action="reagent" data-context="calculator">计算试剂</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="qpcr" data-context="experiment">qPCR 分析</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="rename" data-context="selected">重命名</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="detach" data-context="plate">从实验移出</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="reveal" data-context="project">在文件夹中显示</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="delete-experiment" data-context="experiment">删除实验…</button></li>
-          <li class="menu-separator" role="separator"></li>
-          <li role="none"><button type="button" role="menuitem" data-action="export-csv" data-context="plate_groups">导出 7 列 CSV</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="export-svg" data-context="plate">导出 SVG</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="export-labels" data-context="plate">导出标签映射</button></li>
-        </ul>
-      </div>
-      <div class="menu">
-        <button type="button" class="menu-trigger" data-menu="reference" aria-haspopup="true" aria-expanded="false">参考</button>
-        <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitem" data-action="reference" data-context="always">实验设计规范参考</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="plugin-guide" data-context="always">插件制作指南（下载）</button></li>
-        </ul>
-      </div>
-      <div class="menu">
-        <button type="button" class="menu-trigger" data-tour="tour-menu-help" data-menu="help" aria-haspopup="true" aria-expanded="false">帮助</button>
-        <ul class="menu-list" role="menu" hidden="hidden">
-          <li role="none"><button type="button" role="menuitem" data-action="tour-help" data-context="always">新手教程…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="shortcuts" data-context="always">快捷键</button></li>
-          <li class="menu-separator" role="separator"></li>
-          <li role="none"><button type="button" role="menuitem" data-action="feedback" data-context="always">使用体验反馈…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="reset-sample" data-context="always">重置示例项目…</button></li>
-          <li role="none"><button type="button" role="menuitem" data-action="about" data-context="always">关于 toxlib</button></li>
-        </ul>
-      </div>
-      </nav>
+      <nav class="menubar" aria-label="主菜单"><!-- b-1088：由 shell.js 按 workbench 注册表渲染 6 个顶部菜单与菜单项 --></nav>
     </div>
     <div class="titlebar-center">
       <button type="button" id="palette-open" class="palette-open-btn" aria-label="搜索功能、实验、运行与教程" title="搜索（Ctrl+F）">⌕ 搜索</button>
     </div>
     <div class="titlebar-right">
       <span id="title-badge" class="badge" hidden="hidden">只读</span>
-      <div class="layout-controls" role="group" aria-label="布局切换">
-        <button type="button" class="layout-btn" data-layout="explorer" aria-pressed="true" aria-label="资源管理器" title="资源管理器（Ctrl+Shift+E）">▤</button>
-        <button type="button" class="layout-btn" data-layout="panel" aria-pressed="false" aria-label="底部面板" title="底部面板（Ctrl+`）">▬</button>
-        <button type="button" class="layout-btn" data-layout="right-panel" aria-pressed="false" aria-label="右侧栏" title="右侧栏">▥</button>
-      </div>
+      <div class="layout-controls" role="group" aria-label="布局切换"><!-- b-1088：由 shell.js 按 layout_control 注册表渲染 --></div>
     </div>
   </header>
 
@@ -126,13 +54,7 @@
   </div>
 
   <div class="workbench">
-    <nav id="activity-bar" class="activity-bar" aria-label="活动栏">
-      <button type="button" class="activity-btn active" data-activity="explorer" aria-label="资源管理器" title="资源管理器（Ctrl+Shift+E）">▤</button>
-      <button type="button" class="activity-btn" data-activity="search" aria-label="搜索" title="搜索（Ctrl+F）">⌕</button>
-      <button type="button" class="activity-btn" data-activity="entities" aria-label="化合物库" title="化合物库">⚗</button>
-      <button type="button" class="activity-btn" data-activity="right-panel" aria-label="右侧栏" title="右侧栏">▥</button>
-      <button type="button" class="activity-btn activity-bottom" data-activity="settings" aria-label="设置" title="设置">⚙<span id="settings-update-badge" class="badge" hidden="hidden"></span></button>
-    </nav>
+    <nav id="activity-bar" class="activity-bar" aria-label="活动栏"><!-- b-1088：由 shell.js 按 activity_bar 注册表渲染 --></nav>
 
     <aside id="explorer" class="explorer" aria-label="资源管理器">
       <div class="explorer-head">
@@ -1255,6 +1177,7 @@
               <button type="button" class="settings-tab active" data-settings-tab="general" role="tab" aria-selected="true">通用</button>
               <button type="button" class="settings-tab" data-settings-tab="shortcuts" role="tab" aria-selected="false">快捷键</button>
               <button type="button" class="settings-tab" data-settings-tab="storage" role="tab" aria-selected="false">存储位置</button>
+              <button type="button" class="settings-tab" data-settings-tab="dependencies" role="tab" aria-selected="false">依赖与环境</button>
               <button type="button" class="settings-tab" data-settings-tab="run" role="tab" aria-selected="false">运行</button>
               <button type="button" class="settings-tab" data-settings-tab="network" role="tab" aria-selected="false">网络</button>
               <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false">插件</button>

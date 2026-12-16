@@ -28,6 +28,9 @@ export const panel = {
   search: '',
   recording: null,
   migrate: false,
+  dependencies: null,
+  dependenciesLoading: false,
+  dependenciesError: null,
   version: null,
   updateInfo: null,
   onSaved: null,
@@ -92,6 +95,7 @@ async function loadAll() {
   panel.overrides = { ...overrides };
   panel.draft = clone(panel.settings);
   panel.draft.keybindings = { ...panel.overrides };
+  panel.draft.dependencies = panel.draft.dependencies || { python: null, r: null };
   panel.migrate = Boolean(panel.draft.paths && panel.draft.paths.migrate_on_change);
 }
 
@@ -133,6 +137,12 @@ async function save() {
     keybindings: { ...panel.overrides },
     migrate: panel.migrate,
   };
+  if (panel.draft.dependencies) {
+    payload.dependencies = {
+      python: panel.draft.dependencies.python || null,
+      r: panel.draft.dependencies.r || null,
+    };
+  }
   payload.paths.migrate_on_change = panel.migrate;
   try {
     const body = await app.api('/api/settings', app.postOptions(payload));
@@ -140,6 +150,10 @@ async function save() {
     panel.settings = body.data.settings || panel.settings;
     panel.effective = body.data.effective || panel.effective;
     panel.overrides = { ...(panel.settings.keybindings || {}) };
+    panel.dependencies = null;
+    panel.dependenciesLoading = false;
+    panel.dependenciesError = null;
+    panel.draft.dependencies = clone(panel.settings.dependencies || { python: null, r: null });
     panel.dirty = false;
     if (body.data.migrated && body.data.migrated.length) {
       const copied = body.data.migrated.reduce(
@@ -303,6 +317,7 @@ export function render() {
   if (panel.tab === 'general') renderGeneral(body);
   else if (panel.tab === 'shortcuts') renderShortcuts(body);
   else if (panel.tab === 'storage') renderStorage(body);
+  else if (panel.tab === 'dependencies') renderDependencies(body);
   else if (panel.tab === 'run') renderRun(body);
   else if (panel.tab === 'network') renderNetwork(body);
   else if (panel.tab === 'plugins') renderPlugins(body);
@@ -503,6 +518,30 @@ function renderAcuteSettings() {
 }
 
 function renderStorage(body) {
+  // b-1084：统一数据根（默认 ~/.toxlib）；显式状态/缓存目录仍优先。
+  body.appendChild(
+    pathRow('shell.settings.storage.data_root', 'shell.settings.storage.data_root', 'data_root', 'paths', true),
+  );
+  const effectiveIds = ['data_root', 'local_state', 'cache', 'r_portable', 'skill_source'];
+  const effectiveItems = (panel.effective.items || []).filter((item) => effectiveIds.includes(item.id));
+  if (effectiveItems.length) {
+    const box = el('div', { className: 'field' });
+    box.appendChild(el('label', { textContent: term('shell.settings.about.paths') }));
+    const table = el('table', { className: 'data-table settings-paths' });
+    const tbody = el('tbody');
+    effectiveItems.forEach((item) => {
+      const tr = el('tr');
+      tr.appendChild(el('td', { textContent: item.name }));
+      tr.appendChild(
+        el('td', { className: 'path-cell', textContent: item.path || term('shell.settings.storage.unset') }),
+      );
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    box.appendChild(table);
+    box.appendChild(el('p', { className: 'hint', textContent: helpText('shell.settings.storage.data_root') }));
+    body.appendChild(box);
+  }
   body.appendChild(
     pathRow('shell.settings.storage.shared', 'shell.settings.storage.shared', 'shared_library', 'paths', true),
   );
@@ -534,6 +573,121 @@ function renderStorage(body) {
       }),
     ),
   );
+}
+
+function renderDependencyKind(kind, candidates) {
+  const titleCode = kind === 'python' ? 'shell.settings.dependencies.python' : 'shell.settings.dependencies.r';
+  const box = el('div', { className: 'field' });
+  box.appendChild(el('label', { textContent: term(titleCode, kind === 'python' ? 'Python' : 'R') }));
+  const selected = panel.draft.dependencies ? panel.draft.dependencies[kind] : null;
+  const current = panel.dependencies.current ? panel.dependencies.current[kind] : null;
+  const currentText = current
+    ? `${term('shell.settings.dependencies.current', '当前选择')}：${current.version || '未知版本'} · ${current.source} · ${current.executable} · ${current.applicable ? term('shell.settings.dependencies.applicable', '适用') : term('shell.settings.dependencies.inapplicable', '不适用') + '（' + (current.reason || '') + '）'}`
+    : `${term('shell.settings.dependencies.current', '当前选择')}：${term('shell.settings.dependencies.auto', '自动选择')}`;
+  box.appendChild(el('p', { className: 'hint', textContent: currentText }));
+
+  const autoLabel = el('label', { className: 'inline-check' });
+  const autoInput = el('input', { type: 'radio', name: `settings-dep-${kind}`, id: `settings-dep-${kind}-auto` });
+  autoInput.checked = !selected;
+  autoInput.addEventListener('change', () => {
+    panel.draft.dependencies[kind] = null;
+    panel.dirty = true;
+    render();
+  });
+  autoLabel.appendChild(autoInput);
+  autoLabel.appendChild(document.createTextNode(term('shell.settings.dependencies.auto', '自动选择')));
+  box.appendChild(autoLabel);
+
+  let list = Array.isArray(candidates) ? candidates.slice() : [];
+  if (selected && current && !list.some((item) => item.executable === selected)) {
+    list = [current, ...list];
+  }
+  const groups = {};
+  list.forEach((item) => {
+    const key = item.source || 'unknown';
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(item);
+  });
+  Object.keys(groups).forEach((source) => {
+    box.appendChild(el('p', { className: 'hint', textContent: `${term('shell.settings.dependencies.source', '来源')}：${source}` }));
+    groups[source].forEach((item) => {
+      const row = el('label', { className: 'inline-check' });
+      const input = el('input', { type: 'radio', name: `settings-dep-${kind}`, value: item.executable || '' });
+      input.checked = selected === item.executable;
+      input.disabled = !item.applicable;
+      input.addEventListener('change', () => {
+        panel.draft.dependencies[kind] = item.executable;
+        panel.dirty = true;
+        render();
+      });
+      row.appendChild(input);
+      const verdict = item.applicable
+        ? term('shell.settings.dependencies.applicable', '适用')
+        : `${term('shell.settings.dependencies.inapplicable', '不适用')}：${item.reason || ''}`;
+      row.appendChild(document.createTextNode(
+        `${item.version || '未知版本'} · ${item.path || item.executable || ''} · ${verdict}`,
+      ));
+      box.appendChild(row);
+    });
+  });
+  const effective = panel.dependencies.effective ? panel.dependencies.effective[kind] : '';
+  if (effective) {
+    box.appendChild(el('p', { className: 'hint', textContent: `${term('shell.settings.dependencies.effective', '生效时机')}：${effective}` }));
+  }
+  return box;
+}
+
+function renderDependencies(body) {
+  body.appendChild(el('h2', { textContent: term('shell.settings.dependencies.title', '依赖与环境') }));
+  if (!panel.dependencies) {
+    if (panel.dependenciesError) {
+      body.appendChild(el('p', {
+        className: 'hint error',
+        textContent: `${term('shell.settings.dependencies.error', '扫描失败')}：${panel.dependenciesError}`,
+      }));
+    } else {
+      body.appendChild(el('p', {
+        className: 'hint',
+        textContent: term('shell.settings.dependencies.scanning', '扫描中…'),
+      }));
+    }
+    if (!panel.dependenciesLoading && !panel.dependenciesError) {
+      panel.dependenciesLoading = true;
+      app.api('/api/settings/dependencies').then((resp) => {
+        panel.dependencies = resp.data;
+        panel.dependenciesLoading = false;
+        render();
+      }).catch((err) => {
+        panel.dependenciesError = (err && err.message) || String(err);
+        panel.dependenciesLoading = false;
+        render();
+      });
+    }
+    return;
+  }
+  const rescan = el('button', {
+    type: 'button',
+    className: 'secondary',
+    textContent: term('shell.settings.dependencies.scan', '重新扫描'),
+  });
+  rescan.addEventListener('click', async () => {
+    panel.dependencies = null;
+    panel.dependenciesError = null;
+    panel.dependenciesLoading = true;
+    render();
+    try {
+      const resp = await app.api('/api/settings/dependencies/scan', app.postOptions({}));
+      panel.dependencies = resp.data;
+    } catch (err) {
+      panel.dependenciesError = (err && err.message) || String(err);
+    } finally {
+      panel.dependenciesLoading = false;
+      render();
+    }
+  });
+  body.appendChild(rescan);
+  body.appendChild(renderDependencyKind('python', panel.dependencies.python || []));
+  body.appendChild(renderDependencyKind('r', panel.dependencies.r || []));
 }
 
 function renderRun(body) {
@@ -1715,6 +1869,20 @@ function renderUpdate(body) {
     } else if (checking) {
       primaryText = app.msg('shell.settings.about.update_checking');
       checkDisabled = true;
+    } else if (
+      state.last_apply_error
+      && (!staged || !state.last_apply_error.version
+        || String(state.last_apply_error.version) === String(staged.version))
+    ) {
+      /* b-1081：上次切换/重启失败已回滚——保留 staged，但先明确显示失败原因与日志路径。 */
+      const applyErr = state.last_apply_error;
+      const errorText = applyErr.message || applyErr.error_type
+        || app.msg('shell.settings.about.update_error_unknown');
+      primaryText = app.msg('shell.settings.about.update_failed', { message: errorText });
+      const logPath = state.update_log || applyErr.log_path || '';
+      secondaryText = logPath ? `${errorText}；日志：${logPath}` : errorText;
+      runLabel = app.msg('shell.settings.about.update_restart_action');
+      showRun = true;
     } else if (staged && (staged.source_kind === 'local' || isNewerVersion(staged.version || last.latest_version || '', currentVersion))) {
       /* b-1025：staged 独立于 last_result——缺 last_result / update_available=false /
         有 error 时也要显示「更新已就绪」并给「重启并更新」按钮。
@@ -2353,6 +2521,8 @@ function resetTab() {
   } else if (panel.tab === 'storage') {
     panel.draft.paths = clone(panel.defaults.paths || {});
     panel.migrate = false;
+  } else if (panel.tab === 'dependencies') {
+    panel.draft.dependencies = clone(panel.defaults.dependencies || { python: null, r: null });
   } else if (panel.tab === 'run') {
     panel.draft.server = clone(panel.defaults.server || {});
   } else if (panel.tab === 'network') {

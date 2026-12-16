@@ -18,6 +18,7 @@
  */
 import { api as hostApi, term, msg } from './app.js';
 import { clearFrontendSource, setFrontendSource } from './frontend_source.mjs';
+import { applyPluginContributions } from './plugin_contributions.mjs';
 
 const loadErrors = [];
 
@@ -80,7 +81,23 @@ export async function loadPluginFrontends(options = {}) {
   for (const record of records) {
     const pluginId = record.plugin_id;
     const url = record.frontend_url;
-    if (!record.enabled || record.manifest_error || !url) {
+    /* 未启用 / manifest 非法：贡献与前端入口都不加载（b-1088）。 */
+    if (!record.enabled || record.manifest_error) {
+      result.skipped.push(pluginId);
+      continue;
+    }
+    /* b-1088：先消费声明式 contributions（菜单 / 菜单项 / 活动栏 / 布局 / 视图 /
+       树），再导入前端入口；入口顶层的运行时 register* 可补实现 / replace。
+       纯 contributions、没有前端入口的插件也会生效。 */
+    try {
+      setFrontendSource(pluginId);
+      applyPluginContributions(record);
+    } catch (error) {
+      remember(record, error);
+    } finally {
+      clearFrontendSource();
+    }
+    if (!url) {
       result.skipped.push(pluginId);
       continue;
     }

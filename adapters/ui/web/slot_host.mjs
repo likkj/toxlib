@@ -15,8 +15,12 @@
  */
 
 import { GLOSSARY_CODES, api, state, term, msg } from './app.js';
-import { declareSlotHost, registeredSlotHosts, slotsFor } from './slot_registry.mjs';
+import { declareSlotHost, parseSingleIdSelector, registeredSlotHosts, slotHostIsBuiltin, slotsFor, slotSource } from './slot_registry.mjs';
+import { isHostBuiltinDomId } from './host_builtin_dom_ids.mjs';
 import { getViewContext } from './view_context.mjs';
+import { serviceContext, serviceContextFor } from './services.mjs';
+import { eventContext, eventContextFor } from './events.mjs';
+import { withFrontendSource } from './frontend_source.mjs';
 
 /* ---------------- 宿主声明的挂载点 ---------------- */
 
@@ -177,7 +181,8 @@ export function configureSlotHost(setters) {
 const regions = new Map(); // hostId → 宿主自有的 slot 区域元素
 const observers = new Map(); // hostId → MutationObserver
 
-function slotContext(host, el) {
+function slotContext(host, el, source = '') {
+  const plugin = source && source !== 'builtin' && source !== 'host' ? source : '';
   return Object.freeze({
     view: host.view || null,
     host: el,
@@ -190,6 +195,10 @@ function slotContext(host, el) {
     /* b-615：宿主视图发布的只读上下文快照（如当前选区 / 表型 / 指标）。
        没有发布时返回 null；插件据此决定按钮是否可用。 */
     context: () => getViewContext(host.view),
+    /* b-1092：正式服务读取 / 注册与事件通知（事件仅通知，状态以服务查询为准）。
+       b-1092 attempt-2：插件 slot 的 ctx 按插件 id 绑定来源（运行期 / 异步段一致）。 */
+    services: plugin ? serviceContextFor(plugin) : serviceContext,
+    events: plugin ? eventContextFor(plugin) : eventContext,
   });
 }
 
@@ -197,10 +206,15 @@ function createBox(slot, host) {
   const box = document.createElement('div');
   box.className = 'slot';
   box.dataset.slotId = slot.id;
-  const ctx = slotContext(host, box);
-  const html = typeof slot.render === 'function' ? slot.render(ctx) : '';
+  const source = slotSource(slot);
+  const ctx = slotContext(host, box, source);
+  const html = typeof slot.render === 'function'
+    ? withFrontendSource(source, () => slot.render(ctx))
+    : '';
   box.innerHTML = html == null ? '' : String(html);
-  if (typeof slot.mounted === 'function') slot.mounted(box, ctx);
+  if (typeof slot.mounted === 'function') {
+    withFrontendSource(source, () => slot.mounted(box, ctx));
+  }
   /* 记录画这个盒子时用的描述符对象：registerSlot(..., {replace:true}) 会换一个新的
    * 描述符对象，据此识别「同 id 换了实现」，重建盒子而不是留着旧 DOM（b-537 ③）。 */
   box.__slot = slot;
@@ -237,6 +251,24 @@ function watchRefill(host, target, region) {
 }
 
 function mountHost(host) {
+  /* b-1088 attempt-4 / b-1102：插件声明的挂载点不得把内容挂进宿主内置 DOM——
+   * 与 declareSlotHost 共用同一严格单 id 解析（拒绝 #id[attr] / #id.class 等复合 /
+   * 组合选择器）与宿主内置 id 基线（含运行时模板动态 id），即使绕过注册校验。 */
+  if (!slotHostIsBuiltin(host.id)) {
+    const targetId = parseSingleIdSelector(host.selector);
+    if (!targetId) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn(`[slot] 挂载点 ${host.id} 的 selector ${host.selector} 不是严格单个 id 选择器 #<id>，拒绝挂载插件内容`);
+      }
+      return null;
+    }
+    if (isHostBuiltinDomId(targetId)) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn(`[slot] 挂载点 ${host.id} 指向宿主内置 DOM ${host.selector}，拒绝向宿主元素挂载插件内容`);
+      }
+      return null;
+    }
+  }
   const target = document.querySelector(host.selector);
   if (!target) return null;
   const all = slotsFor(host.id);

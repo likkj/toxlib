@@ -16,6 +16,7 @@ zip 导入只用标准库 ``zipfile``，复用 ``paths.resolve_inside``（拒绝
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -130,6 +131,42 @@ def _write_state(state: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- #
 # 扫描：目录 + 清单 → API / 加载器共用的记录
 # --------------------------------------------------------------------------- #
+@functools.lru_cache(maxsize=1)
+def _builtin_command_specs() -> tuple[dict[str, object], ...]:
+    """宿主内置 commands.json 的命令规格（id/default/scope/title，b-1090）。
+
+    整份传给 ``validate_manifest``：核对 contributions 的 command 引用、同 id 冲突
+    以及插件命令默认快捷键与内置默认键（同 scope）的冲突。
+    """
+    try:
+        rows = json.loads(
+            resource_path("adapters", "ui", "commands.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return ()
+    if not isinstance(rows, list):
+        return ()
+    specs: list[dict[str, object]] = []
+    for item in rows:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        specs.append(
+            {
+                "id": str(item["id"]),
+                "default": item.get("default"),
+                "scope": str(item.get("scope") or "global"),
+                "title": str(item.get("title") or item["id"]),
+            }
+        )
+    return tuple(specs)
+
+
+@functools.lru_cache(maxsize=1)
+def _builtin_command_ids() -> frozenset[str]:
+    """宿主内置 commands.json 的命令 id 集合（兼容旧调用）。"""
+    return frozenset(str(item["id"]) for item in _builtin_command_specs())
+
+
 def _dir_installed_at(directory: Path) -> str:
     """目录 mtime 的 ISO 时间；没有清单条目时给一个稳定值（不是每次 GET 都变）。"""
     try:
@@ -189,7 +226,9 @@ def plugin_records() -> list[dict[str, Any]]:
         manifest: Optional[PluginManifest] = None
         error = ""
         try:
-            manifest = load_manifest(directory)
+            manifest = load_manifest(
+                directory, builtin_commands=_builtin_command_specs()
+            )
         except ManifestError as exc:
             error = str(exc)
         plugin_id = manifest.plugin_id if manifest else directory.name
@@ -218,6 +257,9 @@ def plugin_records() -> list[dict[str, Any]]:
                 {"registry": item.registry, "key": item.key, "replace": item.replace}
                 for item in (manifest.provides if manifest else ())
             ],
+            "contributions": (
+                manifest.contributions.to_dict() if manifest else {}
+            ),
             "loaded": already_loaded,
             "pending_restart": pending_restart,
             # manifest_error 只表示「这次 manifest 校验失败」；error 还包含上次 import
@@ -428,7 +470,9 @@ def install_zip(
                     f"{MANIFEST_FILENAME} 不是合法 UTF-8 JSON：{exc}"
                 ) from None
             try:
-                manifest = validate_manifest(raw_manifest)
+                manifest = validate_manifest(
+                    raw_manifest, builtin_commands=_builtin_command_specs()
+                )
             except ManifestError as exc:
                 raise PluginInstallError(str(exc)) from None
 
@@ -463,6 +507,7 @@ def install_zip(
                             (temp / MANIFEST_FILENAME).read_text(encoding="utf-8")
                         ),
                         root=temp,
+                        builtin_commands=_builtin_command_specs(),
                     )
                 except (
                     ManifestError,
@@ -476,7 +521,9 @@ def install_zip(
                 # Windows 大小写 / 尾点碰撞时，落盘后的 plugin.json 才是事实；
                 # 它的 plugin_id 必须与清单记录一致，否则拒绝并清掉。
                 try:
-                    on_disk = load_manifest(target)
+                    on_disk = load_manifest(
+                        target, builtin_commands=_builtin_command_specs()
+                    )
                 except ManifestError as exc:
                     raise PluginInstallError(f"落盘后复读 manifest 失败：{exc}") from None
                 if on_disk.plugin_id != manifest.plugin_id:
@@ -634,6 +681,13 @@ def load_plugins() -> list[dict[str, Any]]:
     重复调用，用来验证「修好文件后下一次加载能恢复」。
     """
     records = plugin_records()  # 先自愈清单，再读最新状态，避免把 stale 条目写回去
+    # b-1092：内置服务 provider 必须先于插件注册（插件可声明 / 顶替 design.read 等）。
+    try:
+        from adapters.services import ensure_builtin_services
+
+        ensure_builtin_services()
+    except Exception:  # 内置 provider 注册失败不阻断插件加载；服务不可用时会报错
+        pass
     # 2c：把用户选择注入 core 的追踪模块，供各 register_* 裁决「这次注册是否生效」。
     registry_sources.set_choices(_load_registry_choices())
     state = _read_state()
@@ -660,9 +714,14 @@ def load_plugins() -> list[dict[str, Any]]:
             with registry_sources.registration_source(
                 source="plugin", plugin_id=plugin_id, version=record["version"]
             ):
-                _import_plugin(
-                    plugin_id, Path(record["path"]) / backend, Path(record["path"])
-                )
+                # b-1092 attempt-2：import 抛异常（含先 register_service 后 raise）时
+                # 回滚该次已生效/登记的服务注册，失败插件不残留 provider / 候选。
+                from core.design import services as service_registry
+
+                with service_registry.registration_transaction():
+                    _import_plugin(
+                        plugin_id, Path(record["path"]) / backend, Path(record["path"])
+                    )
         except BaseException as exc:  # 坏插件不能把进程带下去
             _set_error(state, plugin_id, f"{type(exc).__name__}: {exc}", **meta)
         else:

@@ -26,6 +26,8 @@ import {
   primerVolumeSourceLabel,
 } from './views.mjs';
 import { formatSolubility } from './solubility.mjs';
+import { configureServiceTransport, getService } from './services.mjs';
+import { emit } from './events.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -2847,9 +2849,11 @@ export async function loadReagentDesign() {
       );
       state.reagentResultExp = null;
     }
-    const body = await api(withQuery('/api/experiment', { path: state.project, exp: state.exp }));
+    /* b-1092：试剂页设计区经 design.read 服务读取（快照保留 detail 兼容字段）。 */
+    const detail = await getService('design.read').getDesign(state.exp, {
+      path: state.project,
+    });
     if (seq !== reagentDesignSeq) return;
-    const detail = body.data;
     state.reagentDesign = detail;
     const treat = detail['treat' + 'num'];
     addMetaRows(list, [
@@ -2927,6 +2931,7 @@ export async function writebackReagentDesign() {
         bio_repeats: body.data.biological,
         repeats: body.data.technical,
       };
+      emit('design.changed', { project: state.project, exp_id: state.exp });
       notify(term('shell.reagent.writeback_done', '已写回实验设计'));
       showPlateDrift((body.data.plate_board_drift || []).slice());
       await loadReagentDesign();
@@ -4378,14 +4383,13 @@ export async function loadEntities() {
   }
   try {
     const query = $('entity-search') ? $('entity-search').value.trim() : '';
-    const body = await api(
-      withQuery('/api/entities', {
-        path: state.project,
-        q: query,
-        include_archived: state.showArchived ? 1 : 0,
-      }),
-    );
-    state.entityItems = body.data || [];
+    /* b-1092：化合物库页经 compound.library 服务读取。 */
+    const rows = await getService('compound.library').list({
+      path: state.project,
+      q: query,
+      includeArchived: Boolean(state.showArchived),
+    });
+    state.entityItems = rows || [];
     renderEntityTable();
   } catch (err) {
     handleError(err);
@@ -6585,6 +6589,9 @@ function initDialogWindows() {
   });
   applyDialogWindowLabels();
 }
+
+/* b-1092：把宿主传输注入前端服务层（内置 provider 经它调既有 HTTP 端点）。 */
+configureServiceTransport({ api, withQuery, state });
 
 /* 浏览器里自动挂载；node 侧检查脚本的 DOM 桩（无 MutationObserver / querySelectorAll）
  * 与 __TOXLIB_NO_BOOT__ 都跳过。 */

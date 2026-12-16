@@ -33,4 +33,4 @@ registerView({
       host.activateSelf({ forceNew: host.forceNew });
     },
   },
-});
+}, { builtin: true });

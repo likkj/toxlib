@@ -10,7 +10,8 @@
 - 确认页列出将删除的内容；``<root>`` 下只删安装器创建的程序文件与安装产物；
 - 删除项目级 skill junction 链接（仅移除链接，绝不删共享 skill 源）；
 - 删除 ``~/.toxlib/installer.json`` 与安装器创建的桌面 ``toxlib.lnk``；
-- **用户项目数据 ``~/.toxlocal`` 默认保留**，界面勾选「同时删除用户数据」才删除；
+- **用户数据（数据根，默认 ``~/.toxlib``；旧 ``~/.toxlocal`` 仍兼容读取）默认保留**，
+  界面勾选「同时删除用户数据」才删除；
 - 删除限指定路径并做存在性 / 越界校验；失败给中文提示并允许重试；
 - ``uninstaller.exe`` 自身在退出后由隐藏 PowerShell 延迟删除，不在运行时强删。
 
@@ -36,7 +37,7 @@ from pathlib import Path
 APP_NAME = "toxlib"
 DESKTOP_LINK_NAME = "toxlib.lnk"
 DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
-DEFAULT_DATA_DIR = "~/.toxlocal"
+DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_SKILL_SOURCE_DIR = "~/.toxlib/skill-source/toxlib"
 
 #: 安装器在安装根创建的程序目录（包内容 + 运行时）。根内用户自建的其它文件不删。
@@ -406,7 +407,7 @@ def build_uninstall_plan(
             )
             plan.append(
                 UninstallTarget(
-                    user_data, kind, "用户数据（~/.toxlocal，含项目与示例）"
+                    user_data, kind, f"用户数据（{data_dir}，含项目与示例）"
                 )
             )
 
@@ -744,7 +745,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--remove-data",
         action="store_true",
-        help="同时删除用户数据 ~/.toxlocal（仅 --yes 模式；GUI 里由复选框控制）",
+        help="同时删除用户数据（数据根默认 ~/.toxlib；仅 --yes 模式；GUI 里由复选框控制）",
     )
     return parser
 

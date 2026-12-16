@@ -57,7 +57,7 @@ from .probit import (
     normalize_log_base,
     probit_analysis,
 )
-from .r_engine import DEFAULT_TIMEOUT, _probe_drc, locate_rscript
+from .r_engine import DEFAULT_TIMEOUT, _probe_drc, _r_env, locate_rscript
 
 CI_METHOD = "fieller"
 
@@ -333,6 +333,7 @@ def probit_r_analysis(
                 workdir=str(workdir),
                 timeout=timeout,
                 expect=("lcx.csv", "summary.csv"),
+                env=_r_env(),
             )
             validate_external(call)
         except ExternalRequestInvalid as exc:

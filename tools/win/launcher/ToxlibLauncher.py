@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import json
 import os
 import subprocess
 import sys
@@ -175,10 +176,53 @@ def _find_root() -> Path | None:
     return None
 
 
+def _settings_path() -> Path:
+    """与 ``adapters.ui.settings`` 同口径的 settings.json 位置（纯标准库）。"""
+    raw = os.environ.get("TOXLIB_SETTINGS")
+    if raw:
+        return Path(raw).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Roaming"
+        return root / "toxlib" / "settings.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "toxlib" / "settings.json"
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base else Path.home() / ".config") / "toxlib" / "settings.json"
+
+
+def _selected_python() -> Path | None:
+    """设置页保存的 Python 解释器选择（``dependencies.python``）；不存在则 None。"""
+    try:
+        raw = json.loads(_settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    deps = raw.get("dependencies") if isinstance(raw, dict) else None
+    value = deps.get("python") if isinstance(deps, dict) else None
+    if not value:
+        return None
+    try:
+        path = Path(str(value)).expanduser()
+    except (OSError, ValueError):
+        return None
+    return path if path.is_file() else None
+
+
 def _find_python(root: Path) -> Path | None:
     override = os.environ.get("TOXLIB_PYTHON")
-    python = Path(override) if override else root / ".venv" / "Scripts" / "python.exe"
-    return python if python.is_file() else None
+    if override:
+        python = Path(override)
+        return python if python.is_file() else None
+    venv_python = root / ".venv" / "Scripts" / "python.exe"
+    if venv_python.is_file():
+        return venv_python
+    # b-1086：隔离 .venv 缺失时，回退到设置页保存的依赖解释器（下次启动生效）。
+    selected = _selected_python()
+    if selected is not None:
+        return selected
+    # 安装器内置 Python（复用/下载均可用；仍需 .venv 里装好依赖）。
+    bundled = root / ".python" / "python.exe"
+    return bundled if bundled.is_file() else None
 
 
 def _exit_status(code: int) -> int:

@@ -6,4 +6,4 @@ registerView({
   sectionId: 'view-empty',
   titleCode: 'shell.view.empty',
   persistEditor: false,
-});
+}, { builtin: true });

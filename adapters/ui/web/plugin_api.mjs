@@ -1,33 +1,88 @@
-/* 给插件的宿主 API（b-536 / P6b）。
+/* 给插件的宿主 API（b-536 / P6b；b-1088 扩到全壳注册表运行时 API；b-1092 加服务/事件）。
  *
  * 只 re-export「注册扩展点」与「只读 / 受控」入口：
- *   - 注册：registerCommand / registerContextMenuItem / registerSlot /
- *     registerRightPanelTab（manifest 的 provides.registry 可以是任何
- *     extension_point，含 context_menu；view / declareSlotHost 是 host_ui，
- *     插件不能注册或替换）；
+ *   - 注册（既有）：registerCommand / registerContextMenuItem / registerSlot /
+ *     registerRightPanelTab；
+ *   - 注册（壳层运行时，b-1088）：registerView / declareSlotHost / registerMenu /
+ *     registerMenuItem / registerActivityBarItem / registerLayoutControl /
+ *     registerTreeProvider / registerActionHandler。每个 register* 返回可释放句柄
+ *     （{ dispose / unregister }），只注销本插件条目；内置条目不可删除。
  *   - 只读：readOnlyState（深拷贝 + 深冻结的 state 快照）；
  *   - 受控：navigate（view / experiment / plate / project，复用宿主既有流程）；
  *   - 受控请求：api（宿主现成的 JSON 信封 fetch 包装，b-596 起也给 slot ctx）；
- *   - 术语：term（labels 术语翻译）。
+ *   - 术语：term（labels 术语翻译）；
+ *   - 服务与事件（b-1092）：registerService / getService（正式服务扩展点，内置与插件
+ *     统一注册/解析；契约见 docs/插件制作指南.md）、subscribe / emit（进程内事件
+ *     通知，异常隔离；**事件只作通知，状态仍以 getService 查询为准**）。
  * 渲染上下文 ctx（view / host / term / state / navigate / api）由宿主动传入
  * render/mounted，其中 ctx.host 是容器注入点——不是本模块的导出。
  *
  * **刻意不导出**：runAction / runCommand / handleNodeActivate / saveReagentRun
- * （会落盘的动作）、setRightPanelTab（宿主内部操作）、registerView / declareSlotHost
- * （host_ui）、document、全局 fetch。api 是宿主自己的 JSON 信封包装，仍受同一套
- * 信任模型约束。
+ * （会落盘的动作）、setRightPanelTab（宿主内部操作）、document、全局 fetch。
+ * api 是宿主自己的 JSON 信封包装，仍受同一套信任模型约束。
  *
  * 信任模型（用户 2026-12-05 拍板）：**插件 = 完全信任**。同进程同 DOM，
  * 插件可以 `import('../shell.js')`、劫持 `window.fetch`、拿全局 `document`——
  * 本模块只做到「不主动把危险入口递过去」，**不假装防住故意行为**，也没有
  * iframe / Worker 隔离（那会与「插件能改现有视图内部」冲突）。
- * 右键菜单项同样如此：`registerContextMenuItem` 的 run 在内核里与内置菜单项同级执行，
- * 插件能让它触发的动作与宿主自己能触发的一样多。
+ * 右键菜单项、菜单 / 活动栏 / 布局 / 树贡献与视图注册同样如此：与内置同级执行，
+ * 归属域（<plugin_id>. 前缀）与冲突报错是误操作防护与自省，不是安全边界。
  */
+
+import { currentFrontendSource } from './frontend_source.mjs';
+import {
+  declareSlotHost as registryDeclareSlotHost,
+} from './slot_registry.mjs';
+import { registerView as registryRegisterView } from './view_registry.mjs';
 
 export { registerCommand } from './command_registry.mjs';
 export { registerContextMenuItem } from './context_menu_registry.mjs';
 export { registerRightPanelTab, registerSlot } from './slot_registry.mjs';
+export {
+  registerMenu,
+  registerMenuItem,
+  registerActivityBarItem,
+  registerLayoutControl,
+  registerTreeProvider,
+  registerActionHandler,
+} from './workbench_registry.mjs';
 export { term } from './app.js';
 export { api } from './app.js';
 export { navigate, readOnlyState } from './slot_host.mjs';
+export { getService, registerService } from './services.mjs';
+export { emit, subscribe } from './events.mjs';
+
+/**
+ * 声明插件自有挂载点（b-1088）。归属域校验在 slot_registry.mjs 执行：
+ *   - 只能在插件前端入口顶层（加载期间）调用；来源插件 id 由加载器上下文给出；
+ *   - id 必须以 ``<plugin_id>.`` 开头；
+ *   - selector 必须是单个 id 选择器，且落在自有视图（host.view 为本插件视图）
+ *     或 ``<plugin_id>.`` / ``<plugin_id>-`` 前缀节点内。
+ * 返回可释放句柄；插件挂载点 dispose 后卸载，内置挂载点不可删除。
+ */
+export function declareSlotHost(host, options = {}) {
+  const source = currentFrontendSource();
+  if (!source) {
+    throw new Error('declareSlotHost 只能在插件前端加载期间（入口顶层）调用');
+  }
+  return registryDeclareSlotHost(host, {
+    replace: Boolean(options && options.replace),
+    builtin: false,
+  });
+}
+
+/**
+ * 注册插件视图（b-1088 attempt-4）：plugin_api 面**始终**按插件视图处理——来源缺失
+ * （加载期之外的异步续段 / 回调）一律拒绝，不回落成宿主视图、不绕过 view_registry
+ * 的插件命名空间与宿主内置 DOM 校验。
+ */
+export function registerView(desc, options = {}) {
+  const source = currentFrontendSource();
+  if (!source) {
+    throw new Error(
+      'registerView 只能在插件前端加载期间（入口顶层，或有插件来源绑定的同步回调）调用：'
+      + '无法确认来源插件，拒绝注册为宿主视图',
+    );
+  }
+  return registryRegisterView(desc, options);
+}

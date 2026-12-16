@@ -39,6 +39,15 @@ from adapters import project_registry
 from adapters.json_safe import json_safe
 import adapters.platform as _platform  # noqa: F401  # 导入即注册默认宿主实现
 from adapters.run_publish import RunPublishError, publish_run
+from adapters.services import ensure_builtin_services
+from adapters.services.record_rows import (
+    filter_disabled_rows as _filter_disabled_rows,
+    flatten_table_rows as _flatten_table_rows,
+    merge_group_display_name as _merge_group_display_name,
+    record_display_name as _record_display_name,
+    record_exclusions as _record_exclusions,
+    record_table_map as _record_table_map,
+)
 from adapters.resource_paths import resource_path
 from adapters.external import cleanup_workspace, make_workspace, run_external
 from adapters.importers import (
@@ -79,6 +88,18 @@ from adapters.storage.dir_manifest.schema import check_major
 from adapters.storage.dir_manifest.store import PLATE_ID_RE
 from adapters.export.record_xlsx import XLSX_MEDIA_TYPE, build_record_workbook
 from core.plugins.manifest import PLUGIN_ID_RE
+from core.design import events as design_events
+from core.design.services import (
+    COMPOUND_LIBRARY,
+    DESIGN_READ,
+    RECORD_QUERY,
+    REAGENT_LIBRARY,
+    ServiceDataError,
+    ServiceError,
+    get_service,
+    snapshot as services_snapshot,
+)
+from core.plugins.keybindings import RESERVED_CHORDS, valid_chord
 from core.calculators import CALC_VERSION, CountInput, compute_count
 from core.calculators.plate.adapters import export_plate, get_exporter, register_exporter
 from core.calculators.plate.adapters.feyond_a300 import (
@@ -1011,11 +1032,29 @@ def experiment_detail(path: Optional[str], exp_id: Optional[str]) -> tuple[Any, 
             except NotFound:
                 continue
         design = experiment.design
-        replicates = design.replicates if design is not None else None
-        treatnum = _design_treatnum(design)
-        units = _design_units(design)
-        technical = replicates.technical if replicates is not None else None
-        biological = replicates.biological if replicates is not None else None
+        # b-1092：实验设计读侧经 design.read 服务取快照；响应形状逐字段保持兼容。
+        design_service = get_service(DESIGN_READ)
+        snapshot = design_service.snapshot_from_experiment(experiment)
+        snapshot_replicates = snapshot.get("replicates") or {}
+        snapshot_groups = snapshot.get("groups") or []
+        treatnum = len(snapshot_groups) if snapshot_groups else None
+        try:
+            biological = (
+                int(snapshot_replicates["biological"])
+                if snapshot_replicates.get("biological") is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            biological = None
+        try:
+            technical = (
+                int(snapshot_replicates["technical"])
+                if snapshot_replicates.get("technical") is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            technical = None
+        units = treatnum * biological if treatnum is not None and biological is not None else None
         assays = _experiment_assays(experiment)
         warnings = _units_warnings(design)
         data = {
@@ -1032,7 +1071,7 @@ def experiment_detail(path: Optional[str], exp_id: Optional[str]) -> tuple[Any, 
             # deprecated 别名：一个主版本内保留
             "type": experiment.purpose,
             "title": experiment.title,
-            "design": design.to_dict() if design is not None else None,
+            "design": snapshot.get("design"),
             "treatnum": treatnum,
             "units": units,
             "technical": technical,
@@ -1353,8 +1392,60 @@ def experiment_type_sets() -> tuple[Any, list]:
 _COMMAND_PUBLIC_FIELDS = ("id", "title", "category", "default", "scope", "description")
 
 
-def _command_rows() -> list[Any]:
+def _builtin_command_rows() -> list[Any]:
     return json.loads(COMMANDS_PATH.read_text(encoding="utf-8"))
+
+
+def _plugin_command_rows() -> list[dict[str, Any]]:
+    """已启用且 manifest 合法的插件 contributions.commands（b-1085）。
+
+    未启用 / manifest 非法的插件不贡献命令；命令子项已由 manifest 校验器归一化
+    （scope / action / category / description / default 都有默认值）。
+    """
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for record in plugin_records():
+        if not record.get("enabled") or record.get("manifest_error"):
+            continue
+        contributions = record.get("contributions") or {}
+        commands = contributions.get("commands") or []
+        if not isinstance(commands, list):
+            continue
+        for item in commands:
+            if not isinstance(item, dict):
+                continue
+            command_id = str(item.get("id") or "").strip()
+            if not command_id or command_id in seen:
+                continue
+            seen.add(command_id)
+            rows.append(
+                {
+                    "id": command_id,
+                    "title": str(item.get("title") or command_id),
+                    "category": str(item.get("category") or ""),
+                    "default": item.get("default"),
+                    "scope": str(item.get("scope") or "global"),
+                    "description": str(item.get("description") or ""),
+                    "action": str(item.get("action") or command_id),
+                }
+            )
+    return rows
+
+
+def _command_rows() -> list[Any]:
+    """内置 commands.json 行 + 已启用合法插件的 contributions.commands（追加在后）。"""
+    rows = list(_builtin_command_rows())
+    seen = {
+        str(item.get("id"))
+        for item in rows
+        if isinstance(item, dict) and item.get("id")
+    }
+    for item in _plugin_command_rows():
+        if item["id"] in seen:
+            continue  # 同 id 内置优先；跨插件重复按 plugin_id 排序保留首个
+        seen.add(item["id"])
+        rows.append(item)
+    return rows
 
 
 def commands() -> tuple[Any, list]:
@@ -1367,64 +1458,11 @@ def commands() -> tuple[Any, list]:
     return data, []
 
 
-#: 录制时拒绝的系统保留键（用户拍板：不允许覆盖浏览器 / 系统快捷键）。
-RESERVED_CHORDS = {
-    "Ctrl+C",
-    "Ctrl+V",
-    "Ctrl+X",
-    "Ctrl+A",
-    "Ctrl+Z",
-    "Ctrl+Y",
-    "Alt+F4",
-}
-
-_MODIFIERS = ("Ctrl", "Alt", "Shift")
-_CHORD_KEYS = {
-    "Escape",
-    "Enter",
-    "Space",
-    "Tab",
-    "Backspace",
-    "Delete",
-    "Insert",
-    "Home",
-    "End",
-    "PageUp",
-    "PageDown",
-    "ArrowUp",
-    "ArrowDown",
-    "ArrowLeft",
-    "ArrowRight",
-    "F1",
-    "F2",
-    "F3",
-    "F4",
-    "F5",
-    "F6",
-    "F7",
-    "F8",
-    "F9",
-    "F10",
-    "F11",
-    "F12",
-}
-
-
+#: 键位语法 / 保留键的唯一真源在 core/plugins/keybindings.py（b-1090：manifest 校验
+#: contributions.commands[].default 与这里共用同一套规则；RESERVED_CHORDS 直接导入）。
 def _valid_chord(chord: str) -> bool:
-    parts = chord.split("+")
-    if not parts or len(parts) > 4:
-        return False
-    key = parts[-1]
-    modifiers = parts[:-1]
-    if any(modifier not in _MODIFIERS for modifier in modifiers):
-        return False
-    if len(set(modifiers)) != len(modifiers):
-        return False
-    if key in _CHORD_KEYS:
-        return True
-    if len(key) == 1:
-        return key.isascii() and (key.isalnum() or key in "`,-./\\[]=;'?")
-    return False
+    """兼容旧引用；规则实现见 core.plugins.keybindings.valid_chord。"""
+    return valid_chord(chord)
 
 
 def _registry() -> dict[str, dict]:
@@ -1545,7 +1583,7 @@ def settings_effective() -> tuple[Any, list]:
 
 def settings_save(payload: dict, *, dry_run: bool = False) -> tuple[Any, list]:
     updates: dict[str, Any] = {}
-    for section in ("general", "paths", "server", "acute", "update", "network"):
+    for section in ("general", "paths", "server", "acute", "update", "network", "dependencies"):
         value = payload.get(section)
         if value is not None:
             if not isinstance(value, dict):
@@ -1569,6 +1607,84 @@ def settings_save(payload: dict, *, dry_run: bool = False) -> tuple[Any, list]:
     if dry_run:
         saved["written"] = False
     return saved, []
+
+
+#: 依赖扫描结果进程内缓存（GET 复用；POST /api/settings/dependencies/scan 清空）。
+_DEPENDENCY_SCAN_CACHE: dict[str, Any] = {"result": None}
+
+
+def _current_dependency(kind: str) -> dict[str, Any] | None:
+    from adapters import dependency_probe
+
+    settings = settings_store.load_settings()["settings"]
+    deps = settings.get("dependencies") or {}
+    key = "python" if kind == "python" else "r"
+    selected = deps.get(key)
+    if selected:
+        try:
+            return dependency_probe.inspect_dependency(kind, str(selected), source="selected")
+        except Exception:
+            return None
+    if kind == "python":
+        version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        applicable, reason = dependency_probe.classify_python_version(version)
+        exe = str(Path(sys.executable))
+        return {
+            "kind": "python",
+            "path": exe,
+            "executable": exe,
+            "version": version,
+            "source": "current",
+            "applicable": applicable,
+            "reason": reason,
+        }
+    try:
+        from adapters.analysis import r_engine
+
+        rscript = r_engine.locate_rscript()
+    except Exception:
+        rscript = None
+    if rscript is None:
+        return None
+    try:
+        return dependency_probe.inspect_dependency("r", str(rscript), source="auto")
+    except Exception:
+        return None
+
+
+def settings_dependencies(refresh: bool = False) -> tuple[Any, list]:
+    """设置页依赖/环境区：当前选择 + 本机候选清单 + 来源分组信息。"""
+    from adapters import dependency_probe
+
+    if refresh or _DEPENDENCY_SCAN_CACHE.get("result") is None:
+        _DEPENDENCY_SCAN_CACHE["result"] = dependency_probe.scan_dependencies()
+    scanned = _DEPENDENCY_SCAN_CACHE["result"]
+    settings = settings_store.load_settings()["settings"]
+    deps = settings.get("dependencies") or {}
+    result = {
+        "selected": {
+            "python": deps.get("python"),
+            "r": deps.get("r"),
+        },
+        "current": {
+            "python": _current_dependency("python"),
+            "r": _current_dependency("r"),
+        },
+        "python": scanned.get("python", []),
+        "r": scanned.get("r", []),
+        "candidates": scanned.get("candidates", []),
+        "effective": {
+            "python": "Python 选择用于创建隔离 .venv：下次安装 / 重建虚拟环境时生效（不热切换当前进程）。",
+            "r": "R 选择在下一次分析调用时重新读取设置即生效（无需重启）；当前运行进程不热替换已启动的外部调用。",
+        },
+        "settings_file": str(settings_store.settings_path()),
+    }
+    return result, []
+
+
+def settings_scan_dependencies(payload: Any = None) -> tuple[Any, list]:
+    _DEPENDENCY_SCAN_CACHE["result"] = None
+    return settings_dependencies(refresh=True)
 
 
 def settings_reset_ui_state() -> tuple[Any, list]:
@@ -1807,14 +1923,15 @@ def _remove_tree_force(path: Path) -> None:
 def _target_project_ids(root: Path) -> dict[str, set[str]]:
     """目标项目里已占用的 实验 / 板 / 记录 / 分析 ID。"""
     from adapters.analysis.storage import list_analyses
-    from adapters.storage.dir_manifest.experiment_records import list_experiment_records
 
     store = get_project_store(root, read_only=True)
     project = store.load()
+    # b-1092：记录 id 集合经 record.query 服务读取（实验 / 板 / 分析仍走存储层）。
+    record_items = get_service(RECORD_QUERY).list(root)
     return {
         "experiments": {entry.exp_id for entry in project.study.experiments},
         "plates": {plate.id for plate in store.list_plates()},
-        "records": {item["record_id"] for item in list_experiment_records(root)},
+        "records": {item["record_id"] for item in record_items},
         "analyses": {
             str(item.get("analysis_id"))
             for item in list_analyses(root)
@@ -1826,7 +1943,6 @@ def _target_project_ids(root: Path) -> dict[str, set[str]]:
 def _read_experiment_closure(source_root: Path, exp_id: str) -> CopySource:
     """读源实验的完整闭包（实验 + 板 + 记录 + 分析），只读、不加锁。"""
     from adapters.analysis.storage import list_analyses
-    from adapters.storage.dir_manifest.experiment_records import list_experiment_records
 
     store = get_project_store(source_root, read_only=True)
     project = store.load()
@@ -1840,12 +1956,13 @@ def _read_experiment_closure(source_root: Path, exp_id: str) -> CopySource:
         except NotFound:
             continue
 
-    channel = get_record_channel(source_root, key="experiment_records")
+    # b-1092：复制闭包里的记录 / 试剂 / 化合物读取统一经服务接口。
+    record_service = get_service(RECORD_QUERY)
+    reagent_service = get_service(REAGENT_LIBRARY)
+    compound_service = get_service(COMPOUND_LIBRARY)
     records = []
-    for item in list_experiment_records(source_root):
-        if item.get("experiment") != exp_id:
-            continue
-        detail = channel.read(item["record_id"]) or {}
+    for item in record_service.list(source_root, exp=exp_id):
+        detail = record_service.get(source_root, item["record_id"]) or {}
         records.append(
             {
                 "record_id": item["record_id"],
@@ -1860,14 +1977,14 @@ def _read_experiment_closure(source_root: Path, exp_id: str) -> CopySource:
     payloads = [record.get("payload") or {} for record in records]
     reagents: list[dict] = []
     for reagent_id in referenced_reagent_ids(experiment_dict, payloads):
-        reagent = _reagent_repository(source_root).get(reagent_id)
+        reagent = reagent_service.get_stored(source_root, reagent_id)
         if reagent is not None:
-            reagents.append(reagent.to_dict())
+            reagents.append(reagent)
     compounds: list[dict] = []
     for compound_id in referenced_compound_ids(experiment_dict, payloads, reagents):
-        compound = _compound_repository(source_root).get(compound_id)
+        compound = compound_service.get_stored(source_root, compound_id)
         if compound is not None:
-            compounds.append(compound.to_dict())
+            compounds.append(compound)
 
     return CopySource(
         exp_id=exp_id,
@@ -2047,12 +2164,9 @@ def _experiment_copy_plan(
     source = _read_experiment_closure(source_root, source_exp)
 
     taken = _target_project_ids(target_root)
-    existing_reagents = {
-        item.id: item.to_dict() for item in _reagent_repository(target_root).list()
-    }
-    existing_compounds = {
-        item.id: item.to_dict() for item in _compound_repository(target_root).list()
-    }
+    # b-1092：目标库存量经 reagent.library / compound.library 服务读取（复制计划输入）。
+    existing_reagents = get_service(REAGENT_LIBRARY).stored_dicts(target_root)
+    existing_compounds = get_service(COMPOUND_LIBRARY).stored_dicts(target_root)
     plan = plan_copy(
         source,
         new_exp_id=new_exp,
@@ -2112,12 +2226,8 @@ def experiment_copy(payload: dict) -> tuple[Any, list]:
         with _write_session(str(target_root)) as (root, store):
             # 锁内重算一次目标 ID 集合：预览与写入之间目标项目可能新增对象。
             taken = _target_project_ids(root)
-            existing_reagents = {
-                item.id: item.to_dict() for item in _reagent_repository(root).list()
-            }
-            existing_compounds = {
-                item.id: item.to_dict() for item in _compound_repository(root).list()
-            }
+            existing_reagents = get_service(REAGENT_LIBRARY).stored_dicts(root)
+            existing_compounds = get_service(COMPOUND_LIBRARY).stored_dicts(root)
             fresh = plan_copy(
                 source,
                 new_exp_id=new_exp,
@@ -2637,36 +2747,10 @@ def entities(
     if not path:
         return [], [_warn("W_NO_PROJECT", "未打开项目；化合物库按项目内 library/compounds 读取")]
     root = _root(path)
-    repository = _compound_repository(root)
-    items = []
-    for compound in repository.list(include_archived=include_archived):
-        inchikey = (compound.pubchem or {}).get("inchikey")
-        haystack = " ".join(
-            [
-                json.dumps(compound.name, ensure_ascii=False),
-                str(compound.cas or ""),
-                str(inchikey or ""),
-                str(compound.formula or ""),
-            ]
-        )
-        if query and query not in haystack:
-            continue
-        items.append(
-            {
-                "id": compound.id,
-                "name": compound.name,
-                "iupac_name": compound.iupac_name,
-                "cas": compound.cas,
-                "formula": compound.formula,
-                "mw": compound.mw,
-                "inchikey": inchikey,
-                "pubchem": compound.pubchem or {},
-                "properties": compound.properties or {},
-                "provenance": compound.provenance or {},
-                "archived": bool(compound.archived),
-                "source": repository.layer_of(compound.id) or "project",
-            }
-        )
+    # b-1092：化合物库列表经正式服务 compound.library 读取。
+    items = get_service(COMPOUND_LIBRARY).list(
+        root, query or "", include_archived=include_archived
+    )
     return items, []
 
 
@@ -2685,6 +2769,15 @@ def entity_archive(payload: dict) -> tuple[Any, list]:
             raise ApiError("E_NOT_FOUND", f"化合物不存在：{compound_id}")
         compound.archived = bool(archived)
         repository.save(compound)
+        design_events.emit(
+            design_events.COMPOUNDS_CHANGED,
+            {
+                "project": str(root),
+                "id": compound.id,
+                "archived": compound.archived,
+                "action": "archive",
+            },
+        )
         return {
             "id": compound.id,
             "archived": compound.archived,
@@ -2759,67 +2852,9 @@ def reagents(path: Optional[str], query: Optional[str]) -> tuple[Any, list]:
     if not path:
         return [], [_warn("W_NO_PROJECT", "未打开项目；试剂库按项目内 library/reagents 读取")]
     root = _root(path)
-    repository = _reagent_repository(root)
-    compound_repository = _compound_repository(root)
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for reagent in repository.list(project_only=True):
-        source = repository.layer_of(reagent.id) or "project"
-        item = reagent_view(
-            reagent,
-            source,
-            _entity_display_name(compound_repository, reagent.entity_id),
-        )
-        # b-693：修订记录随列表下发，详情弹窗不用再单独请求。
-        item["revisions"] = list(reagent.extras.get("revisions") or [])
-        # b-867：从溶液配制产物导入的条目带来源记录 id，详情可追溯。
-        item["source_record_id"] = reagent.extras.get("source_record_id")
-        items.append(item)
-        seen.add(reagent.id)
-    try:
-        study = get_project_store(root).load().study
-        refs = list(study.reagents or [])
-    except Exception:
-        refs = []
-    for ref in refs:
-        ref = str(ref)
-        if ref in seen:
-            continue
-        reagent = repository.get(ref)
-        if reagent is not None:
-            item = reagent_view(
-                reagent,
-                repository.layer_of(ref) or "project",
-                _entity_display_name(compound_repository, reagent.entity_id),
-            )
-            item["revisions"] = list(reagent.extras.get("revisions") or [])
-            item["source_record_id"] = reagent.extras.get("source_record_id")
-            items.append(item)
-        else:
-            # 旧数据把显示名称当引用；没有对应文件时按只读行展示，不伪造字段。
-            items.append(
-                {
-                    "id": ref,
-                    "name": ref,
-                    "reagent_type": None,
-                    "target_conc": None,
-                    "target_unit": None,
-                    "solvent": {},
-                    "volume_ml": None,
-                    "batch": None,
-                    "prepared_on": None,
-                    "expires_on": None,
-                    "entity_id": None,
-                    "entity_name": None,
-                    "notes": None,
-                    "revisions": [],
-                    "source": "legacy",
-                }
-            )
-        seen.add(ref)
-    if query:
-        needle = str(query)
-        items = [item for item in items if needle in json.dumps(item, ensure_ascii=False)]
+    # b-1092：试剂库列表经正式服务 reagent.library 读取（兼容项目层 + study.reagents
+    # 旧名称记录、修订记录与来源 id 形状）。
+    items = get_service(REAGENT_LIBRARY).list(root, query or "", project_only=True)
     return items, []
 
 
@@ -2969,6 +3004,10 @@ def reagent_add(payload: dict) -> tuple[Any, list]:
             "source": "project",
             "reagent": {**reagent.to_dict(), "source": "project"},
         }
+        design_events.emit(
+            design_events.REAGENTS_CHANGED,
+            {"project": str(root), "id": reagent_id, "action": "add"},
+        )
         return data, []
 
 
@@ -3079,6 +3118,10 @@ def reagent_update(payload: dict) -> tuple[Any, list]:
             "revisions": revisions,
             "reagent": {**updated.to_dict(), "source": "project"},
         }
+        design_events.emit(
+            design_events.REAGENTS_CHANGED,
+            {"project": str(root), "id": reagent_id, "action": "update"},
+        )
         return data, []
 
 
@@ -3554,176 +3597,6 @@ def _design_group_display_name(group: Any) -> str:
     return f"{group_id} {label}"
 
 
-def _merge_group_display_name(name: Any, display_by_id: dict[str, str]) -> str:
-    """把记录里的旧显示名归并到当前设计组的显示名（b-825）。
-
-    组编号不含空白（契约 / 校验 / 写入三处已约束），所以显示名的前导 token 就是
-    完整组编号。前导编号在当前设计里找不到（组被删 / id 变了）→ **保留原串**，
-    不静默丢弃、不改名。
-    """
-    text = str(name or "")
-    tokens = text.split()
-    if not tokens:
-        return text
-    display = display_by_id.get(tokens[0])
-    return display if display is not None else text
-
-
-def _experiment_group_displays(
-    root: Path, project: Any, exp_id: Optional[str]
-) -> dict[str, str]:
-    """当前实验的 ``{组编号: 显示名}``；实验 / 设计读不到时返回空表（保留原串）。"""
-    if not exp_id or project is None:
-        return {}
-    try:
-        experiment, _entry, _file = _find_experiment(root, project, str(exp_id))
-    except ApiError:
-        return {}
-    design = getattr(experiment, "design", None)
-    displays: dict[str, str] = {}
-    for group in list(getattr(design, "groups", None) or []):
-        group_id = str(getattr(group, "id", "") or "").strip()
-        if group_id:
-            displays[group_id] = _design_group_display_name(group)
-    return displays
-
-
-def _record_display_name(record_id: str, payload: dict) -> str:
-    """给「哪条记录」一个用户能认出来的标签：摘要优先、日期其次、最后 id。
-
-    摘要可能重复，所以有摘要时仍把 id 附在方括号里（``摄食率记录 [<id>]``）；
-    没有摘要 / 日期时直接用 id。只用于错误定位显示，不参与任何存储。
-    """
-    summary = str((payload or {}).get("summary") or "").strip()
-    date = str((payload or {}).get("date") or "").strip()
-    name = summary or date
-    if not name:
-        return record_id
-    if len(name) > 40:
-        name = name[:40] + "…"
-    if name == record_id:
-        return name
-    return f"{name} [{record_id}]"
-
-
-def _record_table_map(record: dict) -> dict[int, list[dict]]:
-    """读回记录的 ``{表号: rows}``；单表旧记录也返回 ``{1: rows}``（b-844）。"""
-    table_map: dict[int, list[dict]] = {}
-    for item in record.get("tables") or []:
-        try:
-            index = int(item.get("index"))
-        except (TypeError, ValueError):
-            continue
-        table_map[index] = item.get("rows") or []
-    if not table_map:
-        table_map[1] = record.get("rows") or []
-    return table_map
-
-
-def _flatten_table_rows(table_map: dict[int, list[dict]]) -> list[dict]:
-    return [row for index in sorted(table_map) for row in table_map[index]]
-
-
-def _exclusion_text(value: Any) -> str:
-    return "" if value is None else str(value).strip()
-
-
-def _record_exclusions(payload: Optional[dict]) -> list[dict]:
-    """读记录级 ``exclusions``（b-880）；缺字段 / 非数组 → 空（老记录照常）。"""
-    raw = (payload or {}).get("exclusions")
-    if not isinstance(raw, list):
-        return []
-    return [item for item in raw if isinstance(item, dict)]
-
-
-def _exclusion_identity(row: dict) -> tuple[str, str, str]:
-    return (
-        _exclusion_text(row.get("group")),
-        _exclusion_text(row.get("series")),
-        _exclusion_text(row.get("replicate")),
-    )
-
-
-def _filter_disabled_rows(
-    table_map: dict[int, list[dict]], exclusions: list[dict]
-) -> tuple[dict[int, list[dict]], list[tuple[int, str, str]], list[tuple[int, str, int]]]:
-    """按记录级禁用标记剔除长表行（b-880 / b-883）；返回 （过滤后的表, 命中的禁用组, 定位不到的标记）。
-
-    语义坐标 ``(表号, group, series, replicate)`` + 同名格序号 ``ordinal``（b-883，
-    1 起、缺省 1）与 ``record_grid.mjs`` 的 ``exclusionCell`` 一致——**不是**网格序号。
-
-    b-885（b-884 审核 omission）：**先确认该标记能在当前记录里唯一定位到具体行，
-    再剔**。同一 ``(group, series, replicate)`` 在表里出现不止一次时（典型是列表
-    形状把两列同名组折叠成一列多行），服务端按行序数的序号和重新打开记录时界面
-    重建网格的顺序可能不一致——界面看不到标记、计算里却生效。这种定位不到的
-    标记**一律不剔**，并通过第三个返回值告警，绝不静默剔错。
-
-    命中项 ``[(表号, 组, 理由)]`` 用于给用户「该组有禁用 / 不可比较 / 无效」提示；
-    ``[(表号, 组, 条数)]`` 是定位不到、按未禁用处理的标记。
-    """
-    #: 表号 → 语义坐标 → （要剔除的序号集合, 理由）
-    wanted: dict[int, dict[tuple[str, str, str], tuple[set[int], str]]] = {}
-    for item in exclusions:
-        try:
-            table = int(item.get("table") or 1)
-        except (TypeError, ValueError):
-            continue
-        group = _exclusion_text(item.get("group"))
-        if not group:
-            continue
-        try:
-            ordinal = int(item.get("ordinal") or 1)
-        except (TypeError, ValueError):
-            ordinal = 1
-        if ordinal < 1:
-            ordinal = 1
-        identity = (
-            group,
-            _exclusion_text(item.get("series")),
-            _exclusion_text(item.get("replicate")),
-        )
-        ordinals, reason = wanted.setdefault(table, {}).get(identity, (set(), ""))
-        ordinals.add(ordinal)
-        wanted[table][identity] = (ordinals, reason or _exclusion_text(item.get("reason")))
-    if not wanted:
-        return table_map, [], []
-    # 每个语义坐标在表里出现几次：只有恰好 1 次才算「能唯一定位到具体行」。
-    counts: dict[int, dict[tuple[str, str, str], int]] = {}
-    for table_index, rows in table_map.items():
-        counter: dict[tuple[str, str, str], int] = {}
-        for row in rows:
-            identity = _exclusion_identity(row)
-            counter[identity] = counter.get(identity, 0) + 1
-        counts[table_index] = counter
-    filtered: dict[int, list[dict]] = {}
-    matched: list[tuple[int, str, str]] = []
-    unlocated: dict[tuple[int, str], int] = {}
-    for table_index, rows in table_map.items():
-        keys = wanted.get(table_index) or {}
-        if not keys:
-            filtered[table_index] = rows
-            continue
-        resolved: dict[tuple[str, str, str], str] = {}
-        for identity, (ordinals, reason) in keys.items():
-            unique = counts.get(table_index, {}).get(identity, 0) == 1
-            if unique and ordinals == {1}:
-                resolved[identity] = reason
-                continue
-            key = (table_index, identity[0])
-            unlocated[key] = unlocated.get(key, 0) + len(ordinals)
-        kept: list[dict] = []
-        for row in rows:
-            identity = _exclusion_identity(row)
-            if identity in resolved:
-                matched.append((table_index, identity[0], resolved.pop(identity)))
-                continue
-            kept.append(row)
-        filtered[table_index] = kept
-    return filtered, matched, [
-        (table_index, group, count) for (table_index, group), count in unlocated.items()
-    ]
-
-
 def _derived_by_table(
     derived_rows: list[dict], formulas: Any
 ) -> dict[str, list[dict]]:
@@ -3746,46 +3619,6 @@ def _derived_by_table(
     return {key: grouped[key] for key in sorted(grouped, key=int)}
 
 
-def _derived_rows_for_record(
-    record_id: str,
-    payload: dict,
-    table_map: dict[int, list[dict]],
-    warnings: Optional[list[str]] = None,
-) -> list[dict]:
-    """按记录的变量 / 公式现算派生行（b-836 / b-844）；不落盘。
-
-    没有变量或公式的记录直接返回空列表（旧记录逐项不变）。公式错误翻成
-    ``E_FORMULA``：message 保留 id 供 CLI / 兼容消费；``details`` 额外给结构化
-    ``record_id`` / ``record_name`` / ``reason``，前端据此显示定位，不猜字符串。
-
-    ``warnings`` 给了就把 ``compute_derived_rows`` 的警告（含「按列序号对齐」）
-    追加进去 —— 分析端据此把跨表回退告诉用户，不静默误并。
-    """
-    variables = payload.get("variables") or []
-    formulas = payload.get("formulas") or []
-    if not formulas:
-        return []
-    try:
-        derived, derived_warnings = compute_derived_rows(
-            table_map, variables, formulas
-        )
-    except (FormulaError, ValueError, ArithmeticError) as exc:
-        reason = str(exc)
-        raise ApiError(
-            "E_FORMULA",
-            f"公式算不出来：{reason}（记录 {record_id}）",
-            hint="回到实验记录检查变量与公式",
-            details={
-                "record_id": record_id,
-                "record_name": _record_display_name(record_id, payload),
-                "reason": reason,
-            },
-        ) from None
-    if warnings is not None:
-        warnings.extend(f"记录 {record_id}：{item}" for item in derived_warnings)
-    return derived
-
-
 def _series_names(rows: list[dict]) -> list[str]:
     names: list[str] = []
     for row in rows:
@@ -3801,123 +3634,29 @@ def _analysis_record_rows_split(
     wanted_exp: Optional[str],
     warnings: Optional[list[str]] = None,
 ) -> tuple[list[dict], list[dict], set[str]]:
-    """把选中的实验记录读成「实测行 / 派生行」两批，并返回实验 id 集合（b-868）。
-
-    实测行与派生行**各走同一套** sample 注入 / 组名归并，但**不再拼回同一张
-    长表**：分析页要把它们分别投影成两张表，统计输入也要能标来源。
-
-    b-812：记录的观察时点（``timepoint``，整数天）在合并时**注入行内 ``sample``**
-    （形如 ``D3``）——长表列不改，却让分析能按「组别 × 时点」分组。行里已有 sample
-    （CLI 写入的旧数据）时不覆盖。
-
-    b-825：分析前按当前设计组把 ``group`` 显示名归并到最新显示名（旧记录里是旧标签，
-    新记录里是新标签 / 组编号）。**唯一真源**：``analysis_run`` / ``analysis_table``
-    与 CLI ``analysis run`` 都走这里，不各写一份。
-    """
-    measured: list[dict] = []
-    derived: list[dict] = []
-    exps: set[str] = set()
-    with _read_session(path) as (read_root, store):
-        try:
-            project = store.load()
-        except Exception:  # 项目读不了也不是本函数的职责，保留原串继续
-            project = None
-        display_cache: dict[str, dict[str, str]] = {}
-        channel = get_record_channel(read_root, key="experiment_records")
-        for record_id in record_ids:
-            record = channel.read(record_id)
-            if record is None:
-                raise ApiError("E_NOT_FOUND", f"实验记录不存在：{record_id}")
-            payload = record.get("payload") or {}
-            record_exp = payload.get("experiment")
-            if record_exp:
-                exps.add(str(record_exp))
-            if wanted_exp and record_exp != wanted_exp:
-                raise ApiError(
-                    "E_USAGE",
-                    f"记录 {record_id} 属于 {record_exp!r}，不是 {wanted_exp!r}",
-                )
-            displays: dict[str, str] = {}
-            if record_exp:
-                exp_key = str(record_exp)
-                if exp_key not in display_cache:
-                    display_cache[exp_key] = _experiment_group_displays(
-                        read_root, project, exp_key
-                    )
-                displays = display_cache[exp_key]
-            day = payload.get("timepoint")
-            marker = f"D{day}" if day is not None else None
-            table_map = _record_table_map(record)
-            exclusions = _record_exclusions(payload)
-            disabled_matches: list[tuple[int, str, str]] = []
-            disabled_unlocated: list[tuple[int, str, int]] = []
-            if exclusions:
-                # b-880：数据禁用只在此处剔除（GUI 与 CLI 共用这一入口）。被禁用格
-                # 从实测与派生现算里一起消失——依赖它的派生值视为缺失、不产出。
-                table_map, disabled_matches, disabled_unlocated = _filter_disabled_rows(
-                    table_map, exclusions
-                )
-            raw_rows = _flatten_table_rows(table_map)
-            # b-836 / b-844：派生行现算、不落盘；与原始行走同一套 sample 注入 /
-            # 组名归并，所以批 2 的「按组编号归并」派生行也自动生效（跨表同样）。
-            derived_rows: list[dict] = []
-            if exclusions:
-                try:
-                    derived_rows = _derived_rows_for_record(
-                        record_id, payload, table_map, warnings
-                    )
-                except ApiError as exc:
-                    if exc.code != "E_FORMULA":
-                        raise
-                    # 禁用数据让某个派生公式算不出来（不是 bug）：跳过该记录的派生值，
-                    # 给可见提醒，分析本身照常跑（该组已按剩余重复算出结果）。
-                    if warnings is not None:
-                        warnings.append(
-                            f"记录 {record_id}：有数据被禁用，依赖它的派生公式算不出来，"
-                            "已跳过该记录的派生值"
-                        )
-            else:
-                derived_rows = _derived_rows_for_record(
-                    record_id, payload, table_map, warnings
-                )
-            if warnings is not None and disabled_matches:
-                for table_index, group, reason in dict.fromkeys(disabled_matches):
-                    display = (
-                        _merge_group_display_name(group, displays)
-                        if displays
-                        else group
-                    )
-                    suffix = f"（禁用理由：{reason}）" if reason else ""
-                    warnings.append(
-                        f"记录 {record_id} 表 {table_index}：组 {display} 有数据被禁用"
-                        f"{suffix}，该组数据不可比较 / 无效"
-                    )
-            if warnings is not None and disabled_unlocated:
-                # b-885：定位不到的禁用标记不剔，但必须让用户看见——否则就是
-                # 「界面看不见、计算里却生效」的反向版本（静默失效）。
-                for table_index, group, count in disabled_unlocated:
-                    display = (
-                        _merge_group_display_name(group, displays)
-                        if displays
-                        else group
-                    )
-                    warnings.append(
-                        f"记录 {record_id} 表 {table_index}：组 {display} 有 {count} 处"
-                        "禁用标记无法在记录中唯一定位（可能因重复组名），"
-                        "已按未禁用处理"
-                    )
-            for bucket, batch in ((measured, raw_rows), (derived, derived_rows)):
-                for row in batch:
-                    if marker and not row.get("sample"):
-                        row = {**row, "sample": marker}
-                    if displays and row.get("group"):
-                        merged = _merge_group_display_name(
-                            row.get("group"), displays
-                        )
-                        if merged != row.get("group"):
-                            row = {**row, "group": merged}
-                    bucket.append(row)
-    return measured, derived, exps
+    """b-1092：经正式服务 ``record.query`` 展开分析行（实现见
+    ``adapters/services/record_rows.py``）；服务层错误码翻译回既有 ApiError。"""
+    try:
+        result = get_service(RECORD_QUERY).rows(
+            path, list(record_ids), wanted_exp, warnings
+        )
+    except ServiceDataError as exc:
+        hint = ""
+        if exc.code == "E_FORMULA":
+            hint = "回到实验记录检查变量与公式"
+        elif exc.code == "E_PROJECT_NOT_FOUND":
+            hint = "用 --project 指向项目根，或先 project init"
+        raise ApiError(
+            exc.code or "E_USAGE",
+            exc.message,
+            hint=hint,
+            details=exc.details or None,
+        ) from None
+    return (
+        list(result.get("measured") or []),
+        list(result.get("derived") or []),
+        set(result.get("exps") or []),
+    )
 
 
 def _analysis_record_rows_and_exps(
@@ -3944,9 +3683,9 @@ def _analysis_record_raw_files(
     """
     rels: list[str] = []
     with _read_session(path) as (read_root, _store):
-        channel = get_record_channel(read_root, key="experiment_records")
+        record_service = get_service(RECORD_QUERY)
         for record_id in record_ids:
-            record = channel.read(record_id)
+            record = record_service.get(read_root, record_id)
             if record is None:
                 raise ApiError("E_NOT_FOUND", f"实验记录不存在：{record_id}")
             record_exp = (record.get("payload") or {}).get("experiment")
@@ -4295,6 +4034,17 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
     except AnalysisStorageError as exc:
         _analysis_job_finish(job_id, "failed", {"status": "error", "message": str(exc)})
         raise ApiError("E_ANALYSIS_STORAGE", str(exc)) from None
+
+    design_events.emit(
+        design_events.ANALYSIS_COMPLETED,
+        {
+            "project": str(root),
+            "analysis_id": analysis_id,
+            "method": result.method,
+            "experiment": wanted_exp,
+            "record_ids": list(record_ids),
+        },
+    )
 
     data = {
         "job_id": job_id,
@@ -5276,6 +5026,7 @@ def project_open(payload: dict) -> tuple[Any, list]:
     _remember_project(root)
     # b-976：打开过的项目进注册表（多项目树的数据源）。
     _register_project(root)
+    design_events.emit(design_events.PROJECT_OPENED, {"project": str(root)})
     return data, warnings
 
 
@@ -5676,13 +5427,15 @@ def plate_sync_design(payload: dict) -> tuple[Any, list]:
     with _write_session(payload.get("path")) as (root, store):
         project = store.load()
         experiment, entry, exp_path = _find_experiment(root, project, exp_id)
-        design = experiment.design
-        if design is None or not design.groups:
+        # b-1092：板同步经 design.read 服务取设计组 / 重复数快照。
+        snapshot = get_service(DESIGN_READ).snapshot_from_experiment(experiment)
+        groups_snapshot = snapshot.get("groups") or []
+        if not groups_snapshot:
             raise ApiError("E_USAGE", "实验还没有设计组，先写回实验设计")
-        replicates = getattr(design, "replicates", None)
-        tech = int(getattr(replicates, "technical", 1) or 1)
+        replicates = snapshot.get("replicates") or {}
+        tech = int(replicates.get("technical") or 1)
         # b-627：孔数按「生物学重复数 × 技术重复数」；组内动物数不决定孔数。
-        bio = max(1, int(getattr(replicates, "biological", 1) or 1))
+        bio = max(1, int(replicates.get("biological") or 1))
         plate_id = payload.get("plate") or (
             experiment.plate_ids[0] if experiment.plate_ids else None
         )
@@ -5693,14 +5446,14 @@ def plate_sync_design(payload: dict) -> tuple[Any, list]:
         plate.wells = []
         specs = [
             AutoFillSpec(
-                id=str(group.id),
-                name=str(group.label or group.id),
+                id=str(group.get("id")),
+                name=str(group.get("label") or group.get("id")),
                 type="样品",
                 replicate_count=bio * tech,
                 direction="row_major",
-                design_group_id=str(group.id),
+                design_group_id=str(group.get("id")),
             )
-            for group in design.groups
+            for group in groups_snapshot
         ]
         result = auto_fill(plate, specs)
         if result.unfilled:
@@ -6469,6 +6222,10 @@ def design_write(payload: dict, *, dry_run: bool = False) -> tuple[Any, list]:
                 limit=_design_undo_limit(),
                 baseline=old.to_dict() if old is not None else None,
             )
+            design_events.emit(
+                design_events.DESIGN_CHANGED,
+                {"project": str(root), "exp_id": str(exp_id)},
+            )
 
         units = len(groups) * biological
         mismatches = _plate_design_mismatches(store, experiment, design)
@@ -6564,6 +6321,14 @@ def design_undo(payload: dict) -> tuple[Any, list]:
             design_undo_store.commit_redo(root, exp_id, limit=_design_undo_limit())
         else:
             design_undo_store.commit_undo(root, exp_id, limit=_design_undo_limit())
+        design_events.emit(
+            design_events.DESIGN_CHANGED,
+            {
+                "project": str(root),
+                "exp_id": str(exp_id),
+                "action": "redo" if redo else "undo",
+            },
+        )
         warnings = [
             _warn(item["code"], item["message"], item) for item in mismatches
         ]
@@ -6588,7 +6353,13 @@ def acute_check(payload: dict) -> tuple[Any, list]:
     with _read_session(payload.get("path")) as (root, store):
         project = store.load()
         experiment, _entry, _path = _find_experiment(root, project, exp_id)
-        old = experiment.design
+        # b-1092：急性判据读已存设计经 design.read 服务快照，未保存改动仍来自 payload。
+        snapshot = get_service(DESIGN_READ).snapshot_from_experiment(experiment)
+        old = (
+            Design.from_dict(snapshot.get("design"))
+            if isinstance(snapshot.get("design"), dict)
+            else None
+        )
         biological = _positive_int(
             payload.get(
                 "biological",
@@ -7366,23 +7137,11 @@ def _plan_data(
 
 
 def _design_group_infos(design: Optional[Design]) -> tuple[dict[str, Any], ...] | None:
-    """b-406：把实验设计组转成 core 的 design_groups port。
+    """b-406：把实验设计组转成 core 的 design_groups port（b-1092 经 design.read 服务）。
 
     只保留 core 需要的 role / n；没有设计时返回 ``None``（CLI 单跑一个 assay 同理）。
     """
-    if design is None or not design.groups:
-        return None
-    # b-627：core 的 ``n`` 是「每组实验单元数」；单元数 = 生物学重复数，
-    # 组内动物数不参与（它是另一个指标）。
-    units_per_group = int(_design_bio(design) or 1)
-    return tuple(
-        {
-            "id": str(group.id),
-            "role": str(group.role or "test"),
-            "n": units_per_group,
-        }
-        for group in design.groups
-    )
+    return get_service(DESIGN_READ).group_infos(design)
 
 
 def _qpcr_reagent_plan(
@@ -7401,11 +7160,15 @@ def _qpcr_reagent_plan(
     （每孔 0.6 µL ×（孔数 + 2 孔余量））；``primer_volume_ul`` 是界面手填的
     视图期体积，只参与本次请求，不写回项目文件。
     """
-    design = experiment.design
-    replicates = design.replicates if design is not None else None
-    treatnum = _design_treatnum(design)
-    bio = _design_bio(design)
-    tech = int(replicates.technical) if replicates is not None and replicates.technical else None
+    design_service = get_service(DESIGN_READ)
+    snapshot = design_service.snapshot_from_experiment(experiment)
+    groups_snapshot = snapshot.get("groups") or []
+    replicates = snapshot.get("replicates") or {}
+    treatnum = len(groups_snapshot) if groups_snapshot else None
+    raw_bio = replicates.get("biological")
+    bio = int(raw_bio) if raw_bio is not None else None
+    raw_tech = replicates.get("technical")
+    tech = int(raw_tech) if raw_tech else None
     wells = treatnum * bio * tech if None not in (treatnum, bio, tech) else None
 
     warnings: list[dict[str, Any]] = []
@@ -7488,13 +7251,16 @@ def _design_reagent_plan(
             primer_volume_ul=primer_volume_ul,
             rna_measurements=rna_measurements,
         )
-    design = experiment.design
-    replicates = design.replicates if design is not None else None
-    treatnum = _design_treatnum(design)
-    bio = _design_bio(design)
+    design_service = get_service(DESIGN_READ)
+    snapshot = design_service.snapshot_from_experiment(experiment)
+    groups_snapshot = snapshot.get("groups") or []
+    replicates = snapshot.get("replicates") or {}
+    treatnum = len(groups_snapshot) if groups_snapshot else None
+    raw_bio = replicates.get("biological")
+    bio = int(raw_bio) if raw_bio is not None else None
     if treatnum is None or bio is None:
         return None
-    repeats = replicates.technical if replicates is not None else None
+    repeats = replicates.get("technical")
     if not repeats:
         return None
     if plan_kind != "count":
@@ -7509,7 +7275,7 @@ def _design_reagent_plan(
             bio,
             int(repeats),
             True,
-            design_groups=_design_group_infos(design),
+            design_groups=design_service.group_infos(snapshot),
         )
     except (TypeError, ValueError):
         return None
@@ -7588,8 +7354,10 @@ def _design_groups_for_payload(payload: dict) -> tuple[dict[str, Any], ...] | No
             experiment, _entry, _exp_path = _find_experiment(
                 _root, store.load(), str(exp_id)
             )
-            return _design_group_infos(experiment.design)
-    except (ApiError, NotFound, OSError):
+            service = get_service(DESIGN_READ)
+            snapshot = service.snapshot_from_experiment(experiment)
+            return service.group_infos(snapshot)
+    except (ApiError, NotFound, OSError, ServiceError):
         return None
 
 
@@ -8703,31 +8471,16 @@ def experiment_records(
         raise ApiError("E_USAGE", "缺少 exp：请给出实验 exp_id 或 all")
     since_date = _reagent_date(since, "起始日期")
     until_date = _reagent_date(until, "结束日期")
-    channel = get_record_channel(root, key="experiment_records")
-    items = channel.list(
-        include_history=str(history or "").strip().lower() in ("1", "true", "yes")
+    # b-1092：记录列表经正式服务 record.query 读取（过滤口径不变）。
+    items = get_service(RECORD_QUERY).list(
+        root,
+        exp=wanted_exp,
+        kind=kind,
+        since=since_date,
+        until=until_date,
+        q=query,
+        history=history,
     )
-    if wanted_exp != "all":
-        items = [item for item in items if item.get("experiment") == wanted_exp]
-    if kind:
-        items = [item for item in items if item.get("kind") == kind]
-    if since_date or until_date:
-        filtered = []
-        for item in items:
-            item_date = str(item.get("date") or "")
-            if not item_date:
-                continue
-            if since_date and item_date < since_date:
-                continue
-            if until_date and item_date > until_date:
-                continue
-            filtered.append(item)
-        items = filtered
-    if query:
-        needle = str(query)
-        items = [
-            item for item in items if needle in json.dumps(item, ensure_ascii=False)
-        ]
     return items, []
 
 
@@ -8743,7 +8496,7 @@ def experiment_record(
     except (TypeError, ValueError):
         raise ApiError("E_USAGE", f"preview 需要整数：{preview!r}") from None
     channel = get_record_channel(root, key="experiment_records")
-    record = channel.read(record_id)
+    record = get_service(RECORD_QUERY).get(root, record_id)
     if record is None:
         raise ApiError("E_NOT_FOUND", f"实验记录不存在：{record_id}")
     table_map = _record_table_map(record)
@@ -8855,7 +8608,7 @@ def experiment_record_preprocess(payload: dict) -> tuple[Any, list]:
                     table_names[index] = name
     elif record_id:
         root = _root(payload.get("path"))
-        record = get_record_channel(root, key="experiment_records").read(record_id)
+        record = get_service(RECORD_QUERY).get(root, record_id)
         if record is None:
             raise ApiError("E_NOT_FOUND", f"实验记录不存在：{record_id}")
         record_payload = record.get("payload") or {}
@@ -9113,6 +8866,15 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
             raise ApiError("E_FORMULA", str(exc), hint="检查变量与公式") from None
         except ValueError as exc:
             raise ApiError("E_USAGE", str(exc)) from None
+        design_events.emit(
+            design_events.RECORDS_CHANGED,
+            {
+                "project": str(root),
+                "record_id": record_id,
+                "experiment": meta["experiment"],
+                "action": "add",
+            },
+        )
     if isinstance(payload.get("tables"), (list, tuple)):
         row_count = sum(
             len(item.get("rows") or [])
@@ -9232,6 +8994,16 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
             # 归一化失败（kind / 日期 / 长表某行 / 变量 / 公式）与 CLI 同为 E_USAGE，
             # 消息保留「第 N 行 …」。
             raise ApiError("E_USAGE", str(exc)) from None
+        design_events.emit(
+            design_events.RECORDS_CHANGED,
+            {
+                "project": str(root),
+                "record_id": new_id,
+                "revises": record_id,
+                "experiment": meta["experiment"],
+                "action": "revise",
+            },
+        )
     if isinstance(tables, (list, tuple)):
         row_count = sum(
             len(item.get("rows") or [])
@@ -9340,6 +9112,14 @@ def entity_import(payload: dict) -> tuple[Any, list]:
             "created": sum(1 for item in results if item["created"]),
             "merged": any(item["merged"] for item in results),
         }
+        design_events.emit(
+            design_events.COMPOUNDS_CHANGED,
+            {
+                "project": str(root),
+                "ids": [item["id"] for item in results],
+                "action": "import",
+            },
+        )
         return data, warnings
 
 
@@ -10210,12 +9990,19 @@ def _get_plugins() -> tuple[Any, list]:
     return {"plugins": records}, []
 
 
+def _get_services() -> tuple[Any, list]:
+    """服务注册自省（b-1092）：生效来源 / 版本 / 候选 / 冲突 / 契约方法表。"""
+    ensure_builtin_services()
+    return services_snapshot(), []
+
+
 def _get_registrations() -> tuple[Any, list]:
     """运行期注册自省：各 (registry, key) 的候选、当前生效者与未决冲突（2c）。
 
     基于**实际注册**，不是 manifest 声明；analysis 是懒注册，这里补一次内置注册
     （缺可选依赖时跳过，不影响其它注册表）。
     """
+    ensure_builtin_services()
     try:
         ensure_builtin_assays()
     except Exception:
@@ -10738,6 +10525,7 @@ _GET_ROUTES = {
     "/api/ui-version": lambda q: _get_ui_version(),
     "/api/plugins": lambda q: _get_plugins(),
     "/api/registrations": lambda q: _get_registrations(),
+    "/api/services": lambda q: _get_services(),
     "/api/labels": lambda q: labels(),
     "/api/messages": lambda q: messages(),
     "/api/options": lambda q: options(),
@@ -10781,6 +10569,9 @@ _GET_ROUTES = {
     "/api/command-meta": lambda q: command_meta(),
     "/api/settings": lambda q: settings_get(),
     "/api/settings/effective": lambda q: settings_effective(),
+    "/api/settings/dependencies": lambda q: settings_dependencies(
+        refresh=_flag(q, "refresh")
+    ),
     # b-1033：自定义应用图标与 Windows 快捷方式现状。
     "/api/app/icon": lambda q: app_icon_get(),
     "/api/exposure/baselines": lambda q: exposure_baselines(
@@ -10961,30 +10752,24 @@ def _canonical_version_text(value: Any) -> Optional[str]:
 
 
 def _update_current_version(config: dict[str, Any]) -> Optional[str]:
-    """当前版本：磁盘安装根与 installer.json 记录取较新者（b-1042）。
+    """当前版本：以安装目录 ``core/version.py`` 为唯一真源（b-1081）。
 
-    旧实现只读磁盘 ``install_dir``；安装根滞后（或 start-ui 跑工作树）时会把旧
-    1.1.0 当当前版本，更新卡 chip 与版本比较都跟着错。两处都缺时退回运行期版本。
+    旧实现取磁盘与 ``installer.json`` 记录的较新者（b-1042），记录被误写偏高时
+    （如 installer.json 记 1.1.1 而安装根 1.1.0）会把旧版显示成新版。现在：
+    磁盘版本读得到就用磁盘；读不到才退回记录 / 运行期版本。
     """
-    from adapters.updater import is_newer, read_version_at
+    from adapters.updater import read_version_at
+
+    install_dir = str(config.get("install_dir") or "")
+    disk = read_version_at(install_dir) if install_dir else None
+    if disk:
+        return _canonical_version_text(disk)
+    recorded = _canonical_version_text(config.get("version"))
+    if recorded:
+        return recorded
     from core.version import TOOL_VERSION_NUMBER
 
-    disk = read_version_at(str(config.get("install_dir") or ""))
-    recorded = config.get("version")
-    chosen: Optional[str] = disk
-    if isinstance(recorded, str) and recorded:
-        if not chosen or is_newer(recorded, chosen):
-            chosen = recorded
-    install_dir = str(config.get("install_dir") or "")
-    if not chosen:
-        chosen = TOOL_VERSION_NUMBER
-    elif (
-        install_dir
-        and (Path(install_dir).expanduser() / "adapters" / "ui" / "server.py").is_file()
-        and is_newer(TOOL_VERSION_NUMBER, chosen)
-    ):
-        chosen = TOOL_VERSION_NUMBER
-    return _canonical_version_text(chosen)
+    return _canonical_version_text(TOOL_VERSION_NUMBER)
 
 
 def update_state_endpoint() -> tuple[Any, list]:
@@ -10995,6 +10780,7 @@ def update_state_endpoint() -> tuple[Any, list]:
         load_update_state,
         prefetch_enabled,
         should_show_badge,
+        update_log_path,
     )
 
     state = load_update_state()
@@ -11034,6 +10820,8 @@ def update_state_endpoint() -> tuple[Any, list]:
             "release_notes": last.get("release_notes") or "",
             "predownload": state.get("predownload"),
             "staged": staged,
+            "last_apply_error": state.get("last_apply_error"),
+            "update_log": str(update_log_path()),
             "prefetch": prefetch_enabled(),
         },
         [],
@@ -11158,6 +10946,18 @@ def _run_update_job(
                 stage=stage,
             )
     except UpdateError as exc:
+        try:
+            from adapters.updater import append_update_log
+
+            append_update_log(
+                "prepare",
+                "job_failed",
+                version=None,
+                error=exc,
+                details={"code": exc.code, "hint": exc.hint},
+            )
+        except Exception:  # noqa: BLE001 - 日志写入失败不影响 job 结果
+            pass
         _update_job_finish(
             job_id,
             "failed",
@@ -11170,6 +10970,12 @@ def _run_update_job(
         )
         return
     except Exception as exc:  # noqa: BLE001 - 后台线程不允许把异常漏出去
+        try:
+            from adapters.updater import append_update_log
+
+            append_update_log("prepare", "job_failed", version=None, error=exc)
+        except Exception:  # noqa: BLE001
+            pass
         _update_job_finish(
             job_id, "failed", {"code": "E_UPDATE_INSTALL", "message": str(exc)}
         )
@@ -11498,6 +11304,7 @@ _POST_ROUTES = {
     # b-691：zip 另存为（路径只来自宿主「另存为」对话框）。
     "/api/feedback/export-save": feedback_export_save,
     "/api/settings": settings_save,
+    "/api/settings/dependencies/scan": settings_scan_dependencies,
     "/api/settings/reset-ui-state": lambda payload: settings_reset_ui_state(),
     "/api/settings/open-state": lambda payload: settings_open_state(),
     "/api/plugins/restart": lambda payload: _post_restart(),

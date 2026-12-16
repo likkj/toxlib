@@ -405,15 +405,217 @@ def _start_startup_update_check(stop_event: threading.Event) -> None:
     ).start()
 
 
-def _apply_staged_update() -> None:
-    """进程退出前切换暂存版本；失败只打日志，继续用旧版重启。"""
+def _staged_failure_matches(last_error: object, info: dict) -> bool:
+    """``last_apply_error`` 是否就是这次 staged 的失败记录（防启动自动重试死循环）。"""
+    if not isinstance(last_error, dict):
+        return False
+    return (
+        str(last_error.get("version") or "") == str(info.get("version") or "")
+        and str(last_error.get("path") or "") == str(info.get("path") or "")
+    )
+
+
+def _record_staged_failure(info: dict, exc: Exception) -> None:
     try:
         from adapters import updater
 
-        if updater.load_update_state().get("staged"):
-            updater.apply_staged()
-    except Exception as exc:  # noqa: BLE001 - 切换失败也要能重启旧版
-        print(f"应用暂存更新失败：{exc}", file=sys.stderr)
+        updater.record_apply_failure(
+            version=info.get("version"),
+            staged_path=info.get("path"),
+            error=exc,
+        )
+    except Exception:  # noqa: BLE001 - 记录失败不能反过来阻断启动
+        pass
+
+
+def _handle_staged_on_startup(argv_list: list[str]) -> bool:
+    """普通启动发现 staged 时安全消费（b-1081）。返回 True = 当前进程应退出。
+
+    - ``last_apply_error`` 与当前 staged 匹配 → 不自动重试（避免失败-重启死循环），
+      保留旧版继续启动，错误已写进 update.log / update-state，界面可见；
+    - Windows：把切换交给安装目录外的 PowerShell helper（等本 PID 退出后交换目录
+      并拉起新版本），本进程直接退出；
+    - 其它平台：沿用 POSIX rename 直接应用后重启。
+    """
+    try:
+        from adapters import updater
+
+        info = updater.inspect_staged_update()
+    except Exception as exc:  # noqa: BLE001 - 检查失败不能让软件打不开
+        try:
+            from adapters import updater as _updater
+
+            _updater.append_update_log("startup", "inspect_failed", error=exc)
+        except Exception:
+            pass
+        return False
+    if info.get("state") == "invalid":
+        try:
+            updater.append_update_log(
+                "startup",
+                "staged_invalid",
+                version=info.get("version"),
+                message=str(info.get("message") or info.get("reason") or ""),
+                details={
+                    "reason": info.get("reason"),
+                    "staged_path": info.get("path"),
+                },
+            )
+        except Exception:
+            pass
+        return False
+    if info.get("state") != "ready":
+        return False
+    try:
+        state = updater.load_update_state()
+    except Exception:  # noqa: BLE001
+        state = {}
+    last_error = state.get("last_apply_error")
+    if _staged_failure_matches(last_error, info):
+        updater.append_update_log(
+            "startup",
+            "skip_after_failure",
+            version=info.get("version"),
+            message="发现暂存更新但上次应用失败，保留旧版并提示用户；详见更新日志",
+            details={
+                "staged_path": info.get("path"),
+                "error_type": last_error.get("error_type")
+                if isinstance(last_error, dict)
+                else None,
+            },
+        )
+        return False
+    if os.name == "nt":
+        try:
+            spawned = updater.spawn_windows_apply_helper(
+                staged=info.get("staged"),
+                launch_command=_restart_command(argv_list),
+                launch_cwd=str(bundle_root()),
+                old_pid=os.getpid(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "code", None) == "E_UPDATE_HELPER_BUSY":
+                try:
+                    updater.append_update_log(
+                        "startup",
+                        "helper_busy",
+                        version=info.get("version"),
+                        message="已有更新切换 helper 在运行，本进程退出等待其完成",
+                    )
+                except Exception:
+                    pass
+                return True
+            _record_staged_failure(info, exc)
+            try:
+                print(
+                    f"启动时应用暂存更新失败：{exc}（详见 {updater.update_log_path()}）",
+                    file=sys.stderr,
+                )
+            except Exception:
+                pass
+            return False
+        try:
+            updater.append_update_log(
+                "startup",
+                "helper_spawned",
+                version=info.get("version"),
+                details={
+                    "helper_pid": spawned.get("pid"),
+                    "staged_path": info.get("path"),
+                },
+            )
+        except Exception:
+            pass
+        try:
+            print(f"检测到暂存更新 {info.get('version')}，正在切换并重启…")
+        except Exception:
+            pass
+        return True
+    try:
+        updater.apply_staged(
+            install_dir=info.get("install_dir"), staged=info.get("staged")
+        )
+    except Exception as exc:  # noqa: BLE001 - 失败保留旧版继续启动
+        try:
+            print(
+                f"启动时应用暂存更新失败：{exc}（详见 {updater.update_log_path()}）",
+                file=sys.stderr,
+            )
+        except Exception:
+            pass
+        return False
+    try:
+        updater.append_update_log(
+            "startup", "applied", version=info.get("version")
+        )
+    except Exception:
+        pass
+    _spawn_restart(argv_list)
+    return True
+
+
+def _finish_restart(argv_list: list[str]) -> None:
+    """退出前处理「重启」请求：有 staged 先切换，再拉起新实例（b-1081）。
+
+    Windows 上切换交给安装目录外的 helper，本进程退出后由 helper 等待 PID 消失、
+    交换目录并拉起新版本；其它平台保持原流程（进程内 apply_staged + spawn）。
+    """
+    try:
+        from adapters import updater
+
+        info = updater.inspect_staged_update()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            from adapters import updater as _updater
+
+            _updater.append_update_log("restart", "inspect_failed", error=exc)
+        except Exception:
+            pass
+        info = {"state": "none"}
+    if info.get("state") == "ready":
+        if os.name == "nt":
+            try:
+                updater.spawn_windows_apply_helper(
+                    staged=info.get("staged"),
+                    launch_command=_restart_command(argv_list),
+                    launch_cwd=str(bundle_root()),
+                    old_pid=os.getpid(),
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - 失败回退旧版直接重启
+                if getattr(exc, "code", None) == "E_UPDATE_HELPER_BUSY":
+                    try:
+                        updater.append_update_log(
+                            "restart",
+                            "helper_busy",
+                            version=info.get("version"),
+                            message="已有更新切换 helper 在运行，不重复派发",
+                        )
+                    except Exception:
+                        pass
+                    return
+                _record_staged_failure(info, exc)
+                try:
+                    print(
+                        f"应用暂存更新失败：{exc}（详见 {updater.update_log_path()}）",
+                        file=sys.stderr,
+                    )
+                except Exception:
+                    pass
+        else:
+            try:
+                updater.apply_staged(
+                    install_dir=info.get("install_dir"), staged=info.get("staged")
+                )
+            except Exception as exc:  # noqa: BLE001 - 失败保留旧版重启
+                try:
+                    print(
+                        f"应用暂存更新失败：{exc}（详见 {updater.update_log_path()}）",
+                        file=sys.stderr,
+                    )
+                except Exception:
+                    pass
+    _spawn_restart(argv_list)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -431,7 +633,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.settings:
-        settings_store.set_settings_path(args.settings)
+        settings_path = os.path.abspath(os.path.expanduser(str(args.settings)))
+        settings_store.set_settings_path(settings_path)
+        # 纯标准库路径解析（helper/finalize 子进程）也跟随 --settings。
+        os.environ["TOXLIB_SETTINGS"] = settings_path
 
     # 插件在这里加载（make_server 里也会幂等调一次）：必须在服务开始处理请求前完成
     # 后端 import；--settings 要先生效，state_home 才知道插件目录在哪。
@@ -449,6 +654,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"无法监听 {args.host}:{args.port} 及其后 20 个端口，均被占用。")
         print("换一个端口再试：python -m adapters.ui --port 9000")
         return 1
+    # b-1082：单实例/端口检查之后再派发 helper，避免多实例在端口占用前并发切换。
+    if _handle_staged_on_startup(original_argv):
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        return 0
     if note:
         print(note)
 
@@ -502,8 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             server.shutdown()
             server.server_close()
         if consume_restart_request():
-            _apply_staged_update()
-            _spawn_restart(original_argv)
+            _finish_restart(original_argv)
         return 0
 
     if open_browser:
@@ -520,8 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         server.server_close()
     if consume_restart_request():
         print("正在重启（重新加载插件）…")
-        _apply_staged_update()
-        _spawn_restart(original_argv)
+        _finish_restart(original_argv)
     return 0
 
 

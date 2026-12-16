@@ -13,10 +13,20 @@
  */
 
 const slots = new Map();
-const slotHosts = new Map();
 const rightTabs = new Map();
+/* b-1092 attempt-2：描述符→来源（WeakMap，不改动描述符形状；宿主运行插件
+ * render / mounted / 回调时据此绑定来源上下文）。 */
+const slotSources = new WeakMap();
+const rightTabSources = new WeakMap();
 
-import { sourceSuffix } from './frontend_source.mjs';
+import { currentFrontendSource, sourceSuffix } from './frontend_source.mjs';
+import { getView, isPluginViewSectionId, viewSource } from './view_registry.mjs';
+import { isHostBuiltinDomId } from './host_builtin_dom_ids.mjs';
+
+/* b-1088 attempt-4：宿主内置挂载点的 selector 保护基线（不可变、永不删除）。
+ * 对内置声明（无插件来源）记下 selector；插件 replace builtin 记录后，原 selector
+ * 仍留在基线里，再声明指向同一 selector 的插件挂载点一律被拒。 */
+const builtinSlotHostSelectors = new Set();
 
 let slotsListener = null;
 let rightTabsListener = null;
@@ -45,30 +55,129 @@ export class UnknownRightPanelTab extends Error {
   }
 }
 
+function sourceOfCurrent() {
+  return currentFrontendSource() || 'builtin';
+}
+
+/** slot 描述符（或 id）的注册来源：插件 id 或 'builtin'。 */
+export function slotSource(slotOrId) {
+  const desc = typeof slotOrId === 'string' ? slots.get(slotOrId) : slotOrId;
+  return desc ? (slotSources.get(desc) || 'builtin') : '';
+}
+
+/** 右栏页签描述符（或 id）的注册来源：插件 id 或 'builtin'。 */
+export function rightTabSource(tabOrId) {
+  const desc = typeof tabOrId === 'string' ? rightTabs.get(tabOrId) : tabOrId;
+  return desc ? (rightTabSources.get(desc) || 'builtin') : '';
+}
+
 function assertString(desc, field, what) {
   if (!desc || typeof desc[field] !== 'string' || !desc[field]) {
     throw new Error(`${what} 缺少字符串字段 ${field}`);
   }
 }
 
-/* ---------------- slot 挂载点（宿主声明） ---------------- */
+/* ---------------- slot 挂载点（宿主声明 / 插件归属域声明） ---------------- */
+
+/* b-1102：插件 selector 只接受严格单个 id 选择器 `#<id>`——id 首字符字母或下划线，
+ * 其余字母 / 数字 / `_` / `-`。拒绝任何 CSS 复合 / 组合语法（`.` `[` `]` `#` `*` `:`
+ * 空白 `>` `+` `~` 等）。declareSlotHost 与 slot_host.mjs 的 mountHost 共用此解析。 */
+const SINGLE_ID_SELECTOR = /^#[A-Za-z_][A-Za-z0-9_-]*$/;
+
+/** 解析严格单个 id 选择器：合法返回去掉 `#` 的 id，否则返回空串。 */
+export function parseSingleIdSelector(selector) {
+  if (typeof selector !== 'string' || !SINGLE_ID_SELECTOR.test(selector)) return '';
+  return selector.slice(1);
+}
+
+/**
+ * 插件声明挂载点的归属域校验（b-1088；attempt-2 收紧自有视图绕过；b-1102 严格 selector）：
+ *   - id 必须以 ``<plugin_id>.`` 开头；
+ *   - selector 必须是严格单个 id 选择器（``#<id>``，不接受 CSS 复合 / 组合 /
+ *     后代表达式，如 ``#view-settings[id]`` / ``#editor-views.x``）；
+ *   - 目标必须在插件自有 DOM 域：目标 id 以 ``<plugin_id>.`` / ``<plugin_id>-``
+ *     开头，**或**等于 ``host.view``（必须是本插件注册的视图）的 sectionId
+ *     （``desc.sectionId``，默认 ``view-<view id>``）。仅有自有 ``host.view``
+ *     不足以接受任意 selector——宿主内置 DOM 与其它视图的 selector 一律拒绝。
+ * 宿主内置声明在无插件来源时调用（源码里 currentFrontendSource() 为空），不受此限。
+ */
+function assertPluginSlotHost(host, source) {
+  const prefix = `${source}.`;
+  if (!host.id.startsWith(prefix)) {
+    throw new Error(`slot host ${host.id} 必须以 ${prefix} 开头（插件归属域）`);
+  }
+  const targetId = parseSingleIdSelector(host.selector);
+  if (!targetId) {
+    throw new Error(
+      `slot host ${host.id} 的 selector 必须是单个 id 选择器 #<id>（严格匹配 ${SINGLE_ID_SELECTOR}，`
+      + '不接受 . [ ] # * : 空白 > + ~ 等复合 / 组合选择器）',
+    );
+  }
+  /* b-1088 attempt-4：拒绝任何指向宿主内置 DOM id 的 selector（index.html 静态 id +
+   * 壳层固定动态 id 的不可变基线），即使插件 id 前缀碰巧相同（view/editor/tree/right…）。 */
+  if (isHostBuiltinDomId(targetId)) {
+    throw new Error(
+      `slot host ${host.id} 的 selector ${host.selector} 指向宿主内置 DOM，不在插件 ${source} 的自有 DOM 域，插件不可复用`,
+    );
+  }
+  /* 不得复用宿主内置挂载点的 selector（即使内置记录之后被 replace 覆盖，基线仍在）。 */
+  if (builtinSlotHostSelectors.has(host.selector)) {
+    throw new Error(
+      `slot host ${host.id} 的 selector ${host.selector} 指向宿主内置挂载点，不在插件 ${source} 的自有 DOM 域，插件不可复用`,
+    );
+  }
+  const ownDom = targetId.startsWith(`${source}.`) || targetId.startsWith(`${source}-`);
+  let ownViewDom = false;
+  if (host.view && viewSource(host.view) === source) {
+    const viewDesc = getView(host.view);
+    const sectionId = viewDesc.sectionId || `view-${host.view}`;
+    /* 双重校验：只有经 view_registry 判定属于插件命名空间的 sectionId 才可作 selector。 */
+    ownViewDom = isPluginViewSectionId(source, host.view, sectionId) && targetId === sectionId;
+  }
+  if (!ownDom && !ownViewDom) {
+    throw new Error(
+      `slot host ${host.id} 的 selector ${host.selector} 不在插件 ${source} 的自有 DOM 域`
+      + `（需目标 id 以 ${source}. / ${source}- 开头，或为 host.view 自有视图的插件命名空间 sectionId）`,
+    );
+  }
+}
+
+const slotHostRecords = new Map();
+let slotHostSeq = 0;
 
 /**
  * 声明一个宿主挂载点。字段：id / selector / kind（'static' | 'refill'）/ view（可选）/
  * empty（可选，插件缺席时显示的中文空态文案）。
- * 同一 id 重复声明抛错——挂载点是宿主的事实，不允许插件覆盖。
+ *
+ * 插件加载期间（currentFrontendSource() 非空）调用时执行归属域校验（b-1088，见
+ * assertPluginSlotHost）；宿主内置声明不受限。同一 id 重复声明默认抛错，
+ * ``{ replace: true }`` 覆盖。返回可释放句柄；内置挂载点不可删除。
  */
-export function declareSlotHost(host) {
+export function declareSlotHost(host, options = {}) {
   if (!host || typeof host !== 'object') throw new Error('slot host 必须是对象');
   assertString(host, 'id', 'slot host');
-  assertString(host, 'selector', 'slot host');
   if (host.kind !== 'static' && host.kind !== 'refill') {
     throw new Error(`slot host ${host.id} 的 kind 必须是 static 或 refill`);
+  }
+  /* 宿主内置声明的 selector 进入不可变保护基线（replace 也不会移除）。 */
+  if (!currentFrontendSource() || (options && options.builtin)) {
+    if (typeof host.selector === 'string' && host.selector.startsWith('#')) {
+      builtinSlotHostSelectors.add(host.selector);
+    }
   }
   if (host.empty !== undefined && typeof host.empty !== 'string') {
     throw new Error(`slot host ${host.id} 的 empty 必须是字符串`);
   }
-  if (slotHosts.has(host.id)) throw new Error(`duplicate slot host: ${host.id}`);
+  /* 宿主内部动态声明（如 shell.js 为右栏页签建 right.<tab.id>）即便处于插件
+   * import 上下文也按宿主声明处理；插件入口只能经 plugin_api 的包装调用（包装
+   * 固定 builtin:false），不能借用此开关绕过归属域校验。 */
+  const hostInternal = Boolean(options && options.builtin);
+  const source = hostInternal ? null : currentFrontendSource();
+  if (source) assertPluginSlotHost(host, source);
+  assertString(host, 'selector', 'slot host');
+  const replace = Boolean(options && options.replace);
+  const existing = slotHostRecords.get(host.id) || null;
+  if (existing && !replace) throw new Error(`duplicate slot host: ${host.id}${sourceSuffix()}`);
   const desc = {
     id: host.id,
     kind: host.kind,
@@ -76,22 +185,65 @@ export function declareSlotHost(host) {
     view: host.view || null,
     empty: host.empty || '',
   };
-  slotHosts.set(desc.id, desc);
-  return desc;
+  const record = {
+    id: desc.id,
+    desc,
+    source: source || 'builtin',
+    builtin: !source,
+    seq: slotHostSeq++,
+    replaced: replace && existing ? existing : null,
+  };
+  slotHostRecords.set(desc.id, record);
+  const handle = {
+    id: desc.id,
+    get source() {
+      return record.source;
+    },
+    get builtin() {
+      return record.builtin;
+    },
+    dispose() {
+      if (record.builtin) {
+        if (typeof console !== 'undefined' && console.warn) {
+          console.warn(`[slot] 内置挂载点 ${record.id} 不可删除，dispose 已忽略`);
+        }
+        return false;
+      }
+      if (slotHostRecords.get(record.id) !== record) return false;
+      if (record.replaced) slotHostRecords.set(record.id, record.replaced);
+      else slotHostRecords.delete(record.id);
+      return true;
+    },
+  };
+  handle.unregister = handle.dispose;
+  return Object.freeze(handle);
 }
 
 export function hasSlotHost(id) {
-  return slotHosts.has(id);
+  return slotHostRecords.has(id);
 }
 
 export function getSlotHost(id) {
-  const desc = slotHosts.get(id);
-  if (!desc) throw new UnknownSlotHost(id);
-  return desc;
+  const record = slotHostRecords.get(id);
+  if (!record) throw new UnknownSlotHost(id);
+  return record.desc;
 }
 
 export function registeredSlotHosts() {
-  return [...slotHosts.values()];
+  return [...slotHostRecords.values()]
+    .sort((a, b) => a.seq - b.seq)
+    .map((record) => record.desc);
+}
+
+/** 该挂载点当前记录是否为宿主内置声明（b-1088 attempt-4：mountHost 保护用）。 */
+export function slotHostIsBuiltin(id) {
+  const record = slotHostRecords.get(id);
+  return Boolean(record && record.builtin);
+}
+
+/** 受保护的内置挂载点 selector 基线快照（只读，测试 / 排障用）。 */
+export function builtinProtectedSelectors() {
+  return Object.freeze([...builtinSlotHostSelectors]);
 }
 
 /* ---------------- slot 注册（插件 / 内置） ---------------- */
@@ -109,7 +261,7 @@ export function registerSlot(slot, { replace = false } = {}) {
   if (!slot || typeof slot !== 'object') throw new Error('slot 必须是对象');
   assertString(slot, 'id', 'slot');
   assertString(slot, 'host', 'slot');
-  if (!slotHosts.has(slot.host)) throw new UnknownSlotHost(slot.host);
+  if (!slotHostRecords.has(slot.host)) throw new UnknownSlotHost(slot.host);
   if (slot.render !== undefined && typeof slot.render !== 'function') {
     throw new Error(`slot ${slot.id} 的 render 必须是函数`);
   }
@@ -121,6 +273,7 @@ export function registerSlot(slot, { replace = false } = {}) {
   }
   const desc = { ...slot };
   slots.set(desc.id, desc);
+  slotSources.set(desc, sourceOfCurrent());
   if (slotsListener) slotsListener(desc);
   return desc;
 }
@@ -172,6 +325,7 @@ export function registerRightPanelTab(tab, { replace = false } = {}) {
   }
   const desc = { order: 0, ...tab };
   rightTabs.set(desc.id, desc);
+  rightTabSources.set(desc, sourceOfCurrent());
   if (rightTabsListener) rightTabsListener(desc);
   return desc;
 }

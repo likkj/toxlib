@@ -10,4 +10,4 @@ registerView({
   onShow(tab, host) {
     host.renderRecent();
   },
-});
+}, { builtin: true });

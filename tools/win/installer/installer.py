@@ -39,6 +39,7 @@ import errno
 import functools
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import queue
@@ -63,14 +64,36 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.2.3"
+INSTALLER_VERSION = "1.3.0"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
 DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
-DEFAULT_DATA_DIR = "~/.toxlocal"
+#: b-1084：默认数据根统一 ``~/.toxlib``（state/cache/r_portable/skill-source 在其下）；
+#: 旧 ``~/.toxlocal`` 仍做兼容读取（不删除）。
+DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_SKILL_SOURCE_DIR = "~/.toxlib/skill-source/toxlib"
+DEFAULT_SCAN_ROOT = "~"
 PYWEBVIEW_VERSION = "6.2.1"
+
+#: b-1086：项目级 skill 扫描口径（与 Mac 安装器 kProjectMarkers /
+#: kOtherAgentProjectDirs / kScanSkipNames 完全一致）。
+PROJECT_MARKERS = (".git", "study.toxproj", ".claude")
+OTHER_AGENT_PROJECT_DIRS = (
+    ".agents/skills",
+    ".codex/skills",
+    ".gemini/skills",
+    ".cursor/skills",
+    ".opencode/skills",
+    ".continue/skills",
+)
+SCAN_SKIP_NAMES = frozenset(
+    {
+        "Library", ".Trash", "node_modules", ".git", ".venv", "venv",
+        "__pycache__", ".cache", ".npm", ".cargo", ".rustup", ".toxlocal",
+        "Applications", "Pictures", "Music", "Movies", "Public",
+    }
+)
 
 TUNA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 ALIYUN_PYPI = "https://mirrors.aliyun.com/pypi/simple"
@@ -1191,6 +1214,14 @@ class Context:
         no_skill: bool = False,
         launcher: str | None = None,
         shortcuts: str = "none",
+        skill_source_explicit: bool = True,
+        # b-1086：依赖复用/下载选择 + skill 项目扫描根。
+        use_python: str | None = None,
+        use_rscript: str | None = None,
+        download_python: bool = False,
+        download_r: bool = False,
+        scan_root: str = "~",
+        dependency_plan: dict | None = None,
         log_fn=None,
         progress_fn=None,
         byte_progress_fn=None,
@@ -1204,6 +1235,16 @@ class Context:
         self.no_skill = no_skill
         self.launcher = launcher
         self.shortcuts = shortcuts
+        # b-1084：未显式指定 --skill-source-dir 时默认跟随数据根。
+        self.skill_source_explicit = skill_source_explicit
+        # b-1086：依赖选择与扫描根。
+        self.use_python = str(use_python) if use_python else None
+        self.use_rscript = str(use_rscript) if use_rscript else None
+        self.download_python = bool(download_python)
+        self.download_r = bool(download_r)
+        self.scan_root = str(scan_root or "~")
+        self.dependency_plan = dependency_plan
+        self.dependency_result: dict = {"python": {}, "r": {}}
         self.cancel_event = threading.Event()
         self._log_fn = log_fn or (lambda message: print(message, flush=True))
         self._progress_fn = progress_fn or (lambda done, total: None)
@@ -1275,6 +1316,210 @@ def _read_installer_config() -> dict:
     except (OSError, ValueError):
         return {}
     return raw if isinstance(raw, dict) else {}
+
+
+# --------------------------------------------------------------------------- #
+# 依赖探测（b-1086）：与运行时共享 adapters/dependency_probe.py（纯标准库）
+# --------------------------------------------------------------------------- #
+_DEPENDENCY_PROBE_MODULE = None
+
+
+def _dependency_probe():
+    """惰性加载探测模块：开发态从仓库 adapters/ 读，打包态从 _MEIPASS 读。
+
+    加载失败返回 None（降级为「无外部候选 → 下载官方依赖」），不让安装崩。
+    """
+    global _DEPENDENCY_PROBE_MODULE
+    if _DEPENDENCY_PROBE_MODULE is not None:
+        return _DEPENDENCY_PROBE_MODULE
+    candidates: list[Path] = []
+    embedded = _resource_path("dependency_probe.py")
+    if embedded is not None:
+        candidates.append(embedded)
+    try:
+        candidates.append(
+            Path(__file__).resolve().parents[3] / "adapters" / "dependency_probe.py"
+        )
+    except Exception:
+        pass
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location(
+                "toxlib_dependency_probe_embedded", path
+            )
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _DEPENDENCY_PROBE_MODULE = module
+            return module
+        except Exception:
+            continue
+    return None
+
+
+def scan_dependencies(**kwargs) -> dict:
+    """扫描本机 Python/R 候选；模块不可用时返回空结果（不联网、不崩）。"""
+    module = _dependency_probe()
+    if module is None:
+        return {"python": [], "r": [], "candidates": []}
+    try:
+        return module.scan_dependencies(**kwargs)
+    except Exception as exc:  # noqa: BLE001 - 扫描失败不阻塞安装
+        return {"python": [], "r": [], "candidates": [], "error": str(exc)}
+
+
+def _inspect_dependency(kind: str, executable: str, *, source: str = "selected") -> dict:
+    module = _dependency_probe()
+    if module is None:
+        return {
+            "kind": kind,
+            "path": str(executable),
+            "executable": str(executable),
+            "version": None,
+            "source": source,
+            "applicable": False,
+            "reason": "探测模块不可用",
+        }
+    try:
+        return module.inspect_dependency(kind, executable, source=source)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "kind": kind,
+            "path": str(executable),
+            "executable": str(executable),
+            "version": None,
+            "source": source,
+            "applicable": False,
+            "reason": f"探测失败：{exc}",
+        }
+
+
+def _pick_applicable(candidates: list, kind: str) -> dict | None:
+    for item in candidates:
+        if item.get("kind") == kind and item.get("applicable"):
+            return item
+    return None
+
+
+def resolve_gui_dependency_choice(choice: str, candidates: list, kind: str) -> dict:
+    """把 GUI 依赖选择串解析成 ``{mode, executable, download}``（可测试）。
+
+    ``choice`` 取值：``reuse::<path>``（选中候选）、``download``（显式下载）或空串。
+    空串只在扫描尚未落地/尚未渲染时出现——此时按候选重新解析：有适用候选就复用
+    首个，真的没有才下载，避免扫描线程与点击「开始安装」的竞态把空选择强制成
+    ``download``。
+    """
+    if choice.startswith("reuse::"):
+        path = choice[len("reuse::"):]
+        if path:
+            return {"mode": "reuse", "executable": path, "download": False}
+        return {"mode": "download", "executable": None, "download": True}
+    if choice == "download":
+        return {"mode": "download", "executable": None, "download": True}
+    picked = _pick_applicable(list(candidates or []), kind)
+    if picked is not None:
+        return {
+            "mode": "reuse",
+            "executable": str(picked.get("executable")),
+            "download": False,
+        }
+    return {"mode": "download", "executable": None, "download": True}
+
+
+def build_dependency_plan(ctx: Context, existing: dict) -> dict:
+    """决定 Python/R 走复用还是下载分支（纯决策 + 可测试）。"""
+    scan_cache: dict = {}
+
+    def scan_once() -> dict:
+        if "result" not in scan_cache:
+            scan_cache["result"] = scan_dependencies()
+        return scan_cache["result"]
+
+    # ---- Python ----
+    if existing.get("python_runtime_ok") and existing.get("venv_ok"):
+        python_plan = {"mode": "reuse-existing", "executable": None, "auto": False,
+                       "version": None, "source": "existing", "reason": "安装根已有可用运行时与虚拟环境"}
+    elif ctx.download_python:
+        python_plan = {"mode": "download", "executable": None, "auto": False,
+                       "version": None, "source": "official", "reason": "用户选择下载官方 Python"}
+    elif ctx.use_python:
+        verdict = _inspect_dependency("python", ctx.use_python)
+        if verdict.get("applicable"):
+            python_plan = {"mode": "reuse", "executable": str(Path(ctx.use_python).expanduser()),
+                           "auto": False, "version": verdict.get("version"),
+                           "source": verdict.get("source", "selected"),
+                           "reason": verdict.get("reason", "")}
+        else:
+            python_plan = {"mode": "download", "executable": None, "auto": False,
+                           "version": verdict.get("version"), "source": "official",
+                           "reason": f"所选 Python 不适用（{verdict.get('reason')}），改下载官方 Python"}
+    elif existing.get("python_runtime_ok"):
+        python_plan = {"mode": "reuse-existing", "executable": None, "auto": False,
+                       "version": None, "source": "existing", "reason": "安装根已有可用 Python 运行时"}
+    else:
+        scanned = scan_once()
+        picked = _pick_applicable(scanned.get("python", []), "python")
+        if picked is not None:
+            python_plan = {"mode": "reuse", "executable": picked["executable"], "auto": True,
+                           "version": picked.get("version"), "source": picked.get("source"),
+                           "reason": picked.get("reason", "")}
+        else:
+            python_plan = {"mode": "download", "executable": None, "auto": True,
+                           "version": None, "source": "official",
+                           "reason": "未找到适用的本机 Python 候选，下载官方 Python 3.12"}
+
+    # ---- R ----
+    if existing.get("rscript_ok") and existing.get("drc_ok"):
+        r_plan = {"mode": "reuse-existing", "executable": None, "auto": False,
+                  "version": None, "source": "existing", "reason": "安装根已有可用 R 与 drc"}
+    elif ctx.download_r:
+        r_plan = {"mode": "download", "executable": None, "auto": False,
+                  "version": None, "source": "official", "reason": "用户选择下载官方 R"}
+    elif ctx.use_rscript:
+        verdict = _inspect_dependency("r", ctx.use_rscript)
+        if verdict.get("applicable"):
+            r_plan = {"mode": "reuse", "executable": str(Path(ctx.use_rscript).expanduser()),
+                      "auto": False, "version": verdict.get("version"),
+                      "source": verdict.get("source", "selected"),
+                      "reason": verdict.get("reason", "")}
+        else:
+            r_plan = {"mode": "download", "executable": None, "auto": False,
+                      "version": verdict.get("version"), "source": "official",
+                      "reason": f"所选 R 不适用（{verdict.get('reason')}），改下载官方 R"}
+    elif existing.get("rscript_ok"):
+        r_plan = {"mode": "reuse-existing", "executable": None, "auto": False,
+                  "version": None, "source": "existing", "reason": "安装根已有可用 R 运行时"}
+    else:
+        scanned = scan_once()
+        picked = _pick_applicable(scanned.get("r", []), "r")
+        if picked is not None:
+            r_plan = {"mode": "reuse", "executable": picked["executable"], "auto": True,
+                      "version": picked.get("version"), "source": picked.get("source"),
+                      "reason": picked.get("reason", "")}
+        else:
+            r_plan = {"mode": "download", "executable": None, "auto": True,
+                      "version": None, "source": "official",
+                      "reason": "未找到适用的本机 R 候选，下载官方 R 4.6.2"}
+
+    return {"python": python_plan, "r": r_plan}
+
+
+def log_dependency_plan(ctx: Context, plan: dict) -> None:
+    for kind, label in (("python", "Python"), ("r", "R")):
+        item = plan.get(kind) or {}
+        mode = item.get("mode")
+        if mode == "reuse":
+            ctx.log(
+                f"{label} 复用本机候选：{item.get('executable')} "
+                f"（{item.get('version')}，来源 {item.get('source')}）"
+            )
+        elif mode == "reuse-existing":
+            ctx.log(f"{label} 复用安装根已有环境（{item.get('reason')}）")
+        else:
+            ctx.log(f"{label} 下载官方依赖：{item.get('reason')}")
 
 
 def _probe_existing(
@@ -1421,48 +1666,72 @@ def _ensure_uv(ctx: Context) -> Path:
     return target
 
 
+def _install_python_runtime(ctx: Context, python_dir: Path) -> None:
+    """下载 PBS tar.gz 并按 pin 的 sha256 校验后解包到 ``python_dir``。"""
+    archive = ctx.data_dir / "cache" / PYTHON_TARBALL_NAME
+    urls = [os.environ.get("TOXLIB_PBS_URL") or PBS_PRIMARY, PBS_FALLBACK]
+    download_first(urls, archive, ctx, expected_sha256=PBS_SHA256)
+    ctx.check()
+    ctx.log("解包 Python 运行时（python-build-standalone）…")
+    try:
+        extract_tar_gz(archive, python_dir, strip=1, cancel_event=ctx.cancel_event)
+    except InstallerError:
+        if ctx.cancel_event.is_set() and python_dir.exists():
+            try:
+                shutil.rmtree(python_dir)
+            except OSError:
+                pass
+        raise
+
+
 def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
-    """2/6 Python + venv + 依赖：pbs → 解包 → uv venv → uv pip install → import 自检。"""
+    """2/6 Python + venv + 依赖：pbs → 解包 → uv venv → uv pip install → import 自检。
+
+    b-1086：若依赖计划选中了本机适用的 Python 候选，则用该解释器创建**隔离**
+    ``<root>/.venv``（不污染系统环境），跳过 PBS 下载；用户选择下载或无适用候选
+    时仍走原有 PBS 流程（sha256/镜像保留）。
+    """
     existing = existing or {}
     python_dir = ctx.root / ".python"
     python_exe = python_dir / "python.exe"
     venv = ctx.root / ".venv"
     venv_python = venv / "Scripts" / "python.exe"
+    plan = ((getattr(ctx, "dependency_plan", None) or {}).get("python")) or {}
 
     if existing.get("python_runtime_ok") and existing.get("venv_ok"):
         ctx.skip(2, "安装 Python 运行时与依赖", "已有可用环境，复用（不重复下载 PBS / 依赖）")
         uv = _ensure_uv(ctx)
+        ctx.dependency_result["python"] = {
+            **plan,
+            "mode": plan.get("mode") or "reuse-existing",
+            "runtime": "existing",
+        }
         return {"uv": str(uv), "venv_python": str(venv_python)}
 
     ctx.begin(2, "安装 Python 运行时与依赖")
     uv = _ensure_uv(ctx)
-
+    reuse_external = plan.get("mode") == "reuse" and bool(plan.get("executable"))
     runtime_ready = (
         bool(existing.get("python_runtime_ok"))
         if existing
         else python_exe.is_file()
     )
-    if not runtime_ready:
-        archive = ctx.data_dir / "cache" / PYTHON_TARBALL_NAME
-        urls = [os.environ.get("TOXLIB_PBS_URL") or PBS_PRIMARY, PBS_FALLBACK]
-        download_first(urls, archive, ctx, expected_sha256=PBS_SHA256)
-        ctx.check()
-        ctx.log("解包 Python 运行时（python-build-standalone）…")
-        try:
-            extract_tar_gz(
-                archive, python_dir, strip=1, cancel_event=ctx.cancel_event
-            )
-        except InstallerError:
-            if ctx.cancel_event.is_set() and python_dir.exists():
-                try:
-                    shutil.rmtree(python_dir)
-                except OSError:
-                    pass
-            raise
+    selected_python = python_exe
+    if reuse_external:
+        selected_python = Path(str(plan["executable"])).expanduser()
+        if not selected_python.is_file():
+            raise InstallerError(f"所选 Python 解释器不存在：{selected_python}")
+        ctx.log(
+            f"复用已有 Python 解释器：{selected_python}"
+            f"（{plan.get('version') or '未知版本'}，来源 {plan.get('source')}）；"
+            "用选中解释器创建隔离 .venv（不下载 PBS）"
+        )
+    elif not runtime_ready:
+        _install_python_runtime(ctx, python_dir)
     else:
         ctx.log("复用已有 Python 运行时（跳过 PBS 下载）")
-    if not python_exe.is_file():
-        raise InstallerError(f"解包后没有找到解释器：{python_exe}")
+    if not selected_python.is_file():
+        raise InstallerError(f"解包后没有找到解释器：{selected_python}")
 
     venv_ready = bool(existing.get("venv_ok")) if existing else venv_python.is_file()
     if not venv_ready:
@@ -1473,13 +1742,35 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
             except OSError as exc:
                 raise InstallerError(f"清理损坏的虚拟环境失败：{venv}（{exc}）") from exc
         if not venv_python.is_file():
-            ctx.log("创建虚拟环境（uv venv）…")
-            _run(
-                [str(uv), "venv", "--python", str(python_exe), str(venv)],
-                cwd=ctx.root,
-                timeout=600,
-                cancel_event=ctx.cancel_event,
-            )
+            ctx.log("创建虚拟环境（uv venv，--python 选中解释器）…")
+            try:
+                _run(
+                    [str(uv), "venv", "--python", str(selected_python), str(venv)],
+                    cwd=ctx.root,
+                    timeout=600,
+                    cancel_event=ctx.cancel_event,
+                )
+            except InstallerError as exc:
+                if reuse_external and plan.get("auto"):
+                    ctx.log(f"提示：复用 Python 创建虚拟环境失败（{exc}），改下载官方 Python 3.12")
+                    try:
+                        shutil.rmtree(venv, ignore_errors=True)
+                    except OSError:
+                        pass
+                    _install_python_runtime(ctx, python_dir)
+                    selected_python = python_exe
+                    if not selected_python.is_file():
+                        raise InstallerError(
+                            f"解包后没有找到解释器：{selected_python}"
+                        ) from None
+                    _run(
+                        [str(uv), "venv", "--python", str(selected_python), str(venv)],
+                        cwd=ctx.root,
+                        timeout=600,
+                        cancel_event=ctx.cancel_event,
+                    )
+                else:
+                    raise
         if not venv_python.is_file():
             raise InstallerError(f"uv venv 没有生成解释器：{venv_python}")
 
@@ -1530,22 +1821,173 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
     else:
         ctx.log("复用已有虚拟环境与依赖（探活通过，跳过 uv venv / uv pip）")
     ctx.end(2)
-    return {"uv": str(uv), "venv_python": str(venv_python)}
+    ctx.dependency_result["python"] = {
+        **plan,
+        "mode": plan.get("mode") or ("reuse" if selected_python != python_exe else "download"),
+        "executable": str(selected_python),
+        "venv": str(venv_python),
+        "isolated_venv": True,
+    }
+    return {"uv": str(uv), "venv_python": str(venv_python), "python": str(selected_python)}
+
+
+def _write_r_shim(shim: Path, real_rscript: Path, library: Path) -> None:
+    """写 R_LIBS shim：复用外部 R 时只把私有库塞进 R_LIBS，不碰系统 R。"""
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        content = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f'set "R_LIBS={library};%R_LIBS%"\r\n'
+            f'"{real_rscript}" %*\r\n'
+        )
+    else:
+        content = (
+            "#!/bin/sh\n"
+            f'R_LIBS="{library}${{R_LIBS:+:$R_LIBS}}"\n'
+            f'exec "{real_rscript}" "$@"\n'
+        )
+    shim.write_text(content, encoding="utf-8", newline="")
+    if os.name != "nt":
+        try:
+            shim.chmod(0o755)
+        except OSError:
+            pass
+
+
+def _install_drc_to_library(
+    ctx: Context, rscript: Path, library: Path
+) -> str | None:
+    """把 drc 及其依赖装进指定私有库；成功返回 None，失败返回错误文本。"""
+    if (library / "drc").is_dir():
+        ctx.log(f"drc 已存在于私有库，跳过安装：{library}")
+        return None
+    repos = [os.environ.get("TOXLIB_CRAN_REPO") or CRAN_PRIMARY, CRAN_FALLBACK]
+    failures: list[str] = []
+    for repo in repos:
+        ctx.check()
+        code = (
+            f'install.packages("drc", lib="{library.as_posix()}", '
+            f'repos="{repo}", '
+            'dependencies=c("Depends","Imports","LinkingTo"))'
+        )
+        ctx.log(f"安装 drc（CRAN：{repo}）到私有库 {library} …")
+        rc, out = _run_capture(
+            [str(rscript), "--vanilla", "-e", code],
+            timeout=2400,
+            cancel_event=ctx.cancel_event,
+        )
+        if rc == 0 and (library / "drc").is_dir():
+            return None
+        failures.append(f"{repo}：{_tail(out, 600)}")
+    return "drc 安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures)
 
 
 def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
-    """3/6 R + drc：CRAN 官方安装器静默装到 <root>\\r_portable，drc 装进 R 自带 library。"""
+    """3/6 R + drc。
+
+    - 默认下载 CRAN 官方安装器静默装到 ``<root>\\r_portable``，drc 装进其 library；
+    - b-1086：若依赖计划选中本机适用 R 候选，则复用该 Rscript，只把 drc 装进
+      ``<data_dir>/r_portable/library`` 并写 R_LIBS shim（不修改系统 R）；
+    - 安装根已有可用 R+drc 时直接复用（不重复下载）。
+    """
     existing = existing or {}
     rscript = ctx.root / "r_portable" / "bin" / "x64" / "Rscript.exe"
     library = ctx.root / "r_portable" / "library"
+    plan = ((getattr(ctx, "dependency_plan", None) or {}).get("r")) or {}
     rscript_ready = bool(existing.get("rscript_ok")) if existing else rscript.is_file()
     drc_ready = bool(existing.get("drc_ok")) if existing else (library / "drc").is_dir()
 
     if rscript_ready and drc_ready:
         ctx.skip(3, "安装 R 与 drc", "已有可用环境，复用（不重复下载 R 安装器与 drc）")
+        ctx.dependency_result["r"] = {
+            **plan,
+            "mode": plan.get("mode") or "reuse-existing",
+            "runtime": "existing",
+        }
         return {"rscript": str(rscript), "drc": "复用"}
 
     ctx.begin(3, "安装 R 与 drc")
+    reuse_external = plan.get("mode") == "reuse" and bool(plan.get("executable"))
+    if reuse_external:
+        real_rscript = Path(str(plan["executable"])).expanduser()
+        if not real_rscript.is_file():
+            raise InstallerError(f"所选 Rscript 不存在：{real_rscript}")
+        private_root = ctx.data_dir / "r_portable"
+        private_library = private_root / "library"
+        shim = (
+            private_root / "bin" / "x64" / "Rscript.cmd"
+            if os.name == "nt"
+            else private_root / "bin" / "Rscript"
+        )
+        ctx.log(
+            f"复用外部 R（私有库 + R_LIBS shim，不修改系统 R）：{real_rscript}"
+            f"（R {plan.get('version') or '未知版本'}，来源 {plan.get('source')}）"
+        )
+        if shim.is_file() and (private_library / "drc").is_dir():
+            rc, out = _run_capture(
+                [
+                    str(shim),
+                    "--vanilla",
+                    "-e",
+                    "cat(as.character(packageVersion('drc')))",
+                ],
+                cancel_event=ctx.cancel_event,
+            )
+            if rc == 0 and out.strip():
+                ctx.log(f"复用已有 R 私有库与 shim：{shim}（drc {out.strip()}）")
+                ctx.end(3)
+                ctx.dependency_result["r"] = {
+                    **plan,
+                    "mode": "reuse",
+                    "real_rscript": str(real_rscript),
+                    "shim": str(shim),
+                    "library": str(private_library),
+                    "drc": out.strip(),
+                }
+                return {
+                    "rscript": str(shim),
+                    "drc": out.strip(),
+                    "reused": True,
+                    "real_rscript": str(real_rscript),
+                    "library": str(private_library),
+                }
+            ctx.log("现有 R 私有库或 shim 校验失败，重建私有库与 shim")
+        private_library.mkdir(parents=True, exist_ok=True)
+        failure = _install_drc_to_library(ctx, real_rscript, private_library)
+        if failure:
+            raise InstallerError(failure)
+        _write_r_shim(shim, real_rscript, private_library)
+        ctx.log(f"写入 R_LIBS shim：{shim}")
+        rc, out = _run_capture(
+            [
+                str(shim),
+                "--vanilla",
+                "-e",
+                "cat(as.character(packageVersion('drc')))",
+            ],
+            cancel_event=ctx.cancel_event,
+        )
+        if rc != 0 or not out.strip():
+            raise InstallerError(f"drc 验收失败（经 shim）：{_tail(out, 600)}")
+        ctx.log(f"drc 版本：{out.strip()}")
+        ctx.end(3)
+        ctx.dependency_result["r"] = {
+            **plan,
+            "mode": "reuse",
+            "real_rscript": str(real_rscript),
+            "shim": str(shim),
+            "library": str(private_library),
+            "drc": out.strip(),
+        }
+        return {
+            "rscript": str(shim),
+            "drc": out.strip(),
+            "reused": True,
+            "real_rscript": str(real_rscript),
+            "library": str(private_library),
+        }
+
     if not rscript_ready:
         installer = ctx.data_dir / "cache" / R_INSTALLER_NAME
         urls = [os.environ.get("TOXLIB_R_INSTALLER_URL") or R_PRIMARY, R_FALLBACK]
@@ -1570,28 +2012,9 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
         raise InstallerError(f"R 安装后没有找到 Rscript：{rscript}")
 
     if not (library / "drc").is_dir():
-        repos = [os.environ.get("TOXLIB_CRAN_REPO") or CRAN_PRIMARY, CRAN_FALLBACK]
-        # dependencies 只取 Depends/Imports/LinkingTo，不要 TRUE（会多拉 Suggests）。
-        failures = []
-        for repo in repos:
-            ctx.check()
-            code = (
-                f'install.packages("drc", lib="{library.as_posix()}", '
-                f'repos="{repo}", '
-                'dependencies=c("Depends","Imports","LinkingTo"))'
-            )
-            ctx.log(f"安装 drc（CRAN：{repo}）…")
-            rc, out = _run_capture(
-                [str(rscript), "--vanilla", "-e", code],
-                timeout=2400,
-                cancel_event=ctx.cancel_event,
-            )
-            if rc == 0 and (library / "drc").is_dir():
-                failures = []
-                break
-            failures.append(f"{repo}：{_tail(out, 600)}")
-        if failures:
-            raise InstallerError("drc 安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures))
+        failure = _install_drc_to_library(ctx, rscript, library)
+        if failure:
+            raise InstallerError(failure)
     else:
         ctx.log("drc 已存在，跳过安装")
 
@@ -1603,6 +2026,13 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
         raise InstallerError(f"drc 验收失败：{_tail(out, 600)}")
     ctx.log(f"drc 版本：{out.strip()}")
     ctx.end(3)
+    ctx.dependency_result["r"] = {
+        **plan,
+        "mode": plan.get("mode") or "download",
+        "executable": str(rscript),
+        "drc": out.strip(),
+        "library": str(library),
+    }
     return {"rscript": str(rscript), "drc": out.strip()}
 
 
@@ -1807,6 +2237,91 @@ def step_cli(ctx: Context) -> dict:
     return {"cli": str(cli)}
 
 
+def is_project_root(names) -> bool:
+    """目录项里含 .git / study.toxproj / .claude 任一 → 项目根。"""
+    return any(marker in set(names) for marker in PROJECT_MARKERS)
+
+
+def discover_project_claudes(
+    scan_root: str | Path, max_depth: int = 2, home: str | Path | None = None
+) -> list[dict]:
+    """扫描根下探测项目级 .claude（镜像 Mac ``discoverProjectClaudes``）。
+
+    从扫描根（含根自身）广度优先最多 ``max_depth`` 层，跳过隐藏目录与常见排除
+    目录；只探测、不创建任何东西。
+    """
+    root = Path(scan_root).expanduser()
+    if not root.is_dir():
+        return []
+    home_path = Path(home).resolve() if home is not None else None
+    results: list[dict] = []
+    seen: set[Path] = set()
+
+    def consider(directory: Path) -> None:
+        resolved = directory.resolve()
+        if home_path is not None and resolved == home_path:
+            return
+        if resolved in seen:
+            return
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            return
+        names = {entry.name for entry in entries}
+        markers = [marker for marker in PROJECT_MARKERS if marker in names]
+        has_claude = (directory / ".claude").is_dir()
+        if not markers and not has_claude:
+            return
+        seen.add(resolved)
+        results.append(
+            {
+                "root": str(directory),
+                "claude_dir": str(directory / ".claude"),
+                "skills_dir": str(directory / ".claude" / "skills"),
+                "has_claude": has_claude,
+                "has_skills": (directory / ".claude" / "skills").is_dir(),
+                "markers": markers,
+                "other_agent_dirs": [
+                    str(directory / sub)
+                    for sub in OTHER_AGENT_PROJECT_DIRS
+                    if (directory / sub).is_dir()
+                ],
+            }
+        )
+
+    consider(root)
+    frontier = [root]
+    depth = 0
+    while depth < max_depth and frontier:
+        next_frontier: list[Path] = []
+        for parent in frontier:
+            try:
+                children = sorted(parent.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if child.name.startswith(".") or child.name in SCAN_SKIP_NAMES:
+                    continue
+                try:
+                    if not child.is_dir():
+                        continue
+                except OSError:
+                    continue
+                consider(child)
+                next_frontier.append(child)
+        frontier = next_frontier
+        depth += 1
+    return results
+
+
+def other_agent_skill_dirs(projects: list[dict]) -> list[str]:
+    """所有候选项目下探测到的其它 agent 技能目录（只读列出，不建链）。"""
+    dirs: list[str] = []
+    for item in projects:
+        dirs.extend(item.get("other_agent_dirs") or [])
+    return dirs
+
+
 def _install_skill_source(source: Path, destination: Path, ctx: Context) -> None:
     if not (source / "SKILL.md").is_file():
         raise InstallerError(f"找不到 skill 源：{source}")
@@ -1898,6 +2413,177 @@ def step_skill(ctx: Context) -> list[str]:
     return failures
 
 
+# --------------------------------------------------------------------------- #
+# 应用设置（settings.json）合并（b-1084）
+# --------------------------------------------------------------------------- #
+def default_skill_source_dir(data_dir: Path | str) -> Path:
+    """数据根下的 skill 共享源默认位置：``<data_root>/skill-source/toxlib``。"""
+    return Path(data_dir).expanduser() / "skill-source" / "toxlib"
+
+
+def legacy_data_notice(data_dir: Path | str) -> str | None:
+    """旧 ``~/.toxlocal`` 兼容状态提示（安装器写日志 / 报告用，不修改旧数据）。
+
+    b-1084 attempt-2：
+    - 数据根指向旧根 ``~/.toxlocal``：运行时按旧根布局读取（状态直接在旧根根目录，
+      而不是 ``~/.toxlocal/state``）；
+    - 数据根为默认 ``~/.toxlib`` 且新状态目录尚无数据、旧根存在：运行时继续兼容读取
+      旧根（原样保留、不删除不迁移）。
+    """
+    home = Path.home()
+    legacy = home / ".toxlocal"
+    default = home / ".toxlib"
+    chosen = Path(os.path.expandvars(str(data_dir))).expanduser()
+
+    def _norm(path: Path) -> str:
+        return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+    if _norm(chosen) == _norm(legacy):
+        return (
+            f"数据根沿用旧版 {legacy}：运行时按旧根布局兼容读取"
+            f"（状态位于旧根根目录，不删除旧数据）"
+        )
+    if _norm(chosen) == _norm(default) and legacy.exists():
+        new_state = chosen / "state"
+        has_new = False
+        if new_state.exists():
+            if new_state.is_dir():
+                try:
+                    has_new = any(new_state.iterdir())
+                except OSError:
+                    has_new = True
+            else:
+                has_new = True
+        if not has_new:
+            return (
+                f"检测到旧数据目录 {legacy} 且新数据根尚无状态数据："
+                "运行时将兼容读取旧数据（原样保留、不删除不迁移）"
+            )
+    return None
+
+
+def resolve_gui_skill_source_for_data_root(
+    data_dir: Path | str,
+    configured_skill_source_dir: Path | str | None = None,
+    explicit: bool = False,
+) -> Path:
+    """b-1084 attempt-3：GUI 数据根变更后的 skill 共享源解析（纯决策，可测试）。
+
+    未显式自定义（explicit=False）→ 始终 ``<数据根>/skill-source/toxlib``；
+    显式自定义（explicit=True 且有配置路径）→ 保留该路径不被数据根变更覆盖。
+    """
+    if explicit and configured_skill_source_dir:
+        raw = os.path.expandvars(str(configured_skill_source_dir))
+        return Path(raw).expanduser()
+    raw_data = os.path.expandvars(str(data_dir))
+    return default_skill_source_dir(Path(raw_data).expanduser())
+
+
+def resolve_gui_start_selection(
+    *,
+    data_root_raw: str,
+    skill_source_explicit: bool,
+    configured_skill_source_dir: Path | str | None = None,
+    python_choice: str = "",
+    python_candidates: list | None = None,
+    r_choice: str = "",
+    r_candidates: list | None = None,
+    scan_root_raw: str = "",
+) -> dict:
+    """抽出 tkinter「开始安装」/ 数据根回调里的纯决策（不依赖 Tk，可测试）。
+
+    返回解析后的数据根与共享源、依赖复用/下载选择、扫描根以及 legacy 提示文本。
+    """
+    raw_data = (data_root_raw or "").strip() or DEFAULT_DATA_DIR
+    data_dir = Path(os.path.expandvars(raw_data)).expanduser()
+    skill_source_dir = resolve_gui_skill_source_for_data_root(
+        data_dir, configured_skill_source_dir, explicit=skill_source_explicit
+    )
+    py_sel = resolve_gui_dependency_choice(
+        python_choice, list(python_candidates or []), "python"
+    )
+    r_sel = resolve_gui_dependency_choice(
+        r_choice, list(r_candidates or []), "r"
+    )
+    notice = legacy_data_notice(data_dir)
+    return {
+        "data_dir": data_dir,
+        "skill_source_dir": skill_source_dir,
+        "skill_source_explicit": bool(skill_source_explicit),
+        "use_python": py_sel["executable"],
+        "download_python": py_sel["download"],
+        "use_rscript": r_sel["executable"],
+        "download_r": r_sel["download"],
+        "scan_root": (scan_root_raw or "").strip() or DEFAULT_SCAN_ROOT,
+        "legacy_notice": notice or "",
+    }
+
+
+def default_settings_path() -> Path:
+    """运行时 settings.json 的默认位置（与 ``adapters.ui.settings`` 同口径）。
+
+    ``TOXLIB_SETTINGS`` 可覆盖（测试 / 非默认安装）；OS 配置根按平台：
+    Windows ``%APPDATA%/toxlib/settings.json``、macOS Application Support、Linux XDG。
+    """
+    raw = os.environ.get("TOXLIB_SETTINGS")
+    if raw:
+        return Path(raw).expanduser()
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        root = (
+            Path(base)
+            if base
+            else Path.home() / "AppData" / "Roaming"
+        )
+        return root / "toxlib" / "settings.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "toxlib" / "settings.json"
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base) if base else Path.home() / ".config") / "toxlib" / "settings.json"
+
+
+def merge_runtime_settings(
+    data_dir: Path | str,
+    *,
+    settings_path: Path | None = None,
+    dependencies: dict | None = None,
+) -> Path:
+    """把安装器选择的数据根 / 依赖选择合并写入运行时 settings.json（不覆盖其它键）。
+
+    只写 ``paths.data_root``（以及可选 ``dependencies.python`` / ``dependencies.r``）；
+    用户已有的显式 ``paths.state_home`` / ``paths.cache_home`` 保持优先（不覆盖）。
+    返回写入的 settings.json 路径。
+    """
+    path = Path(settings_path) if settings_path else default_settings_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    paths = raw.get("paths")
+    if not isinstance(paths, dict):
+        paths = {}
+    paths["data_root"] = str(Path(data_dir).expanduser())
+    raw["paths"] = paths
+    if isinstance(dependencies, dict) and dependencies:
+        deps = raw.get("dependencies")
+        if not isinstance(deps, dict):
+            deps = {}
+        for key in ("python", "r"):
+            if key in dependencies:
+                deps[key] = dependencies[key]
+        raw["dependencies"] = deps
+    raw.setdefault("version", 1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(
+        json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    os.replace(temp, path)
+    return path
+
+
 def write_installer_config(
     ctx: Context, version: str, *, shortcut: Path | None = None
 ) -> Path:
@@ -1907,14 +2593,39 @@ def write_installer_config(
         str(Path(project).expanduser() / ".claude" / "skills" / "toxlib")
         for project in ctx.projects
     ]
+    plan = getattr(ctx, "dependency_plan", None) or {}
+    result = getattr(ctx, "dependency_result", None) or {"python": {}, "r": {}}
+    dep_record: dict = {}
+    python_info = {**(plan.get("python") or {}), **(result.get("python") or {})}
+    r_info = {**(plan.get("r") or {}), **(result.get("r") or {})}
+    for key, info in (("python", python_info), ("r", r_info)):
+        if info:
+            dep_record[key] = info
     config = {
         "source": ctx.source,
         "install_dir": str(ctx.root),
         "data_dir": str(ctx.data_dir),
         "skill_source_dir": str(ctx.skill_source_dir),
+        "scan_root": str(Path(getattr(ctx, "scan_root", DEFAULT_SCAN_ROOT)).expanduser()),
         "version": version,
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if dep_record:
+        config["dependencies"] = dep_record
+        py_info = dep_record.get("python") or {}
+        if py_info.get("mode") == "reuse" and py_info.get("executable"):
+            config["python"] = str(py_info["executable"])
+        r_dep = dep_record.get("r") or {}
+        if r_dep.get("mode") == "reuse":
+            real_r = r_dep.get("real_rscript") or r_dep.get("executable")
+            if real_r:
+                config["rscript"] = str(real_r)
+            if r_dep.get("shim"):
+                config["r_shim"] = str(r_dep["shim"])
+    if ctx.projects:
+        config["project_roots"] = [
+            str(Path(project).expanduser()) for project in ctx.projects
+        ]
     if skill_links:
         config["skill_links"] = skill_links
     if shortcut is not None:
@@ -1976,6 +2687,31 @@ def _install_uninstaller(ctx: Context) -> Path | None:
     return target
 
 
+def _runtime_dependency_update(ctx: Context) -> dict:
+    """按依赖计划生成要合并进 settings.json 的 dependencies 更新。"""
+    plan = getattr(ctx, "dependency_plan", None) or {}
+    result = getattr(ctx, "dependency_result", None) or {"python": {}, "r": {}}
+    update: dict = {}
+    py_plan = plan.get("python") or {}
+    py_mode = py_plan.get("mode")
+    if py_mode == "reuse":
+        exe = (result.get("python") or {}).get("executable") or py_plan.get("executable")
+        if exe:
+            update["python"] = str(exe)
+    elif py_mode == "download":
+        update["python"] = None
+    r_plan = plan.get("r") or {}
+    r_mode = r_plan.get("mode")
+    if r_mode == "reuse":
+        info = result.get("r") or {}
+        shim = info.get("shim") or info.get("rscript")
+        if shim:
+            update["r"] = str(shim)
+    elif r_mode == "download":
+        update["r"] = None
+    return update
+
+
 def run_steps(ctx: Context) -> dict:
     """六步串行（GUI 与 --yes 共用这一套实现）。任何一步失败抛 InstallerError。"""
     ctx.root.mkdir(parents=True, exist_ok=True)
@@ -1997,6 +2733,10 @@ def run_steps(ctx: Context) -> dict:
         ctx.log("检测到部分已有环境，仅补齐缺失或损坏的依赖")
     else:
         ctx.log("未检测到可复用的已有环境，执行完整安装")
+    # b-1086：探测本机 Python/R 候选并决定复用 / 下载分支（不联网）。
+    plan = getattr(ctx, "dependency_plan", None) or build_dependency_plan(ctx, existing)
+    ctx.dependency_plan = plan
+    log_dependency_plan(ctx, plan)
     package = step_package(ctx)
     ctx.check()
     step_python(ctx, existing=existing)
@@ -2010,6 +2750,16 @@ def run_steps(ctx: Context) -> dict:
     failures = step_skill(ctx)
     config = write_installer_config(ctx, package["version"])
     ctx.log(f"安装器配置已写入：{config}")
+    try:
+        settings_file = merge_runtime_settings(
+            ctx.data_dir, dependencies=_runtime_dependency_update(ctx)
+        )
+        ctx.log(f"应用设置已合并写入：{settings_file}")
+        notice = legacy_data_notice(ctx.data_dir)
+        if notice:
+            ctx.log(notice)
+    except OSError as exc:
+        ctx.log(f"提示：写入应用设置失败（{exc}）；安装不受影响")
     _install_uninstaller(ctx)
     if failures:
         raise InstallerError("skill 步骤有失败：" + "；".join(failures))
@@ -2147,6 +2897,19 @@ def _validate_install_root(text: str) -> str | None:
     return _probe_parent_writable(path)
 
 
+def _validate_data_root(text: str) -> str | None:
+    """选项页数据目录校验（b-1084）：非空、展开后为绝对路径、若存在须是目录。"""
+    raw = (text or "").strip()
+    if not raw:
+        return "数据目录不能为空。"
+    path = Path(os.path.expandvars(raw)).expanduser()
+    if not path.is_absolute():
+        return f"数据目录必须是绝对路径（可用 ~ 开头，例如 ~/.toxlib）：{raw}"
+    if path.exists() and not path.is_dir():
+        return f"数据目录已存在但不是文件夹：{path}"
+    return None
+
+
 def run_gui(ctx: Context, write_line, start_log=None) -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -2170,8 +2933,8 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     app = tk.Tk()
     app.title(f"toxlib 首装下载器 {INSTALLER_VERSION}")
-    app.geometry("760x620")
-    app.minsize(640, 520)
+    app.geometry("900x900")
+    app.minsize(760, 680)
     # --windowed 构建没有控制台，无需再隐藏任何窗口（b-929）。
 
     state = {"code": EXIT_FAIL, "running": False, "started": False}
@@ -2212,6 +2975,156 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         root_row, text="恢复默认", width=10, command=lambda: root_var.set(default_root)
     ).pack(side="left", padx=(6, 0))
 
+    # b-1084：数据目录（数据根，默认 ~/.toxlib；可修改 / 浏览 / 恢复默认）。
+    default_data = str(Path(os.path.expandvars(DEFAULT_DATA_DIR)).expanduser())
+    data_row = tk.Frame(box)
+    data_row.pack(fill="x", pady=(0, 6))
+    tk.Label(data_row, text="数据目录：", width=10, anchor="w").pack(side="left")
+    data_var = tk.StringVar(value=str(ctx.data_dir))
+    data_entry = tk.Entry(data_row, textvariable=data_var)
+    data_entry.pack(side="left", fill="x", expand=True)
+
+    def browse_data() -> None:
+        chosen = filedialog.askdirectory(
+            title="选择数据目录", initialdir=data_var.get().strip() or default_data
+        )
+        if chosen:
+            data_var.set(chosen)
+
+    tk.Button(data_row, text="浏览…", width=8, command=browse_data).pack(
+        side="left", padx=(6, 0)
+    )
+    tk.Button(
+        data_row, text="恢复默认", width=10, command=lambda: data_var.set(default_data)
+    ).pack(side="left", padx=(6, 0))
+
+    # b-1084 attempt-3：数据根变更后实时显示 skill 共享源跟随结果与 legacy 提示
+    # （走与「开始安装」相同的纯解析函数，控件回调可测）。
+    skill_source_hint_var = tk.StringVar(value="")
+    legacy_hint_var = tk.StringVar(value="")
+    tk.Label(box, textvariable=skill_source_hint_var, anchor="w", fg="#666666").pack(
+        fill="x", pady=(0, 2)
+    )
+    tk.Label(
+        box, textvariable=legacy_hint_var, anchor="w", fg="#b00020", wraplength=820,
+        justify="left",
+    ).pack(fill="x", pady=(0, 4))
+
+    def refresh_data_root_hints(*_args: object) -> None:
+        selection = resolve_gui_start_selection(
+            data_root_raw=data_var.get(),
+            skill_source_explicit=getattr(ctx, "skill_source_explicit", True),
+            configured_skill_source_dir=getattr(ctx, "skill_source_dir", None),
+        )
+        skill_source_hint_var.set(f"skill 共享源：{selection['skill_source_dir']}")
+        legacy_hint_var.set(selection["legacy_notice"])
+
+    data_var.trace_add("write", refresh_data_root_hints)
+    refresh_data_root_hints()
+
+    # b-1086：依赖探测与复用 / 下载选择（默认复用首个适用候选）。
+    dep_box = tk.LabelFrame(options, text="Python / R 依赖（自动探测本机已有环境）", padx=8, pady=6)
+    dep_box.pack(fill="x", padx=14, pady=(8, 0))
+    tk.Label(
+        dep_box,
+        text="Python 仅 3.12.x 适用、R 需 >=4.2；默认复用适用候选，不下载对应运行时。",
+        anchor="w",
+        fg="#666666",
+    ).pack(fill="x")
+    dep_python_frame = tk.Frame(dep_box)
+    dep_python_frame.pack(fill="x", pady=(4, 0))
+    dep_r_frame = tk.Frame(dep_box)
+    dep_r_frame.pack(fill="x", pady=(4, 0))
+    dep_state = {
+        "python": [],
+        "r": [],
+        "scanned": False,
+        "scanning": False,
+        "done": None,
+        "result": None,
+        "rendered": None,
+    }
+    py_choice_var = tk.StringVar(value="")
+    r_choice_var = tk.StringVar(value="")
+
+    def render_dependencies(result: dict) -> None:
+        dep_state["python"] = list(result.get("python") or [])
+        dep_state["r"] = list(result.get("r") or [])
+        dep_state["scanned"] = True
+        dep_state["rendered"] = result
+        for frame in (dep_python_frame, dep_r_frame):
+            for child in frame.winfo_children():
+                child.destroy()
+        specs = (
+            ("python", py_choice_var, dep_python_frame, "Python（复用需 3.12.x）",
+             "下载官方 Python 3.12（python-build-standalone）"),
+            ("r", r_choice_var, dep_r_frame, "R（复用需 >=4.2）",
+             "下载官方 R 4.6.2（CRAN 安装器）"),
+        )
+        for kind, var, frame, title, download_label in specs:
+            tk.Label(frame, text=title, anchor="w", font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
+            candidates = dep_state[kind]
+            applicable = [item for item in candidates if item.get("applicable")]
+            current = var.get()
+            if applicable and not current.startswith("reuse::"):
+                var.set("reuse::" + str(applicable[0]["executable"]))
+            if not applicable:
+                var.set("download")
+            for cand in candidates:
+                text = (
+                    f"{cand.get('version') or '未知版本'} · {cand.get('source')} · "
+                    f"{cand.get('executable')}"
+                )
+                if not cand.get("applicable"):
+                    text += f"（不适用：{cand.get('reason')}）"
+                radio = tk.Radiobutton(
+                    frame,
+                    text=text,
+                    variable=var,
+                    value="reuse::" + str(cand.get("executable")),
+                    anchor="w",
+                    justify="left",
+                )
+                if not cand.get("applicable"):
+                    radio.configure(state="disabled")
+                radio.pack(fill="x", padx=(10, 0))
+            tk.Radiobutton(
+                frame, text=download_label, variable=var, value="download", anchor="w"
+            ).pack(fill="x", padx=(10, 0))
+            if result.get("error"):
+                tk.Label(
+                    frame, text=f"扫描提示：{result['error']}", fg="#b00020", anchor="w"
+                ).pack(fill="x")
+
+    def rescan_dependencies() -> None:
+        for frame in (dep_python_frame, dep_r_frame):
+            for child in frame.winfo_children():
+                child.destroy()
+            tk.Label(frame, text="正在扫描本机已有 Python / R…", anchor="w").pack(anchor="w")
+        # b-1086 attempt-2：记录扫描完成事件与结果，start() 在点击早于扫描完成时
+        # 等待它落地并重新解析候选，避免空 py_choice_var 被强制成 download。
+        done = threading.Event()
+        dep_state["scanned"] = False
+        dep_state["scanning"] = True
+        dep_state["done"] = done
+        dep_state["result"] = None
+
+        def worker_scan() -> None:
+            try:
+                result = scan_dependencies()
+            except Exception as exc:  # noqa: BLE001
+                result = {"python": [], "r": [], "error": str(exc)}
+            dep_state["result"] = result
+            dep_state["scanning"] = False
+            done.set()
+            events.put(("deps", result))
+
+        threading.Thread(target=worker_scan, daemon=True).start()
+
+    tk.Button(
+        dep_box, text="重新扫描本机依赖", command=rescan_dependencies
+    ).pack(anchor="w", pady=(4, 0))
+
     skill_var = tk.BooleanVar(value=not ctx.no_skill)
     tk.Checkbutton(
         box, text="安装 skill（toxlib 的 Claude skill，推荐）", variable=skill_var, anchor="w"
@@ -2220,6 +3133,102 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     tk.Checkbutton(
         box, text="创建桌面快捷方式", variable=shortcut_var, anchor="w"
     ).pack(fill="x")
+
+    # b-1086：项目级 skill 扫描 / 勾选（对齐 Mac：markers、最多 2 层、跳过隐藏/排除目录）。
+    skill_box = tk.LabelFrame(options, text="项目 skill 链接（可选）", padx=8, pady=6)
+    skill_box.pack(fill="x", padx=14, pady=(8, 0))
+    scan_row = tk.Frame(skill_box)
+    scan_row.pack(fill="x", pady=(0, 4))
+    tk.Label(scan_row, text="扫描根：", width=10, anchor="w").pack(side="left")
+    scan_root_var = tk.StringVar(value=str(getattr(ctx, "scan_root", DEFAULT_SCAN_ROOT) or DEFAULT_SCAN_ROOT))
+    tk.Entry(scan_row, textvariable=scan_root_var).pack(side="left", fill="x", expand=True)
+
+    def browse_scan_root() -> None:
+        chosen = filedialog.askdirectory(
+            title="选择项目扫描根",
+            initialdir=str(Path(os.path.expandvars(scan_root_var.get().strip() or "~")).expanduser()),
+        )
+        if chosen:
+            scan_root_var.set(chosen)
+
+    tk.Button(scan_row, text="浏览…", width=8, command=browse_scan_root).pack(side="left", padx=(6, 0))
+    rescan_projects_button = tk.Button(scan_row, text="重新扫描", width=10)
+    rescan_projects_button.pack(side="left", padx=(6, 0))
+    create_claude_var = tk.BooleanVar(value=bool(getattr(ctx, "create_claude", False)))
+    tk.Checkbutton(
+        skill_box,
+        text="项目没有 .claude 时允许新建（--create-claude）",
+        variable=create_claude_var,
+        anchor="w",
+    ).pack(fill="x")
+    proj_wrap = tk.Frame(skill_box)
+    proj_wrap.pack(fill="x", pady=(4, 0))
+    proj_canvas = tk.Canvas(proj_wrap, height=100, highlightthickness=0)
+    proj_scroll = tk.Scrollbar(proj_wrap, orient="vertical", command=proj_canvas.yview)
+    projects_frame = tk.Frame(proj_canvas)
+    projects_frame.bind(
+        "<Configure>",
+        lambda _event: proj_canvas.configure(scrollregion=proj_canvas.bbox("all")),
+    )
+    proj_canvas.create_window((0, 0), window=projects_frame, anchor="nw")
+    proj_canvas.configure(yscrollcommand=proj_scroll.set)
+    proj_canvas.pack(side="left", fill="x", expand=True)
+    proj_scroll.pack(side="right", fill="y")
+    others_label = tk.Label(skill_box, text="其它 agent 技能目录：尚未扫描", anchor="w", fg="#666666", justify="left")
+    others_label.pack(fill="x")
+    project_state: dict = {"items": [], "vars": {}}
+
+    def render_projects(payload: dict) -> None:
+        for child in projects_frame.winfo_children():
+            child.destroy()
+        project_state["vars"] = {}
+        items = list(payload.get("projects") or [])
+        project_state["items"] = items
+        selected_existing = {
+            os.path.normcase(os.path.abspath(os.path.expanduser(str(item))))
+            for item in (getattr(ctx, "projects", []) or [])
+        }
+        if not items:
+            tk.Label(
+                projects_frame,
+                text="（未发现含 .git / study.toxproj / .claude 的项目）",
+                anchor="w",
+            ).pack(fill="x")
+        for item in items:
+            root_path = str(item.get("root") or "")
+            key = os.path.normcase(os.path.abspath(root_path))
+            var = tk.BooleanVar(value=key in selected_existing)
+            project_state["vars"][root_path] = var
+            suffix = "（含 .claude）" if item.get("has_claude") else "（无 .claude，需允许新建）"
+            tk.Checkbutton(
+                projects_frame, text=root_path + suffix, variable=var, anchor="w"
+            ).pack(fill="x", padx=(10, 0))
+        others = list(payload.get("other_agent_dirs") or [])
+        if others:
+            others_label.configure(
+                text="其它 agent 技能目录（仅探测，不建链）：\n" + "\n".join(others)
+            )
+        else:
+            others_label.configure(text="其它 agent 技能目录：未探测到")
+
+    def rescan_projects() -> None:
+        scan_root_text = scan_root_var.get().strip() or DEFAULT_SCAN_ROOT
+
+        def worker_projects() -> None:
+            try:
+                found = discover_project_claudes(scan_root_text, home=Path.home())
+                payload = {
+                    "scan_root": scan_root_text,
+                    "projects": found,
+                    "other_agent_dirs": other_agent_skill_dirs(found),
+                }
+            except Exception as exc:  # noqa: BLE001
+                payload = {"projects": [], "other_agent_dirs": [], "error": str(exc)}
+            events.put(("projects", payload))
+
+        threading.Thread(target=worker_projects, daemon=True).start()
+
+    rescan_projects_button.configure(command=rescan_projects)
 
     advanced_button = tk.Button(options, text="显示高级设置", width=14)
     advanced_button.pack(anchor="w", padx=14, pady=(10, 0))
@@ -2260,6 +3269,8 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     ).pack(fill="x", padx=14, pady=(12, 2))
     info_root = tk.Label(progress, text=f"安装根：{ctx.root}", anchor="w")
     info_root.pack(fill="x", padx=14)
+    info_data = tk.Label(progress, text=f"数据目录：{ctx.data_dir}", anchor="w")
+    info_data.pack(fill="x", padx=14)
     info_source = tk.Label(progress, text=f"发布源：{ctx.source}", anchor="w")
     info_source.pack(fill="x", padx=14, pady=(0, 8))
 
@@ -2308,6 +3319,15 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         else:
             events.put(("done", result))
 
+    def ensure_dependency_scan_ready() -> None:
+        """扫描线程未完成 / 事件尚未 drain 时先等结果落地并渲染（b-1086 attempt-2）。"""
+        done = dep_state.get("done")
+        if done is not None and not done.is_set():
+            done.wait(timeout=120.0)
+        result = dep_state.get("result")
+        if result is not None and dep_state.get("rendered") is not result:
+            render_dependencies(result)
+
     def start() -> None:
         if state["started"]:
             return
@@ -2321,6 +3341,17 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 return
             messagebox.showerror("安装目录不可用", problem)
             return
+        raw_data = data_var.get().strip() or DEFAULT_DATA_DIR
+        data_problem = _validate_data_root(raw_data)
+        if data_problem is not None:
+            append(f"[FAIL] {data_problem}")
+            if test_start:
+                state["code"] = EXIT_FAIL
+                app.after(100, app.destroy)
+                return
+            messagebox.showerror("数据目录不可用", data_problem)
+            return
+        data_dir = Path(os.path.expandvars(raw_data)).expanduser()
         root = Path(os.path.expandvars(raw)).expanduser()
         try:
             existing = root.is_dir() and any(root.iterdir())
@@ -2334,17 +3365,43 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
             ):
                 return
         source = source_var.get().strip()
+        # b-1086 attempt-2：先确保扫描结果落地（点击早于扫描完成时等待并渲染），
+        # 再按选择/候选解析，消除空选择被强制成 download 的竞态。
+        ensure_dependency_scan_ready()
+        selection = resolve_gui_start_selection(
+            data_root_raw=raw_data,
+            skill_source_explicit=getattr(ctx, "skill_source_explicit", True),
+            configured_skill_source_dir=getattr(ctx, "skill_source_dir", None),
+            python_choice=py_choice_var.get(),
+            python_candidates=dep_state.get("python", []),
+            r_choice=r_choice_var.get(),
+            r_candidates=dep_state.get("r", []),
+            scan_root_raw=scan_root_var.get(),
+        )
         ctx.root = root
+        ctx.data_dir = selection["data_dir"]
+        ctx.skill_source_dir = selection["skill_source_dir"]
         if source:
             ctx.source = normalize_source(source)
         ctx.no_skill = not bool(skill_var.get())
         ctx.shortcuts = "desktop" if shortcut_var.get() else "none"
+        # b-1086：依赖选择（候选复用 / 下载官方）与 skill 项目勾选。
+        ctx.use_python = selection["use_python"]
+        ctx.download_python = selection["download_python"]
+        ctx.use_rscript = selection["use_rscript"]
+        ctx.download_r = selection["download_r"]
+        ctx.scan_root = selection["scan_root"]
+        ctx.create_claude = bool(create_claude_var.get())
+        ctx.projects = [
+            root_path for root_path, var in project_state["vars"].items() if var.get()
+        ]
 
         state["started"] = True
         state["running"] = True
         if start_log is not None:
             start_log(ctx.root)
         info_root.configure(text=f"安装根：{ctx.root}")
+        info_data.configure(text=f"数据目录：{ctx.data_dir}")
         info_source.configure(text=f"发布源：{ctx.source}")
         options.pack_forget()
         progress.pack(fill="both", expand=True)
@@ -2384,6 +3441,11 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                     byte_status.configure(
                         text=f"下载进度：{_format_bytes_progress(item[1], item[2])}"
                     )
+                elif kind == "deps":
+                    if dep_state.get("rendered") is not item[1]:
+                        render_dependencies(item[1])
+                elif kind == "projects":
+                    render_projects(item[1])
                 elif kind == "done":
                     state["code"] = EXIT_OK
                     state["running"] = False
@@ -2422,6 +3484,8 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     options.pack(fill="both", expand=True)
     app.after(100, drain)
+    rescan_dependencies()
+    rescan_projects()
     # b-936：不再 app.after(..., start) —— 只有用户点「开始安装」才启动。
     if test_start:
         if test_root:
@@ -2460,12 +3524,18 @@ def build_parser() -> argparse.ArgumentParser:
     task.add_argument(
         "--data-dir",
         default=DEFAULT_DATA_DIR,
-        help=f"本机状态/缓存根（默认 {DEFAULT_DATA_DIR}）",
+        help=(
+            f"数据根（默认 {DEFAULT_DATA_DIR}；含 state/cache/r_portable/skill-source，"
+            "旧 ~/.toxlocal 仍兼容读取）"
+        ),
     )
     task.add_argument(
         "--skill-source-dir",
-        default=DEFAULT_SKILL_SOURCE_DIR,
-        help=f"skill 共享源目录（默认 {DEFAULT_SKILL_SOURCE_DIR}）",
+        default=None,
+        help=(
+            "skill 共享源目录（默认 <数据根>/skill-source/toxlib，"
+            f"即 {DEFAULT_SKILL_SOURCE_DIR}）"
+        ),
     )
     task.add_argument(
         "--project", action="append", default=[], help="要链接 skill 的项目根；可重复"
@@ -2474,6 +3544,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--create-claude", action="store_true", help="项目没有 .claude 时允许新建"
     )
     task.add_argument("--no-skill", action="store_true", help="不安装 skill")
+    task.add_argument(
+        "--scan-root",
+        default=DEFAULT_SCAN_ROOT,
+        help=f"探测项目级 .claude 的扫描根（默认 {DEFAULT_SCAN_ROOT}，即用户主目录）",
+    )
+    task.add_argument(
+        "--scan-projects",
+        action="store_true",
+        help="只扫描并列出项目级 .claude / 其它 agent 目录（不安装）；配合 --json 输出 JSON",
+    )
+    task.add_argument(
+        "--json", action="store_true", help="--scan-projects 时输出机器可读 JSON"
+    )
+    task.add_argument(
+        "--python",
+        default=None,
+        help="复用指定 Python 解释器（需 3.12.x；用它在安装根创建隔离 .venv）",
+    )
+    task.add_argument(
+        "--rscript",
+        default=None,
+        help="复用指定 Rscript（需 R >= 4.2；drc 装私有库并写 R_LIBS shim）",
+    )
+    task.add_argument(
+        "--download-python",
+        action="store_true",
+        help="即使本机有适用 Python 候选也下载官方 Python 3.12",
+    )
+    task.add_argument(
+        "--download-r",
+        action="store_true",
+        help="即使本机有适用 R 候选也下载官方 R 4.6.2",
+    )
     task.add_argument(
         "--launcher", default=None, help="指定预构建的 toxlib 薄壳目录或 toxlib.exe（开发用）"
     )
@@ -2503,6 +3606,29 @@ def main(argv: list[str] | None = None) -> int:
         return _show_help_window(build_parser())
     task = build_parser()
     args = task.parse_args(raw)
+    if args.scan_projects:
+        scan_root = Path(os.path.expandvars(args.scan_root)).expanduser()
+        projects = discover_project_claudes(scan_root, home=Path.home())
+        payload = {
+            "scan_root": str(scan_root),
+            "projects": projects,
+            "other_agent_dirs": other_agent_skill_dirs(projects),
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"扫描根：{scan_root}")
+            if not projects:
+                print("未发现含 .git / study.toxproj / .claude 的项目")
+            for item in projects:
+                markers = ",".join(item.get("markers") or []) or "无 marker"
+                print(f"- {item['root']}（{markers}；有 .claude={item['has_claude']}）")
+            others = payload["other_agent_dirs"]
+            if others:
+                print("其它 agent 技能目录（仅探测，不建链）：")
+                for path in others:
+                    print(f"  {path}")
+        return EXIT_OK
     log_path = (
         Path(args.log_file).expanduser()
         if args.log_file
@@ -2529,16 +3655,30 @@ def main(argv: list[str] | None = None) -> int:
             print(message, flush=True)
         write_line(message)
 
+    raw_data_dir = args.data_dir or DEFAULT_DATA_DIR
+    data_dir = Path(os.path.expandvars(raw_data_dir)).expanduser()
+    skill_explicit = bool(args.skill_source_dir)
+    skill_source_dir = (
+        Path(os.path.expandvars(args.skill_source_dir)).expanduser()
+        if skill_explicit
+        else default_skill_source_dir(data_dir)
+    )
     ctx = Context(
         root=Path(args.install_root),
-        data_dir=Path(args.data_dir),
-        skill_source_dir=Path(args.skill_source_dir),
+        data_dir=data_dir,
+        skill_source_dir=skill_source_dir,
         source=args.source,
         projects=args.project,
         create_claude=args.create_claude,
         no_skill=args.no_skill,
         launcher=args.launcher,
         shortcuts=args.shortcuts,
+        skill_source_explicit=skill_explicit,
+        use_python=args.python,
+        use_rscript=args.rscript,
+        download_python=args.download_python,
+        download_r=args.download_r,
+        scan_root=args.scan_root,
     )
 
     def start_log(root: Path) -> None:

@@ -1,5 +1,7 @@
 /* Experiment records view (b-559). All visible text comes from labels.json. */
 import { term, msg, opt } from './app.js';
+import { getService } from './services.mjs';
+import { emit } from './events.mjs';
 
 import {
   GRID_SHAPES,
@@ -215,27 +217,28 @@ async function experimentOptions(host, select, selected) {
   return experiments;
 }
 
-/* b-623：读实验设计的组。``/api/experiments`` 只是索引（无 design），
-   组在 ``/api/experiment`` 的 ``design.groups`` 里（DesignGroup{id,label,animals_per_group,...}）。 */
+/* b-623：读实验设计的组。b-1092 起经正式服务 design.read 读取设计快照
+   （groups / replicates），不再由前端直接拼端点与字段路径。 */
 async function experimentInfo(host, expId) {
   const project = host.app.state.project || '';
   const exp = String(expId || '').trim();
   if (!exp) return { groups: [], biological: null };
   const key = `${project}\u0000${exp}`;
   if (state.experimentDesigns.has(key)) return state.experimentDesigns.get(key);
-  let design = null;
+  let groups = [];
+  let bio = NaN;
   try {
-    const body = await host.app.api(
-      host.app.withQuery('/api/experiment', { path: project, exp }),
-    );
-    design = (body && body.data && body.data.design) || null;
+    const snapshot = await getService('design.read').getDesign(exp, { path: project });
+    groups = snapshot && Array.isArray(snapshot.groups) ? snapshot.groups : [];
+    const replicates = snapshot && snapshot.replicates ? snapshot.replicates : null;
+    bio = replicates ? Number(replicates.biological) : NaN;
   } catch (err) {
     /* 取不到设计（旧项目 / 网络失败）就退回手工加列，不挡录入。 */
-    design = null;
+    groups = [];
+    bio = NaN;
   }
-  const bio = design && design.replicates ? Number(design.replicates.biological) : NaN;
   const info = {
-    groups: design && Array.isArray(design.groups) ? design.groups : [],
+    groups,
     biological: Number.isFinite(bio) && bio > 0 ? Math.floor(bio) : null,
   };
   state.experimentDesigns.set(key, info);
@@ -932,9 +935,10 @@ async function loadList(host) {
     q: state.q,
   };
   try {
-    const body = await app.api(app.withQuery('/api/records', params));
+    /* b-1092：记录列表经 record.query 服务读取。 */
+    const items = await getService('record.query').list(params);
     if (seq !== state.seq) return;
-    state.items = body.data || [];
+    state.items = items || [];
     host.shell.recordsCount = state.items.length;
     closeDetail(host);
     renderList(host);
@@ -1116,13 +1120,11 @@ async function loadRefOptions(host, expId) {
   const records = [];
   if (expId) {
     try {
-      const body = await host.app.api(
-        host.app.withQuery('/api/records', {
-          path: host.app.state.project,
-          exp: expId,
-        }),
-      );
-      (body.data || []).forEach((item) => {
+      const rows = await getService('record.query').list({
+        path: host.app.state.project,
+        exp: expId,
+      });
+      (rows || []).forEach((item) => {
         if (!item || !item.record_id || item.record_id === state.editingId) return;
         const name = item.summary || item.date || item.record_id;
         records.push({
@@ -1514,9 +1516,10 @@ async function loadRefMaps(host) {
   const project = app.state.project;
   if (state.refMaps && state.refProject === project) return state.refMaps;
   const maps = { plates: {}, reagents: {}, compounds: {}, records: {} };
+  /* b-1092：记录 refs 显示的映射经 reagent.library / record.query / compound.library 服务读取。 */
   try {
-    const body = await app.api(app.withQuery('/api/reagents', { path: project, q: '' }));
-    (body.data || []).forEach((item) => {
+    const rows = await getService('reagent.library').list({ path: project, q: '' });
+    (rows || []).forEach((item) => {
       maps.reagents[item.id] = item.name || item.id;
     });
   } catch (err) {
@@ -1524,8 +1527,8 @@ async function loadRefMaps(host) {
   }
   /* b-769：关联记录在详情里显示成摘要（取不到就显示 id）。 */
   try {
-    const body = await app.api(app.withQuery('/api/records', { path: project, exp: 'all' }));
-    (body.data || []).forEach((item) => {
+    const rows = await getService('record.query').list({ path: project, exp: 'all' });
+    (rows || []).forEach((item) => {
       if (item && item.record_id) {
         maps.records[item.record_id] = item.summary || item.date || item.record_id;
       }
@@ -1534,8 +1537,8 @@ async function loadRefMaps(host) {
     /* refs still show raw ids when a lookup is unavailable */
   }
   try {
-    const body = await app.api(app.withQuery('/api/entities', { path: project, q: '' }));
-    (body.data || []).forEach((item) => {
+    const rows = await getService('compound.library').list({ path: project, q: '' });
+    (rows || []).forEach((item) => {
       maps.compounds[item.id] = item.name || item.id;
     });
   } catch (err) {
@@ -4255,6 +4258,13 @@ async function saveForm(host) {
       editingId ? '/api/records/revise' : '/api/records/add',
       app.postOptions(body),
     );
+    /* b-1092：写成功只发通知；最新状态由 record.query / design.read 服务查询。 */
+    emit('records.changed', {
+      project: app.state.project,
+      record_id: result && result.data ? result.data.record_id : null,
+      experiment: body.experiment,
+      action: editingId ? 'revise' : 'add',
+    });
     if (editingId) closeForm(host);
     else resetFormAfterSave(host);
     state.refMaps = null;

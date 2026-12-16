@@ -13,6 +13,8 @@
 import * as app from './app.js';
 
 import { viewForTreeKind } from './views_all.mjs';
+import { evaluateContext } from './views.mjs';
+import { registeredTreeNodes } from './workbench_registry.mjs';
 
 /* 树步骤的宿主（b-769）：与 core/design/experiment_types 的 STEP_HOST_* 同一取值。
  * 缺省 / 空串按 top 处理（兼容旧式无 host 的条目）。 */
@@ -173,7 +175,7 @@ function analysisChildNodes(exp, experimentTypes, labels, prefix) {
  * @returns {Array} 根节点数组
  * prefix（b-976）：多项目森林里每个项目的节点命名空间，避免同名实验/板撞 id。
  */
-export function buildTree({ project, experiments, platesByExp, experimentTypes, labels, prefix = '' }) {
+function buildTreeBase({ project, experiments, platesByExp, experimentTypes, labels, prefix = '' }) {
   const exps = experiments || [];
   const expNodes = exps.map((exp) => {
     const plateList = (platesByExp && platesByExp[exp.exp_id]) || [];
@@ -339,7 +341,7 @@ export function treePrefix(path) {
  * 多项目森林（b-976）：根组 ``projects`` 下每个项目一个同级节点。
  * 只有活动项目展开子节点；非活动项目是一行（点击即切换）。
  */
-export function buildForest({
+function buildForestBase({
   projects,
   activePath,
   experiments,
@@ -352,7 +354,7 @@ export function buildForest({
   (projects || []).forEach((item) => {
     const path = String(item.path || '');
     if (activePath && path === activePath) {
-      const [root] = buildTree({
+      const [root] = buildTreeBase({
         project: {
           study_id: item.study_id || item.name || '',
           root: path,
@@ -457,6 +459,206 @@ export function buildForest({
   ];
 }
 
+/* ---------------- 树贡献（b-1088：contributions.tree + 静态注册 / provider） ----------------
+ * 内置骨架（项目 / 实验步骤 / 共享入口）仍由 buildTreeBase / buildForestBase 按数据现算；
+ * 插件 / 运行时登记的 tree_node 描述符进入同一棵树：parent === 'root' 挂顶层，
+ * 否则按节点 id（活动项目可省略 project:<path>: 前缀）挂到目标节点的 children 末尾。
+ * 贡献节点按 order 升序（未给 order 按登记顺序）；同一 id 与已有节点冲突时跳过并 warn。
+ * 嵌套贡献：某条的 parent 等于另一条贡献的 id 时挂到那条下面。
+ * when token 在给出 context 时用 evaluateContext 过滤；未给 context 视为放行。 */
+function contributedSortKey(item, index) {
+  return [Number.isFinite(item && item.order) ? item.order : Infinity, index];
+}
+
+function contributedEntryLabel(item, labels) {
+  const text = item.labelCode ? term(labels, item.labelCode, item.label || item.kind) : '';
+  return text || item.label || item.kind;
+}
+
+function iconUrlFor(item) {
+  if (!item.icon || typeof item.icon !== 'string') return '';
+  const looksPath = item.icon.includes('/') || /\.[A-Za-z0-9]+$/.test(item.icon);
+  if (!looksPath || !item.pluginId) return '';
+  return `/plugins/${item.pluginId}/${item.icon}`;
+}
+
+function findTreeNode(nodes, parentId, prefixes) {
+  for (const node of nodes || []) {
+    if (!node) continue;
+    if (node.id === parentId) return node;
+    for (const prefix of prefixes) {
+      if (prefix && node.id === `${prefix}${parentId}`) return node;
+    }
+    if (node.children && node.children.length) {
+      const found = findTreeNode(node.children, parentId, prefixes);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * 把贡献节点挂到已有树模型上（返回同一根数组，纯函数式地克隆新节点对象）。
+ * @param {Array} nodes 顶层节点数组（会被 append 顶层贡献）
+ * @param {Array} contributions 贡献描述符数组（contributions.tree + provider 产出）
+ * @param {Object} options {labels, context, prefixes}
+ */
+export function applyTreeContributions(nodes, contributions, options = {}) {
+  const list = Array.isArray(contributions) ? contributions : [];
+  if (!list.length) return nodes;
+  const labels = options.labels || {};
+  const context = options.context || null;
+  const prefixes = Array.isArray(options.prefixes) ? options.prefixes.filter(Boolean) : [];
+  const rejected = (item, why) => {
+    if (typeof console !== 'undefined' && console.warn) {
+      console.warn(`[tree] 树贡献 ${item && item.id ? item.id : '?'} 已跳过：${why}`);
+    }
+  };
+  const seenIds = new Set();
+  const collectIds = (items) => {
+    (items || []).forEach((node) => {
+      if (!node) return;
+      if (node.id) seenIds.add(node.id);
+      if (node.children) collectIds(node.children);
+    });
+  };
+  collectIds(nodes);
+
+  const accepted = [];
+  const decided = [];
+  list.forEach((item, index) => {
+    if (!item || typeof item !== 'object') {
+      rejected(item, '条目不是对象');
+      return;
+    }
+    if (!item.id || typeof item.id !== 'string' || !item.kind || typeof item.kind !== 'string') {
+      rejected(item, '缺少 id 或 kind');
+      return;
+    }
+    if (seenIds.has(item.id) || decided.some((entry) => entry.item.id === item.id)) {
+      rejected(item, `节点 id 重复：${item.id}`);
+      return;
+    }
+    if (item.when && item.when !== 'always' && context) {
+      const verdict = evaluateContext(item.when, context);
+      if (!verdict.enabled) return;
+    }
+    const node = {
+      id: item.id,
+      kind: item.kind,
+      label: contributedEntryLabel(item, labels),
+      icon: item.icon || '·',
+    };
+    const iconUrl = iconUrlFor(item);
+    if (iconUrl) {
+      node.iconUrl = iconUrl;
+      node.icon = '';
+    }
+    const opens = item.opens !== undefined && item.opens !== ''
+      ? item.opens
+      : opensFor(item.kind);
+    if (opens !== undefined) node.opens = opens;
+    if (item.command) node.command = item.command;
+    if (item.when) node.when = item.when;
+    node.contributed = true;
+    node.pluginId = item.pluginId || '';
+    accepted.push({ item, index, node });
+  });
+
+  const byId = new Map(accepted.map((entry) => [entry.item.id, entry]));
+  const targets = new Map(); // target array | node -> entries
+  const pushTarget = (key, entry) => {
+    if (!targets.has(key)) targets.set(key, []);
+    targets.get(key).push(entry);
+  };
+  accepted.forEach((entry) => {
+    const { item } = entry;
+    const parentRef = item.parent === 'root' || !item.parent
+      ? 'root'
+      : item.parent;
+    if (parentRef === 'root') {
+      pushTarget('__root__', entry);
+      return;
+    }
+    if (byId.has(parentRef)) {
+      pushTarget(byId.get(parentRef).node, entry);
+      return;
+    }
+    const found = findTreeNode(nodes, parentRef, prefixes);
+    if (!found) {
+      rejected(item, `父节点 ${parentRef} 不存在`);
+      return;
+    }
+    pushTarget(found, entry);
+  });
+  const sortEntries = (entries) => entries
+    .slice()
+    .sort((a, b) => {
+      const ka = contributedSortKey(a.item, a.index);
+      const kb = contributedSortKey(b.item, b.index);
+      return ka[0] - kb[0] || ka[1] - kb[1];
+    });
+  /* 嵌套贡献先挂到父贡献节点，再把顶层贡献挂进根数组。 */
+  accepted.forEach((entry) => {
+    const children = targets.get(entry.node);
+    if (children && children.length) {
+      entry.node.children = sortEntries(children).map((child) => child.node);
+    }
+  });
+  const rootEntries = targets.get('__root__') || [];
+  rootEntries.forEach((entry) => {
+    if (!(targets.get(entry.node) || []).length) {
+      entry.node.children = undefined;
+    }
+  });
+  sortEntries(rootEntries).forEach((entry) => nodes.push(entry.node));
+  /* 挂到内置节点上的贡献也要补 children。 */
+  accepted.forEach((entry) => {
+    if (targets.has(entry.node)) return;
+    /* 父节点目标不在 accepted 循环里时已由上面的 targets 处理。 */
+  });
+  /* 对内置父节点：targets 以真实节点对象为键，这里统一写入 children。 */
+  targets.forEach((entries, key) => {
+    if (key === '__root__' || accepted.some((entry) => entry.node === key)) return;
+    const existing = Array.isArray(key.children) ? key.children : [];
+    key.children = existing.concat(sortEntries(entries).map((entry) => entry.node));
+  });
+  return nodes;
+}
+
+function resolveContributionItems(options) {
+  if (options && options.contributions !== undefined) return options.contributions;
+  return registeredTreeNodes();
+}
+
+/** 构建树模型（纯函数；b-1088 起可带 contributions 或默认读 tree_node 注册表）。 */
+export function buildTree(input, options = {}) {
+  const base = buildTreeBase(input);
+  const items = resolveContributionItems(options);
+  const prefix = input && input.prefix ? input.prefix : '';
+  return applyTreeContributions(base, items, {
+    labels: (input && input.labels) || {},
+    context: (options && options.context) || (input && input.context) || null,
+    prefixes: prefix ? [prefix] : [],
+  });
+}
+
+/** 多项目森林（b-976）：根组 ``projects`` 下每个项目一个同级节点。
+ *  只有活动项目展开子节点；非活动项目是一行（点击即切换）。
+ *  b-1088：可带 contributions（静态贡献 + provider 解析结果），默认读 tree_node 注册表。 */
+export function buildForest(input, options = {}) {
+  const forest = buildForestBase(input);
+  const items = resolveContributionItems(options);
+  const activePath = input && input.activePath ? String(input.activePath) : '';
+  const prefixes = [];
+  if (activePath) prefixes.push(treePrefix(activePath));
+  return applyTreeContributions(forest, items, {
+    labels: (input && input.labels) || {},
+    context: (options && options.context) || (input && input.context) || null,
+    prefixes,
+  });
+}
+
 /** 按筛选词裁剪树；命中自身或任一后代即保留。 */
 export function filterTree(nodes, query) {
   const needle = (query || '').trim().toLowerCase();
@@ -554,7 +756,15 @@ export function renderTree(container, nodes, options) {
 
       const icon = document.createElement('span');
       icon.className = 'tree-icon';
-      icon.textContent = node.icon || '·';
+      if (node.iconUrl) {
+        const img = document.createElement('img');
+        img.className = 'tree-icon-img';
+        img.src = node.iconUrl;
+        img.alt = '';
+        icon.appendChild(img);
+      } else {
+        icon.textContent = node.icon || '·';
+      }
 
       const label = document.createElement('span');
       label.className = 'tree-label';

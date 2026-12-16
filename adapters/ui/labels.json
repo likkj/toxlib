@@ -1212,6 +1212,13 @@
     "unit": null
   },
   {
+    "code": "shell.settings.storage.data_root",
+    "zh": "数据根",
+    "definition": "本机数据根的目录（默认 ~/.toxlib）",
+    "help": "默认 ~/.toxlib；改后可复制旧数据",
+    "unit": null
+  },
+  {
     "code": "shell.settings.storage.state",
     "zh": "本机状态目录",
     "definition": "最近项目与界面状态的存放处",
@@ -10908,6 +10915,118 @@
     "zh": "对话框",
     "definition": "有对话框打开时的专用快捷键",
     "help": "对话框内优先于通用",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.tab.dependencies",
+    "zh": "依赖与环境",
+    "definition": "依赖与环境页签",
+    "help": "查看和切换 Python / R 候选",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.title",
+    "zh": "依赖与环境",
+    "definition": "当前 Python / R 环境与候选清单",
+    "help": "保存后按提示生效",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.python",
+    "zh": "Python",
+    "definition": "Python 解释器选择",
+    "help": "仅 3.12.x 适用",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.r",
+    "zh": "R",
+    "definition": "R 运行时选择",
+    "help": "需 >=4.2 适用",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.current",
+    "zh": "当前选择",
+    "definition": "当前保存或生效的依赖",
+    "help": "自动或显式选择",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.candidates",
+    "zh": "候选清单",
+    "definition": "本机探测到的依赖候选",
+    "help": "按来源分组显示",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.scan",
+    "zh": "重新扫描",
+    "definition": "重新扫描本机 Python / R",
+    "help": "只读探测，不联网",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.scanning",
+    "zh": "扫描中…",
+    "definition": "正在扫描本机依赖",
+    "help": "稍等即可",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.download",
+    "zh": "下载官方依赖",
+    "definition": "不选本机候选时由安装器下载",
+    "help": "下次安装时生效",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.auto",
+    "zh": "自动选择",
+    "definition": "不显式指定，使用安装器内置/自动",
+    "help": "清除当前选择",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.source",
+    "zh": "来源",
+    "definition": "候选的发现来源",
+    "help": "路径/注册表/管理器",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.version",
+    "zh": "版本",
+    "definition": "候选或当前的版本号",
+    "help": "按兼容范围判定",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.applicable",
+    "zh": "适用",
+    "definition": "版本在兼容范围内",
+    "help": "可以选用",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.inapplicable",
+    "zh": "不适用",
+    "definition": "版本不在兼容范围内",
+    "help": "不可选用",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.effective",
+    "zh": "生效时机",
+    "definition": "切换依赖后的生效方式",
+    "help": "重启或下次调用生效",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.error",
+    "zh": "扫描失败",
+    "definition": "扫描本机依赖失败",
+    "help": "可重试或手动检查",
     "unit": null
   }
 ]

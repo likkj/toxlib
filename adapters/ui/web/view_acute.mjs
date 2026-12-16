@@ -21,4 +21,4 @@ registerView({
     host.acuteView.open(host);
   },
   statusText: statusCode('shell.view.acute'),
-});
+}, { builtin: true });

@@ -163,4 +163,4 @@ registerView({
     renderGuideEntries();
     host.app.loadReference();
   },
-});
+}, { builtin: true });

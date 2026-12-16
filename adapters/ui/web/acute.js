@@ -8,6 +8,7 @@
  */
 
 import * as app from './app.js';
+import { getService } from './services.mjs';
 import { acuteFindingGroups, acuteSummary } from './views.mjs';
 import {
   addWideRow,
@@ -412,10 +413,11 @@ export async function openProbitEntry(host, options = {}) {
     groups = [];
     if (app.state.project && app.state.exp) {
       try {
-        const body = await app.api(
-          app.withQuery('/api/experiment', { path: app.state.project, exp: app.state.exp }),
-        );
-        groups = (body.data && body.data.design && body.data.design.groups) || [];
+        /* b-1092：LC50 录入的设计组经 design.read 服务读取。 */
+        const snapshot = await getService('design.read').getDesign(app.state.exp, {
+          path: app.state.project,
+        });
+        groups = (snapshot && Array.isArray(snapshot.groups) && snapshot.groups) || [];
       } catch (err) {
         groups = [];
       }
@@ -445,10 +447,12 @@ async function loadProbitRecords() {
   probitRecords = [];
   if (!app.state.project || !app.state.exp) return;
   try {
-    const body = await app.api(
-      app.withQuery('/api/records', { path: app.state.project, exp: app.state.exp }),
-    );
-    probitRecords = Array.isArray(body.data) ? body.data : [];
+    /* b-1092：关联记录候选经 record.query 服务读取。 */
+    const rows = await getService('record.query').list({
+      path: app.state.project,
+      exp: app.state.exp,
+    });
+    probitRecords = Array.isArray(rows) ? rows : [];
   } catch (err) {
     probitRecords = [];
   }
@@ -755,10 +759,10 @@ export async function load() {
   content.hidden = false;
   showError('');
   try {
-    const body = await app.api(
-      app.withQuery('/api/experiment', { path: app.state.project, exp: app.state.exp }),
-    );
-    detail = body.data;
+    /* b-1092：急性视图设计经 design.read 服务读取（快照保留 detail 兼容字段）。 */
+    detail = await getService('design.read').getDesign(app.state.exp, {
+      path: app.state.project,
+    });
     const design = detail.design || {};
     renderFields(design);
     renderVehicle(design);

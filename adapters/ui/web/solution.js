@@ -3,6 +3,7 @@
 
 import * as app from './app.js';
 import { fillUnitOptions, mountUnitField } from './unit_field.js';
+import { getService } from './services.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -559,10 +560,12 @@ async function loadReagents() {
   select.appendChild(blank);
   if (!app.state.project) return;
   try {
-    const body = await app.api(
-      app.withQuery('/api/reagents', { path: app.state.project, q: '' }),
-    );
-    (body.data || []).forEach((item) => {
+    /* b-1092：溶液配制预填的试剂下拉经 reagent.library 服务读取。 */
+    const rows = await getService('reagent.library').list({
+      path: app.state.project,
+      q: '',
+    });
+    (rows || []).forEach((item) => {
       const option = document.createElement('option');
       option.value = item.id;
       const legacy = item.source === 'legacy';
@@ -599,10 +602,12 @@ async function loadSolutes() {
   select.appendChild(blank);
   if (!app.state.project) return;
   try {
-    const body = await app.api(
-      app.withQuery('/api/entities', { path: app.state.project, q: '' }),
-    );
-    (body.data || []).forEach((item) => {
+    /* b-1092：化合物下拉经 compound.library 服务读取。 */
+    const rows = await getService('compound.library').list({
+      path: app.state.project,
+      q: '',
+    });
+    (rows || []).forEach((item) => {
       const option = document.createElement('option');
       option.value = item.id;
       const name = item.name || {};
@@ -651,10 +656,12 @@ async function loadLibraryOptions(selectId, { includeWater, emptyText }) {
   }
   if (!app.state.project) return;
   try {
-    const body = await app.api(
-      app.withQuery('/api/entities', { path: app.state.project, q: '' }),
-    );
-    (body.data || []).forEach((item) => {
+    /* b-1092：溶剂 / 助溶剂下拉经 compound.library 服务读取。 */
+    const rows = await getService('compound.library').list({
+      path: app.state.project,
+      q: '',
+    });
+    (rows || []).forEach((item) => {
       const option = document.createElement('option');
       option.value = item.id;
       const name = item.name || {};

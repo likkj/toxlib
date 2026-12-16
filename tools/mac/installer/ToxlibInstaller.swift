@@ -33,14 +33,17 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.2.3"
+let kInstallerVersion = "1.3.0"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
 let kDefaultSource = "https://github.com/likkj/toxlib/releases/latest/download"
 let kDefaultInstallDir = "~/toxlib"
 let kDefaultAppDir = "~/Applications"
-let kDefaultDataDir = "~/.toxlocal"
+// b-1084：默认数据根统一 ~/.toxlib（state/cache/r_portable/skill-source 在其下）；
+// 旧 ~/.toxlocal 只作兼容读取（存在且新目录尚无时不删除、不覆盖）。
+let kDefaultDataDir = "~/.toxlib"
+let kLegacyDataDir = "~/.toxlocal"
 // skill 本体的唯一副本放在「共享源」（b-662）。必须是可自定义的普通目录：
 // 项目级 .claude/skills/toxlib 只是软链指向它，所以仓库换版本时再刷新这一份即可。
 let kDefaultSkillSourceDir = "~/.toxlib/skill-source/toxlib"
@@ -60,6 +63,12 @@ let kScanSkipNames: Set<String> = [
     "Applications", "Pictures", "Music", "Movies", "Public",
 ]
 
+// b-1086：依赖版本适用性口径（与 Windows 安装器 / 设置页一致）。
+let kPythonCompatLabel = "3.12.x"
+let kRCompatLabel = ">=4.2"
+let kRMinMajor = 4
+let kRMinMinor = 2
+
 // 依赖镜像（b-656 实测；顺序即主源 → 备源）。
 let kTunaPyPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 let kAliyunPyPI = "https://mirrors.aliyun.com/pypi/simple"
@@ -75,6 +84,53 @@ let kPywebviewVersion = "6.2.1"
 
 func expandPath(_ path: String) -> String {
     NSString(string: path).expandingTildeInPath
+}
+
+func canonicalPath(_ path: String) -> String {
+    let expanded = NSString(string: path).expandingTildeInPath
+    return (expanded as NSString).standardizingPath
+}
+
+/// b-1084 attempt-2：未显式自定义时的 skill 共享源默认位置（跟随当前数据根）。
+func defaultSkillSourceDir(for dataDir: String) -> String {
+    expandPath(dataDir) + "/skill-source/toxlib"
+}
+
+/// b-1084 attempt-2：判断 skill 共享源是否仍是「未显式自定义」的默认路径。
+/// 兼容旧安装器 `saveConfig` 写回的绝对路径（如 `/Users/<u>/.toxlib/skill-source/toxlib`）
+/// 与旧默认 `~/.toxlib/skill-source/toxlib` / `~/.toxlocal/skill-source/toxlib`。
+func isDefaultSkillSourcePath(_ path: String, dataDir: String? = nil) -> Bool {
+    let target = canonicalPath(path)
+    var defaults = [
+        kDefaultSkillSourceDir,
+        "~/.toxlib/skill-source/toxlib",
+        "~/.toxlocal/skill-source/toxlib",
+    ]
+    if let dataDir = dataDir, !dataDir.isEmpty {
+        defaults.append(defaultSkillSourceDir(for: dataDir))
+    }
+    return defaults.contains { canonicalPath($0) == target }
+}
+
+/// b-1084 attempt-3：旧配置（无 skill_source_explicit 字段）推断显式标记。
+/// 路径等于其保存 data_dir 的默认路径（或全局默认）→ 未显式自定义(false)。
+func inferSkillSourceExplicit(_ savedPath: String, savedDataDir: String?) -> Bool {
+    !isDefaultSkillSourcePath(savedPath, dataDir: savedDataDir)
+}
+
+/// b-1084 attempt-3：按显式标记解析生效的共享源（CLI 与 GUI 共用）。
+/// - explicit=true：保留用户自定义路径；
+/// - explicit=false：始终按当前数据根派生 `<dataDir>/skill-source/toxlib`，
+///   即使配置里保存的是旧数据根 A 的默认绝对路径（再次改数据根 A→B 仍跟随 B）。
+func resolveSkillSourcePath(
+    savedPath: String?,
+    explicit: Bool,
+    dataDir: String
+) -> (path: String, explicit: Bool) {
+    if explicit, let savedPath = savedPath, !trim(savedPath).isEmpty {
+        return (savedPath, true)
+    }
+    return (defaultSkillSourceDir(for: dataDir), false)
 }
 
 func fileExists(_ path: String) -> Bool {
@@ -427,9 +483,288 @@ func pythonVersion(_ executable: String) -> String? {
     return version.isEmpty ? nil : version
 }
 
+// MARK: - 依赖探测与版本适用性（b-1086）
+
+func parseVersionTuple(_ text: String?) -> (major: Int, minor: Int, patch: Int)? {
+    guard let text = text, !text.isEmpty else { return nil }
+    let pattern = "(\\d+)\\.(\\d+)(?:\\.(\\d+))?"
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+    let ns = text as NSString
+    guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else {
+        return nil
+    }
+    let major = Int(ns.substring(with: match.range(at: 1))) ?? 0
+    let minor = Int(ns.substring(with: match.range(at: 2))) ?? 0
+    var patch = 0
+    if match.range(at: 3).location != NSNotFound {
+        patch = Int(ns.substring(with: match.range(at: 3))) ?? 0
+    }
+    return (major, minor, patch)
+}
+
+func versionLabel(_ parsed: (major: Int, minor: Int, patch: Int)) -> String {
+    "\(parsed.major).\(parsed.minor).\(parsed.patch)"
+}
+
+func classifyPythonVersion(_ versionText: String?) -> (Bool, String) {
+    guard let parsed = parseVersionTuple(versionText) else {
+        return (false, "无法解析 Python 版本（\(versionText ?? "空")）")
+    }
+    let label = versionLabel(parsed)
+    if parsed.major == 3 && parsed.minor == 12 {
+        return (true, "\(label) 适用（\(kPythonCompatLabel)）")
+    }
+    return (false, "\(label) 不适用（仅 \(kPythonCompatLabel) 适用）")
+}
+
+func classifyRVersion(_ versionText: String?) -> (Bool, String) {
+    guard let parsed = parseVersionTuple(versionText) else {
+        return (false, "无法解析 R 版本（\(versionText ?? "空")）")
+    }
+    let label = versionLabel(parsed)
+    if parsed.major > kRMinMajor || (parsed.major == kRMinMajor && parsed.minor >= kRMinMinor) {
+        return (true, "R \(label) 适用（\(kRCompatLabel)）")
+    }
+    return (false, "R \(label) 不适用（需 \(kRCompatLabel)）")
+}
+
 func isPython312(_ version: String?) -> Bool {
-    guard let version = version else { return false }
-    return version.contains("Python 3.12.")
+    classifyPythonVersion(version).0
+}
+
+func isRApplicable(_ version: String?) -> Bool {
+    classifyRVersion(version).0
+}
+
+func parsePythonVersionOutput(_ output: String) -> String? {
+    let pattern = "(?i)Python\\s+(\\d+\\.\\d+(?:\\.\\d+)?)"
+    if let regex = try? NSRegularExpression(pattern: pattern) {
+        let ns = output as NSString
+        if let match = regex.firstMatch(in: output, range: NSRange(location: 0, length: ns.length)) {
+            return ns.substring(with: match.range(at: 1))
+        }
+    }
+    if let parsed = parseVersionTuple(output) { return versionLabel(parsed) }
+    return nil
+}
+
+func parseRVersionOutput(_ output: String) -> String? {
+    for pattern in ["(?i)R\\s+version\\s+(\\d+\\.\\d+(?:\\.\\d+)?)",
+                    "(?i)version\\s+(\\d+\\.\\d+(?:\\.\\d+)?)"] {
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let ns = output as NSString
+            if let match = regex.firstMatch(in: output, range: NSRange(location: 0, length: ns.length)) {
+                return ns.substring(with: match.range(at: 1))
+            }
+        }
+    }
+    if let parsed = parseVersionTuple(output) { return versionLabel(parsed) }
+    return nil
+}
+
+func probePythonVersionNumber(_ executable: String) -> String? {
+    guard isExecutable(executable) else { return nil }
+    let result = runCommand(executable, ["-V"])
+    if result.ok || !trim(result.output).isEmpty {
+        if let parsed = parsePythonVersionOutput(result.output) { return parsed }
+    }
+    let alt = runCommand(executable, ["-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"])
+    return parsePythonVersionOutput(alt.output)
+}
+
+func probeRVersionNumber(_ executable: String) -> String? {
+    guard isExecutable(executable) else { return nil }
+    let result = runCommand(executable, ["--version"])
+    return parseRVersionOutput(result.output)
+}
+
+struct DependencyCandidate {
+    let kind: String
+    let path: String
+    let executable: String
+    let version: String?
+    let source: String
+    let applicable: Bool
+    let reason: String
+
+    func asDictionary() -> [String: Any] {
+        [
+            "kind": kind,
+            "path": path,
+            "executable": executable,
+            "version": version ?? NSNull(),
+            "source": source,
+            "applicable": applicable,
+            "reason": reason,
+        ]
+    }
+}
+
+func probeDependencyCandidate(kind: String, executable: String, source: String) -> DependencyCandidate? {
+    let expanded = expandPath(executable)
+    guard isExecutable(expanded) else { return nil }
+    if kind == "python" {
+        guard let version = probePythonVersionNumber(expanded) else {
+            return DependencyCandidate(kind: kind, path: expanded, executable: expanded,
+                                       version: nil, source: source, applicable: false,
+                                       reason: "输出中无法解析版本")
+        }
+        let verdict = classifyPythonVersion(version)
+        return DependencyCandidate(kind: kind, path: expanded, executable: expanded,
+                                   version: version, source: source,
+                                   applicable: verdict.0, reason: verdict.1)
+    }
+    guard let version = probeRVersionNumber(expanded) else {
+        return DependencyCandidate(kind: kind, path: expanded, executable: expanded,
+                                   version: nil, source: source, applicable: false,
+                                   reason: "输出中无法解析版本")
+    }
+    let verdict = classifyRVersion(version)
+    return DependencyCandidate(kind: kind, path: expanded, executable: expanded,
+                               version: version, source: source,
+                               applicable: verdict.0, reason: verdict.1)
+}
+
+func directoryNames(_ path: String) -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: expandPath(path))) ?? []).sorted()
+}
+
+func probeDependencyEntries(kind: String, entries: [(String, String)]) -> [DependencyCandidate] {
+    var seen = Set<String>()
+    var results: [DependencyCandidate] = []
+    for (path, source) in entries {
+        let expanded = expandPath(path)
+        let key = expanded.lowercased()
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        if let candidate = probeDependencyCandidate(kind: kind, executable: expanded, source: source) {
+            results.append(candidate)
+        }
+    }
+    return results
+}
+
+func condaRootDirs() -> [String] {
+    let home = NSHomeDirectory()
+    return [
+        home + "/miniconda3", home + "/miniforge3", home + "/anaconda3",
+        home + "/mambaforge", "/opt/miniconda3", "/opt/anaconda3",
+        home + "/.local/miniconda3", "/usr/local/miniconda3",
+        "/opt/homebrew/Caskroom/miniconda/base",
+        "/opt/homebrew/Caskroom/miniforge/base",
+    ]
+}
+
+func discoverPythonCandidates() -> [DependencyCandidate] {
+    var entries: [(String, String)] = []
+    var pathDirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+        .split(separator: ":").map(String.init)
+    pathDirs += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    for dir in pathDirs {
+        for name in ["python3", "python"] {
+            let candidate = dir + "/" + name
+            if isExecutable(candidate) { entries.append((candidate, "path")) }
+        }
+    }
+    for (path, source) in [
+        ("/usr/bin/python3", "standard"),
+        ("/opt/homebrew/bin/python3", "homebrew"),
+        ("/usr/local/bin/python3", "standard"),
+    ] {
+        if isExecutable(path) { entries.append((path, source)) }
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let source = dir.contains("homebrew") ? "homebrew" : "standard"
+        for name in directoryNames(dir) where name.hasPrefix("python3.") {
+            entries.append((dir + "/" + name, source))
+        }
+    }
+    for name in directoryNames("/opt/homebrew/opt") where name.hasPrefix("python@") {
+        for binName in ["python3", "python3.12"] {
+            entries.append(("/opt/homebrew/opt/\(name)/bin/\(binName)", "homebrew"))
+        }
+    }
+    for version in directoryNames("/Library/Frameworks/Python.framework/Versions")
+        where version != "Current" {
+        entries.append(("/Library/Frameworks/Python.framework/Versions/\(version)/bin/python3", "standard"))
+    }
+    let home = NSHomeDirectory()
+    for version in directoryNames(home + "/.pyenv/versions") {
+        entries.append((home + "/.pyenv/versions/\(version)/bin/python3", "pyenv"))
+    }
+    for root in condaRootDirs() {
+        entries.append((root + "/bin/python3", "conda"))
+        entries.append((root + "/bin/python", "conda"))
+        for envName in directoryNames(root + "/envs") {
+            entries.append((root + "/envs/\(envName)/bin/python3", "conda"))
+        }
+    }
+    for version in directoryNames(home + "/.local/share/uv/python") {
+        entries.append((home + "/.local/share/uv/python/\(version)/bin/python3", "uv"))
+    }
+    for version in directoryNames(home + "/.local/share/mise/installs/python") {
+        entries.append((home + "/.local/share/mise/installs/python/\(version)/bin/python3", "mise"))
+    }
+    for version in directoryNames(home + "/.asdf/installs/python") {
+        entries.append((home + "/.asdf/installs/python/\(version)/bin/python3", "asdf"))
+    }
+    for dataRoot in [home + "/.toxlib", home + "/.toxlocal"] {
+        entries.append((dataRoot + "/python/bin/python3", "toxlib"))
+    }
+    return probeDependencyEntries(kind: "python", entries: entries)
+}
+
+func discoverRCandidates() -> [DependencyCandidate] {
+    var entries: [(String, String)] = []
+    var pathDirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+        .split(separator: ":").map(String.init)
+    pathDirs += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    for dir in pathDirs {
+        let candidate = dir + "/Rscript"
+        if isExecutable(candidate) { entries.append((candidate, "path")) }
+    }
+    for (path, source) in [
+        ("/opt/homebrew/bin/Rscript", "homebrew"),
+        ("/usr/local/bin/Rscript", "standard"),
+        ("/Library/Frameworks/R.framework/Resources/bin/Rscript", "r-framework"),
+        ("/opt/homebrew/opt/r/bin/Rscript", "homebrew"),
+    ] {
+        if isExecutable(path) { entries.append((path, source)) }
+    }
+    for version in directoryNames("/Library/Frameworks/R.framework/Versions")
+        where version != "Current" {
+        entries.append(("/Library/Frameworks/R.framework/Versions/\(version)/Resources/bin/Rscript", "r-framework"))
+    }
+    let home = NSHomeDirectory()
+    entries.append((home + "/.local/bin/Rscript", "standard"))
+    for root in condaRootDirs() {
+        entries.append((root + "/bin/Rscript", "conda"))
+        for envName in directoryNames(root + "/envs") {
+            entries.append((root + "/envs/\(envName)/bin/Rscript", "conda"))
+        }
+    }
+    if let brew = findBrew() {
+        let prefix = trim(runCommand(brew, ["--prefix"]).output)
+        if !prefix.isEmpty { entries.append((prefix + "/bin/Rscript", "homebrew")) }
+    }
+    return probeDependencyEntries(kind: "r", entries: entries)
+}
+
+func dependencyScanPayload() -> [String: Any] {
+    [
+        "python": discoverPythonCandidates().map { $0.asDictionary() },
+        "r": discoverRCandidates().map { $0.asDictionary() },
+    ]
+}
+
+func scanDependenciesJSON() -> String {
+    let payload = dependencyScanPayload()
+    if let data = try? JSONSerialization.data(withJSONObject: payload,
+                                              options: [.prettyPrinted, .sortedKeys]),
+       let text = String(data: data, encoding: .utf8) {
+        return text
+    }
+    return "{}"
 }
 
 func swiftCompiler() -> String? {
@@ -487,8 +822,15 @@ struct Config {
     var appDir = kDefaultAppDir
     var dataDir = kDefaultDataDir
     var skillSourceDir = kDefaultSkillSourceDir
+    // b-1084 attempt-2：区分「显式自定义」与「默认跟随数据根」；旧配置无此字段时
+    // loadConfig 按路径是否等于默认路径推断。
+    var skillSourceExplicit = false
     var scanRoot = kDefaultScanRoot
     var rscriptPath: String?
+    // b-1086：复用外部 Python / R 时记录选择（installer.json 的 python / rscript /
+    // dependencies 字段；运行时 settings.json 写 dependencies.python 与 dependencies.r）。
+    var pythonPath: String?
+    var dependencies: [String: Any] = [:]
     var version: String?
     // b-697：首次安装时间（ISO8601 UTC）。GUI 拿它当安装时间的第二时间源，
     // 更新成功后的 ``last_applied.applied_at`` 优先。已有值不覆盖。
@@ -500,6 +842,50 @@ struct Config {
 
 func configPath() -> String {
     expandPath("~/.toxlib/installer.json")
+}
+
+// MARK: - 应用设置（settings.json）合并（b-1084）
+
+/// 运行时 settings.json 路径（与 Python ``adapters.ui.settings`` 同口径）。
+func defaultSettingsPath() -> String {
+    if let raw = ProcessInfo.processInfo.environment["TOXLIB_SETTINGS"], !raw.isEmpty {
+        return expandPath(raw)
+    }
+    return NSHomeDirectory() + "/Library/Application Support/toxlib/settings.json"
+}
+
+/// 把安装器选择的数据根与依赖选择合并写入 settings.json（不覆盖其它键；显式
+/// state_home/cache_home 仍由运行时优先使用）。写 ``paths.data_root`` 与可选
+/// ``dependencies.python`` / ``dependencies.r``。
+func mergeRuntimeSettings(dataDir: String, dependencies: [String: Any] = [:]) throws -> String {
+    let path = defaultSettingsPath()
+    var root: [String: Any] = [:]
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+       let raw = try? JSONSerialization.jsonObject(with: data),
+       let object = raw as? [String: Any] {
+        root = object
+    }
+    var paths = root["paths"] as? [String: Any] ?? [:]
+    paths["data_root"] = expandPath(dataDir)
+    root["paths"] = paths
+    if let notice = legacyDataNotice(dataDir: dataDir) {
+        print(notice)
+    }
+    if !dependencies.isEmpty {
+        var deps = root["dependencies"] as? [String: Any] ?? [:]
+        for (key, value) in dependencies {
+            if key == "python" || key == "r" {
+                if value is NSNull { deps[key] = NSNull() } else { deps[key] = value }
+            }
+        }
+        root["dependencies"] = deps
+    }
+    if root["version"] == nil { root["version"] = 1 }
+    let parent = (path as NSString).deletingLastPathComponent
+    try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+    let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    return path
 }
 
 func loadConfig() -> Config {
@@ -514,9 +900,22 @@ func loadConfig() -> Config {
     if let value = object["install_dir"] as? String, !value.isEmpty { config.installDir = value }
     if let value = object["app_dir"] as? String, !value.isEmpty { config.appDir = value }
     if let value = object["data_dir"] as? String, !value.isEmpty { config.dataDir = value }
-    if let value = object["skill_source_dir"] as? String, !value.isEmpty { config.skillSourceDir = value }
+    if let value = object["skill_source_dir"] as? String, !value.isEmpty {
+        config.skillSourceDir = value
+    }
+    if let flag = object["skill_source_explicit"] as? Bool {
+        config.skillSourceExplicit = flag
+    } else if object["skill_source_dir"] != nil {
+        // 旧 installer.json 没有显式标记：按路径是否等于「其保存 data_dir 的默认路径」
+        // 推断（绝对默认路径视为未自定义），非默认路径视为用户显式自定义。
+        config.skillSourceExplicit = inferSkillSourceExplicit(
+            config.skillSourceDir, savedDataDir: config.dataDir
+        )
+    }
     if let value = object["scan_root"] as? String, !value.isEmpty { config.scanRoot = value }
     if let value = object["rscript"] as? String, !value.isEmpty { config.rscriptPath = value }
+    if let value = object["python"] as? String, !value.isEmpty { config.pythonPath = value }
+    if let value = object["dependencies"] as? [String: Any] { config.dependencies = value }
     if let value = object["version"] as? String, !value.isEmpty { config.version = value }
     if let value = object["installed_at"] as? String, !value.isEmpty { config.installedAt = value }
     if let value = object["skill_links"] as? [String] { config.skillLinks = value }
@@ -535,12 +934,15 @@ func saveConfig(_ config: Config) throws {
         "app_dir": expandPath(config.appDir),
         "data_dir": expandPath(config.dataDir),
         "skill_source_dir": expandPath(config.skillSourceDir),
+        "skill_source_explicit": config.skillSourceExplicit,
         "scan_root": expandPath(config.scanRoot),
         "updated_at": ISO8601DateFormatter().string(from: Date()),
         "skill_links": config.skillLinks,
         "project_roots": config.projectRoots,
     ]
     if let rscript = config.rscriptPath { object["rscript"] = expandPath(rscript) }
+    if let python = config.pythonPath { object["python"] = expandPath(python) }
+    if !config.dependencies.isEmpty { object["dependencies"] = config.dependencies }
     if let version = config.version { object["version"] = version }
     if let installedAt = config.installedAt { object["installed_at"] = installedAt }
     let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
@@ -566,6 +968,9 @@ struct Options {
     var createClaude = false
     var skillOnly = false
     var rscript: String?
+    var pythonPath: String?
+    var downloadPython = false
+    var downloadR = false
     var skillTargets: [String] = []
     var noSkill = false
     var assumeYes = false
@@ -585,7 +990,7 @@ func parseOptions(_ arguments: [String]) -> Result<Options, InstallerError> {
         switch argument {
         case "--source", "--install-dir", "--app-dir", "--data-dir",
              "--skill-source-dir", "--scan-root", "--project",
-             "--rscript", "--skill-target":
+             "--rscript", "--python", "--skill-target":
             guard index + 1 < arguments.count else {
                 return .failure(InstallerError(message: "\(argument) 需要一个值"))
             }
@@ -599,6 +1004,7 @@ func parseOptions(_ arguments: [String]) -> Result<Options, InstallerError> {
             case "--scan-root": options.scanRoot = value
             case "--project": options.projectRoots.append(value)
             case "--rscript": options.rscript = value
+            case "--python": options.pythonPath = value
             default: options.skillTargets.append(value)
             }
             index += 2
@@ -607,6 +1013,8 @@ func parseOptions(_ arguments: [String]) -> Result<Options, InstallerError> {
         case "--dry-run": options.dryRun = true
         case "--force": options.force = true
         case "--no-skill": options.noSkill = true
+        case "--download-python": options.downloadPython = true
+        case "--download-r": options.downloadR = true
         case "--create-claude": options.createClaude = true
         case "--skill-only": options.skillOnly = true
         case "--json": options.json = true
@@ -629,14 +1037,70 @@ func parseOptions(_ arguments: [String]) -> Result<Options, InstallerError> {
 
 func resolvedConfig(_ options: Options) -> Config {
     var config = loadConfig()
+    // b-1084 attempt-3：记住配置保存时的数据根，用于识别旧配置里 <旧数据根> 的默认
+    // 共享源绝对路径（二次改数据根时不把它误判为显式自定义）。
+    let savedDataDir = config.dataDir
     if let value = options.source { config.source = value }
     if let value = options.installDir { config.installDir = value }
     if let value = options.appDir { config.appDir = value }
     if let value = options.dataDir { config.dataDir = value }
-    if let value = options.skillSourceDir { config.skillSourceDir = value }
+    if let value = options.skillSourceDir {
+        let isDefault = isDefaultSkillSourcePath(value, dataDir: config.dataDir)
+            || isDefaultSkillSourcePath(value, dataDir: savedDataDir)
+        if isDefault {
+            // 传入的仍是默认路径（当前或旧保存数据根、含旧 GUI 透传的旧 A 默认路径）
+            // → 未自定义，统一派生成当前数据根下的默认路径。
+            let resolved = resolveSkillSourcePath(
+                savedPath: nil, explicit: false, dataDir: config.dataDir
+            )
+            config.skillSourceDir = resolved.path
+            config.skillSourceExplicit = resolved.explicit
+        } else {
+            let resolved = resolveSkillSourcePath(
+                savedPath: value, explicit: true, dataDir: config.dataDir
+            )
+            config.skillSourceDir = resolved.path
+            config.skillSourceExplicit = resolved.explicit
+        }
+    } else if !config.skillSourceExplicit {
+        // b-1084 attempt-2/3：未显式自定义（含旧绝对默认路径）时始终跟随当前数据根。
+        let resolved = resolveSkillSourcePath(
+            savedPath: config.skillSourceDir, explicit: false, dataDir: config.dataDir
+        )
+        config.skillSourceDir = resolved.path
+        config.skillSourceExplicit = resolved.explicit
+    }
     if let value = options.scanRoot { config.scanRoot = value }
     if let value = options.rscript { config.rscriptPath = value }
+    if let value = options.pythonPath { config.pythonPath = value }
     return config
+}
+
+/// b-1084 attempt-2：旧 `~/.toxlocal` 兼容提示（写日志用，不修改旧数据）。
+func legacyDataNotice(dataDir: String) -> String? {
+    let chosen = canonicalPath(dataDir)
+    let legacy = expandPath(kLegacyDataDir)
+    let defaultRoot = expandPath(kDefaultDataDir)
+    if chosen == canonicalPath(legacy) {
+        return "提示：数据根沿用旧版 \(kLegacyDataDir)：运行时按旧根布局兼容读取（状态位于旧根根目录，不删除旧数据）"
+    }
+    if chosen == canonicalPath(defaultRoot), fileExists(legacy) {
+        let newState = expandPath(dataDir) + "/state"
+        var isDir: ObjCBool = false
+        var hasNew = false
+        if FileManager.default.fileExists(atPath: newState, isDirectory: &isDir) {
+            if isDir.boolValue {
+                let entries = (try? FileManager.default.contentsOfDirectory(atPath: newState)) ?? []
+                hasNew = !entries.isEmpty
+            } else {
+                hasNew = true
+            }
+        }
+        if !hasNew {
+            return "提示：检测到旧数据目录 \(kLegacyDataDir) 且新数据根尚无状态数据：运行时将兼容读取旧数据（原样保留、不删除不迁移）"
+        }
+    }
+    return nil
 }
 
 func printHelp() {
@@ -655,6 +1119,7 @@ func printHelp() {
       uninstall           只打印删除步骤（**不自动删数据**）
       list-skill-targets  列出探测到的项目级 .claude 与 agent 配置目录
       scan-projects       探测项目级 .claude（加 --json 输出机器可读）
+      scan-dependencies   探测本机 Python / R 候选并标注版本适用性（JSON）
       preflight           只读预检：目标冲突 / 家目录残留 / 链接指向；有 FAIL 退 1
       selftest            内部纯函数自检（安装器自身用）
 
@@ -663,7 +1128,8 @@ func printHelp() {
                           也可用 ~/.toxlib/installer.json 的 source）
       --install-dir DIR   源码与 .venv 的位置（默认 ~/toxlib）
       --app-dir DIR       Toxlib.app 的位置（默认 ~/Applications）
-      --data-dir DIR      本机状态根（默认 ~/.toxlocal；R 私有 library 在其下）
+      --data-dir DIR      数据根（默认 ~/.toxlib；state/cache/r_portable/skill-source 在其下；
+                          旧 ~/.toxlocal 仍兼容读取）
       --skill-source-dir DIR
                           skill 本体的共享源目录（默认 \(kDefaultSkillSourceDir)；
                           安装器把 skill 复制到这里，项目级链接都指向它）
@@ -673,7 +1139,10 @@ func printHelp() {
       --create-claude     --project 指定的目录没有 .claude 时允许新建
       --skill-only        只跑第 6 步（skill 共享源 + 链接），不下载/装依赖
                           （测试或事后补链用；仍只按 --project 建项目级链接）
-      --rscript PATH      指定真 Rscript（默认自动找 brew / 框架 / PATH）
+      --rscript PATH      指定真 Rscript（默认自动找 brew / 框架 / PATH；需 R >= 4.2）
+      --python PATH       复用指定 Python 解释器（需 3.12.x；用它建隔离 .venv）
+      --download-python   即使本机有适用 Python 候选也下载官方 Python 3.12
+      --download-r        即使本机有适用 R 候选也下载官方 R
       --skill-target claude
                           显式建「全局」链接 ~/.claude/skills/toxlib
                           （所有项目都会加载；不推荐，默认不建）
@@ -695,6 +1164,12 @@ final class Installer {
     let options: Options
     var config: Config
     let dryRun: Bool
+    // b-1086：依赖选择与运行时 settings 合并用。
+    var selectedPython: String?
+    var selectedPythonSource = ""
+    var selectedPythonMode = "bundled"
+    var rSelectedMode = "reuse"
+    var rSelectedSource = ""
 
     init(options: Options) {
         self.options = options
@@ -730,6 +1205,9 @@ final class Installer {
             return runListSkillTargets()
         case "scan-projects":
             return runScanProjects()
+        case "scan-dependencies":
+            print(scanDependenciesJSON())
+            return 0
         case "preflight":
             return runPreflightCommand()
         case "selftest":
@@ -804,9 +1282,19 @@ final class Installer {
             }
             if dryRun {
                 print("\n[dry-run] 配置未写入 \(configPath())")
+                plan("合并写入应用设置 \(defaultSettingsPath())（paths.data_root = \(expandPath(config.dataDir))）")
             } else {
                 try saveConfig(config)
                 print("\n配置已写入：\(configPath())")
+                do {
+                    let settingsFile = try mergeRuntimeSettings(
+                        dataDir: config.dataDir,
+                        dependencies: runtimeDependencySettings()
+                    )
+                    print("应用设置已合并写入：\(settingsFile)")
+                } catch {
+                    print("[WARN] 写入应用设置失败（安装不受影响）：\(error)")
+                }
             }
             printSummary(manifest)
             return skillFailures.isEmpty ? 0 : 1
@@ -922,12 +1410,25 @@ final class Installer {
 
     // MARK: Python / uv / venv
 
+    func runtimeDependencySettings() -> [String: Any] {
+        var deps: [String: Any] = [:]
+        if selectedPythonMode == "reuse", let python = selectedPython {
+            deps["python"] = python
+        } else if selectedPythonMode == "bundled" || selectedPythonMode == "download" {
+            deps["python"] = NSNull()
+        }
+        if rSelectedMode == "reuse" {
+            deps["r"] = rShimPath
+        }
+        return deps
+    }
+
     func stepPython() throws {
         section("2/6 Python 3.12 / uv / .venv")
         if dryRun {
-            plan("若缺 uv：系统 python3 -m pip install --user --index-url \(kTunaPyPI) uv（失败切 \(kAliyunPyPI)）")
-            plan("若缺 3.12：GET \(kPythonTarballNJU)（失败切 USTC 同路径）→ 解压到 \(installDir)/.python")
-            plan("uv venv --python \(installDir)/.python/bin/python3 \(installDir)/.venv")
+            plan("探测本机已有 Python 3.12.x 候选；适用则复用（不下载 PBS，用其创建隔离 .venv）")
+            plan("若无适用候选：GET \(kPythonTarballNJU)（失败切 USTC 同路径）→ 解压到 \(installDir)/.python")
+            plan("uv venv --python <选中解释器> \(installDir)/.venv")
             plan("uv pip install --python \(venvPython) --index-url \(kTunaPyPI) -e .[analysis] pywebview==\(kPywebviewVersion)（失败切 \(kAliyunPyPI)）")
             return
         }
@@ -935,10 +1436,53 @@ final class Installer {
         let uv = try ensureUv()
         print("[ OK ] uv：\(uv)")
 
+        var chosenPython = standalonePython
         if isPython312(pythonVersion(standalonePython)) {
+            selectedPythonMode = "bundled"
             print("[ OK ] 复用独立 Python：\(pythonVersion(standalonePython) ?? "")")
         } else {
-            try installStandalonePython()
+            var selected: DependencyCandidate? = nil
+            if !options.downloadPython {
+                if let explicit = options.pythonPath ?? config.pythonPath {
+                    let expanded = expandPath(explicit)
+                    if let candidate = probeDependencyCandidate(kind: "python", executable: expanded, source: "selected"),
+                       candidate.applicable {
+                        selected = candidate
+                    } else {
+                        print("[WARN] 指定/已存 Python 不适用：\(expanded)（需 \(kPythonCompatLabel)）")
+                    }
+                }
+                if selected == nil {
+                    selected = discoverPythonCandidates().first(where: { $0.applicable })
+                }
+            }
+            if let candidate = selected {
+                chosenPython = candidate.executable
+                selectedPython = candidate.executable
+                selectedPythonSource = candidate.source
+                selectedPythonMode = "reuse"
+                config.pythonPath = candidate.executable
+                var deps = config.dependencies
+                deps["python"] = [
+                    "mode": "reuse",
+                    "executable": candidate.executable,
+                    "version": candidate.version ?? "",
+                    "source": candidate.source,
+                    "reason": candidate.reason,
+                ]
+                config.dependencies = deps
+                print("[ OK ] 复用本机 Python：\(candidate.version ?? "") · \(candidate.source) · \(candidate.executable)（用其创建隔离 .venv，不下载 PBS）")
+            } else {
+                print("未找到适用的本机 Python 3.12.x 候选，下载 python-build-standalone 3.12")
+                try installStandalonePython()
+                selectedPythonMode = "bundled"
+                selectedPython = nil
+                config.pythonPath = nil
+                var deps = config.dependencies
+                deps.removeValue(forKey: "python")
+                config.dependencies = deps
+                chosenPython = standalonePython
+            }
         }
 
         if fileExists(installDir + "/.venv") && !isPython312(pythonVersion(venvPython)) {
@@ -946,7 +1490,7 @@ final class Installer {
             try? FileManager.default.removeItem(atPath: installDir + "/.venv")
         }
         if !fileExists(venvPython) {
-            let venv = runCommand(uv, ["venv", "--python", standalonePython, installDir + "/.venv"])
+            let venv = runCommand(uv, ["venv", "--python", chosenPython, installDir + "/.venv"])
             guard venv.ok else {
                 throw InstallerError(message: "uv venv 失败：\(tailText(venv.output, lines: 20))")
             }
@@ -1073,6 +1617,7 @@ final class Installer {
     func stepR() throws {
         section("3/6 R 与 drc")
         if dryRun {
+            plan("探测本机 R 候选（需 >=4.2）：--rscript > 标准/Homebrew/R.framework/conda 目录；适用则复用并只装私有库")
             plan("找真 Rscript：--rscript > /opt/homebrew/bin/Rscript > /usr/local/bin > R.framework > brew --prefix")
             plan("没有 R 但有 brew：brew install r（免 sudo）")
             plan("没有 brew：打印需要管理员密码的命令后退出（不静默跳过）")
@@ -1084,12 +1629,26 @@ final class Installer {
             return
         }
 
-        var rscript = findRscript(explicit: config.rscriptPath)
-        if rscript == nil {
+        var selectedCandidate: DependencyCandidate? = nil
+        if !options.downloadR {
+            if let explicit = config.rscriptPath {
+                let expanded = expandPath(explicit)
+                if let candidate = probeDependencyCandidate(kind: "r", executable: expanded, source: "selected"),
+                   candidate.applicable {
+                    selectedCandidate = candidate
+                } else {
+                    print("[WARN] 指定/已存 Rscript 不适用：\(expanded)（需 \(kRCompatLabel)）")
+                }
+            }
+            if selectedCandidate == nil {
+                selectedCandidate = discoverRCandidates().first(where: { $0.applicable })
+            }
+        }
+        if selectedCandidate == nil {
             guard let brew = findBrew() else {
                 throw InstallerError(message: rMissingMessage())
             }
-            print("未找到 R，用 Homebrew 安装（brew install r，免 sudo）")
+            print("未找到适用的 R（\(kRCompatLabel)）候选，用 Homebrew 安装（brew install r，免 sudo）")
             let install = runCommand(brew, ["install", "r"], environment: [
                 "HOMEBREW_NO_AUTO_UPDATE": "1",
                 "HOMEBREW_NO_ENV_HINTS": "1",
@@ -1097,14 +1656,28 @@ final class Installer {
             if !install.ok {
                 throw InstallerError(message: "brew install r 失败：\(tailText(install.output, lines: 30))")
             }
-            rscript = findRscript(explicit: nil)
+            selectedCandidate = discoverRCandidates().first(where: { $0.applicable })
         }
-        guard let realRscript = rscript else {
+        guard let realCandidate = selectedCandidate else {
             throw InstallerError(message: rMissingMessage())
         }
+        let realRscript = realCandidate.executable
         config.rscriptPath = realRscript
-        let rVersion = trim(runCommand(realRscript, ["--vanilla", "-e", "cat(paste(R.version$major, R.version$minor, sep=\".\"))"]).output)
-        print("[ OK ] 真 Rscript：\(realRscript)（R \(rVersion)）")
+        rSelectedMode = "reuse"
+        rSelectedSource = realCandidate.source
+        let rVersion = realCandidate.version ?? ""
+        var deps = config.dependencies
+        deps["r"] = [
+            "mode": "reuse",
+            "executable": realRscript,
+            "shim": rShimPath,
+            "library": rLibraryDir,
+            "version": rVersion,
+            "source": realCandidate.source,
+            "reason": realCandidate.reason,
+        ]
+        config.dependencies = deps
+        print("[ OK ] 真 Rscript：\(realRscript)（R \(rVersion)，来源 \(realCandidate.source)，私有库 \(rLibraryDir)）")
 
         if isExecutable(rShimPath), fileExists(rLibraryDir + "/drc") {
             if let version = verifyDrc(rShimPath) {
@@ -1961,7 +2534,7 @@ final class Installer {
         let residue = global + "/toxlib"
         let residueState = (fileExists(residue) || isSymlink(residue)) ? "有 toxlib 残留：会遮蔽项目级" : "无 toxlib"
         print("全局 \(global)：\(residueState)（默认不勾选）")
-        print("共享源默认：\(expandPath(kDefaultSkillSourceDir))（--skill-source-dir 可改）")
+        print("共享源默认：\(expandPath(defaultSkillSourceDir(for: config.dataDir)))（--skill-source-dir 可改）")
         return 0
     }
 
@@ -1971,7 +2544,7 @@ final class Installer {
         let global = NSHomeDirectory() + "/.claude/skills/toxlib"
         return [
             "scan_root": scanRoot,
-            "shared_source_default": expandPath(kDefaultSkillSourceDir),
+            "shared_source_default": expandPath(defaultSkillSourceDir(for: config.dataDir)),
             "shared_source_current": skillSourceDir,
             "home_global_path": global,
             "home_global_present": fileExists(global) || isSymlink(global),
@@ -2075,6 +2648,24 @@ final class Installer {
         expect(sharedSourceDecision(isSymlink: false, exists: true, hasSkillMD: true) == .refresh, "共享源：已有 skill → 刷新")
         expect(sharedSourceDecision(isSymlink: true, exists: true, hasSkillMD: true) == .conflict, "共享源：软链 → 冲突")
         expect(sharedSourceDecision(isSymlink: false, exists: true, hasSkillMD: false) == .conflict, "共享源：同名非 skill 目录 → 冲突")
+
+        // b-1084 attempt-3：共享源显式标记与二次改数据根（A→B）跟随。
+        expect(
+            resolveSkillSourcePath(
+                savedPath: "/tmp/dataA/skill-source/toxlib", explicit: false, dataDir: "/tmp/dataB"
+            ).path == "/tmp/dataB/skill-source/toxlib",
+            "共享源：未显式自定义时二次改数据根跟随"
+        )
+        expect(
+            resolveSkillSourcePath(
+                savedPath: "/tmp/custom/skill", explicit: true, dataDir: "/tmp/dataB"
+            ).path == "/tmp/custom/skill",
+            "共享源：显式自定义不被数据根变更覆盖"
+        )
+        expect(
+            !inferSkillSourceExplicit("/tmp/dataA/skill-source/toxlib", savedDataDir: "/tmp/dataA"),
+            "共享源：旧配置默认路径推断为未自定义"
+        )
 
         // 项目级 .claude 探测：.git / study.toxproj / .claude 任一命中即项目根。
         let scan = NSTemporaryDirectory() + "toxlib-scan-\(UUID().uuidString)"

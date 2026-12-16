@@ -33,11 +33,37 @@ import { habitsHtml } from './habits_data.mjs';
 import {
   getView,
   hasView,
+  isBuiltinView,
+  isPluginView,
   registeredViews,
   viewForTreeKind,
   viewForAction,
+  viewSource,
 } from './view_registry.mjs';
-import { BASE_SCOPE, dispatchScopes } from './command_registry.mjs';
+import {
+  actionHandlerSource,
+  getActionHandler,
+  hasActionHandler,
+  registerActivityBarItem,
+  registerBuiltinActions,
+  registerLayoutControl,
+  registerMenu,
+  registerMenuItem,
+  registeredActivityBarItems,
+  registeredLayoutControls,
+  registeredMenus,
+  menuItemsFor,
+  reportActionError,
+  resolveTreeContributions,
+  setWorkbenchListener,
+} from './workbench_registry.mjs';
+import {
+  BUILTIN_ACTIVITY_BAR,
+  BUILTIN_LAYOUT_CONTROLS,
+  BUILTIN_MENUS,
+  BUILTIN_MENU_ITEMS,
+} from './shell_builtin.mjs';
+import { BASE_SCOPE, dispatchScopes, registeredCommands } from './command_registry.mjs';
 import {
   itemsFor as contextItemsFor,
   registerContextMenuItem,
@@ -49,16 +75,33 @@ import {
   hasSlotHost,
   registerRightPanelTab,
   registeredRightPanelTabs,
+  rightTabSource,
   setRightPanelTabsListener,
   setSlotsListener,
   slotsFor,
 } from './slot_registry.mjs';
 import { configureSlotHost, mountSlotHosts, navigate, readOnlyState } from './slot_host.mjs';
 import { loadPluginFrontends } from './plugin_frontends.mjs';
+import { getService, serviceContext, serviceContextFor } from './services.mjs';
+import { emit, eventContext, eventContextFor } from './events.mjs';
+import { withFrontendSource } from './frontend_source.mjs';
 import { configureTour, openTour, openTourCatalog } from './tour.mjs';
 import { TOURS, TOUR_ORDER } from './tour_data.mjs';
 
 const $ = (id) => document.getElementById(id);
+
+/* ---------------- 内置壳层注册（b-1088） ----------------
+ * 顶部菜单 / 菜单项 / 活动栏 / 布局按钮原先写死在 index.html；现在以单一真源
+ * shell_builtin.mjs 注册进 workbench_registry（source='builtin'），由
+ * renderShellChrome() 渲染到 index.html 的空容器。插件 contributions 与运行时
+ * register* 走同一入口；内置条目不可删除，只能被显式 replace:true 覆盖。 */
+function registerBuiltinShellChrome() {
+  BUILTIN_MENUS.forEach((desc) => registerMenu(desc, { builtin: true }));
+  BUILTIN_MENU_ITEMS.forEach((desc) => registerMenuItem(desc, { builtin: true }));
+  BUILTIN_ACTIVITY_BAR.forEach((desc) => registerActivityBarItem(desc, { builtin: true }));
+  BUILTIN_LAYOUT_CONTROLS.forEach((desc) => registerLayoutControl(desc, { builtin: true }));
+}
+registerBuiltinShellChrome();
 
 const DEFAULT_UI_STATE = {
   last_editor: null,
@@ -66,6 +109,7 @@ const DEFAULT_UI_STATE = {
   panel_height: 0,
   sidebar_width: 260,
   tree_expanded: {},
+  about_star_dismissed: false,
   explorer_collapsed: false,
   right_panel_open: false,
   right_panel_width: 320,
@@ -125,8 +169,9 @@ const shell = {
 
 export function viewTitle(view) {
   const desc = hasView(view) ? getView(view) : null;
-  const code = desc && desc.titleCode;
-  return term(code, code || view);
+  if (!desc) return term(undefined, view);
+  if (desc.titleCode) return term(desc.titleCode, desc.title || desc.titleCode);
+  return desc.title || term(undefined, view);
 }
 
 /**
@@ -162,11 +207,45 @@ export function toolCatalog() {
 }
 
 /* ---------------- 视图与标签 ---------------- */
+/** 插件 / 动态注册视图：宿主按 sectionId 按需创建 editor-view section（b-1088）。
+ *  b-1088 attempt-3：插件视图只复用由本宿主为同一视图创建的 section（带 dataset.viewId
+ *  归属标记），不复用宿主内置 / 其它视图已有元素。 */
+function ensureViewSection(desc) {
+  if (!desc || typeof document === 'undefined') return null;
+  const target = desc.sectionId || `view-${desc.id}`;
+  const pluginView = isPluginView(desc.id);
+  let section = typeof document.getElementById === 'function' ? document.getElementById(target) : null;
+  if (section) {
+    if (pluginView && section.dataset.viewId !== desc.id) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn(`[view] 插件视图 ${desc.id} 的 sectionId ${target} 已被宿主或其它视图占用，拒绝复用`);
+      }
+      return null;
+    }
+    return section;
+  }
+  const container = typeof document.querySelector === 'function'
+    ? document.querySelector('#editor-views')
+    : null;
+  if (!container || typeof document.createElement !== 'function') return null;
+  section = document.createElement('section');
+  section.id = target;
+  section.className = 'editor-view';
+  section.setAttribute('role', 'tabpanel');
+  section.setAttribute('aria-label', viewTitle(desc.id));
+  if (pluginView) section.dataset.viewId = desc.id;
+  container.appendChild(section);
+  return section;
+}
+
 export function showView(view) {
   const desc = hasView(view) ? getView(view) : null;
-  const target = desc ? desc.sectionId : `view-${view}`;
+  const target = desc ? (desc.sectionId || `view-${desc.id}`) : `view-${view}`;
+  const pluginView = desc ? isPluginView(desc.id) : false;
+  if (desc) ensureViewSection(desc);
   document.querySelectorAll('.editor-view').forEach((section) => {
-    section.classList.toggle('active', section.id === target);
+    const owned = !pluginView || section.dataset.viewId === desc.id;
+    section.classList.toggle('active', owned && section.id === target);
   });
 }
 
@@ -500,10 +579,77 @@ function viewHost() {
   };
 }
 
+/** 插件视图的窄宿主上下文（b-1088）：不暴露 viewHost() 的宿主内部对象。 */
+function pluginViewContext(desc, tab) {
+  const section = ensureViewSection(desc);
+  const source = viewSource(desc.id);
+  const plugin = source && source !== 'builtin' && source !== 'host' ? source : '';
+  return Object.freeze({
+    viewId: desc.id,
+    view: desc.id,
+    section,
+    container: section,
+    tab: tab || null,
+    term,
+    api: app.api,
+    navigate,
+    state: readOnlyState(),
+    openView: (viewId, options) => activateView(viewId, options),
+    /* b-1092 attempt-2：插件视图 ctx 按插件 id 绑定服务 / 事件来源（运行期与
+     * 异步段调用 emit / register 都记为该插件）。 */
+    services: plugin ? serviceContextFor(plugin) : serviceContext,
+    events: plugin ? eventContextFor(plugin) : eventContext,
+    whenReady: null,
+  });
+}
+
+function reportViewError(viewId, phase, error) {
+  const message = error && error.message ? error.message : String(error);
+  if (typeof console !== 'undefined' && console.warn) {
+    console.warn(`[view] ${viewId} ${phase} 失败：${message}`);
+  }
+}
+
+/** 运行插件视图的 render(ctx) / onShow(tab, ctx)；异常隔离不阻断外壳切换（b-1088）。 */
+function renderPluginView(desc, tab) {
+  const ctx = pluginViewContext(desc, tab);
+  const source = viewSource(desc.id) || 'builtin';
+  if (typeof desc.render === 'function') {
+    try {
+      const output = withFrontendSource(source, () => desc.render(ctx));
+      const section = ctx.section;
+      /* b-1088 attempt-4：只向本视图归属的 section 写入（插件视图须带同 viewId 标记）。 */
+      const targetId = desc.sectionId || `view-${desc.id}`;
+      const owned = section && section.id === targetId
+        && (!isPluginView(desc.id) || section.dataset.viewId === desc.id);
+      if (owned) {
+        if (typeof output === 'string') section.innerHTML = output;
+        else if (output && typeof output === 'object' && typeof section.appendChild === 'function') {
+          section.innerHTML = '';
+          section.appendChild(output);
+        }
+      }
+    } catch (error) {
+      reportViewError(desc.id, 'render', error);
+    }
+  }
+  if (typeof desc.onShow === 'function') {
+    try {
+      withFrontendSource(source, () => desc.onShow(tab, ctx));
+    } catch (error) {
+      reportViewError(desc.id, 'onShow', error);
+    }
+  }
+}
+
 export function onViewShown(view, tab) {
   shell.activeView = view;
   const desc = hasView(view) ? getView(view) : null;
-  if (desc && desc.onShow) desc.onShow(tab, viewHost());
+  if (desc && isBuiltinView(desc.id)) {
+    if (desc.onShow) desc.onShow(tab, viewHost());
+  } else if (desc && (typeof desc.render === 'function' || typeof desc.onShow === 'function')) {
+    renderPluginView(desc, tab);
+  }
   const persistEditor = desc
     ? desc.persistEditor !== false
     : view !== 'welcome' && view !== 'empty';
@@ -944,14 +1090,21 @@ async function refreshTree() {
         }
       : item
   ));
-  const nodes = buildForest({
-    projects,
-    activePath: app.state.project,
-    experiments: app.state.exps,
-    platesByExp,
-    experimentTypes: app.state.experimentTypes,
-    labels: app.state.labels,
-  });
+  /* b-1088：静态 contributions.tree + 动态 tree provider 进入同一棵树；
+     provider 失败已逐个隔离（console.warn），不阻断树渲染。 */
+  const treeContext = buildContext();
+  const treeContributions = await resolveTreeContributions(treeContext);
+  const nodes = buildForest(
+    {
+      projects,
+      activePath: app.state.project,
+      experiments: app.state.exps,
+      platesByExp,
+      experimentTypes: app.state.experimentTypes,
+      labels: app.state.labels,
+    },
+    { contributions: treeContributions, context: treeContext },
+  );
   shell.treeNodes = nodes;
   const visible = filterTree(nodes, shell.filter);
   renderTree($('tree'), visible, {
@@ -1060,6 +1213,17 @@ async function handleNodeActivate(node, event) {
   if (node.kind === 'empty') {
     activateView(hasView(node.emptyFor) ? node.emptyFor : 'reagents', { forceNew });
     return;
+  }
+  /* b-1088：树贡献节点（contributions.tree / provider）走 opens=view 或 command。 */
+  if (node.contributed) {
+    if (node.command) {
+      executeCommandById(node.command, event);
+      return;
+    }
+    if (node.opens) {
+      activateView(node.opens, forceNew ? { forceNew: true } : undefined);
+      return;
+    }
   }
   const desc = viewForTreeKind(node.kind);
   if (desc && desc.tree && desc.tree.activate) {
@@ -1405,11 +1569,11 @@ async function renderOverview() {
   const summary = $('overview-summary');
   if (!summary) return;
   try {
-    const [detailBody, runsBody] = await Promise.all([
-      app.api(app.withQuery('/api/experiment', { path: app.state.project, exp: expId })),
+    /* b-1092：概览设计数据经 design.read 服务读取（快照保留 detail 兼容字段）。 */
+    const [detail, runsBody] = await Promise.all([
+      getService('design.read').getDesign(expId, { path: app.state.project }),
       app.api(app.withQuery('/api/runs', { path: app.state.project, exp: expId })).catch(() => null),
     ]);
-    const detail = detailBody.data;
     shell.overviewDetail = detail;
     const plates = (detail.plates || []).map((plate) => plate.name || plate.id);
     metaRows(summary, [
@@ -1597,10 +1761,12 @@ async function fillProjectEntities(selectedId) {
   select.appendChild(blank);
   if (app.state.project) {
     try {
-      const body = await app.api(
-        app.withQuery('/api/entities', { path: app.state.project, q: '' }),
-      );
-      (body.data || []).forEach((item) => {
+      /* b-1092：项目受试物关联下拉经 compound.library 服务读取。 */
+      const rows = await getService('compound.library').list({
+        path: app.state.project,
+        q: '',
+      });
+      (rows || []).forEach((item) => {
         const option = document.createElement('option');
         option.value = item.id;
         const name = item.name || {};
@@ -2146,10 +2312,12 @@ function openReagentDetail(item) {
 async function loadReagentsForList() {
   if (!app.state.project) return [];
   try {
-    const body = await app.api(
-      app.withQuery('/api/reagents', { path: app.state.project, q: '' }),
-    );
-    return body.data || [];
+    /* b-1092：试剂页列表经 reagent.library 服务读取。 */
+    const rows = await getService('reagent.library').list({
+      path: app.state.project,
+      q: '',
+    });
+    return Array.isArray(rows) ? rows : [];
   } catch (err) {
     app.handleError(err);
     return [];
@@ -2255,10 +2423,12 @@ async function fillReagentEntities(selectedId) {
   select.appendChild(blank);
   if (!app.state.project) return;
   try {
-    const body = await app.api(
-      app.withQuery('/api/entities', { path: app.state.project, q: '' }),
-    );
-    (body.data || []).forEach((item) => {
+    /* b-1092：试剂关联化合物下拉经 compound.library 服务读取。 */
+    const rows = await getService('compound.library').list({
+      path: app.state.project,
+      q: '',
+    });
+    (rows || []).forEach((item) => {
       const option = document.createElement('option');
       option.value = item.id;
       const name = item.name || {};
@@ -2515,6 +2685,11 @@ async function saveReagent() {
       editing ? '/api/reagent/update' : '/api/reagent/add',
       app.postOptions(payload),
     );
+    emit('reagents.changed', {
+      project: app.state.project,
+      id,
+      action: editing ? 'update' : 'add',
+    });
     $('reagent-dialog').close();
     pendingSolutionRecordId = null;
     const sourceNote = $('reagent-source-note');
@@ -2808,31 +2983,11 @@ function refValueText(value) {
  * 代价，不是 bug；界面靠 ``reagentRefDiffs`` 让人看得见差异。
  */
 export function reagentRefSnapshot(item) {
-  if (!item) return null;
-  const solvent = item.solvent;
-  let solventSnapshot;
-  if (solvent && typeof solvent === 'object') {
-    solventSnapshot = { name: solvent.name === undefined ? null : solvent.name };
-    /* b-881：助溶剂浓度是工作液快照的一部分；老数据没有就保持 {name} 原形状。 */
-    if (solvent.concentration !== undefined) {
-      solventSnapshot.concentration = solvent.concentration;
-    }
-    if (solvent.unit !== undefined) solventSnapshot.unit = solvent.unit;
-  } else {
-    solventSnapshot = solvent === undefined ? null : solvent;
-  }
-  return {
-    id: item.id,
-    name: item.name || item.id,
-    target_conc: item.target_conc === undefined ? null : item.target_conc,
-    target_unit: item.target_unit === undefined ? null : item.target_unit,
-    solvent: solventSnapshot,
-    batch: item.batch === undefined ? null : item.batch,
-  };
+  /* b-1092：引用快照契约由 reagent.library 服务提供（内置实现与后端同口径）。 */
+  return getService('reagent.library').snapshotFromItem(item);
 }
 
 /** 快照与库当前值比较的字段（名称顺序即展示顺序）。 */
-const REF_DIFF_FIELDS = ['target_conc', 'target_unit', 'solvent', 'batch'];
 
 /**
  * 快照与库当前值的差异（A5「库中已改为 X」提示）。
@@ -2841,14 +2996,13 @@ const REF_DIFF_FIELDS = ['target_conc', 'target_unit', 'solvent', 'batch'];
  */
 export function reagentRefDiffs(snapshot, current) {
   if (!snapshot || !current) return [];
-  const rows = [];
-  REF_DIFF_FIELDS.forEach((field) => {
-    const label = app.opt('shell.reagent_field', field);
-    const before = refValueText(snapshot[field]);
-    const after = refValueText(current[field]);
-    if (before !== after) rows.push({ field, label, before, after });
-  });
-  return rows;
+  /* b-1092：差异规则下沉到 reagent.library 服务；这里只补界面标签。 */
+  return getService('reagent.library')
+    .diff(snapshot, current)
+    .map((row) => ({
+      ...row,
+      label: app.opt('shell.reagent_field', row.field),
+    }));
 }
 
 /** 「库中已改为 X」的摘要值：浓度（含单位）优先，否则取第一处差异的库值。 */
@@ -3326,10 +3480,12 @@ function renderDesignReagents(design, library, columns) {
 async function loadDesignReagentLibrary() {
   if (!app.state.project) return [];
   try {
-    const body = await app.api(
-      app.withQuery('/api/reagents', { path: app.state.project, q: '' }),
-    );
-    return Array.isArray(body.data) ? body.data : [];
+    /* b-1092：设计页试剂选择器经 reagent.library 服务读取。 */
+    const rows = await getService('reagent.library').list({
+      path: app.state.project,
+      q: '',
+    });
+    return Array.isArray(rows) ? rows : [];
   } catch (err) {
     /* 试剂库取不到时按空库处理：选择器显示可读提示，设计页其余部分照常可编辑。 */
     return [];
@@ -4121,6 +4277,7 @@ async function saveDesign() {
           '/api/experiment/design',
           app.postOptions(designWritePayload(values, rows)),
         );
+        emit('design.changed', { project: app.state.project, exp_id: expId });
         app.notify(`${term('shell.design.saved', '设计已保存')}：${body.data.treatnum} 组`);
         markSaved();
         markDesignInvalid([]);
@@ -4197,6 +4354,7 @@ async function autoSaveDesign() {
       '/api/experiment/design',
       app.postOptions(designWritePayload(values, rows)),
     );
+    emit('design.changed', { project: app.state.project, exp_id: expId });
     markSaved();
     showDesignStatus(
       `${term('shell.design.autosaved', '已保存')} ${new Date().toLocaleTimeString()}`,
@@ -4257,6 +4415,7 @@ async function applyDesignSnapshot(mode, payload) {
       '/api/experiment/design/undo',
       app.postOptions({ ...payload, mode, apply: true }),
     );
+    emit('design.changed', { project: app.state.project, exp_id: payload.exp });
     markSaved();
     const verb = mode === 'redo' ? app.term('shell.l4027_0') : app.term('shell.l4027_1');
     app.notify(app.msg('shell.l4028_0', { verb: verb, saved_at: snapshotClock(body.data.saved_at) }));
@@ -4356,10 +4515,10 @@ async function renderDesign() {
   empty.hidden = true;
   content.hidden = false;
   try {
-    const body = await app.api(
-      app.withQuery('/api/experiment', { path: app.state.project, exp: expId }),
-    );
-    const detail = body.data;
+    /* b-1092：设计页经 design.read 服务读取设计快照。 */
+    const detail = await getService('design.read').getDesign(expId, {
+      path: app.state.project,
+    });
     shell.designDetail = detail;
     const design = detail.design || {};
     const groups = Array.isArray(design.groups) ? design.groups : [];
@@ -4595,21 +4754,18 @@ function syncMenuChecks() {
   syncLayoutButtons(states);
 }
 
-/** 顶栏布局按钮：复用三个现有 toggle 的显隐状态，不新造状态。 */
-const LAYOUT_BUTTONS = [
-  ['explorer', 'toggle-explorer'],
-  ['panel', 'toggle-panel'],
-  ['right-panel', 'toggle-right-panel'],
-];
-
+/** 顶栏布局按钮（b-1088）：按钮集合来自 layout_control 注册表，复用现有 toggle 状态。 */
 function syncLayoutButtons(states) {
   const pressed = Object.fromEntries(states);
-  LAYOUT_BUTTONS.forEach(([layout, commandId]) => {
-    const button = document.querySelector(`.layout-btn[data-layout="${layout}"]`);
+  registeredLayoutControls().forEach((item) => {
+    const button = document.querySelector(`.layout-btn[data-layout="${item.id}"]`);
     if (!button) return;
-    button.setAttribute('aria-pressed', pressed[layout] ? 'true' : 'false');
+    if (Object.prototype.hasOwnProperty.call(pressed, item.id)) {
+      button.setAttribute('aria-pressed', pressed[item.id] ? 'true' : 'false');
+    }
+    const commandId = item.command;
     const chord = settingsPanel.effectiveChord(commandId);
-    const name = app.opt('shell.toggle', layout);
+    const name = app.opt('shell.toggle', item.id, item.title);
     const label = chord ? `${name}（${chord}）` : name;
     button.title = label;
     button.setAttribute('aria-label', label);
@@ -4679,12 +4835,15 @@ function syncRightPanelTabs() {
      * MutationObserver 在清空后把宿主自有的 slot 区域挂回，插件内容不丢。 */
     const hostId = `right.${tab.id}`;
     if (!hasSlotHost(hostId)) {
-      declareSlotHost({
-        id: hostId,
-        kind: 'refill',
-        view: null,
-        selector: `#right-tab-${tab.id}`,
-      });
+      declareSlotHost(
+        {
+          id: hostId,
+          kind: 'refill',
+          view: null,
+          selector: `#right-tab-${tab.id}`,
+        },
+        { builtin: true },
+      );
     }
     /* 当前正显示的页签被 replace：立刻按新 render 重填，不留旧 DOM（b-537 ③）。 */
     if (button.classList.contains('active')) {
@@ -4708,24 +4867,30 @@ export function setRightPanelTab(name, options) {
   });
   if (hasRightPanelTab(tabId)) {
     const tab = getRightPanelTab(tabId);
+    const source = rightTabSource(tab) || 'builtin';
+    const plugin = source && source !== 'builtin' && source !== 'host' ? source : '';
     if (typeof tab.render === 'function') {
       const section = document.querySelector(`[data-right-view="${tabId}"]`);
       if (section) {
         section.innerHTML = String(
-          tab.render(
+          withFrontendSource(source, () => tab.render(
             Object.freeze({
               view: null,
               host: section,
               term,
               state: readOnlyState(),
               navigate,
+              services: plugin ? serviceContextFor(plugin) : serviceContext,
+              events: plugin ? eventContextFor(plugin) : eventContext,
             }),
-          ) || '',
+          )) || '',
         );
       }
     }
     /* b-485：切到运行记录页签就重新拉一次，避免停在上一个实验的列表。 */
-    if (typeof tab.onActivate === 'function') tab.onActivate();
+    if (typeof tab.onActivate === 'function') {
+      withFrontendSource(source, () => tab.onActivate());
+    }
   }
   if (!(options && options.silent)) persist({ right_panel_tab: tabId });
 }
@@ -4804,6 +4969,266 @@ function bindRightPanelResizer() {
   resizer.addEventListener('pointerup', finish);
   resizer.addEventListener('pointercancel', finish);
 }
+
+/* ---------------- 壳层动态渲染（b-1088） ----------------
+ * 顶部菜单 / 菜单项 / 活动栏 / 布局按钮的唯一真源是 workbench_registry（内置条目
+ * 来自 shell_builtin.mjs，插件来自 contributions 与运行时 register*）。index.html
+ * 只留 .menubar / #activity-bar / .layout-controls 三个空容器；本段按注册表生成
+ * 原样的 class / data-* / role / aria-* 结构，保持既有选择器与可见行为不变。
+ * 重渲染保留当前活动栏高亮与布局按下态；单条非法 / 冲突条目在注册阶段已跳过。 */
+
+function looksLikeIconPath(icon) {
+  return typeof icon === 'string'
+    && icon.length > 0
+    && (icon.includes('/') || /\.[A-Za-z0-9]+$/.test(icon));
+}
+
+function appendIcon(target, icon, pluginId) {
+  if (!icon) return;
+  if (looksLikeIconPath(icon) && pluginId) {
+    const img = document.createElement('img');
+    img.className = 'item-icon-img';
+    img.src = `/plugins/${pluginId}/${icon}`;
+    img.alt = '';
+    target.appendChild(img);
+    return;
+  }
+  if (target.children && target.children.length) {
+    const span = document.createElement('span');
+    span.textContent = icon;
+    target.appendChild(span);
+  } else {
+    target.textContent = icon;
+  }
+}
+
+function menuTitleOf(menu) {
+  if (menu.titleCode) return term(menu.titleCode, menu.title || menu.titleCode);
+  return menu.title || menu.titleCode || menu.id;
+}
+
+function menuItemLabel(item) {
+  if (item.titleCode) return term(item.titleCode, item.title || item.titleCode);
+  if (item.title) return item.title;
+  if (item.command) {
+    const command = findCommandDescriptor(item.command);
+    if (command && command.title) return command.title;
+  }
+  return item.command || item.action || item.id;
+}
+
+function renderMenus() {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+  const bar = document.querySelector('.menubar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  registeredMenus().forEach((menu) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'menu';
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'menu-trigger';
+    trigger.dataset.menu = menu.id;
+    if (menu.tour) trigger.dataset.tour = menu.tour;
+    trigger.setAttribute('aria-haspopup', 'true');
+    trigger.setAttribute('aria-expanded', 'false');
+    if (menu.when && menu.when !== 'always') trigger.dataset.context = menu.when;
+    const label = menuTitleOf(menu);
+    if (menu.icon) {
+      appendIcon(trigger, menu.icon, menu.pluginId);
+      const text = document.createElement('span');
+      text.className = 'menu-title';
+      text.textContent = label;
+      trigger.appendChild(text);
+    } else {
+      trigger.textContent = label;
+    }
+    trigger.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleMenu(trigger);
+    });
+
+    const list = document.createElement('ul');
+    list.className = 'menu-list';
+    list.setAttribute('role', 'menu');
+    list.hidden = true;
+    menuItemsFor(menu.id).forEach((item) => {
+      const li = document.createElement('li');
+      if (item.separator) {
+        li.className = 'menu-separator';
+        li.setAttribute('role', 'separator');
+        list.appendChild(li);
+        return;
+      }
+      li.setAttribute('role', 'none');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('role', item.checkbox ? 'menuitemcheckbox' : 'menuitem');
+      if (item.checkbox) {
+        button.setAttribute('aria-checked', item.checked ? 'true' : 'false');
+      }
+      const actionKey = item.action || item.command || '';
+      if (actionKey) button.dataset.action = actionKey;
+      if (item.command) button.dataset.command = item.command;
+      button.dataset.context = item.when || 'always';
+      const text = menuItemLabel(item);
+      if (item.icon) {
+        appendIcon(button, item.icon, item.pluginId);
+        const textSpan = document.createElement('span');
+        textSpan.className = 'menu-item-title';
+        textSpan.textContent = text;
+        button.appendChild(textSpan);
+      } else {
+        button.textContent = text;
+      }
+      button.addEventListener('click', (event) => {
+        if (button.disabled) return;
+        event.stopPropagation();
+        closeMenus();
+        dispatchMenuItem(item, event);
+      });
+      li.appendChild(button);
+      list.appendChild(li);
+    });
+    wrap.appendChild(trigger);
+    wrap.appendChild(list);
+    bar.appendChild(wrap);
+  });
+}
+
+function handleActivityItemClick(item, button, event) {
+  const forceNew = Boolean(event && (event.ctrlKey || event.metaKey));
+  const wasActive = button.classList.contains('active');
+  document
+    .querySelectorAll('.activity-btn')
+    .forEach((other) => other.classList.toggle('active', other === button));
+  const behavior = item.behavior || '';
+  if (behavior === 'explorer') {
+    /* b-482：左栏图标无条件切换——可见就收起、收起就展开，不看是否为活动项。 */
+    toggleExplorer();
+    return;
+  }
+  if (behavior === 'right-panel') {
+    if (wasActive) toggleRightPanel();
+    else toggleRightPanel(true);
+    return;
+  }
+  if (behavior === 'search') {
+    toggleExplorer(true);
+    const filterField = $('tree-filter-field');
+    if (filterField) filterField.hidden = false;
+    const filterInput = $('tree-filter');
+    if (filterInput) filterInput.focus();
+    return;
+  }
+  if (item.view) {
+    activateView(item.view, { forceNew });
+    return;
+  }
+  if (item.command) executeCommandById(item.command, event);
+}
+
+function renderActivityBar() {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+  const bar = document.getElementById('activity-bar');
+  if (!bar) return;
+  const existing = typeof document.querySelectorAll === 'function'
+    ? Array.from(document.querySelectorAll('.activity-btn'))
+    : [];
+  const hadButtons = existing.length > 0;
+  const activeIds = new Set(
+    existing.filter((el) => el.classList.contains('active')).map((el) => el.dataset.activity),
+  );
+  bar.innerHTML = '';
+  registeredActivityBarItems().forEach((item) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    const active = hadButtons ? activeIds.has(item.id) : Boolean(item.active);
+    button.className = `activity-btn${item.location === 'bottom' ? ' activity-bottom' : ''}${active ? ' active' : ''}`;
+    button.dataset.activity = item.id;
+    const label = item.titleCode ? term(item.titleCode, item.title || item.titleCode) : item.title;
+    const aria = item.ariaLabel || label;
+    button.setAttribute('aria-label', aria);
+    button.title = item.tooltip || aria;
+    if (item.when && item.when !== 'always') button.dataset.context = item.when;
+    if (looksLikeIconPath(item.icon) && item.pluginId) {
+      const img = document.createElement('img');
+      img.className = 'activity-icon-img';
+      img.src = `/plugins/${item.pluginId}/${item.icon}`;
+      img.alt = '';
+      button.appendChild(img);
+    } else {
+      button.textContent = item.icon || '';
+    }
+    if (item.badgeId) {
+      const badge = document.createElement('span');
+      badge.id = item.badgeId;
+      badge.className = 'badge';
+      badge.hidden = true;
+      button.appendChild(badge);
+    }
+    button.addEventListener('click', (event) => handleActivityItemClick(item, button, event));
+    bar.appendChild(button);
+  });
+}
+
+function renderLayoutControls() {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+  const box = document.querySelector('.layout-controls');
+  if (!box) return;
+  const existing = typeof document.querySelectorAll === 'function'
+    ? Array.from(document.querySelectorAll('.layout-btn'))
+    : [];
+  const hadButtons = existing.length > 0;
+  const pressedNow = {};
+  existing.forEach((el) => {
+    pressedNow[el.dataset.layout] = el.getAttribute('aria-pressed') === 'true';
+  });
+  box.innerHTML = '';
+  registeredLayoutControls().forEach((item) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'layout-btn';
+    button.dataset.layout = item.id;
+    const pressed = hadButtons ? Boolean(pressedNow[item.id]) : Boolean(item.pressed);
+    button.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+    button.setAttribute('aria-label', item.ariaLabel || item.title);
+    button.title = item.tooltip || item.title;
+    if (looksLikeIconPath(item.icon) && item.pluginId) {
+      const img = document.createElement('img');
+      img.className = 'layout-icon-img';
+      img.src = `/plugins/${item.pluginId}/${item.icon}`;
+      img.alt = '';
+      button.appendChild(img);
+    } else {
+      button.textContent = item.icon || '';
+    }
+    button.addEventListener('click', () => executeCommandById(item.command));
+    box.appendChild(button);
+  });
+}
+
+/** 重渲染全部壳层容器（boot 首次调用；贡献 / 运行时注册变更时由监听器调用）。 */
+function renderShellChrome() {
+  if (typeof document === 'undefined') return;
+  renderMenus();
+  renderActivityBar();
+  renderLayoutControls();
+}
+
+setWorkbenchListener(() => {
+  renderShellChrome();
+  try {
+    syncMenuChecks();
+  } catch (_) {
+    /* 启动早期 / 测试 DOM stub 缺节点：跳过开合态同步，不阻断渲染 */
+  }
+  try {
+    applyMenuContext();
+  } catch (_) {
+    /* 同上 */
+  }
+});
 
 /* ---------------- 菜单 ---------------- */
 function closeMenus() {
@@ -5027,7 +5452,39 @@ const NON_VIEW_ACTIONS = {
   },
 };
 
+/* b-1088 attempt-2：登记内置动作全集（非视图动作表 + 内置视图 actions）供
+ * workbench_registry 的内置保护使用；插件未经 { replace: true } 不得覆盖。 */
+registerBuiltinActions([
+  ...Object.keys(NON_VIEW_ACTIONS),
+  ...registeredViews()
+    .filter((desc) => isBuiltinView(desc.id))
+    .flatMap((desc) => (Array.isArray(desc.actions) ? desc.actions : []))
+    .map((spec) => (spec && typeof spec.action === 'string' ? spec.action : ''))
+    .filter(Boolean),
+]);
+
+/** 执行插件注册的 action handler（b-1088）：返回 {handled, result}；异常记录后吞掉。 */
+function invokeActionHandler(action, event, command) {
+  const handler = getActionHandler(action);
+  if (typeof handler !== 'function') return { handled: false, result: undefined };
+  try {
+    return {
+      handled: true,
+      result: withFrontendSource(actionHandlerSource(action), () => handler(event, command)),
+    };
+  } catch (error) {
+    reportActionError(action, error);
+    return { handled: true, result: undefined };
+  }
+}
+
 function runAction(action, forceNew) {
+  /* 解析顺序（b-1088）：registerActionHandler 注册的 handler → 视图动作 →
+   * 内置 NON_VIEW_ACTIONS；任一 handler 抛错只记录，不阻断其它按钮。 */
+  if (hasActionHandler(action)) {
+    const event = forceNew ? { forceNew: true } : undefined;
+    return invokeActionHandler(action, event, { action }).result;
+  }
   const opts = forceNew ? { forceNew: true } : undefined;
   const match = viewForAction(action);
   if (match) {
@@ -5037,22 +5494,65 @@ function runAction(action, forceNew) {
     if (match.action.after && typeof app[match.action.after] === 'function') {
       app[match.action.after]();
     }
-    return;
+    return undefined;
   }
   const handler = NON_VIEW_ACTIONS[action];
-  if (handler) handler();
+  if (!handler) return undefined;
+  try {
+    return handler();
+  } catch (error) {
+    reportActionError(action, error);
+    return undefined;
+  }
 }
 
-/** 执行一条命令描述符（b-524）：视图动作走 runAction，其余按 action 查表。 */
+/** 执行一条命令描述符（b-524）：插件 action handler → 视图动作 → 内置动作表。 */
 function runCommand(command, event) {
   if (!command || !command.action) return undefined;
+  if (hasActionHandler(command.action)) {
+    return invokeActionHandler(command.action, event, command).result;
+  }
   const match = viewForAction(command.action);
   if (match) {
     runAction(command.action);
     return undefined;
   }
   const handler = NON_VIEW_ACTIONS[command.action];
-  return handler ? handler(event, command) : undefined;
+  if (!handler) return undefined;
+  try {
+    return handler(event, command);
+  } catch (error) {
+    reportActionError(command.action, error);
+    return undefined;
+  }
+}
+
+/** 按命令 id 取描述符（/api/commands + 插件 contributions.commands 合并后的快照）。 */
+function findCommandDescriptor(commandId) {
+  const list = (settingsPanel.panel && settingsPanel.panel.commands) || [];
+  const found = list.find((item) => item && item.id === commandId);
+  if (found) return found;
+  return registeredCommands().find((item) => item && item.id === commandId) || null;
+}
+
+/** 菜单项 / 活动栏 / 布局按钮点击：command 优先按命令描述符分发。 */
+function executeCommandById(commandId, event, forceNew) {
+  if (!commandId) return undefined;
+  const command = findCommandDescriptor(commandId);
+  if (!command) return runAction(commandId, Boolean(forceNew));
+  if (forceNew) {
+    const match = viewForAction(command.action);
+    if (match) return runAction(command.action, true);
+  }
+  return runCommand(command, event);
+}
+
+function dispatchMenuItem(item, event) {
+  if (!item) return undefined;
+  const forceNew = Boolean(event && (event.ctrlKey || event.metaKey));
+  /* 同时给 action 与 command 时 action 优先（与 docs/插件制作指南.md 一致）。 */
+  if (item.action) return runAction(item.action, forceNew);
+  return executeCommandById(item.command, event, forceNew);
 }
 
 /** 打开设置视图；``tab`` 指定页签（general / shortcuts / storage / run / about）。 */
@@ -5080,7 +5580,21 @@ function updateStatusCenter() {
   const el = $('status-selection');
   if (!el) return;
   const desc = hasView(shell.activeView) ? getView(shell.activeView) : null;
-  const text = desc && desc.statusText ? desc.statusText(viewHost()) : '';
+  let text = '';
+  if (desc && typeof desc.statusText === 'function') {
+    try {
+      const ctx = !isBuiltinView(desc.id) ? pluginViewContext(desc, null) : viewHost();
+      const value = withFrontendSource(
+        viewSource(desc.id) || 'builtin',
+        () => desc.statusText(ctx),
+      );
+      text = value == null ? '' : String(value);
+    } catch (error) {
+      /* b-1088 attempt-2：插件视图 statusText 抛错只记录，不阻断后续壳层更新。 */
+      reportViewError(desc.id, 'statusText', error);
+      text = '';
+    }
+  }
   el.hidden = !text;
   el.textContent = text;
 }
@@ -5190,6 +5704,7 @@ export function paletteFunctionItems() {
        菜单里的字面已作为工具条目的别名，不重复列两行。 */
     if (toolKeys.has(action)) return;
     const command = settingsPanel.panel.commands.find((item) => item.id === action);
+    const commandId = button.dataset.command || '';
     const label = menuLabelFor(action) || action;
     const menu = button.closest('.menu');
     const trigger = menu ? menu.querySelector('.menu-trigger') : null;
@@ -5202,8 +5717,12 @@ export function paletteFunctionItems() {
         ...(app.opt('palette.alias', `action:${action}`, []) || []),
         ...(command && command.title ? [command.title] : []),
       ],
-      commandId: action,
-      run: (forceNew) => runAction(action, forceNew),
+      commandId: commandId || action,
+      run: (forceNew) => (
+        commandId
+          ? executeCommandById(commandId, forceNew ? { forceNew: true } : undefined, forceNew)
+          : runAction(action, forceNew)
+      ),
     });
   });
   return items;
@@ -5602,7 +6121,9 @@ function hasCommandHandler(command) {
   return Boolean(
     command &&
       command.action &&
-      (viewForAction(command.action) || NON_VIEW_ACTIONS[command.action]),
+      (hasActionHandler(command.action) ||
+        viewForAction(command.action) ||
+        NON_VIEW_ACTIONS[command.action]),
   );
 }
 
@@ -5791,55 +6312,8 @@ function bindShellEvents() {
     event.preventDefault();
     event.stopPropagation();
   }, true);
-  document.querySelectorAll('.activity-btn').forEach((button) => {
-    button.addEventListener('click', (event) => {
-      const activity = button.dataset.activity;
-      const forceNew = Boolean(event.ctrlKey || event.metaKey);
-      const wasActive = button.classList.contains('active');
-      document
-        .querySelectorAll('.activity-btn')
-        .forEach((item) => item.classList.toggle('active', item === button));
-      if (activity === 'explorer') {
-        /* b-482：左栏图标无条件切换——可见就收起、收起就展开，不看是否为活动项。 */
-        toggleExplorer();
-      } else if (activity === 'right-panel') {
-        if (wasActive) toggleRightPanel();
-        else toggleRightPanel(true);
-      } else if (activity === 'search') {
-        toggleExplorer(true);
-        $('tree-filter-field').hidden = false;
-        $('tree-filter').focus();
-      } else if (activity === 'entities') {
-        activateView('entities', { forceNew });
-      } else if (activity === 'settings') {
-        openSettings(null, forceNew);
-      }
-    });
-  });
-
-  /* b-493：顶栏布局按钮复用现有三个 toggle；状态由 syncMenuChecks 统一刷新。 */
-  document.querySelectorAll('.layout-btn').forEach((button) => {
-    button.addEventListener('click', () => {
-      const layout = button.dataset.layout;
-      if (layout === 'explorer') toggleExplorer();
-      else if (layout === 'panel') togglePanel();
-      else if (layout === 'right-panel') toggleRightPanel();
-    });
-  });
-
-  document.querySelectorAll('.menu-trigger').forEach((trigger) => {
-    trigger.addEventListener('click', (event) => {
-      event.stopPropagation();
-      toggleMenu(trigger);
-    });
-  });
-  document.querySelectorAll('.menu-list button').forEach((item) => {
-    item.addEventListener('click', (event) => {
-      if (item.disabled) return;
-      closeMenus();
-      runAction(item.dataset.action, event.ctrlKey || event.metaKey);
-    });
-  });
+  /* b-1088：活动栏 / 布局按钮 / 菜单与菜单项的点击监听由 renderShellChrome() 在
+   * 创建元素时按注册表描述符直接挂载（支持运行期新增条目），这里不再二次绑定。 */
 
   document.addEventListener('click', (event) => {
     if (!event.target.closest('.menu')) closeMenus();
@@ -6045,6 +6519,8 @@ async function boot() {
   /* b-910：版本号文案走 messages（shell.l5575_0），必须在 loadLabels 之后渲染，
      否则 msg() 缺条目会显示原始 code。 */
   await loadUiVersion();
+  /* b-1088：按壳层注册表渲染内置菜单 / 活动栏 / 布局按钮（此时术语表已载入）。 */
+  renderShellChrome();
   /* b-667：窗口模式里导出靠 <a download>，WKWebView 存到系统下载文件夹；
      状态栏说明落点，避免用户以为没反应。 */
   const downloadHint = $('status-download');
@@ -6270,6 +6746,7 @@ if (globalThis.__TOXLIB_NO_BOOT__) {
     updateStatusCenter,
     showContextMenu,
     closeContextMenu,
+    renderShellChrome,
   });
 }
 

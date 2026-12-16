@@ -26,15 +26,42 @@ struct GUIProject: Identifiable, Hashable {
     var id: String { root }
 }
 
+struct GUIDependency: Identifiable, Hashable {
+    let kind: String
+    let executable: String
+    let version: String
+    let source: String
+    let applicable: Bool
+    let reason: String
+    var id: String { kind + "::" + executable }
+}
+
 // MARK: - 模型
 
 final class InstallerWizardModel: ObservableObject {
     @Published var source: String
     @Published var installDir: String
     @Published var appDir: String
-    @Published var dataDir: String
+    @Published var dataDir: String {
+        didSet {
+            // b-1084 attempt-3：未显式自定义时，改数据根让共享源即时跟随新数据根。
+            if !skillSourceExplicit {
+                skillSourceDir = defaultSkillSourceDir(for: dataDir)
+            }
+        }
+    }
     @Published var skillSourceDir: String
+    /// b-1084 attempt-3：保留 installer.json 的 skill_source_explicit（GUI 初始化时
+    /// 不能丢掉 loadConfig 已推断的结果）；用户编辑共享源字段时置为 true。
+    var skillSourceExplicit: Bool
     @Published var scanRoot: String
+
+    @Published var pythonCandidates: [GUIDependency] = []
+    @Published var rCandidates: [GUIDependency] = []
+    @Published var selectedPython = ""
+    @Published var selectedR = ""
+    @Published var downloadPython = false
+    @Published var downloadR = false
 
     @Published var installSkill = true
     @Published var createClaude = false
@@ -63,9 +90,13 @@ final class InstallerWizardModel: ObservableObject {
         appDir = config.appDir
         dataDir = config.dataDir
         skillSourceDir = config.skillSourceDir
+        skillSourceExplicit = config.skillSourceExplicit
         scanRoot = config.scanRoot
         homeGlobalPath = NSHomeDirectory() + "/.claude/skills/toxlib"
-        DispatchQueue.main.async { [weak self] in self?.reloadProjects() }
+        DispatchQueue.main.async { [weak self] in
+            self?.reloadProjects()
+            self?.scanDependencies()
+        }
     }
 
     // MARK: 子进程 CLI 选项
@@ -77,7 +108,7 @@ final class InstallerWizardModel: ObservableObject {
         options.installDir = installDir
         options.appDir = appDir
         options.dataDir = dataDir
-        options.skillSourceDir = skillSourceDir
+        options.skillSourceDir = effectiveSkillSourceDir
         options.scanRoot = scanRoot
         options.projectRoots = selectedRoots.sorted()
         options.createClaude = createClaude
@@ -87,6 +118,17 @@ final class InstallerWizardModel: ObservableObject {
         return options
     }
 
+    /// b-1084 attempt-3：真正尊重显式标记。explicit=false 时始终派生
+    /// `<当前数据根>/skill-source/toxlib`（即使配置保存过旧数据根 A 的默认绝对路径，
+    /// 再次改数据根到 B 也跟随 B）；explicit=true 才保留用户自定义路径。
+    var effectiveSkillSourceDir: String {
+        resolveSkillSourcePath(
+            savedPath: skillSourceDir,
+            explicit: skillSourceExplicit,
+            dataDir: dataDir
+        ).path
+    }
+
     func installArguments() -> [String] {
         var arguments = [
             "install",
@@ -94,13 +136,23 @@ final class InstallerWizardModel: ObservableObject {
             "--install-dir", installDir,
             "--app-dir", appDir,
             "--data-dir", dataDir,
-            "--skill-source-dir", skillSourceDir,
+            "--skill-source-dir", effectiveSkillSourceDir,
             "--scan-root", scanRoot,
             "--yes",
         ]
         if !installSkill { arguments.append("--no-skill") }
         if createClaude { arguments.append("--create-claude") }
         if globalSkill { arguments += ["--skill-target", "claude"] }
+        if downloadPython {
+            arguments.append("--download-python")
+        } else if !selectedPython.isEmpty {
+            arguments += ["--python", selectedPython]
+        }
+        if downloadR {
+            arguments.append("--download-r")
+        } else if !selectedR.isEmpty {
+            arguments += ["--rscript", selectedR]
+        }
         for root in selectedRoots.sorted() { arguments += ["--project", root] }
         return arguments
     }
@@ -136,6 +188,44 @@ final class InstallerWizardModel: ObservableObject {
 
     var otherAgentDirs: [String] {
         projects.flatMap { $0.otherAgentDirs }
+    }
+
+    func scanDependencies() {
+        DispatchQueue.global().async { [weak self] in
+            let python = discoverPythonCandidates().map { item in
+                GUIDependency(kind: "python", executable: item.executable,
+                              version: item.version ?? "未知", source: item.source,
+                              applicable: item.applicable, reason: item.reason)
+            }
+            let r = discoverRCandidates().map { item in
+                GUIDependency(kind: "r", executable: item.executable,
+                              version: item.version ?? "未知", source: item.source,
+                              applicable: item.applicable, reason: item.reason)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.pythonCandidates = python
+                self.rCandidates = r
+                if !python.contains(where: { $0.executable == self.selectedPython && $0.applicable }) {
+                    if let first = python.first(where: { $0.applicable }) {
+                        self.selectedPython = first.executable
+                        self.downloadPython = false
+                    } else {
+                        self.selectedPython = ""
+                        self.downloadPython = true
+                    }
+                }
+                if !r.contains(where: { $0.executable == self.selectedR && $0.applicable }) {
+                    if let first = r.first(where: { $0.applicable }) {
+                        self.selectedR = first.executable
+                        self.downloadR = false
+                    } else {
+                        self.selectedR = ""
+                        self.downloadR = true
+                    }
+                }
+            }
+        }
     }
 
     func checkSource() {
@@ -302,6 +392,7 @@ struct InstallerWizardView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     sourceBox
                     locationBox
+                    dependenciesBox
                     skillBox
                 }
                 .padding(.trailing, 6)
@@ -337,9 +428,85 @@ struct InstallerWizardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 PathRow(title: "仓库目录", text: $model.installDir, defaultPath: kDefaultInstallDir)
                 PathRow(title: ".app 目录", text: $model.appDir, defaultPath: kDefaultAppDir)
-                PathRow(title: "数据目录", text: $model.dataDir, defaultPath: kDefaultDataDir)
-                PathRow(title: "skill 共享源", text: $model.skillSourceDir, defaultPath: kDefaultSkillSourceDir)
+                PathRow(title: "数据目录（数据根）", text: $model.dataDir, defaultPath: kDefaultDataDir)
+                PathRow(
+                    title: "skill 共享源",
+                    text: Binding(
+                        get: { model.skillSourceDir },
+                        set: { value in
+                            model.skillSourceDir = value
+                            // 用户手动编辑 → 显式自定义；设为默认路径则恢复跟随数据根。
+                            model.skillSourceExplicit = !isDefaultSkillSourcePath(
+                                value, dataDir: model.dataDir
+                            )
+                        }
+                    ),
+                    defaultPath: kDefaultSkillSourceDir
+                )
                 PathRow(title: "探测根", text: $model.scanRoot, defaultPath: kDefaultScanRoot)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var dependenciesBox: some View {
+        GroupBox("依赖与环境（自动探测本机候选）") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Python 仅 3.12.x 适用；R 需 >=4.2。默认复用适用候选，不下载对应运行时。")
+                        .font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Button("重新扫描") { model.scanDependencies() }
+                }
+                Text("Python").font(.caption).bold()
+                if model.pythonCandidates.isEmpty {
+                    Text("（未探测到候选，将下载官方 Python 3.12）")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                ForEach(model.pythonCandidates) { candidate in
+                    Button(action: {
+                        model.downloadPython = false
+                        model.selectedPython = candidate.executable
+                    }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: (!model.downloadPython && model.selectedPython == candidate.executable)
+                                  ? "largecircle.fill.circle" : "circle")
+                            Text("\(candidate.version) · \(candidate.source) · \(candidate.executable)"
+                                 + (candidate.applicable ? "" : "（不适用：\(candidate.reason)）"))
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!candidate.applicable)
+                }
+                Button("下载官方 Python 3.12") { model.downloadPython = true }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                Divider()
+                Text("R").font(.caption).bold()
+                if model.rCandidates.isEmpty {
+                    Text("（未探测到候选，将按原有 brew / 报错引导）")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                ForEach(model.rCandidates) { candidate in
+                    Button(action: {
+                        model.downloadR = false
+                        model.selectedR = candidate.executable
+                    }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: (!model.downloadR && model.selectedR == candidate.executable)
+                                  ? "largecircle.fill.circle" : "circle")
+                            Text("\(candidate.version) · \(candidate.source) · \(candidate.executable)"
+                                 + (candidate.applicable ? "" : "（不适用：\(candidate.reason)）"))
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!candidate.applicable)
+                }
+                Button("重新安装 R（brew install r）") { model.downloadR = true }
+                    .buttonStyle(.plain)
+                    .font(.caption)
             }
             .padding(.vertical, 4)
         }
@@ -517,7 +684,7 @@ func runInstallerGUI() -> Int32 {
 
     let model = InstallerWizardModel()
     let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 980, height: 900),
+        contentRect: NSRect(x: 0, y: 0, width: 980, height: 1050),
         styleMask: [.titled, .closable, .miniaturizable, .resizable],
         backing: .buffered,
         defer: false

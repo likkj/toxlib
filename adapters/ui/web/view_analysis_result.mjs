@@ -35,4 +35,4 @@ registerView({
     const tab = (ctx.shell.tabs || []).find((item) => item.id === ctx.shell.activeTabId);
     return `${ctx.term('shell.view.analysis', '分析')}：${tab ? tab.title : '—'}`;
   },
-});
+}, { builtin: true });
