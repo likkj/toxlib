@@ -46,36 +46,55 @@ CI_METHOD = "fieller"
 DEFAULT_LEVEL = 0.5
 
 
-def normalize_log_base(value) -> int | str:
-    """``10`` / 字符串 ``'10'`` → ``10``；``'e'`` / ``'ln'`` → ``'e'``。"""
+def normalize_log_base(value) -> int | float | str:
+    """``10`` / 字符串 ``'10'`` → ``10``；``'e'`` / ``'ln'`` → ``'e'``；
+    其余大于 1 的数（如 ``2``）按该数为底（b-1109 attempt-2：录入参数可持久化）。"""
     if value is None:
         return 10
+    if isinstance(value, bool):
+        raise AnalysisRequestInvalid(f"log_base 必须是大于 1 的数或 'e'，收到 {value!r}")
     if isinstance(value, str):
         text = value.strip().lower()
         if text in ("10", "log10", "base10"):
             return 10
         if text in ("e", "ln", "natural"):
             return "e"
-        raise AnalysisRequestInvalid(f"log_base 只支持 10 或 'e'，收到 {value!r}")
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        raise AnalysisRequestInvalid(f"log_base 只支持 10 或 'e'，收到 {value!r}") from None
+        try:
+            number = float(text)
+        except ValueError:
+            raise AnalysisRequestInvalid(
+                f"log_base 必须是大于 1 的数或 'e'，收到 {value!r}"
+            ) from None
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise AnalysisRequestInvalid(
+                f"log_base 必须是大于 1 的数或 'e'，收到 {value!r}"
+            ) from None
+    if not math.isfinite(number) or number <= 1:
+        raise AnalysisRequestInvalid(f"log_base 必须是大于 1 的数或 'e'，收到 {value!r}")
     if number == 10:
         return 10
     if abs(number - math.e) < 1e-12:
         return "e"
-    raise AnalysisRequestInvalid(f"log_base 只支持 10 或 'e'，收到 {value!r}")
+    return int(number) if float(number).is_integer() else number
 
 
-def _to_log(values: np.ndarray, base: int | str) -> np.ndarray:
-    return np.log10(values) if base == 10 else np.log(values)
+def _to_log(values: np.ndarray, base: int | float | str) -> np.ndarray:
+    if base == 10:
+        return np.log10(values)
+    if base == "e":
+        return np.log(values)
+    return np.log(values) / math.log(float(base))
 
 
-def _from_log(values, base: int | str):
-    return 10.0 ** np.asarray(values, dtype=float) if base == 10 else np.exp(
-        np.asarray(values, dtype=float)
-    )
+def _from_log(values, base: int | float | str):
+    if base == 10:
+        return 10.0 ** np.asarray(values, dtype=float)
+    if base == "e":
+        return np.exp(np.asarray(values, dtype=float))
+    return float(base) ** np.asarray(values, dtype=float)
 
 
 def _as_float_array(values, name: str) -> np.ndarray:
@@ -107,7 +126,7 @@ def _validate_inputs(doses, ntested, ndead) -> tuple[np.ndarray, np.ndarray, np.
 
 
 def fit_probit(
-    doses, ntested, ndead, *, log_base: int | str = 10, alpha: float = 0.05
+    doses, ntested, ndead, *, log_base: int | float | str = 10, alpha: float = 0.05
 ) -> dict:
     """拟合二项 probit，返回系数、协方差、拟合优度与迭代信息。
 

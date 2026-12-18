@@ -38,6 +38,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -47,7 +48,9 @@ from typing import Any, Iterable, Optional
 SCHEMA_VERSION = "1.0"
 
 #: ``kind`` 闭集：元信息标签，不代表通道。
-RECORD_KINDS = ("general", "rna", "qpcr")
+#: b-1109：LC50 录入迁入实验记录表单，新增 ``lc50``（记录内容 = 受试数 / 死亡数两块宽表
+#: 展开后的 7 列长表）；旧的 ``kind=general`` + ``refs.records`` 关联记录仍可读、可分析。
+RECORD_KINDS = ("general", "rna", "qpcr", "lc50")
 DEFAULT_KIND = "general"
 
 #: 数据长表的列（内部真源，按此顺序落盘）。
@@ -66,6 +69,8 @@ REF_FIELDS = ("plates", "reagents", "entities", "samples")
 #: 数据层**不校验被引用的 id 是否存在**（与 ``plates`` / ``reagents`` 同口径）：存在性由
 #: 写入场景决定，GUI 只列同实验的当前版本记录；悬空 id 在界面显示为「不在库中」并原样
 #: 保留。也不禁止引用自身——那是「一条记录指向自己」的坏数据，但不影响读写。
+#: b-1109：LC50 录入迁入记录表单后新记录不再写 ``refs.records``；该字段只为旧 LC50 记录
+#: 兼容保留（读回 / 反查 ``linked_records`` / 修订沿用旧 refs）。
 RECORD_REF_FIELD = "records"
 
 #: 原始仪器文件引用字段（b-752）：值是**项目内相对路径**，不是 id。
@@ -97,6 +102,12 @@ META_FIELDS = (
 
 #: 照片引用的字段（记录层）。
 PHOTO_FIELDS = ("path", "sha256")
+
+#: LC50 / probit 录入参数（b-1109 attempt-2）：可选顶层对象，仅 kind=lc50 记录写入。
+#: 老记录 / 其他 kind 缺该键不受影响，读侧回落默认 10 / 0.5。
+LC50_FIELDS = ("log_base", "level")
+DEFAULT_LC50_LOG_BASE = 10
+DEFAULT_LC50_LEVEL = 0.5
 
 #: 数据禁用标记（b-880）：记录级 ``exclusions`` 数组的元素字段。
 #:
@@ -357,6 +368,71 @@ def normalize_exclusions(values: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+def _normalize_lc50_number(number: float, raw: Any) -> int | float | str:
+    if not math.isfinite(number) or number <= 1:
+        raise ValueError(
+            f"lc50.log_base 必须是大于 1 的数或 'e'：{raw!r}"
+        )
+    if number == 10:
+        return 10
+    if abs(number - math.e) < 1e-12:
+        return "e"
+    return int(number) if float(number).is_integer() else number
+
+
+def normalize_lc50(value: Any) -> Optional[dict[str, Any]]:
+    """把 LC50 / probit 录入参数归一成 ``{log_base, level}``；``None`` 返回 ``None``。
+
+    b-1109 attempt-2：``log_base`` 接受大于 1 的数值（10 仍是 10；自然对数归一成
+    ``'e'``）或等价字符串；``level`` 是 (0, 1) 之间的数。缺字段按默认 10 / 0.5
+    补齐——仅当调用方给出 ``lc50`` 对象时才落键，老记录 / 其他 kind 不写该键。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("lc50 必须是对象：{log_base, level}")
+    unknown = sorted(set(value) - set(LC50_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"lc50 含未知字段：{', '.join(unknown)}；可用：{', '.join(LC50_FIELDS)}"
+        )
+    raw_log = value.get("log_base", DEFAULT_LC50_LOG_BASE)
+    if isinstance(raw_log, str):
+        text = raw_log.strip().lower()
+        if text in ("e", "ln", "natural"):
+            log_base: int | float | str = "e"
+        else:
+            try:
+                log_base = _normalize_lc50_number(float(text), raw_log)
+            except ValueError as exc:
+                if "lc50.log_base" in str(exc):
+                    raise
+                raise ValueError(
+                    f"lc50.log_base 必须是大于 1 的数或 'e'：{raw_log!r}"
+                ) from None
+    elif isinstance(raw_log, bool):
+        raise ValueError(f"lc50.log_base 必须是大于 1 的数或 'e'：{raw_log!r}")
+    else:
+        try:
+            log_base = _normalize_lc50_number(float(raw_log), raw_log)
+        except (TypeError, ValueError) as exc:
+            if "lc50.log_base" in str(exc):
+                raise
+            raise ValueError(
+                f"lc50.log_base 必须是大于 1 的数或 'e'：{raw_log!r}"
+            ) from None
+    raw_level = value.get("level", DEFAULT_LC50_LEVEL)
+    if isinstance(raw_level, bool):
+        raise ValueError(f"lc50.level 必须是 0 到 1 之间的数：{raw_level!r}")
+    try:
+        level = float(raw_level)
+    except (TypeError, ValueError):
+        raise ValueError(f"lc50.level 必须是 0 到 1 之间的数：{raw_level!r}") from None
+    if not (math.isfinite(level) and 0 < level < 1):
+        raise ValueError(f"lc50.level 必须是 0 到 1 之间的数：{raw_level!r}")
+    return {"log_base": log_base, "level": level}
+
+
 def normalize_meta(
     *,
     experiment: Any = None,
@@ -371,6 +447,7 @@ def normalize_meta(
     instrument: Any = None,
     photos: Any = None,
     refs: Any = None,
+    lc50: Any = None,
 ) -> dict[str, Any]:
     """把过程信息归一成固定字段的对象。"""
     return {
@@ -386,6 +463,7 @@ def normalize_meta(
         "instrument": _optional_text(instrument),
         "photos": normalize_photos(photos),
         "refs": normalize_refs(refs),
+        "lc50": normalize_lc50(lc50),
     }
 
 
@@ -470,6 +548,10 @@ __all__ = [
     "RECORD_REF_FIELD",
     "REF_FIELDS_KNOWN",
     "PHOTO_FIELDS",
+    "LC50_FIELDS",
+    "DEFAULT_LC50_LOG_BASE",
+    "DEFAULT_LC50_LEVEL",
+    "normalize_lc50",
     "EXCLUSION_FIELDS",
     "META_FIELDS",
     "normalize_date",

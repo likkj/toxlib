@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "plugin_id": "analysis-toolkit",
   "name": "内置分析：Python 统计 + R 剂量效应",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "host_api_version": "1.0.0",
   "description": "声明内置分析后端的九个 key（描述统计 / t / 秩检验 / 方差齐性 / 正态性 / 多重比较 / 单因素 ANOVA / 线性回归与标准曲线 / R drc 剂量效应），并在分析视图的页内 slot 展示可用方法；另在分析页提供合并后的「导出」按钮：一次导出 xlsx / prism / svg（两段弹窗选格式与位置，成功后可在 Prism 里打开或定位文件）。Prism 知识只在本插件；实现与重依赖在宿主 adapters/analysis/ 与本插件后端。",
   "author": "toxlib",

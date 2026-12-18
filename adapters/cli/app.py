@@ -3675,7 +3675,10 @@ def build_parser() -> argparse.ArgumentParser:
     arun.add_argument(
         "--param", action="append", default=[], metavar="K=V",
         help="分析参数，可重复（与 UI 的 params 等价，值能按 JSON 解析就按 JSON）；"
-             "插件专属参数原样转交，内置后端拼错参数会报错",
+             "插件专属参数原样转交，内置后端拼错参数会报错。"
+             "ANOVA 内嵌多重比较用 --param mc_question=all|control "
+             "--param mc_test=tukey|dunn|games_howell|dunnett（all 随 equal_var 缺省 tukey/"
+             "games_howell；control 可选 --param mc_control=<组名>，留空=第一组）",
     )
     alist = ansub.add_parser("list", help="列出已落盘的分析（时间倒序）")
     _add_common(alist)
@@ -3825,7 +3828,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--kind",
         choices=RECORD_KINDS,
         default="general",
-        help="general（一般）/ qpcr（qPCR 结果）；默认 general",
+        help="general（一般）/ rna（RNA 测量）/ qpcr（qPCR 结果）/ lc50（LC50 结果）；默认 general",
     )
     recadd.add_argument(
         "--date", default=None, metavar="YYYY-MM-DD", help="实验日期；省略取今天"
@@ -5490,7 +5493,7 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
     from core.presentation.stats_input import build_stats_input
 
     try:
-        from adapters.analysis import new_analysis_id, run_analysis, write_analysis
+        from adapters.analysis import new_analysis_id, run_analysis_composed, write_analysis
         from adapters.analysis.errors import AnalysisFailed
         from adapters.analysis.storage import AnalysisStorageError, validate_analysis_id
     except ImportError as exc:  # 可选 extra ``analysis`` 没装
@@ -5562,7 +5565,9 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
         raise CliError("E_SCHEMA_INVALID", str(exc)) from None
 
     try:
-        result = run_analysis(
+        # b-1112：与 GUI / API 共用同一组合逻辑 —— ANOVA + mc_question=all/control
+        # 时同一批 rows 再跑 multiple_comparison，合并进 result_data。
+        result, manifest_params = run_analysis_composed(
             AnalysisRequest(method=method, rows=stats["rows"], params=params)
         )
     except UnknownAnalysis as exc:
@@ -5579,6 +5584,25 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
         validate_analysis_id(analysis_id)
     except AnalysisStorageError as exc:
         raise CliError("E_USAGE", str(exc)) from None
+    result_data = dict(result.data)
+    figures_out = None
+    figure_out = result.figure
+    if params.get("auto_graphs"):
+        raw_figures = result_data.pop("figures", None)
+        if isinstance(raw_figures, dict) and raw_figures:
+            merged = dict(raw_figures)
+            if figure_out:
+                merged["method"] = figure_out
+            figures_out = merged
+            figure_out = None
+    graph_specs_value = None
+    if params.get("graph_specs"):
+        try:
+            from adapters.analysis.graph_meta import GraphSpecInvalid, validate_graph_specs
+
+            graph_specs_value = validate_graph_specs(params.get("graph_specs"))
+        except GraphSpecInvalid as exc:
+            raise CliError("E_SCHEMA_INVALID", str(exc)) from None
     try:
         with _project_session(args, write=True) as (root, _store):
             manifest = write_analysis(
@@ -5588,10 +5612,12 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
                 method_version=result.version,
                 experiment=wanted_exp or (next(iter(exp_seen)) if len(exp_seen) == 1 else None),
                 record_ids=record_ids,
-                params=params,
-                data=result.data,
-                figure=result.figure,
+                params=manifest_params,
+                data=result_data,
+                figure=figure_out,
+                figures=figures_out,
                 warnings=list(result.warnings) + analysis_warnings,
+                graph_specs=graph_specs_value,
             )
     except AnalysisStorageError as exc:
         raise CliError("E_USAGE", str(exc)) from None
@@ -5602,8 +5628,11 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
             "method_version": result.version,
             "manifest": manifest,
             "description": stats["description"],
-            "result": dict(result.data),
-            "figure": None if getattr(args, "no_figure", False) else f"analysis/{analysis_id}/figure.svg",
+            "result": result_data,
+            "figure": None
+            if getattr(args, "no_figure", False) or figures_out
+            else f"analysis/{analysis_id}/figure.svg",
+            "figure_names": list(figures_out) if figures_out else [],
             "warnings": list(result.warnings) + analysis_warnings,
         },
         [],
@@ -5756,7 +5785,8 @@ def cmd_analysis_crosscheck_probit(args: argparse.Namespace) -> tuple[Any, list]
 # update（b-663）：与 GUI「检查更新」共用 adapters.updater
 # --------------------------------------------------------------------------- #
 def cmd_update(args: argparse.Namespace) -> tuple[Any, list]:
-    """查版；默认执行更新（备份旧版、替换、重建 venv）。``--check-only`` 不写盘。
+    """查版；默认执行更新（安装根内备份 → 就地覆写源码 → 仅依赖声明变化时增量装依赖）。
+    ``--check-only`` 不写盘。
 
     b-672：CLI 是同步阻塞的，没有「退出前切换」的时机，所以不做 job；但 GUI
     正在运行时**拒绝**就地换目录（否则新旧模块混装、设置页版本与磁盘不一致），

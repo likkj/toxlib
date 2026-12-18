@@ -39,7 +39,6 @@ const STEP_ICONS = {
   qpcr: '≋',
   rna_entry: '⌁',
   qpcr_entry: '≋',
-  lc50_entry: '∑',
   qpcr_analysis: '≋',
 };
 

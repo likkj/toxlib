@@ -64,7 +64,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.3.0"
+INSTALLER_VERSION = "1.4.0"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -75,6 +75,12 @@ DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_SKILL_SOURCE_DIR = "~/.toxlib/skill-source/toxlib"
 DEFAULT_SCAN_ROOT = "~"
 PYWEBVIEW_VERSION = "6.2.1"
+#: b-1120 A1：薄壳摊平到安装根（toxlib.exe/_internal 与 uninstaller.exe 同级）；
+#: 旧 b-930 布局的子目录名（安装时清掉，启动器/卸载器仍兼容识别）。
+LAUNCHER_LEGACY_SUBDIR = "toxlib"
+LAUNCHER_EXE_NAME = "toxlib.exe"
+LAUNCHER_INTERNAL_NAME = "_internal"
+LAUNCHER_POINTER_NAME = "installdir.txt"
 
 #: b-1086：项目级 skill 扫描口径（与 Mac 安装器 kProjectMarkers /
 #: kOtherAgentProjectDirs / kScanSkipNames 完全一致）。
@@ -124,6 +130,13 @@ CRAN_FALLBACK = "https://mirrors.ustc.edu.cn/CRAN"
 #: CRAN 官方仅发布 MD5（md5sum.R-4.6.2.txt），未发布 sha256；这里 pin 官方 MD5 并在
 #: 下载后校验。若后续上游发布 sha256，再补 R_INSTALLER_SHA256 并同时校验。
 R_INSTALLER_MD5 = "d01b7413cce5540a35eaf8295ef32197"
+
+#: R 目标包（b-1140）：drc 剂量效应 + 混合模型（lme4 / pbkrtest / lmerTest / emmeans）。
+#: 与 ``adapters/analysis/r_engine.py`` 的 ``R_TARGET_PACKAGES`` 同一清单（安装器是
+#: 独立脚本，不 import 仓内代码）；CRAN 闭包按 Depends/Imports/LinkingTo 补齐。
+R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans")
+#: 逐包探活清单（多出 emmeans 的依赖 estimability；记录实际版本不 pin）。
+R_PROBE_PACKAGES = R_TARGET_PACKAGES + ("estimability",)
 
 #: 下载/重试参数：connect 短超时 + read 长超时；可重试错误按指数退避。
 CONNECT_TIMEOUT = 20.0
@@ -1472,9 +1485,9 @@ def build_dependency_plan(ctx: Context, existing: dict) -> dict:
                            "reason": "未找到适用的本机 Python 候选，下载官方 Python 3.12"}
 
     # ---- R ----
-    if existing.get("rscript_ok") and existing.get("drc_ok"):
+    if existing.get("rscript_ok") and existing.get("r_packages_ok"):
         r_plan = {"mode": "reuse-existing", "executable": None, "auto": False,
-                  "version": None, "source": "existing", "reason": "安装根已有可用 R 与 drc"}
+                  "version": None, "source": "existing", "reason": "安装根已有可用 R 与目标 R 包"}
     elif ctx.download_r:
         r_plan = {"mode": "download", "executable": None, "auto": False,
                   "version": None, "source": "official", "reason": "用户选择下载官方 R"}
@@ -1491,7 +1504,7 @@ def build_dependency_plan(ctx: Context, existing: dict) -> dict:
                       "reason": f"所选 R 不适用（{verdict.get('reason')}），改下载官方 R"}
     elif existing.get("rscript_ok"):
         r_plan = {"mode": "reuse-existing", "executable": None, "auto": False,
-                  "version": None, "source": "existing", "reason": "安装根已有可用 R 运行时"}
+                  "version": None, "source": "existing", "reason": "安装根已有可用 R 运行时（缺目标包时补齐）"}
     else:
         scanned = scan_once()
         picked = _pick_applicable(scanned.get("r", []), "r")
@@ -1541,6 +1554,62 @@ def _probe_existing(
     return ok, out
 
 
+def _r_package_probe_code(packages: tuple[str, ...] = R_PROBE_PACKAGES) -> str:
+    """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。"""
+    names = ",".join("'" + str(name) + "'" for name in packages)
+    return (
+        f"for (p in c({names})) {{ "
+        "ok <- suppressWarnings(suppressPackageStartupMessages("
+        "requireNamespace(p, quietly = TRUE))); "
+        "v <- if (ok) as.character(tryCatch(packageVersion(p), "
+        "error = function(e) NULL)) else NULL; "
+        "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = '') }"
+    )
+
+
+def _parse_r_package_versions(text: str) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        if "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        value = value.strip()
+        if name and value and value != "missing":
+            versions[name] = value
+    return versions
+
+
+def _probe_r_packages(
+    rscript: Path,
+    *,
+    timeout: float = 180,
+    cancel_event: threading.Event | None = None,
+) -> tuple[dict[str, str], list[str], str]:
+    """探测目标 R 包：返回 ``(已装版本表, 缺失包列表, 失败输出尾)``。"""
+    code = _r_package_probe_code()
+    try:
+        rc, out = _run_capture(
+            [str(rscript), "--vanilla", "-e", code],
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
+    except InstallerError:
+        if cancel_event is not None and cancel_event.is_set():
+            raise
+        rc, out = 1, ""
+    except OSError as exc:
+        rc, out = 1, str(exc)
+    versions = _parse_r_package_versions(out) if rc == 0 else {}
+    missing = [name for name in R_TARGET_PACKAGES if not versions.get(name)]
+    detail = "" if (rc == 0 and not missing) else _tail(out, 600)
+    return versions, missing, detail
+
+
+def _format_r_versions(versions: dict[str, str]) -> str:
+    return "，".join(f"{name} {version}" for name, version in versions.items())
+
+
 def detect_existing_environment(ctx: Context) -> dict:
     """探测安装根是否已有可用环境：文件存在 + 轻量探活。"""
     root = ctx.root
@@ -1552,6 +1621,8 @@ def detect_existing_environment(ctx: Context) -> dict:
         "venv_ok": False,
         "rscript_ok": False,
         "drc_ok": False,
+        "r_packages": {},
+        "r_packages_ok": False,
         "shell_ok": False,
         "reuse_python": False,
         "reuse_r": False,
@@ -1591,21 +1662,20 @@ def detect_existing_environment(ctx: Context) -> dict:
         )
         result["rscript_ok"] = ok_r
         if ok_r:
-            ok_drc, out_drc = _probe_existing(
-                [
-                    str(rscript),
-                    "--vanilla",
-                    "-e",
-                    "cat(as.character(packageVersion('drc')))",
-                ],
-                timeout=180,
-                cancel_event=ctx.cancel_event,
+            versions, missing, _detail = _probe_r_packages(
+                rscript, timeout=180, cancel_event=ctx.cancel_event
             )
-            result["drc_ok"] = ok_drc and bool(out_drc.strip())
+            result["r_packages"] = versions
+            result["r_packages_ok"] = not missing
+            result["drc_ok"] = bool(versions.get("drc"))
 
-    result["shell_ok"] = (root / "toxlib" / "toxlib.exe").is_file()
+    # b-1120 A1：新布局在根级 <root>\toxlib.exe；旧布局 <root>\toxlib\toxlib.exe 也认。
+    result["shell_ok"] = (
+        (root / "toxlib.exe").is_file()
+        or (root / "toxlib" / "toxlib.exe").is_file()
+    )
     result["reuse_python"] = result["python_runtime_ok"] and result["venv_ok"]
-    result["reuse_r"] = result["rscript_ok"] and result["drc_ok"]
+    result["reuse_r"] = result["rscript_ok"] and result["r_packages_ok"]
     result["reuse_dependencies"] = result["reuse_python"] and result["reuse_r"]
     return result
 
@@ -1856,58 +1926,78 @@ def _write_r_shim(shim: Path, real_rscript: Path, library: Path) -> None:
 
 
 def _install_drc_to_library(
-    ctx: Context, rscript: Path, library: Path
+    ctx: Context,
+    rscript: Path,
+    library: Path,
+    packages: tuple[str, ...] = R_TARGET_PACKAGES,
 ) -> str | None:
-    """把 drc 及其依赖装进指定私有库；成功返回 None，失败返回错误文本。"""
-    if (library / "drc").is_dir():
-        ctx.log(f"drc 已存在于私有库，跳过安装：{library}")
+    """把缺失的目标 R 包（drc + 混合模型栈）及 CRAN 依赖装进指定私有库。
+
+    已存在的包目录跳过（幂等：只补缺的，不重装全量）；全部就位返回 None，
+    失败返回错误文本。
+    """
+    targets = tuple(packages)
+    missing = [name for name in targets if not (library / name).is_dir()]
+    if not missing:
+        ctx.log(
+            f"目标 R 包已存在于私有库，跳过安装：{library}（{', '.join(targets)}）"
+        )
         return None
+    missing_r = ", ".join(f'"{name}"' for name in missing)
     repos = [os.environ.get("TOXLIB_CRAN_REPO") or CRAN_PRIMARY, CRAN_FALLBACK]
     failures: list[str] = []
     for repo in repos:
         ctx.check()
         code = (
-            f'install.packages("drc", lib="{library.as_posix()}", '
+            f'install.packages(c({missing_r}), lib="{library.as_posix()}", '
             f'repos="{repo}", '
             'dependencies=c("Depends","Imports","LinkingTo"))'
         )
-        ctx.log(f"安装 drc（CRAN：{repo}）到私有库 {library} …")
+        ctx.log(f"安装 R 包 {', '.join(missing)}（CRAN：{repo}）到私有库 {library} …")
         rc, out = _run_capture(
             [str(rscript), "--vanilla", "-e", code],
             timeout=2400,
             cancel_event=ctx.cancel_event,
         )
-        if rc == 0 and (library / "drc").is_dir():
+        still = [name for name in targets if not (library / name).is_dir()]
+        if rc == 0 and not still:
             return None
         failures.append(f"{repo}：{_tail(out, 600)}")
-    return "drc 安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures)
+    return "R 包安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures)
 
 
 def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
-    """3/6 R + drc。
+    """3/6 R + 目标 R 包（drc / lme4 / pbkrtest / lmerTest / emmeans）。
 
-    - 默认下载 CRAN 官方安装器静默装到 ``<root>\\r_portable``，drc 装进其 library；
-    - b-1086：若依赖计划选中本机适用 R 候选，则复用该 Rscript，只把 drc 装进
+    - 默认下载 CRAN 官方安装器静默装到 ``<root>\\r_portable``，目标包装进其 library；
+    - b-1086：若依赖计划选中本机适用 R 候选，则复用该 Rscript，只把目标包装进
       ``<data_dir>/r_portable/library`` 并写 R_LIBS shim（不修改系统 R）；
-    - 安装根已有可用 R+drc 时直接复用（不重复下载）。
+    - 安装根已有可用 R + 全部目标包时直接复用（不重复下载）；缺哪个包只补哪个。
     """
     existing = existing or {}
     rscript = ctx.root / "r_portable" / "bin" / "x64" / "Rscript.exe"
     library = ctx.root / "r_portable" / "library"
     plan = ((getattr(ctx, "dependency_plan", None) or {}).get("r")) or {}
     rscript_ready = bool(existing.get("rscript_ok")) if existing else rscript.is_file()
-    drc_ready = bool(existing.get("drc_ok")) if existing else (library / "drc").is_dir()
+    packages_ready = (
+        bool(existing.get("r_packages_ok"))
+        if existing
+        else all((library / name).is_dir() for name in R_TARGET_PACKAGES)
+    )
 
-    if rscript_ready and drc_ready:
-        ctx.skip(3, "安装 R 与 drc", "已有可用环境，复用（不重复下载 R 安装器与 drc）")
+    if rscript_ready and packages_ready:
+        ctx.skip(3, "安装 R 与目标 R 包", "已有可用环境，复用（不重复下载 R 安装器与 R 包）")
+        versions = dict(existing.get("r_packages") or {})
         ctx.dependency_result["r"] = {
             **plan,
             "mode": plan.get("mode") or "reuse-existing",
             "runtime": "existing",
+            "drc": versions.get("drc", "复用"),
+            "packages": versions,
         }
-        return {"rscript": str(rscript), "drc": "复用"}
+        return {"rscript": str(rscript), "drc": "复用", "packages": versions}
 
-    ctx.begin(3, "安装 R 与 drc")
+    ctx.begin(3, "安装 R 与目标 R 包")
     reuse_external = plan.get("mode") == "reuse" and bool(plan.get("executable"))
     if reuse_external:
         real_rscript = Path(str(plan["executable"])).expanduser()
@@ -1924,18 +2014,16 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
             f"复用外部 R（私有库 + R_LIBS shim，不修改系统 R）：{real_rscript}"
             f"（R {plan.get('version') or '未知版本'}，来源 {plan.get('source')}）"
         )
-        if shim.is_file() and (private_library / "drc").is_dir():
-            rc, out = _run_capture(
-                [
-                    str(shim),
-                    "--vanilla",
-                    "-e",
-                    "cat(as.character(packageVersion('drc')))",
-                ],
-                cancel_event=ctx.cancel_event,
+        if shim.is_file() and all(
+            (private_library / name).is_dir() for name in R_TARGET_PACKAGES
+        ):
+            versions, missing, _detail = _probe_r_packages(
+                shim, timeout=180, cancel_event=ctx.cancel_event
             )
-            if rc == 0 and out.strip():
-                ctx.log(f"复用已有 R 私有库与 shim：{shim}（drc {out.strip()}）")
+            if not missing and versions:
+                ctx.log(
+                    f"复用已有 R 私有库与 shim：{shim}（{_format_r_versions(versions)}）"
+                )
                 ctx.end(3)
                 ctx.dependency_result["r"] = {
                     **plan,
@@ -1943,34 +2031,32 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
                     "real_rscript": str(real_rscript),
                     "shim": str(shim),
                     "library": str(private_library),
-                    "drc": out.strip(),
+                    "drc": versions.get("drc", ""),
+                    "packages": versions,
                 }
                 return {
                     "rscript": str(shim),
-                    "drc": out.strip(),
+                    "drc": versions.get("drc", ""),
+                    "packages": versions,
                     "reused": True,
                     "real_rscript": str(real_rscript),
                     "library": str(private_library),
                 }
-            ctx.log("现有 R 私有库或 shim 校验失败，重建私有库与 shim")
+            ctx.log("现有 R 私有库或 shim 校验失败，补齐缺失包与 shim")
         private_library.mkdir(parents=True, exist_ok=True)
         failure = _install_drc_to_library(ctx, real_rscript, private_library)
         if failure:
             raise InstallerError(failure)
         _write_r_shim(shim, real_rscript, private_library)
         ctx.log(f"写入 R_LIBS shim：{shim}")
-        rc, out = _run_capture(
-            [
-                str(shim),
-                "--vanilla",
-                "-e",
-                "cat(as.character(packageVersion('drc')))",
-            ],
-            cancel_event=ctx.cancel_event,
+        versions, missing, detail = _probe_r_packages(
+            shim, timeout=180, cancel_event=ctx.cancel_event
         )
-        if rc != 0 or not out.strip():
-            raise InstallerError(f"drc 验收失败（经 shim）：{_tail(out, 600)}")
-        ctx.log(f"drc 版本：{out.strip()}")
+        if missing:
+            raise InstallerError(
+                f"R 包验收失败（经 shim），缺：{'、'.join(missing)}：{detail}"
+            )
+        ctx.log(f"R 包版本：{_format_r_versions(versions)}")
         ctx.end(3)
         ctx.dependency_result["r"] = {
             **plan,
@@ -1978,11 +2064,13 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
             "real_rscript": str(real_rscript),
             "shim": str(shim),
             "library": str(private_library),
-            "drc": out.strip(),
+            "drc": versions.get("drc", ""),
+            "packages": versions,
         }
         return {
             "rscript": str(shim),
-            "drc": out.strip(),
+            "drc": versions.get("drc", ""),
+            "packages": versions,
             "reused": True,
             "real_rscript": str(real_rscript),
             "library": str(private_library),
@@ -2011,29 +2099,30 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
     if not rscript.is_file():
         raise InstallerError(f"R 安装后没有找到 Rscript：{rscript}")
 
-    if not (library / "drc").is_dir():
+    missing_dirs = [name for name in R_TARGET_PACKAGES if not (library / name).is_dir()]
+    if missing_dirs:
         failure = _install_drc_to_library(ctx, rscript, library)
         if failure:
             raise InstallerError(failure)
     else:
-        ctx.log("drc 已存在，跳过安装")
+        ctx.log("目标 R 包已存在，跳过安装")
 
-    rc, out = _run_capture(
-        [str(rscript), "--vanilla", "-e", "cat(as.character(packageVersion('drc')))"],
-        cancel_event=ctx.cancel_event,
+    versions, missing, detail = _probe_r_packages(
+        rscript, timeout=180, cancel_event=ctx.cancel_event
     )
-    if rc != 0 or not out.strip():
-        raise InstallerError(f"drc 验收失败：{_tail(out, 600)}")
-    ctx.log(f"drc 版本：{out.strip()}")
+    if missing:
+        raise InstallerError(f"R 包验收失败，缺：{'、'.join(missing)}：{detail}")
+    ctx.log(f"R 包版本：{_format_r_versions(versions)}")
     ctx.end(3)
     ctx.dependency_result["r"] = {
         **plan,
         "mode": plan.get("mode") or "download",
         "executable": str(rscript),
-        "drc": out.strip(),
+        "drc": versions.get("drc", ""),
+        "packages": versions,
         "library": str(library),
     }
-    return {"rscript": str(rscript), "drc": out.strip()}
+    return {"rscript": str(rscript), "drc": versions.get("drc", ""), "packages": versions}
 
 
 def _as_launcher_dir(candidate: Path) -> Path | None:
@@ -2083,64 +2172,99 @@ def _launcher_source(ctx: Context) -> Path:
 
 
 def step_shell(ctx: Context) -> dict:
-    """4/6 薄壳：拷预构建的 onedir 目录到 ``<root>\\toxlib``，写 exe 同级指针。"""
+    """4/6 薄壳：把 onedir 产物摊平到安装根——``<root>\\toxlib.exe`` + ``_internal\\``
+    + 根级 ``installdir.txt``（b-1120 A1：与 ``<root>\\uninstaller.exe`` 同级）。
+
+    旧布局 ``<root>\\toxlib\\``（b-930～b-1117）会被清掉；旧单文件残留（根级
+    ``toxlib.exe``/``installdir.txt``）直接由新产物原地覆盖，不再先删。
+    """
     ctx.begin(4, "安装软件本体薄壳")
     source = _launcher_source(ctx)
-    target = ctx.root / "toxlib"
-    # 存量迁移（b-930）：旧版薄壳是根内单文件 toxlib.exe + 根级 installdir.txt。
-    # 留着它双击照样把 CWD 停在安装根、照样复现整根 rename 失败，所以安装时清掉。
-    legacy_exe = ctx.root / "toxlib.exe"
-    if legacy_exe.exists():
-        try:
-            _retry_io(legacy_exe.unlink, cancel_event=ctx.cancel_event)
-            ctx.log(f"已移除旧版单文件薄壳：{legacy_exe}")
-        except OSError as exc:
-            ctx.log(
-                f"提示：未能移除旧版薄壳 {legacy_exe}（{exc}）；"
-                "请关闭 toxlib 后手动删除，避免误双击旧版"
-            )
-    legacy_pointer = ctx.root / "installdir.txt"
-    if legacy_pointer.exists():
-        try:
-            _retry_io(legacy_pointer.unlink, cancel_event=ctx.cancel_event)
-        except OSError:
-            pass
+    root = ctx.root
+    target_exe = root / "toxlib.exe"
+    target_internal = root / "_internal"
+    pointer = root / "installdir.txt"
+    legacy_dir = root / LAUNCHER_LEGACY_SUBDIR
+
+    def _remove_legacy_subdir() -> None:
+        if not legacy_dir.exists():
+            return
+        if os.path.islink(str(legacy_dir)) or (
+            hasattr(os.path, "isjunction") and os.path.isjunction(legacy_dir)
+        ):
+            if hasattr(os.path, "isjunction") and os.path.isjunction(legacy_dir):
+                os.rmdir(legacy_dir)
+            else:
+                os.unlink(legacy_dir)
+        elif legacy_dir.is_dir():
+            shutil.rmtree(legacy_dir)
+        else:
+            legacy_dir.unlink()
 
     def _replace_shell() -> None:
-        if target.exists():
-            if os.path.islink(str(target)) or (
-                hasattr(os.path, "isjunction") and os.path.isjunction(target)
-            ):
-                if hasattr(os.path, "isjunction") and os.path.isjunction(target):
-                    os.rmdir(target)
-                else:
-                    os.unlink(target)
-            else:
-                shutil.rmtree(target)
-        shutil.copytree(source, target)
+        source_exe = source / "toxlib.exe"
+        source_internal = source / "_internal"
+        if not source_exe.is_file() or not source_internal.is_dir():
+            raise OSError(f"薄壳源目录不完整：{source}")
+        _remove_legacy_subdir()
+        # 先把新 _internal 完整拷到临时目录，再换入；避免半成品。
+        staged_internal = root / "_internal.new"
+        if staged_internal.exists():
+            shutil.rmtree(staged_internal)
+        shutil.copytree(source_internal, staged_internal)
+        stale_internal = root / "_internal.old"
+        if stale_internal.exists():
+            shutil.rmtree(stale_internal)
+        moved_old = False
+        try:
+            if target_internal.exists():
+                os.replace(str(target_internal), str(stale_internal))
+                moved_old = True
+            os.replace(str(staged_internal), str(target_internal))
+        except OSError:
+            if moved_old and not target_internal.exists() and stale_internal.exists():
+                try:
+                    os.replace(str(stale_internal), str(target_internal))
+                except OSError:
+                    pass
+            shutil.rmtree(staged_internal, ignore_errors=True)
+            raise
+        if stale_internal.exists():
+            shutil.rmtree(stale_internal, ignore_errors=True)
+        temp_exe = root / "toxlib.exe.new"
+        if temp_exe.exists():
+            temp_exe.unlink()
+        shutil.copy2(source_exe, temp_exe)
+        os.replace(str(temp_exe), str(target_exe))
 
     try:
         _retry_io(_replace_shell, cancel_event=ctx.cancel_event)
     except OSError as exc:
-        raise InstallerError(f"拷贝薄壳目录失败：{target}（{exc}）") from exc
-    exe = target / "toxlib.exe"
-    if not exe.is_file():
-        raise InstallerError(f"拷贝薄壳失败：{exe}")
-    pointer = target / "installdir.txt"
-    # 批①的 dist/toxlib/installdir.txt 写的是构建机路径；这里必须重写为安装根。
+        raise InstallerError(f"安装薄壳失败：{target_exe}（{exc}）") from exc
+    if not target_exe.is_file():
+        raise InstallerError(f"安装薄壳失败：{target_exe}")
+    if not target_internal.is_dir():
+        raise InstallerError(f"安装薄壳失败：{target_internal}")
+    # dist/toxlib/installdir.txt 写的是构建机路径/占位符；这里必须重写为安装根。
     try:
         _retry_io(
             pointer.write_text,
-            str(ctx.root) + "\n",
+            str(root) + "\n",
             encoding="utf-8",
             cancel_event=ctx.cancel_event,
         )
     except OSError as exc:
         raise InstallerError(f"写入薄壳指针失败：{pointer}（{exc}）") from exc
-    ctx.log(f"薄壳：{exe}")
-    ctx.log(f"指针：{pointer} → {ctx.root}")
+    ctx.log(f"薄壳：{target_exe}")
+    ctx.log(f"薄壳依赖目录：{target_internal}")
+    ctx.log(f"指针：{pointer} → {root}")
     ctx.end(4)
-    return {"toxlib": str(exe), "toxlib_dir": str(target), "installdir": str(pointer)}
+    return {
+        "toxlib": str(target_exe),
+        "toxlib_dir": str(root),
+        "internal": str(target_internal),
+        "installdir": str(pointer),
+    }
 
 
 def _desktop_dir() -> Path | None:
@@ -2167,7 +2291,8 @@ def _ps_quote(text: str) -> str:
 
 def _create_desktop_shortcut(ctx: Context, destination: Path | None = None) -> Path | None:
     """在桌面建 ``toxlib.lnk``；起点指向桌面（根外）。失败抛异常，由调用方降级。"""
-    target = ctx.root / "toxlib" / "toxlib.exe"
+    # b-1120 A1：薄壳与 uninstaller.exe 同级在安装根，快捷方式指向根级 exe。
+    target = ctx.root / "toxlib.exe"
     folder = destination or _desktop_dir()
     if folder is None:
         ctx.log("提示：未找到桌面目录，跳过快捷方式")
@@ -2212,7 +2337,7 @@ def _maybe_create_shortcut(ctx: Context) -> Path | None:
         ctx.log(f"提示：创建桌面快捷方式失败（{exc}）；安装不受影响")
         return None
     if path is not None:
-        ctx.log(f"桌面快捷方式：{path} → {ctx.root / 'toxlib' / 'toxlib.exe'}")
+        ctx.log(f"桌面快捷方式：{path} → {ctx.root / 'toxlib.exe'}")
     return path
 
 
@@ -2724,11 +2849,18 @@ def run_steps(ctx: Context) -> dict:
     if existing["reuse_dependencies"]:
         ctx.log(
             "检测到已有环境，复用依赖，仅更新 toxlib 包"
-            "（跳过 Python 运行时与 R/drc 依赖下载）"
+            "（跳过 Python 运行时与 R/目标 R 包下载）"
         )
     elif any(
         existing.get(key)
-        for key in ("python_runtime_ok", "venv_ok", "rscript_ok", "drc_ok", "shell_ok")
+        for key in (
+            "python_runtime_ok",
+            "venv_ok",
+            "rscript_ok",
+            "drc_ok",
+            "r_packages_ok",
+            "shell_ok",
+        )
     ):
         ctx.log("检测到部分已有环境，仅补齐缺失或损坏的依赖")
     else:

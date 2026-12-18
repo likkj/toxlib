@@ -18,6 +18,16 @@ const TEST_TERMS = {
     student: 'stats.student_t',
     welch: 'stats.welch',
     paired: 'stats.paired_t',
+    lognormal_welch: 'stats.lognormal_welch_t',
+    lognormal_t: 'stats.lognormal_t',
+    ratio_paired: 'stats.ratio_paired_t',
+    mannwhitney: 'stats.mann_whitney',
+    wilcoxon: 'stats.wilcoxon',
+    kolmogorov_smirnov: 'stats.kolmogorov_smirnov',
+  },
+  one_sample_test: {
+    t: 'stats.one_sample_t',
+    wilcoxon: 'stats.wilcoxon',
   },
   rank_test: {
     mannwhitney: 'stats.mann_whitney',
@@ -79,6 +89,7 @@ export function interpretationHtml(result, methodKey, labelsByCode, helpers = {}
     value === undefined || value === null || value === '' ? '—' : String(value)
   ));
   const pStars = helpers.pStars || (() => '');
+  const formatP = helpers.formatP || ((value) => fmt(value));
   const template = (code) => {
     const entry = labels[code];
     return (entry && String(entry.template || '')) || '';
@@ -114,7 +125,13 @@ export function interpretationHtml(result, methodKey, labelsByCode, helpers = {}
     if (!Number.isFinite(value) || value < 0 || value > 1) return 'unknown';
     return value < alpha ? 'sig' : 'ns';
   };
-  const ctx = { template, term, fmt, stat, starText, testName, alpha, verdict };
+  const pText = (p) => {
+    /* null = 后端判为「不可计算」（与 stat()/摘要 pStat() 同口径）；不能留空，否则出「p = 。」 */
+    if (p === null) return term('analysis_interpretations.l90_0', '不可计算');
+    if (p === undefined || p === '') return '—';
+    return formatP(p);
+  };
+  const ctx = { template, term, fmt, stat, pText, starText, testName, alpha, verdict };
 
   const sentences = buildSentences(method, data, ctx);
   if (!sentences.length) return '';
@@ -129,7 +146,7 @@ export function interpretationHtml(result, methodKey, labelsByCode, helpers = {}
 }
 
 function buildSentences(method, data, ctx) {
-  const { template, fmt, stat, starText, testName, alpha, verdict } = ctx;
+  const { template, fmt, stat, pText, starText, testName, alpha, verdict } = ctx;
   const out = [];
   const emit = (code, values) => {
     const tpl = template(code);
@@ -147,7 +164,7 @@ function buildSentences(method, data, ctx) {
     emit(`analysis.interpret.verdict_pair_${kind}`, {
       group1,
       group2,
-      p_value: stat(p),
+      p_value: pText(p),
       alpha: alphaText,
     });
     return kind;
@@ -160,7 +177,7 @@ function buildSentences(method, data, ctx) {
     }
     emit(`analysis.interpret.verdict_multi_${kind}`, {
       group_names: groupNames,
-      p_value: stat(p),
+      p_value: pText(p),
       alpha: alphaText,
     });
     return kind;
@@ -178,12 +195,44 @@ function buildSentences(method, data, ctx) {
     emit(`analysis.interpret.verdict_premise_${kind === 'sig' ? 'violated' : 'met'}`, {
       premise,
       test_name: testNameText,
-      p_value: stat(p),
+      p_value: pText(p),
       alpha: alphaText,
     });
     return kind;
   };
   const directionUnavailable = () => emit('analysis.interpret.direction_unavailable', {});
+  /* b-1112：多重比较解读抽成公共片段，独立 MC 与 ANOVA 合并结果共用同一套模板。 */
+  const mcTestName = (test) => {
+    const key = String(test || '').toLowerCase();
+    const code = TEST_TERMS.multiple_comparison[key];
+    return code ? ctx.term(code, test) : (test || '');
+  };
+  const emitMc = (mc, options = {}) => {
+    const groups = Array.isArray(mc.groups) ? mc.groups : [];
+    const pairs = Array.isArray(mc.pairs) ? mc.pairs : [];
+    if (!groups.length || !pairs.length) return;
+    emit('analysis.interpret.mc_head', {
+      group_names: groups.join('、'),
+      k: groups.length,
+      test_name: mcTestName(mc.test),
+      alpha: fmt(mc.alpha),
+      pair_count: pairs.length,
+    });
+    let sawSig = false;
+    pairs.forEach((item) => {
+      if (!item || !has(item, 'p_value')) return;
+      emit('analysis.interpret.mc_pair', {
+        group1: item.group1,
+        group2: item.group2,
+        p_value: pText(item.p_value),
+        stars: starText(item.p_value),
+      });
+      if (pairVerdict(item.group1, item.group2, item.p_value) === 'sig') sawSig = true;
+    });
+    /* 校正 p 值只回答「这一对是否显著」，不提供差异方向；有显著对时诚实说明一次。
+       ANOVA 合并时若整体检验已发过说明，则不再重复（options.suppressDirection）。 */
+    if (sawSig && !options.suppressDirection) directionUnavailable();
+  };
 
   switch (method) {
     case 't_test': {
@@ -198,11 +247,19 @@ function buildSentences(method, data, ctx) {
         test_name: testName(data.test),
         statistic: stat(data.statistic),
         df: fmt(data.df),
-        p_value: stat(data.p_value),
+        p_value: pText(data.p_value),
         stars: starText(data.p_value),
       });
       const kind = pairVerdict(groups[0], groups[1], data.p_value);
       if (kind === 'sig') {
+        const code = String(data.test || '').toLowerCase();
+        const directional = ['student', 'welch', 'paired',
+          'lognormal_welch', 'lognormal_t', 'ratio_paired'].includes(code);
+        if (!directional) {
+          /* 秩 / K-S 统计量无方向语义，不拿符号硬推。 */
+          directionUnavailable();
+          return out;
+        }
         /* 方向只从「检验统计量的符号」推：t>0 表示第一组均值更高（Welch / Student
            的 t=(x̄₁−x̄₂)/SE；配对 t 为差值均值 / SE），这是算术事实，不是推测。 */
         const tValue = Number(data.statistic);
@@ -220,6 +277,30 @@ function buildSentences(method, data, ctx) {
       return out;
     }
 
+    case 'one_sample_test': {
+      const rows = Array.isArray(data.results) && data.results.length
+        ? data.results : [data];
+      rows.forEach((row) => {
+        if (!row || !has(row, 'statistic') || !has(row, 'p_value')) return;
+        emit('analysis.interpret.one_sample', {
+          group: row.group || '',
+          n: fmt(row.n),
+          mean: fmt(row.mean),
+          test_name: testName(row.test || data.test),
+          pop_mean: fmt(data.pop_mean),
+          statistic: stat(row.statistic),
+          p_value: pText(row.p_value),
+          stars: starText(row.p_value),
+          alpha: alphaText,
+        });
+        const kind = verdict(row.p_value);
+        if (kind === 'sig') emit('analysis.interpret.one_sample_verdict_sig', {});
+        else if (kind === 'ns') emit('analysis.interpret.one_sample_verdict_ns', {});
+        else emit('analysis.interpret.verdict_unknown', {});
+      });
+      return out;
+    }
+
     case 'rank_test': {
       const groups = Array.isArray(data.groups) ? data.groups : [];
       if (!groups.length || !has(data, 'statistic') || !has(data, 'p_value')) return out;
@@ -228,7 +309,7 @@ function buildSentences(method, data, ctx) {
         k: groups.length,
         test_name: testName(data.test),
         statistic: stat(data.statistic),
-        p_value: stat(data.p_value),
+        p_value: pText(data.p_value),
         stars: starText(data.p_value),
       });
       const kind = groups.length === 2
@@ -247,7 +328,7 @@ function buildSentences(method, data, ctx) {
         k: groups.length,
         test_name: testName(data.test),
         statistic: stat(data.statistic),
-        p_value: stat(data.p_value),
+        p_value: pText(data.p_value),
         stars: starText(data.p_value),
       });
       premiseVerdict(
@@ -267,7 +348,7 @@ function buildSentences(method, data, ctx) {
           n: fmt(item.n),
           test_name: testName(item.test || data.test),
           statistic: stat(item.statistic),
-          p_value: stat(item.p_value),
+          p_value: pText(item.p_value),
           stars: starText(item.p_value),
         });
         premiseVerdict(
@@ -280,29 +361,7 @@ function buildSentences(method, data, ctx) {
     }
 
     case 'multiple_comparison': {
-      const groups = Array.isArray(data.groups) ? data.groups : [];
-      const pairs = Array.isArray(data.pairs) ? data.pairs : [];
-      if (!groups.length || !pairs.length) return out;
-      emit('analysis.interpret.mc_head', {
-        group_names: groups.join('、'),
-        k: groups.length,
-        test_name: testName(data.test),
-        alpha: fmt(data.alpha),
-        pair_count: pairs.length,
-      });
-      let sawSig = false;
-      pairs.forEach((item) => {
-        if (!item || !has(item, 'p_value')) return;
-        emit('analysis.interpret.mc_pair', {
-          group1: item.group1,
-          group2: item.group2,
-          p_value: stat(item.p_value),
-          stars: starText(item.p_value),
-        });
-        if (pairVerdict(item.group1, item.group2, item.p_value) === 'sig') sawSig = true;
-      });
-      /* 校正 p 值只回答「这一对是否显著」，不提供差异方向；有显著对时诚实说明一次。 */
-      if (sawSig) directionUnavailable();
+      emitMc(data);
       return out;
     }
 
@@ -315,7 +374,7 @@ function buildSentences(method, data, ctx) {
         statistic: stat(data.statistic),
         df_between: fmt(data.df_between),
         df_within: fmt(data.df_within),
-        p_value: stat(data.p_value),
+        p_value: pText(data.p_value),
         stars: starText(data.p_value),
         alpha: fmt(data.alpha),
       });
@@ -325,6 +384,10 @@ function buildSentences(method, data, ctx) {
       const kind = multiVerdict(names.join('、'), data.p_value);
       /* F 统计量恒非负，ANOVA 本身不给组间方向。 */
       if (kind === 'sig') directionUnavailable();
+      /* b-1112：同一分析里的多重比较结果复用同一套解读模板（方向说明不重复发）。 */
+      if (data.multiple_comparisons && typeof data.multiple_comparisons === 'object') {
+        emitMc(data.multiple_comparisons, { suppressDirection: kind === 'sig' });
+      }
       return out;
     }
 
@@ -356,7 +419,7 @@ function buildSentences(method, data, ctx) {
           intercept: fmt(item.intercept),
           r_squared: stat(item.r_squared),
           f_stat: stat(item.f_stat),
-          p_value: stat(item.p_value),
+          p_value: pText(item.p_value),
           stars: starText(item.p_value),
         });
         const kind = verdict(item.p_value);
@@ -368,7 +431,7 @@ function buildSentences(method, data, ctx) {
           kind === 'sig'
             ? 'analysis.interpret.verdict_slope_sig'
             : 'analysis.interpret.verdict_slope_ns',
-          { sample: item.sample, p_value: stat(item.p_value), alpha: alphaText },
+          { sample: item.sample, p_value: pText(item.p_value), alpha: alphaText },
         );
         if (kind === 'sig') {
           /* 回归的方向来自斜率符号本身（事实），不额外推断因果。 */

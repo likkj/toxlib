@@ -1,6 +1,7 @@
 /* 视图与上下文纯函数（b-388）：菜单禁用矩阵、设计视图行、运行摘要。
  * 不碰 DOM，供 shell.js 与 node --test 共用。中文文案一律由 shell 按 labels.json 取。 */
 import { term, msg } from './app.js';
+import { glossaryCodesHtml } from './glossary_render.mjs';
 
 import './views_all.mjs';
 import { getView, hasView, registeredViews } from './view_registry.mjs';
@@ -205,14 +206,6 @@ export const GLOSSARY_BY_VIEW = Object.fromEntries(
     .map((desc) => [desc.id, desc.glossary]),
 );
 
-function glossaryEscape(value) {
-  return String(value == null ? '' : value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 /**
  * 渲染某视图右栏的「名词索引」折叠区（b-441 / b-710）。
  * 纯函数：输入视图 id + labels 数据，输出 HTML 片段；不碰 DOM、不读文件。
@@ -229,52 +222,7 @@ export function glossaryHtml(view, labelsByCode, excludeCodes = []) {
   /* 运行时注册的视图（b-522）优先查描述符；静态派生表留给已有消费者。 */
   const desc = hasView(view) ? getView(view) : null;
   const codes = (desc && desc.glossary) || GLOSSARY_BY_VIEW[view] || [];
-  const excluded = new Set(excludeCodes || []);
-  const labels = labelsByCode || {};
-  const uiText = (code, field, fallback) => {
-    const entry = labels[code];
-    return (entry && String(entry[field] || '').trim()) || fallback;
-  };
-  const placeholder = uiText('shell.glossary.search', 'definition', '输入关键词过滤术语');
-  const searchLabel = uiText('shell.glossary.search', 'zh', '搜索术语');
-  const clearLabel = uiText('shell.glossary.clear', 'zh', '清空');
-  const emptyLabel = uiText('shell.glossary.empty', 'definition');
-  const seen = new Set();
-  const rows = [];
-  codes.forEach((code) => {
-    if (excluded.has(code) || seen.has(code)) return;
-    seen.add(code);
-    const entry = labels[code];
-    const definition = entry && String(entry.definition || '').trim();
-    if (!definition) return;
-    const alt = [entry.en || '']
-      .concat(Array.isArray(entry.aliases) ? entry.aliases : [])
-      .filter(Boolean)
-      .join(' / ');
-    const altHtml = alt ? ` <span class="glossary-alt">（${glossaryEscape(alt)}）</span>` : '';
-    /* b-710：把术语名 / 英文别名 / 释义一起放进 data 属性，供前端子串过滤。 */
-    const searchText = [entry.zh || code, alt, definition].filter(Boolean).join(' ');
-    rows.push(
-      `<dt data-glossary-text="${glossaryEscape(searchText.toLowerCase())}">` +
-        `${glossaryEscape(entry.zh || code)}${altHtml}</dt>` +
-        `<dd>${glossaryEscape(definition)}</dd>`,
-    );
-  });
-  if (!rows.length) return '';
-  return (
-    `<details class="view-glossary" data-glossary-view="${glossaryEscape(view)}" open>` +
-    msg('views.l265_0', { length: rows.length }) +
-    '<div class="glossary-filter" style="display:flex;gap:4px;margin:4px 0">' +
-    `<input type="search" class="glossary-search" data-glossary-search ` +
-    `placeholder="${glossaryEscape(placeholder)}" aria-label="${glossaryEscape(searchLabel)}">` +
-    `<button type="button" class="glossary-clear secondary" data-glossary-clear hidden>` +
-    `${glossaryEscape(clearLabel)}</button>` +
-    '</div>' +
-    `<dl class="meta-list">${rows.join('')}</dl>` +
-    `<p class="glossary-empty muted" data-glossary-empty hidden>` +
-    `${glossaryEscape(emptyLabel)}</p>` +
-    '</details>'
-  );
+  return glossaryCodesHtml(codes, labelsByCode, { view, excludeCodes });
 }
 
 /**

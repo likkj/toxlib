@@ -1236,6 +1236,21 @@
         <section id="view-analysis-result" class="editor-view" role="tabpanel" aria-label="分析结果">
           <div class="editor-header">
             <h2 data-tour="tour-analysis-result-title" id="analysis-result-title">分析结果</h2>
+            <!-- b-1153：结果页图格式/轴/标注/图型工具栏（Apply 走 /api/analysis/rerender）。 -->
+            <div id="analysis-result-toolbar" class="analysis-result-toolbar" role="toolbar" aria-label="图表格式与图型">
+              <button type="button" id="analysis-result-format-graph"></button>
+              <button type="button" id="analysis-result-format-axes"></button>
+              <button type="button" id="analysis-result-format-pairwise"></button>
+              <button type="button" id="analysis-result-format-cld"></button>
+              <button type="button" id="analysis-result-change-graph-type"></button>
+              <button type="button" id="analysis-result-create-new-graph"></button>
+            </div>
+            <span id="analysis-result-status" class="muted" role="status" aria-live="polite"></span>
+          </div>
+          <p id="analysis-result-toolbar-hint" class="hint analysis-result-toolbar-hint" role="note"></p>
+          <div class="analysis-result-auto-bar">
+            <div id="analysis-result-auto-graphs" class="analysis-result-auto-graphs"></div>
+            <button type="button" id="analysis-result-auto-apply" class="secondary"></button>
           </div>
           <div data-tour="tour-analysis-result-body" id="analysis-result-body" class="analysis-result"></div>
         </section>
@@ -1674,7 +1689,9 @@
   </div>
 </dialog>
 
-<!-- 分析参数（b-613）：左侧分析库列表（目的分组 + 搜索），右侧设计假设 / 报告选项两个选项卡 -->
+<!-- 分析参数（b-613 / b-1128）：左侧分析库（目的分组可折叠 + 最近使用 + 搜索），
+     右侧按分析方法动态页签（ANOVA：实验设计 / 多重比较 / 选项 / 报告选项；
+     其余：设计假设 / 选项 / 报告选项）+ 底部动态后果摘要 + 可折叠术语抽屉。 -->
 <dialog id="analysis-dialog" class="dialog analysis-dialog" aria-label="分析">
   <h2>分析</h2>
   <div class="analysis-dialog-body">
@@ -1692,13 +1709,99 @@
         <button type="button" class="analysis-param-tab active" data-param-tab="design" role="tab" aria-selected="true">设计假设</button>
         <button type="button" class="analysis-param-tab" data-param-tab="report" role="tab" aria-selected="false">报告选项</button>
       </div>
-      <div id="analysis-param-design" class="analysis-param-pane" role="tabpanel"></div>
-      <div id="analysis-param-report" class="analysis-param-pane" role="tabpanel"></div>
+      <div id="analysis-param-panes" class="analysis-param-panes">
+        <div id="analysis-param-design" class="analysis-param-pane" role="tabpanel"></div>
+        <div id="analysis-param-rm" class="analysis-param-pane" role="tabpanel" hidden="hidden"></div>
+        <div id="analysis-param-mc" class="analysis-param-pane" role="tabpanel" hidden="hidden"></div>
+        <div id="analysis-param-options" class="analysis-param-pane" role="tabpanel" hidden="hidden"></div>
+        <div id="analysis-param-residuals" class="analysis-param-pane" role="tabpanel" hidden="hidden"></div>
+        <div id="analysis-param-report" class="analysis-param-pane" role="tabpanel" hidden="hidden"></div>
+      </div>
+      <div id="analysis-impact-summary" class="analysis-impact-summary" role="status" aria-live="polite"></div>
+      <div class="analysis-terms-bar">
+        <button type="button" id="analysis-terms-toggle" class="mini-btn secondary" aria-expanded="false"></button>
+      </div>
     </div>
+    <aside id="analysis-terms-drawer" class="analysis-terms-drawer" hidden="hidden">
+      <div class="analysis-terms-head">
+        <strong id="analysis-terms-title"></strong>
+        <button type="button" id="analysis-terms-close" class="mini-btn secondary"></button>
+      </div>
+      <div id="analysis-terms-body" class="analysis-terms-body"></div>
+    </aside>
   </div>
   <p id="analysis-dialog-message" class="muted"></p>
   <div class="row">
     <button type="button" id="analysis-dialog-ok">确定</button>
+  </div>
+</dialog>
+
+<!-- b-1153：结果页宿主图对话框（Format Graph / Format Axes / Format Pairwise / Format CLD /
+     Change Graph Type / Create New Graph）。正文与控件由 analysis.js 按 graph_meta_schema.mjs
+     动态生成（避免在 index 里放静态 input 触发标签契约）；这里只保留骨架与固定按钮。 -->
+<dialog id="analysis-graph-format-dialog" class="dialog analysis-graph-dialog" aria-labelledby="analysis-graph-format-title">
+  <h2 id="analysis-graph-format-title"></h2>
+  <p id="analysis-graph-format-hint" class="hint"></p>
+  <div id="analysis-graph-format-body" class="analysis-graph-body"></div>
+  <p id="analysis-graph-format-message" class="muted error" role="alert"></p>
+  <div class="row">
+    <button type="button" id="analysis-graph-format-apply"></button>
+    <button type="button" id="analysis-graph-format-cancel" class="secondary"></button>
+  </div>
+</dialog>
+
+<dialog id="analysis-graph-axes-dialog" class="dialog analysis-graph-dialog" aria-labelledby="analysis-graph-axes-title">
+  <h2 id="analysis-graph-axes-title"></h2>
+  <p id="analysis-graph-axes-hint" class="hint"></p>
+  <div id="analysis-graph-axes-body" class="analysis-graph-body"></div>
+  <p id="analysis-graph-axes-message" class="muted error" role="alert"></p>
+  <div class="row">
+    <button type="button" id="analysis-graph-axes-apply"></button>
+    <button type="button" id="analysis-graph-axes-cancel" class="secondary"></button>
+  </div>
+</dialog>
+
+<dialog id="analysis-graph-pairwise-dialog" class="dialog analysis-graph-dialog" aria-labelledby="analysis-graph-pairwise-title">
+  <h2 id="analysis-graph-pairwise-title"></h2>
+  <p id="analysis-graph-pairwise-hint" class="hint"></p>
+  <div id="analysis-graph-pairwise-body" class="analysis-graph-body"></div>
+  <p id="analysis-graph-pairwise-message" class="muted error" role="alert"></p>
+  <div class="row">
+    <button type="button" id="analysis-graph-pairwise-apply"></button>
+    <button type="button" id="analysis-graph-pairwise-cancel" class="secondary"></button>
+  </div>
+</dialog>
+
+<dialog id="analysis-graph-cld-dialog" class="dialog analysis-graph-dialog" aria-labelledby="analysis-graph-cld-title">
+  <h2 id="analysis-graph-cld-title"></h2>
+  <p id="analysis-graph-cld-hint" class="hint"></p>
+  <div id="analysis-graph-cld-body" class="analysis-graph-body"></div>
+  <p id="analysis-graph-cld-message" class="muted error" role="alert"></p>
+  <div class="row">
+    <button type="button" id="analysis-graph-cld-apply"></button>
+    <button type="button" id="analysis-graph-cld-cancel" class="secondary"></button>
+  </div>
+</dialog>
+
+<dialog id="analysis-graph-change-dialog" class="dialog analysis-graph-dialog" aria-labelledby="analysis-graph-change-title">
+  <h2 id="analysis-graph-change-title"></h2>
+  <p id="analysis-graph-change-hint" class="hint"></p>
+  <div id="analysis-graph-change-body" class="analysis-graph-body"></div>
+  <p id="analysis-graph-change-message" class="muted error" role="alert"></p>
+  <div class="row">
+    <button type="button" id="analysis-graph-change-apply"></button>
+    <button type="button" id="analysis-graph-change-cancel" class="secondary"></button>
+  </div>
+</dialog>
+
+<dialog id="analysis-graph-create-dialog" class="dialog analysis-graph-dialog" aria-labelledby="analysis-graph-create-title">
+  <h2 id="analysis-graph-create-title"></h2>
+  <p id="analysis-graph-create-hint" class="hint"></p>
+  <div id="analysis-graph-create-body" class="analysis-graph-body"></div>
+  <p id="analysis-graph-create-message" class="muted error" role="alert"></p>
+  <div class="row">
+    <button type="button" id="analysis-graph-create-apply"></button>
+    <button type="button" id="analysis-graph-create-cancel" class="secondary"></button>
   </div>
 </dialog>
 
@@ -1800,9 +1903,10 @@
   </div>
 </dialog>
 
-<!-- 急性 probit / LC50 录入（b-746）：急性视图的「LC50分析」按钮打开这个 <dialog>；
-     两块宽表的正文与控件由 acute.js 动态建（避免 index 里出现静态输入控件、
-     也就不用逐格挂 label / hint 契约）。 -->
+<!-- LC50 / probit 分析弹窗（b-746；b-1109 起只选已保存记录跑分析，数据录入在
+     实验记录表单的 kind=lc50 面板）：急性视图的「LC50分析」按钮打开这个 <dialog>；
+     正文与控件由 acute.js 动态建（避免 index 里出现静态输入控件、也就不用逐格挂
+     label / hint 契约）。 -->
 <dialog id="acute-probit-dialog" class="dialog" aria-label="急性 probit / LC50">
   <h2>急性 probit / LC50</h2>
   <div id="acute-probit-body"></div>

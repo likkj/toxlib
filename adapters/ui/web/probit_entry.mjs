@@ -167,6 +167,51 @@ export function expandToLongRows(wide, options = {}) {
   return out;
 }
 
+/**
+ * 从已落盘的长表还原两块宽表（b-1109：编辑 kind=lc50 记录时回填）。
+ * 按 group（剂量）升序聚合成一行；前两个 series 名依次视作受试数 / 死亡数
+ * （与 expandToLongRows 的输出顺序一致）。没有可用行时返回空模型。
+ */
+export function wideTableFromRows(rows, options = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const seriesOrder = [];
+  const byDose = new Map();
+  list.forEach((row) => {
+    if (!row) return;
+    const dose = Number(row.group);
+    if (!Number.isFinite(dose) || dose <= 0) return;
+    const series = row.series === null || row.series === undefined ? '' : String(row.series);
+    if (!seriesOrder.includes(series)) seriesOrder.push(series);
+    if (!byDose.has(dose)) {
+      byDose.set(dose, {
+        dose,
+        unit: row.unit || '',
+        label: '',
+        values: new Map(),
+      });
+    }
+    const cell = byDose.get(dose);
+    if (!cell.unit && row.unit) cell.unit = row.unit;
+    cell.values.set(series, row.value);
+  });
+  const ntestedSeries = options.ntestedSeries || seriesOrder[0] || '';
+  const ndeadSeries = options.ndeadSeries || seriesOrder[1] || '';
+  const cells = [...byDose.values()].sort((left, right) => left.dose - right.dose);
+  const columns = cells.map((cell) => ({
+    dose: cell.dose,
+    unit: cell.unit,
+    label: cell.label,
+  }));
+  const row = { ntested: [], ndead: [] };
+  cells.forEach((cell) => {
+    const tested = cell.values.get(ntestedSeries);
+    const dead = cell.values.get(ndeadSeries);
+    row.ntested.push(tested === null || tested === undefined ? '' : String(tested));
+    row.ndead.push(dead === null || dead === undefined ? '' : String(dead));
+  });
+  return { model: { columns, rows: [row] }, ntestedSeries, ndeadSeries };
+}
+
 function isCount(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && Number.isInteger(value);
 }
@@ -246,7 +291,26 @@ export function validateProbitInput(wide, options = {}) {
 function normalizeLogBase(raw) {
   const text = String(raw === null || raw === undefined ? '' : raw).trim().toLowerCase();
   if (text === 'e' || text === 'ln' || text === 'natural') return 'e';
+  if (text === '') return DEFAULT_LOG_BASE;
+  const number = Number(text);
+  if (Number.isFinite(number) && number > 1) return number;
   return DEFAULT_LOG_BASE;
+}
+
+/**
+ * 从记录顶层的 lc50 对象取录入参数（b-1109 attempt-2）；缺字段 / 老记录回落
+ * 默认 10 / 0.5，不抛错。返回面板状态里的 {logBase, level}。
+ */
+export function lc50ParamsOf(saved) {
+  const src = saved && typeof saved === 'object' ? saved : {};
+  const logBase = normalizeLogBase(
+    src.log_base === undefined || src.log_base === null ? DEFAULT_LOG_BASE : src.log_base,
+  );
+  const rawLevel = src.level === undefined || src.level === null ? DEFAULT_LEVEL : Number(src.level);
+  const level = Number.isFinite(rawLevel) && rawLevel > 0 && rawLevel < 1
+    ? rawLevel
+    : DEFAULT_LEVEL;
+  return { logBase, level };
 }
 
 function normalizeLevel(raw) {

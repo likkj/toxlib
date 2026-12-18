@@ -375,7 +375,7 @@ def clear_shortcut_icon(ico: Path) -> dict[str, Any]:
 
 
 def resolve_launcher_exe() -> Optional[Path]:
-    """桌面快捷方式的目标 exe：``TOXLIB_LAUNCHER`` → ``<安装根>/toxlib/toxlib.exe``。"""
+    """桌面快捷方式的目标 exe：``TOXLIB_LAUNCHER`` → ``<安装根>/toxlib.exe``（兼容旧 ``toxlib/toxlib.exe``）。"""
     env_launcher = os.environ.get("TOXLIB_LAUNCHER")
     if env_launcher:
         candidate = Path(env_launcher).expanduser()
@@ -388,8 +388,13 @@ def resolve_launcher_exe() -> Optional[Path]:
         return None
     if install is None:
         return None
-    candidate = Path(install) / "toxlib" / "toxlib.exe"
-    return candidate if candidate.is_file() else None
+    for candidate in (
+        Path(install) / "toxlib.exe",
+        Path(install) / "toxlib" / "toxlib.exe",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def create_shortcut(
@@ -406,7 +411,13 @@ def create_shortcut(
         import tempfile
 
         # 与 installer 同规则：起点若落在安装根内，改用临时目录。
-        if working.resolve().is_relative_to(target_exe.parent.parent.resolve()):
+        # b-1120 A1：根级 toxlib.exe 的 parent 就是安装根；旧布局才是 parent.parent。
+        root = target_exe.parent
+        if not (root / "adapters" / "ui" / "server.py").is_file() and (
+            root.parent / "adapters" / "ui" / "server.py"
+        ).is_file():
+            root = root.parent
+        if working.resolve().is_relative_to(root.resolve()):
             working = Path(tempfile.gettempdir())
     except OSError:
         pass

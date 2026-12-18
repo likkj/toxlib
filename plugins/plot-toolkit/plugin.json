@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "plugin_id": "plot-toolkit",
   "name": "内置绘图：箱线图 + 折线图",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "host_api_version": "1.0.0",
   "description": "内置绘图插件：后端 matplotlib 生成 SVG 字符串，前端只做 innerHTML 展示。提供箱线图（boxplot）与折线图（line_chart，可选误差线 SD/SEM 与原始点叠加）。",
   "author": "toxlib",

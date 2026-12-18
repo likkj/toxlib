@@ -30,7 +30,8 @@ toxlib analysis run --project P --method multiple_comparison \
 | method | `--test` 取值 | 说明 |
 |:--|:--|:--|
 | `describe` | —— | 描述统计 |
-| `t_test` | `student` / `welch` / `paired` | 两组均值 |
+| `t_test` | `student` / `welch` / `paired` / `lognormal_welch` / `lognormal_t` / `ratio_paired` / `mannwhitney` / `wilcoxon` / `kolmogorov_smirnov` | 两组均值/几何均值/中位数；旧三检验无新参数结果逐字不变 |
+| `one_sample_test` | `t` / `wilcoxon` | 单样本与假设值 `pop_mean`（默认 0）比较；`--param pop_mean=...` |
 | `rank_test` | `mannwhitney` / `kruskal` | 非参数 |
 | `variance_homogeneity` | `levene` / `bartlett` / `fligner` | 方差齐性 |
 | `normality` | `shapiro` / `normaltest` / `anderson` | 正态性 |
@@ -38,11 +39,84 @@ toxlib analysis run --project P --method multiple_comparison \
 | `dose_response` | —— | R 的 drc；`--model` / `--reference` / `--timeout` |
 | `probit` | —— | 急性 probit / LCx（LC50 与 Fieller 95% CI） |
 
-注册表还注册了 `anova`（单因素 ANOVA）、`linear_regression`（线性回归 / 标准曲线）、
-`qpcr_figures`（qPCR 三图）；查完整清单用 `analysis methods`。`analysis run --method`
+注册表还注册了 `anova`（单因素 ANOVA / 重复测量）、`linear_regression`（线性回归 / 标准曲线）、
+`qpcr_figures`（qPCR 三图）；查完整清单用 `analysis methods`。
+
+b-1144 阶段二扩展（全部新参数 opt-in；无新参数的旧请求 result / manifest.params 逐字不变）：
+
+- `t_test`：`--param design=unpaired|paired`、`distribution=normal|lognormal|nonparametric`
+  （缺省检验按组合解析为 welch/paired/lognormal_welch/ratio_paired/mannwhitney/wilcoxon）、
+  `alternative=two-sided|less|greater`、`difference_order=first_minus_second|second_minus_first`、
+  `ci=true`（opt-in：仅显式 ci=true 返回 difference/CI；UI 默认不勾，ci=false 或未传时不返回）、
+  `effect_sizes=true`、`aicc=true`、`residuals=true`、
+  `residual_diagnostics=heteroscedastic,normality`（或 JSON 列表）。新字段：`difference`
+  （含 CI，lognormal/ratio 另给 `ratio/ratio_lower/ratio_upper`）、`geometric_means`、
+  `effect_sizes`（Cohen d / Hedges g / Glass Δ / R²）、`aicc`、`residuals`（分组标签按原始组序；
+  配对差按最终方向 A-B/B-A）、`diagnostics`。
+- `one_sample_test`：`--param test=t|wilcoxon --param pop_mean=<μ₀> [--param alternative=...]
+  [--param effect_sizes=true] [--param aicc=true] [--param residuals=true]`；单组时顶层镜像
+  统计量，多组时结果在 `results`。结果含差值/CI、效应量（Cohen d_z / Hedges g）、AICc、残差诊断。
+- `anova` 重复测量：`--param design=paired`（API 也接受 `matched` 别名）走 RM 路径；受试配对复用
+  `repeated_r.prepare_repeated_rows`（`sample`→`replicate` 列优先，否则行序等 n）。混合模型可处理
+  缺失/不平衡数据（`allow_unbalanced=True`，受试者集合可不一致；无受试者列时仍按行序且须等 n 并给
+  中文错误）。`rm_method=it_depends|glm|mixed`
+  （默认 it_depends：平衡完整用 GLM，缺失/不平衡自动转混合模型）、`assume_sphericity=false`（配
+  `sphericity_correction=gg|hf`）、
+  `rm_post_hoc=true` + `rm_post_hoc_adjust=tukey|holm|bonferroni|sidak|none`、`rm_df=satterthwaite|kenward_roger|asymptotic|legacy`
+  （后两者近似映射 Satterthwaite 并 warning）、`rm_variance=restrict`（其余 warning）、`rm_initial=true`（warning）。
+  GLM 返回 F/df、`uncorrected`、`sphericity.mauchly`、`epsilon_gg/hf`、`ss_*/ms_*`、`post_hoc`、RM 残差与诊断；
+  混合模型经 `repeated_r` 返回 `packages`（实际 R 包版本）、`pairing`、`post_hoc`、`statistic/df_between/df_within/p_value`，
+  缺 R/缺包报 `AnalysisUnavailable`（`E_ANALYSIS_UNAVAILABLE`，中文提示含缺包清单），不静默降级。
+- 未核细节（lognormal/ratio 报告字段、Hedges 精确式、Glass Δ 对照、非参数中位数差 CI、KS Lilliefors、
+  Mauchly/GG/HF 与 RM 默认值、post hoc 细节）均标经验近似（非 Prism 官方确认）；仅参考独立开源实现
+  （不复制源码，参考日期 2026-12-18）：scipy（BSD-3-Clause，https://github.com/scipy/scipy）、
+  statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels）、scikit-posthocs（MIT，
+  https://github.com/maximtrp/scikit-posthocs）、effectsize（MIT，https://github.com/easystats/effectsize）、
+  pingouin（GPL-3.0，仅公式参考，https://github.com/raphaelvallat/pingouin）、rstatix（GPL-2，
+  https://github.com/kassambara/rstatix）、lme4（GPL-2|3，https://github.com/lme4/lme4）、lmerTest
+  （GPL-2，https://github.com/runehaubo/lmerTestR）、pbkrtest（GPL-2，https://github.com/cran/pbkrtest）、
+  emmeans（GPL-2|3，https://github.com/rvlenth/emmeans）；不新增 Python 依赖。`analysis run --method`
 接受任何已注册键，但 CLI 只透传
 `--series / --group-by / --test / --control / --model / --reference / --alpha / --timeout /
 --param`；qPCR 出图走 qPCR 视图，probit 的入口见下。
+
+b-1112 起多重比较可并入 ANOVA 一次运行：`--method anova --param mc_question=all
+--param mc_test=tukey`（`all` 缺省 `mc_test` 随 `equal_var` 联动：true→tukey、false→
+games_howell，显式 `tukey` + `equal_var=false` 不执行并进 `warnings`；`control` 须
+`equal_var` 为真，`--param mc_control=<组名>` 留空 = 第一组）。结果顶层多
+`multiple_comparisons`，失败只进 `warnings`。独立 `--method multiple_comparison`
+仍可用（GUI 左侧不再列出它，`library=false`）。
+
+b-1149 起新增图规格 / 格式 / 显著性 / 自动图参数（opt-in，旧请求逐字不变；CLI 用
+`--param K=<JSON>` 传入）：`graph_specs`（按逻辑图名 `method`/`figure` 的 `toxlib.graph/1`
+规格，写入 `manifest.graph_specs`）、`format_graph`、`format_axes`、`format_pairwise`、
+`format_cld`、`cld_sort=legacy|semantic`（自研 CLD 语义排序 opt-in）、`auto_graphs`
+（`true` 或 `{"residual_plot":true,"qq_plot":true,"difference_ci":true,
+"regression_residuals":true}`；显示残差 / QQ / ANOVA 差异 CI / 回归残差图，缺数据降级
+warning）。CLI 仅在显式 `auto_graphs` 时把多图落成 `figures/<名>.svg`（方法图为 `method`），
+不改变既有 CLI 多图通道行为。受控重绘走 API `POST /api/analysis/rerender`
+（`{path, analysis_id, analysis_id_new?, graph_specs?, format_*, ...}`）：不重算统计
+（新 `stats.json` 是源逐字拷贝）、不覆写旧目录、写新 `analysis_id` 并回读同形结果。
+
+b-1153 起 GUI 结果页（`#view-analysis-result`）接入阶段三后端契约：工具栏 6 个入口
+（Format Graph / Format Axes / Format Pairwise / Format CLD / Change Graph Type /
+Create New Graph）+ 4 个自动图开关（`residual_plot` / `qq_plot` / `difference_ci` /
+`regression_residuals`）。对话框字段全部来自 `graph_meta_schema.mjs` 单一真源；Apply 调
+`POST /api/analysis/rerender`，顶层只允许 `path` / `analysis_id` / `analysis_id_new` /
+`params` + `graph_specs` / `format_graph` / `format_axes` / `format_pairwise` /
+`format_cld` / `cld_sort` / `auto_graphs` / `p_style` / `p_digits` / `alpha`（未知键如
+`test` 返回 `E_SCHEMA_INVALID` 且不写新目录；成功写新 analysis_id，旧目录 sha256 不变，
+错误时界面保留当前结果）。Create/Change 只开放已核 Column 三子类型、XY 基础与
+`legacy_alias` 渲染目标，未核族/未核 plot 占位禁用并标经验近似；Pairwise/CLD 只在本结果
+有 pairs / letters 且方法支持图上标注时可点。自动图图题来自 `options.json`
+`analysis.figure.captions`（残差图 / Q-Q 图 / 差异置信区间图 / 回归残差图），缺数据只写
+warning 不造图。b-1155 起 rerender 的 `auto_graphs` 与源 `params.auto_graphs` 逐键合并：
+线性回归等无图源分析显式开启 `regression_residuals` 会落
+`figures/regression_residuals.svg`（缺残差/失败写 warning、不静默）；对应键 `false` 的源
+自动图不重绘/不出现在新结果；结果页自动图开关对不可产出项禁用并显示原因，Apply 后请求键
+未产出时状态栏提示 warning 且保留当前结果。分析对话框/术语定义的参考标注在 UI 层
+折叠为 `<details>`「开源参考（N）」，项目名为点击跳转 GitHub 的链接（数据仍为项目名 +
+URL + license + 参考日期 2026-12-18）。
 
 统计方法的输出在 `data` 里（统计量、p 值、检验名）；除 `describe` 外通常还带
 柱状图 SVG（`figure`）。
@@ -74,7 +148,13 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
   解析函数是 `r_engine.locate_rscript()`。
 - 每次分析先跑一个**依赖探针**：Rscript 找得到但 `library(drc)` 失败 → 抛
   `AnalysisUnavailable`，CLI 归 `E_ANALYSIS_UNAVAILABLE`（退 1），**不是** `E_ANALYSIS_FAILED`。
-  按 `references/troubleshooting.md` 的「R / drc」一节处理。
+  按 `references/troubleshooting.md` 的「R 与目标 R 包」一节处理。
+- 目标 R 包（b-1140，安装器 / updater 自动装，不 pin 版本，记录实际版本）：
+  `drc`、`lme4`、`pbkrtest`、`lmerTest`、`emmeans`（+ `estimability` 随闭包）。
+  `r_engine.probe_packages()` 逐个探测并返回实际版本；混合模型（REML lmer +
+  lmerTest Satterthwaite / pbkrtest KRmodcomp + emmeans post hoc）的 R 桥在
+  `adapters/analysis/repeated_r.py`，已由 2c-stats-ui（b-1144）接入 ANOVA 的
+  `design=paired` + `rm_method=mixed|it_depends` 路径。
 
 ### 急性 probit / LC50
 

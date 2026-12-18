@@ -379,7 +379,7 @@ struct PathRow: View {
 struct InstallerWizardView: View {
     @ObservedObject var model: InstallerWizardModel
 
-    private let stepLabels = ["安装包", "Python 3.12", "R + drc", "薄壳 .app", "CLI shim", "skill"]
+    private let stepLabels = ["安装包", "Python 3.12", "R + 目标包", "薄壳 .app", "CLI shim", "skill"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

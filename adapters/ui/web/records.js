@@ -81,8 +81,21 @@ import {
   loadQpcrDesign,
   loadQpcrExperimentStates,
 } from './qpcr_entry.mjs';
+/* b-1109：LC50 录入迁入实验记录表单，复用 probit_entry.mjs 纯变换与结果标签页。 */
+import {
+  addWideRow,
+  buildProbitParams,
+  collectWideTable,
+  defaultWideTable,
+  expandToLongRows,
+  lc50ParamsOf,
+  removeWideRow,
+  validateProbitInput,
+  wideTableFromRows,
+} from './probit_entry.mjs';
+import { resultTabKey, resultTabOpenOptions, resultTabTitle } from './analysis.js';
 
-const KINDS = ['general', 'rna', 'qpcr'];
+const KINDS = ['general', 'rna', 'qpcr', 'lc50'];
 const COLUMNS = [
   ['group', 'records.rows.group'],
   ['series', 'records.rows.series'],
@@ -117,6 +130,8 @@ const state = {
   rnaGrid: null,
   /* b-638：qPCR 录入面板状态（导入 → compute → 保存为实验记录）。 */
   qpcr: null,
+  /* b-1109：LC50 两块宽表录入面板状态（kind=lc50）。 */
+  lc50: null,
   /* b-737：酶标仪读数导入弹层状态（parse 预览 → commit 写入实验记录）。 */
   instrument: null,
   /* b-638：编辑 qPCR 记录时保留原长表，元信息修订原样写回（revise 不收 qpcr_results）。 */
@@ -277,6 +292,12 @@ function applyExperimentGrid(host, expId, info) {
     };
     state.qpcr = Object.assign(createEntryState(), kept, { experiment: expId });
   }
+  if (state.lc50) {
+    /* b-1109：换实验按新设计组重建宽表列；保留 series 名 / 对数底 / LC 水平偏好。 */
+    state.lc50 = Object.assign({}, state.lc50, {
+      model: defaultWideTable(info.groups, { rowCount: lc50RowCount(info.groups) }),
+    });
+  }
   syncGridControls(host);
   renderGrid(host);
   markGridDirty(host);
@@ -334,17 +355,20 @@ function syncKindPanels(host) {
   const kind = kindSelect.value;
   const rna = kind === 'rna';
   const qpcr = kind === 'qpcr';
-  const grid = !rna && !qpcr;
+  const lc50 = kind === 'lc50';
+  const grid = !rna && !qpcr && !lc50;
   const gridWrap = host.$('records-grid-wrap');
   const advanced = host.$('records-grid-advanced');
   const rnaWrap = host.$('records-rna-wrap');
   const qpcrWrap = host.$('records-qpcr-wrap');
+  const lc50Wrap = host.$('records-lc50-wrap');
   const preprocessWrap = host.$('records-preprocess-wrap');
   if (gridWrap) gridWrap.hidden = !grid;
   if (advanced) advanced.hidden = !grid;
   if (preprocessWrap) preprocessWrap.hidden = !grid;
   if (rnaWrap) rnaWrap.hidden = !rna;
   if (qpcrWrap) qpcrWrap.hidden = !qpcr;
+  if (lc50Wrap) lc50Wrap.hidden = !lc50;
   if (rna) renderRnaGrid(host);
   if (qpcr) {
     const expSelect = host.$('records-form-experiment');
@@ -361,6 +385,10 @@ function syncKindPanels(host) {
     }
     renderQpcrPanel(host);
     ensureQpcrPanelData(host);
+  }
+  if (lc50) {
+    if (!state.lc50) state.lc50 = createLc50State([]);
+    renderLc50Panel(host);
   }
 }
 
@@ -484,6 +512,229 @@ function setupRnaPanel(host) {
     kindSelect.addEventListener('change', () => syncKindPanels(host));
   }
   syncKindPanels(host);
+}
+
+/* ── b-1109：LC50 两块宽表录入面板（从急性视图弹窗迁入记录表单） ─────────
+ * 纯变换全部复用 probit_entry.mjs（宽表 → 7 列长表 / 校验 / params 组装）；
+ * 这里只做记录表单内的面板渲染与状态。保存生成 kind=lc50 记录并跑 probit 分析。 */
+
+/* 提交前校验的中文文案（code 由 probit_entry.mjs 的 validateProbitInput 给）。 */
+const LC50_ISSUE_TEXT = {
+  probit_series_required: 'shell.acute.probit_series_required',
+  probit_series_same: 'shell.acute.probit_series_same',
+  probit_dose_invalid: 'shell.acute.probit_dose_invalid',
+  probit_dose_duplicate: 'shell.acute.probit_dose_duplicate',
+  probit_cell_not_count: 'shell.acute.probit_cell_not_count',
+  probit_tested_required: 'shell.acute.probit_tested_required',
+  probit_tested_positive: 'shell.acute.probit_tested_positive',
+  probit_dead_exceeds: 'shell.acute.probit_dead_exceeds',
+  probit_need_three_doses: 'shell.acute.probit_need_three_doses',
+};
+
+function lc50IssueText(issue) {
+  const base = msg(LC50_ISSUE_TEXT[issue.code] || 'shell.acute.probit_incomplete');
+  if (issue.code === 'probit_need_three_doses' && issue.count !== undefined) {
+    return msg('acute.l363_0', { base: base, count: issue.count });
+  }
+  if (issue.dose !== undefined && issue.dose !== null && issue.dose !== '') {
+    return msg('acute.l366_0', { base: base, dose: issue.dose });
+  }
+  return base;
+}
+
+/* 行数默认取组内受试数（animals_per_group）；取不到回落到 1。 */
+function lc50RowCount(groups) {
+  for (const group of groups || []) {
+    const dose = Number(group && group.dose);
+    const count = parseInt(group && group.animals_per_group, 10);
+    if (Number.isFinite(dose) && dose > 0 && Number.isInteger(count) && count > 0) return count;
+  }
+  return 1;
+}
+
+function createLc50State(groups) {
+  return {
+    model: defaultWideTable(groups || [], { rowCount: lc50RowCount(groups) }),
+    ntestedSeries: term('acute.probit_ntested', '受试数'),
+    ndeadSeries: term('acute.probit_ndead', '死亡数'),
+    logBase: 10,
+    level: 0.5,
+  };
+}
+
+function lc50Field(labelText, control, hintText) {
+  const wrap = node('div', 'field');
+  const labelEl = node('label', null, labelText);
+  if (control.id) labelEl.htmlFor = control.id;
+  wrap.appendChild(labelEl);
+  wrap.appendChild(control);
+  if (hintText) wrap.appendChild(node('p', hintText, 'hint'));
+  return wrap;
+}
+
+function renderLc50Table(host, container, titleText, kind) {
+  if (!container || !state.lc50) return;
+  container.innerHTML = '';
+  container.appendChild(node('h4', null, titleText));
+  const model = state.lc50.model;
+  if (!model.columns.length) {
+    container.appendChild(node('p', msg('acute.l461_0'), 'hint'));
+    return;
+  }
+  const table = node('table', 'data-table probit-table');
+  const thead = node('thead');
+  const headRow = node('tr');
+  headRow.appendChild(node('th', null, '#'));
+  model.columns.forEach((column) => {
+    headRow.appendChild(node('th', null, `${column.dose}${column.unit ? ` ${column.unit}` : ''}`));
+  });
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+  const tbody = node('tbody');
+  model.rows.forEach((row, rowIndex) => {
+    const tr = node('tr');
+    tr.appendChild(node('th', null, String(rowIndex + 1)));
+    model.columns.forEach((column, colIndex) => {
+      const td = node('td');
+      const input = node('input');
+      input.type = 'number';
+      input.min = '0';
+      input.step = '1';
+      input.dataset.probit = kind;
+      input.setAttribute('aria-label', msg('acute.l484_0', { titleText: titleText, dose: column.dose }));
+      input.value = row[kind][colIndex] == null ? '' : String(row[kind][colIndex]);
+      input.addEventListener('input', () => {
+        row[kind][colIndex] = input.value;
+        updateLc50Preview(host);
+      });
+      td.appendChild(input);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  container.appendChild(table);
+}
+
+function renderLc50Panel(host) {
+  if (!state.lc50) return;
+  const stateLc50 = state.lc50;
+  const head = host.$('records-lc50-head');
+  if (head) {
+    head.innerHTML = '';
+    const ntestedSeries = node('input');
+    ntestedSeries.id = 'records-lc50-ntested-series';
+    ntestedSeries.value = stateLc50.ntestedSeries;
+    ntestedSeries.addEventListener('input', () => {
+      stateLc50.ntestedSeries = ntestedSeries.value;
+      updateLc50Preview(host);
+    });
+    head.appendChild(lc50Field(
+      `${term('acute.probit_ntested', '受试数')}名称`,
+      ntestedSeries,
+      msg('acute.l552_0'),
+    ));
+
+    const ndeadSeries = node('input');
+    ndeadSeries.id = 'records-lc50-ndead-series';
+    ndeadSeries.value = stateLc50.ndeadSeries;
+    ndeadSeries.addEventListener('input', () => {
+      stateLc50.ndeadSeries = ndeadSeries.value;
+      updateLc50Preview(host);
+    });
+    head.appendChild(lc50Field(
+      `${term('acute.probit_ndead', '死亡数')}名称`,
+      ndeadSeries,
+      msg('acute.l565_0'),
+    ));
+
+    const logBase = node('select');
+    logBase.id = 'records-lc50-log-base';
+    const logBaseValues = ['10', 'e'];
+    const currentLogBase = String(stateLc50.logBase);
+    if (!logBaseValues.includes(currentLogBase)) logBaseValues.unshift(currentLogBase);
+    logBaseValues.forEach((value) => {
+      const option = node('option', null, opt('acute.scale', value, value));
+      option.value = value;
+      logBase.appendChild(option);
+    });
+    logBase.value = String(stateLc50.logBase);
+    logBase.addEventListener('change', () => {
+      stateLc50.logBase = logBase.value;
+    });
+    head.appendChild(lc50Field(term('acute.probit_log_base', '对数底'), logBase));
+
+    const level = node('input');
+    level.id = 'records-lc50-level';
+    level.type = 'number';
+    level.min = '0';
+    level.max = '1';
+    level.step = '0.05';
+    level.value = String(stateLc50.level);
+    level.addEventListener('input', () => {
+      stateLc50.level = level.value;
+    });
+    head.appendChild(lc50Field(
+      term('acute.probit_level', 'LC 水平'),
+      level,
+      msg('acute.probit_level_hint'),
+    ));
+  }
+  renderLc50Table(
+    host,
+    host.$('records-lc50-ntested-host'),
+    `${term('acute.probit_ntested', '受试数')}表`,
+    'ntested',
+  );
+  renderLc50Table(
+    host,
+    host.$('records-lc50-ndead-host'),
+    `${term('acute.probit_ndead', '死亡数')}表`,
+    'ndead',
+  );
+  updateLc50Preview(host);
+}
+
+function updateLc50Preview(host) {
+  if (!state.lc50) return;
+  const preview = host.$('records-lc50-preview');
+  if (preview) {
+    const parts = collectWideTable(state.lc50.model)
+      .filter((cell) => cell.testedFilled > 0 || cell.deadFilled > 0)
+      .map((cell) => `${cell.dose}${cell.unit ? ` ${cell.unit}` : ''}：`
+        + msg('acute.l630_0', { ntested: cell.ntested, ndead: cell.ndead }));
+    preview.textContent = parts.length
+      ? msg('acute.l632_0', { join: parts.join('；') })
+      : msg('acute.l633_0');
+  }
+  const message = host.$('records-lc50-message');
+  if (message) {
+    const issues = validateProbitInput(state.lc50.model, {
+      ntestedSeries: state.lc50.ntestedSeries,
+      ndeadSeries: state.lc50.ndeadSeries,
+    });
+    message.textContent = issues.length ? issues.map(lc50IssueText).join('；') : '';
+    message.className = 'muted' + (issues.length ? ' error' : '');
+  }
+}
+
+function setupLc50Panel(host) {
+  const addRow = host.$('records-lc50-add-row');
+  const delRow = host.$('records-lc50-del-row');
+  if (addRow) {
+    addRow.addEventListener('click', () => {
+      if (!state.lc50) return;
+      state.lc50.model = addWideRow(state.lc50.model);
+      renderLc50Panel(host);
+    });
+  }
+  if (delRow) {
+    delRow.addEventListener('click', () => {
+      if (!state.lc50) return;
+      state.lc50.model = removeWideRow(state.lc50.model);
+      renderLc50Panel(host);
+    });
+  }
 }
 
 /* ── b-638：qPCR 结果录入面板（导入 → compute → 保存为实验记录）──────
@@ -1009,6 +1260,7 @@ function closeForm(host) {
   state.activeTable = 0;
   state.rnaGrid = null;
   state.qpcr = null;
+  state.lc50 = null;
   state.editingRows = null;
   state.formVariables = [];
   state.formFormulas = [];
@@ -1836,6 +2088,20 @@ async function openForm(host, detail, preferredKind) {
       <p id="records-qpcr-status" class="edit-status" role="status" hidden></p>
       <p id="records-qpcr-summary" class="hint"></p>
     </div>
+    <div class="field" id="records-lc50-wrap" hidden>
+      <label id="records-lc50-title"></label>
+      <p class="hint" id="records-lc50-hint"></p>
+      <div class="row" id="records-lc50-head"></div>
+      <p class="hint" id="records-lc50-rule"></p>
+      <div id="records-lc50-ntested-host" class="record-lc50-table-host"></div>
+      <div id="records-lc50-ndead-host" class="record-lc50-table-host"></div>
+      <div class="row">
+        <button type="button" id="records-lc50-add-row" class="secondary mini-btn"></button>
+        <button type="button" id="records-lc50-del-row" class="secondary mini-btn"></button>
+      </div>
+      <p id="records-lc50-preview" class="hint"></p>
+      <p id="records-lc50-message" class="muted"></p>
+    </div>
     <details id="records-grid-advanced" class="record-grid-advanced">
       <summary id="records-grid-advanced-title"></summary>
       <div class="field">
@@ -1926,6 +2192,12 @@ async function openForm(host, detail, preferredKind) {
   $('#records-qpcr-tech-agg').nextElementSibling.textContent = message(host, 'qpcr.tech_agg');
   $('#records-qpcr-import').textContent = label(host, 'qpcr.import_data');
   $('#records-qpcr-compute').textContent = label(host, 'qpcr.compute');
+  /* b-1109：LC50 两块宽表录入面板文案。 */
+  $('#records-lc50-title').textContent = label(host, 'records.lc50.title');
+  $('#records-lc50-hint').textContent = msg('acute.l597_0');
+  $('#records-lc50-rule').textContent = msg('acute.l597_0');
+  $('#records-lc50-add-row').textContent = label(host, 'acute.l604_0');
+  $('#records-lc50-del-row').textContent = label(host, 'acute.l610_0');
   /* b-667：macOS 上原生弹窗可能不可用；保留可编辑路径兜底。b-794：收进默认收起的「高级」。 */
   const importPathField = $('#records-qpcr-import-path');
   if (importPathField) {
@@ -2047,6 +2319,21 @@ async function openForm(host, detail, preferredKind) {
         && editing.qpcr_results.spec.calibrator_groups) || [];
     state.qpcr.calibrator = calibrators[0] || '';
   }
+  /* b-1109：LC50 面板状态。编辑 kind=lc50 记录时从已存长表还原两块宽表，
+     并从记录顶层 lc50 对象回填对数底 / LC 水平（b-1109 attempt-2；旧记录缺字段
+     回落默认 10 / 0.5）；新建 / 其他 kind 按实验设计组造空表。 */
+  state.lc50 = createLc50State(designInfo.groups);
+  if (editing && (editing.record.kind || '') === 'lc50') {
+    const savedParams = lc50ParamsOf(editing.record.lc50);
+    const restored = wideTableFromRows(editing.rows || []);
+    state.lc50 = {
+      model: restored.model.columns.length ? restored.model : state.lc50.model,
+      ntestedSeries: restored.ntestedSeries || term('acute.probit_ntested', '受试数'),
+      ndeadSeries: restored.ndeadSeries || term('acute.probit_ndead', '死亡数'),
+      logBase: savedParams.logBase,
+      level: savedParams.level,
+    };
+  }
   box.hidden = false;
   if (editing) {
     const record = editing.record;
@@ -2098,6 +2385,7 @@ async function openForm(host, detail, preferredKind) {
   setupGrid(host);
   setupQpcrPanel(host);
   setupRnaPanel(host);
+  setupLc50Panel(host);
   renderPreprocess(host);
   schedulePreprocess(host, true);
 }
@@ -4063,6 +4351,18 @@ function resetFormAfterSave(host) {
     setQpcrStatus(host, '', false);
     renderQpcrPanel(host);
   }
+  if (state.lc50) {
+    /* b-1109：保存后保留 series 名 / 对数底 / LC 水平偏好，清空宽表格子。 */
+    const groupsInfo = state.experimentDesigns.get(
+      `${host.app.state.project || ''}\u0000${state.gridExperiment || ''}`,
+    );
+    state.lc50 = Object.assign({}, state.lc50, {
+      model: defaultWideTable((groupsInfo && groupsInfo.groups) || [], {
+        rowCount: lc50RowCount((groupsInfo && groupsInfo.groups) || []),
+      }),
+    });
+    renderLc50Panel(host);
+  }
   state.formTables.forEach((table) => {
     const grid = table.grid;
     grid.value = clearGridData(grid.value);
@@ -4094,6 +4394,16 @@ function resetFormAfterSave(host) {
   focusGridCell(host, state.grid.focus);
 }
 
+function openLc50Result(host, analysisId, recordId) {
+  const key = resultTabKey('probit', [recordId]);
+  const title = resultTabTitle(term('acute.probit', 'LC50分析'), 'probit 输入');
+  const tabs = host.shell && Array.isArray(host.shell.tabs) ? host.shell.tabs : [];
+  host.activateView('analysis-result', {
+    ...resultTabOpenOptions(tabs, key, title),
+    analysisId,
+  });
+}
+
 async function saveForm(host) {
   const app = host.app;
   const save = host.$('records-form-save');
@@ -4106,6 +4416,7 @@ async function saveForm(host) {
   let tablesPayload = null;
   const kindValue = host.$('records-form-kind').value || 'general';
   const isQpcr = kindValue === 'qpcr';
+  const isLc50 = kindValue === 'lc50';
   if (isQpcr) {
     /* b-638：qPCR 记录由计算结果生成（服务端把 qpcr_results 转长表）；
        不给 rows——两者同时给会被服务端拒绝。 */
@@ -4131,6 +4442,29 @@ async function saveForm(host) {
     rows = rnaGridToRows(state.rnaGrid);
     if (!rows.length) {
       setFormStatus(host, message(host, 'records.msg.rna_empty'), true);
+      return;
+    }
+  } else if (isLc50) {
+    /* b-1109：LC50 记录由两块宽表按列求和展开成 7 列长表；提交后跑 probit 分析。 */
+    if (!state.lc50) state.lc50 = createLc50State([]);
+    if (!state.lc50.model.columns.length) {
+      setFormStatus(host, msg('acute.l461_0'), true);
+      return;
+    }
+    const issues = validateProbitInput(state.lc50.model, {
+      ntestedSeries: state.lc50.ntestedSeries,
+      ndeadSeries: state.lc50.ndeadSeries,
+    });
+    if (issues.length) {
+      setFormStatus(host, issues.map(lc50IssueText).join('；'), true);
+      return;
+    }
+    rows = expandToLongRows(state.lc50.model, {
+      ntestedSeries: state.lc50.ntestedSeries,
+      ndeadSeries: state.lc50.ndeadSeries,
+    });
+    if (!rows.length) {
+      setFormStatus(host, msg('acute.l597_0'), true);
       return;
     }
   } else if (state.formTables.length > 1) {
@@ -4194,6 +4528,14 @@ async function saveForm(host) {
     setFormStatus(host, message(host, 'records.msg.experiment_required'), true);
     return;
   }
+  const lc50Params = isLc50 ? buildProbitParams({
+    ntestedSeries: state.lc50.ntestedSeries,
+    ndeadSeries: state.lc50.ndeadSeries,
+    doseColumn: 'group',
+    logBase: state.lc50.logBase,
+    level: state.lc50.level,
+    figure: true,
+  }) : null;
   const notesRaw = host.$('records-form-notes').value.trim();
   const notesValue = kindValue === 'rna' && state.rnaGrid
     ? [msg('records.l4190_0', { source: state.rnaGrid.source || term('records.l4190_90') })].concat(notesRaw ? [notesRaw] : []).join('；')
@@ -4229,6 +4571,14 @@ async function saveForm(host) {
       samples: state.formRefSamples.slice(),
     },
   };
+  /* b-1109 attempt-2：LC50 录入参数随 kind=lc50 记录落盘（顶层 lc50 对象）；
+     其他 kind 不写该键。 */
+  if (isLc50) {
+    payload.lc50 = {
+      log_base: lc50Params.log_base,
+      level: lc50Params.level,
+    };
+  }
   /* b-836：变量 / 公式随记录保存（空行丢弃；空数组表示清空）。 */
   const preprocess = preprocessSavePayload();
   payload.variables = preprocess.variables;
@@ -4265,16 +4615,46 @@ async function saveForm(host) {
       experiment: body.experiment,
       action: editingId ? 'revise' : 'add',
     });
+    const savedId = result && result.data ? result.data.record_id : null;
     if (editingId) closeForm(host);
     else resetFormAfterSave(host);
     state.refMaps = null;
     await loadList(host);
-    if (editingId) {
-      const newId = result && result.data && result.data.record_id;
-      if (newId) await openDetail(host, newId);
-      app.showStatus(message(host, 'records.msg.revised'), false);
+    /* b-1109：LC50 记录保存后立刻跑 probit（logBase / level 取自录入面板），
+       结果开新标签页；分析失败不影响记录已落盘。 */
+    let analysisData = null;
+    let analysisError = '';
+    if (isLc50 && savedId) {
+      try {
+        const run = await app.api('/api/analysis/run', app.postOptions({
+          path: app.state.project,
+          exp: body.experiment,
+          method: 'probit',
+          record_ids: [savedId],
+          params: lc50Params,
+        }));
+        analysisData = (run && run.data) || {};
+      } catch (err) {
+        analysisError = err.message || '';
+      }
+    }
+    if (isLc50 && analysisData && analysisData.analysis_id) {
+      openLc50Result(host, analysisData.analysis_id, savedId);
+      app.showStatus(msg('acute.l722_0', { analysis_id: analysisData.analysis_id }), false);
+    } else if (editingId) {
+      if (savedId) await openDetail(host, savedId);
+      if (analysisError) {
+        app.showStatus(msg('records.lc50.analysis_failed', { message: analysisError }), true);
+      } else {
+        app.showStatus(message(host, 'records.msg.revised'), false);
+      }
     } else {
-      app.showStatus(message(host, 'records.msg.saved'), false);
+      app.showStatus(
+        analysisError
+          ? msg('records.lc50.analysis_failed', { message: analysisError })
+          : message(host, 'records.msg.saved'),
+        false,
+      );
     }
   } catch (err) {
     setFormStatus(
@@ -4817,12 +5197,8 @@ export function renderRecordsView(host, preferredKind) {
   ensure(host);
   return loadList(host).then(() => {
     /* b-639：从「实验记录」的子项进入（RNA 测量录入 / qPCR 结果录入）时，
-       加载列表后直接打开对应录入面板；普通入口保持列表。 */
-    /* b-773：LC50 结果录入复用急性视图的两块宽表面板（probit_entry.mjs 纯变换），
-       提交后可关联一篇实验记录；落盘仍是 kind=general 的普通记录。 */
-    if (preferredKind === 'lc50') {
-      return host.acuteView.openProbitEntry(host, { onDone: () => loadList(host) });
-    }
+       加载列表后直接打开对应录入面板；普通入口保持列表。
+       b-1109：LC50 录入迁入记录表单的 kind=lc50 面板，lc50_entry 树子项已移除。 */
     if (preferredKind) return openForm(host, null, preferredKind);
     return undefined;
   });

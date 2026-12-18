@@ -45,8 +45,9 @@ registerView({
   tree: {
     kind: 'records_entry',
     /* b-639：实验记录节点的两个录入子项与主入口共用本视图；activate 把节点的
-       recordKind（rna / qpcr）带进标签页，记录视图据此直接打开对应录入面板。 */
-    kinds: ['rna_entry', 'qpcr_entry', 'lc50_entry'],
+       recordKind（rna / qpcr）带进标签页，记录视图据此直接打开对应录入面板。
+       b-1109：LC50 录入迁入记录表单（kind=lc50 面板），lc50_entry 别名移除。 */
+    kinds: ['rna_entry', 'qpcr_entry'],
     activate(node, host) {
       /* 入口挂在实验节点下（b-583）：先切到该实验再打开本视图，
          列表据此按实验过滤（照 RNA 视图的 activate 形态）。 */

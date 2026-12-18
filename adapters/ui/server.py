@@ -460,7 +460,7 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_UPDATE_CHECKSUM": "重试（先删下载缓存）",
     "E_UPDATE_ARCHIVE": "换一个安装包或联系发布者",
     "E_UPDATE_INSTALL": "重试；失败时看输出面板",
-    "E_UPDATE_ROLLBACK": "手动把旧版从 -versions 目录移回",
+    "E_UPDATE_ROLLBACK": "手动从 <安装根>/.toxlib-update/backup/ 恢复旧文件",
     "E_UPDATE_NOT_INSTALLED": "打开安装器完成首次安装",
     "E_UPDATE_STAGED": "打开「关于」点「立即更新」准备新版本",
     # b-672：CLI 在 app 运行时拒绝就地换目录。
@@ -3949,9 +3949,11 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
         raise
 
     try:
-        from adapters.analysis import run_analysis
+        from adapters.analysis import run_analysis, run_analysis_composed
 
-        result = run_analysis(
+        # b-1112：ANOVA 选了多重比较（params.mc_question=all/control）时，用同一批
+        # rows 组合执行并合并进 result_data["multiple_comparisons"]；不选时逐字不变。
+        result, composed_params = run_analysis_composed(
             AnalysisRequest(method=method, rows=stats["rows"], params=run_params)
         )
     except (UnknownAnalysis, AnalysisRequestInvalid) as exc:
@@ -4004,13 +4006,28 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
             )
 
     result_figure = result.figure
-    if extra_figure:
+    if extra_figure or figures:
         merged = dict(figures or {})
-        if result.figure:
-            merged["method"] = result.figure
-        merged[figure_type] = extra_figure
+        if result_figure:
+            merged["method"] = result_figure
+        if extra_figure:
+            merged[figure_type] = extra_figure
         figures = merged
         result_figure = None
+
+    # b-1149：可选图规格进 manifest.graph_specs；未传不写（旧 manifest 逐字不变）。
+    graph_specs_value = None
+    if params.get("graph_specs"):
+        try:
+            from adapters.analysis.graph_meta import (
+                GraphSpecInvalid,
+                validate_graph_specs,
+            )
+
+            graph_specs_value = validate_graph_specs(params.get("graph_specs"))
+        except GraphSpecInvalid as exc:
+            _analysis_job_finish(job_id, "failed", {"status": "error", "message": str(exc)})
+            raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
 
     try:
         with _write_session(path) as (write_root, _store):
@@ -4021,7 +4038,9 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
                 method_version=result.version,
                 experiment=wanted_exp,
                 record_ids=record_ids,
-                params=params,
+                # b-1112：ANOVA 组合多重比较时落规范化后的 mc_* 参数；其余方法仍按
+                # 用户原始 params 落盘（不把 qpcr raw_files 等运行期键写进 manifest）。
+                params=composed_params if method == "anova" else params,
                 data=result_data,
                 figure=result_figure,
                 figures=figures,
@@ -4030,6 +4049,7 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
                 # 产生的跨表按列序号回退警告（preprocess_warnings）。两者来源不同、
                 # 互不包含，故不重复计入；manifest 落盘后 /api/analysis/read 才能读回。
                 warnings=list(result.warnings) + preprocess_warnings + plot_warnings,
+                graph_specs=graph_specs_value,
             )
     except AnalysisStorageError as exc:
         _analysis_job_finish(job_id, "failed", {"status": "error", "message": str(exc)})
@@ -4126,6 +4146,119 @@ def analysis_read(query: dict[str, list[str]]) -> tuple[Any, list]:
         ) from None
     except AnalysisIntegrityError as exc:
         raise ApiError("E_ANALYSIS_INTEGRITY", str(exc)) from None
+    except AnalysisStorageError as exc:
+        raise ApiError("E_ANALYSIS_STORAGE", str(exc)) from None
+
+
+# b-1151：rerender 顶层允许键 = 元字段 + 图规格/格式/标注白名单；白名单外一律
+# E_SCHEMA_INVALID（含 test/method 等统计口径键，不落新目录）。
+_ANALYSIS_RERENDER_ALLOWED_KEYS = frozenset(
+    {
+        "path",
+        "analysis_id",
+        "analysis_id_new",
+        "params",
+        "graph_specs",
+        "format_graph",
+        "format_axes",
+        "format_pairwise",
+        "format_cld",
+        "cld_sort",
+        "auto_graphs",
+        "p_style",
+        "p_digits",
+        "alpha",
+    }
+)
+
+
+def analysis_rerender(payload: dict) -> tuple[Any, list]:
+    """``POST /api/analysis/rerender``：受控重绘（b-1149）。
+
+    payload::
+
+        {
+          "path": "<项目根>",
+          "analysis_id": "<既有 analysis_id，必填>",
+          "analysis_id_new": "<新 id，可选；缺省自动生成；不能与源相同>",
+          "graph_specs": {...},          # 可选：按逻辑图名的 toxlib.graph/1 规格
+          "format_graph": {...}, "format_axes": {...},
+          "format_pairwise": {...}, "format_cld": {...},
+          "cld_sort": "legacy|semantic", "auto_graphs": true|{...},
+          "p_style": "gp|apa|nejm", "p_digits": 4
+        }
+
+    语义：**不重算统计**（新 ``stats.json`` 是源 ``stats.json`` 的逐字拷贝，只从记录
+    重新投影绘图输入）、**不覆写旧目录**（旧产物 sha256 不变），按新规格重绘后写入
+    新 ``analysis/<新 id>/``；响应与 ``/api/analysis/read`` 同形，并附
+    ``figure_names`` 与 ``rerendered_from``。顶层或内层 ``params`` 出现白名单外键
+    （含 ``test`` / ``method`` 等统计口径键）抛 ``E_SCHEMA_INVALID`` 且不写新目录。
+    """
+    from adapters.analysis.graph_meta import GraphSpecInvalid
+    from adapters.analysis.storage import (
+        AnalysisNotFoundError,
+        AnalysisStorageError,
+        validate_analysis_id,
+    )
+
+    analysis_id = payload.get("analysis_id")
+    if not isinstance(analysis_id, str) or not analysis_id.strip():
+        raise ApiError("E_USAGE", "rerender 需要 analysis_id")
+    unknown_keys = sorted(
+        str(key) for key in set(payload) - _ANALYSIS_RERENDER_ALLOWED_KEYS
+    )
+    if unknown_keys:
+        raise ApiError(
+            "E_SCHEMA_INVALID",
+            f"rerender 不接受这些参数：{unknown_keys}"
+            "（只接受图规格/格式/标注类覆盖，拒绝 test 等统计口径键）",
+        )
+    root = _root(payload.get("path"))
+    try:
+        validate_analysis_id(analysis_id)
+    except AnalysisStorageError as exc:
+        raise ApiError("E_USAGE", str(exc)) from None
+
+    overrides: dict[str, Any] = {}
+    nested = payload.get("params")
+    if isinstance(nested, dict):
+        overrides.update(nested)
+    for key in (
+        "graph_specs",
+        "format_graph",
+        "format_axes",
+        "format_pairwise",
+        "format_cld",
+        "cld_sort",
+        "auto_graphs",
+        "p_style",
+        "p_digits",
+        "alpha",
+    ):
+        if key in payload and payload.get(key) is not None:
+            overrides[key] = payload.get(key)
+    # 图规格也可由顶层 graph_specs 提供；嵌套 params 里的同名键优先。
+    new_id = payload.get("analysis_id_new")
+    if new_id is not None and not isinstance(new_id, str):
+        raise ApiError("E_USAGE", "analysis_id_new 必须是字符串")
+
+    try:
+        from adapters.analysis.rerender import rerender_analysis
+
+        with _write_session(payload.get("path")) as (write_root, _store):
+            return (
+                rerender_analysis(
+                    write_root,
+                    analysis_id,
+                    overrides,
+                    new_analysis_id=str(new_id) if new_id else None,
+                ),
+                [],
+            )
+    except GraphSpecInvalid as exc:
+        raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
+    except AnalysisNotFoundError as exc:
+        raise ApiError("E_NOT_FOUND", str(exc)) from None
     except AnalysisStorageError as exc:
         raise ApiError("E_ANALYSIS_STORAGE", str(exc)) from None
 
@@ -8576,7 +8709,8 @@ def experiment_record(
     if payload.get("kind") == "qpcr":
         data["qpcr_results"] = qpcr_rows_to_result(rows)
     # b-773：反查「谁引用了本篇记录」（refs.records）——实验记录详情据此显示
-    # 「关联结果录入」，让结果录入不孤立。只读扫描，不改任何文件。
+    # 「关联结果录入」，让结果录入不孤立。b-1109 起 LC50 录入迁入记录表单、不再写
+    # refs.records；该只读反查为旧记录兼容保留。只读扫描，不改任何文件。
     data["linked_records"] = _linked_records(channel, record)
     return data, []
 
@@ -8709,6 +8843,7 @@ def _linked_records(channel: Any, record: dict[str, Any]) -> list[dict[str, Any]
 
     与 ``core.design.references.references_to`` 同口径的只读反查；这里走记录通道
     而不是目录扫描，因为删除 / 改名阻断本轮不做（references.py 只扫试剂面）。
+    b-1109：新 LC50 记录不再写 ``refs.records``；保留本函数供旧记录兼容反查。
     """
     payload = record.get("payload") or {}
     target = str(payload.get("record_id") or "").strip()
@@ -8844,6 +8979,7 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
         instrument=payload.get("instrument"),
         photos=payload.get("photos"),
         refs=_record_refs_payload(payload),
+        lc50=payload.get("lc50"),
     )
     with _write_session(payload.get("path")) as (root, _store):
         channel = get_record_channel(root, key="experiment_records")
@@ -8860,6 +8996,8 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
                     "tables": payload.get("tables"),
                     # b-880：数据禁用标记（可选；空数组 / 缺省不落键）。
                     "exclusions": payload.get("exclusions"),
+                    # b-1109 attempt-2：LC50 录入参数（可选；缺省不落键）。
+                    "lc50": payload.get("lc50"),
                 }
             )
         except FormulaError as exc:
@@ -8940,6 +9078,8 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
             ),
             "photos": payload.get("photos") if supplied("photos") else (prior.get("photos") or []),
             "refs": _record_refs_payload(payload, prior.get("refs")) if (supplied("refs") or supplied("raw")) else (prior.get("refs") or {}),
+            # b-1109 attempt-2：LC50 录入参数未给时沿用旧版本；给对象则覆盖。
+            "lc50": payload.get("lc50") if supplied("lc50") else prior.get("lc50"),
         }
         # b-844：多表修订。给了 tables 以它为准；只给 rows 时是单表；
         # 两者都没给时沿用旧版本的全部表（不能把表 2 之后静默丢掉）。
@@ -8986,6 +9126,7 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
                     "variables": variables,
                     "formulas": formulas,
                     "exclusions": exclusions,
+                    "lc50": meta.get("lc50"),
                 },
             )
         except FormulaError as exc:
@@ -10890,7 +11031,7 @@ def _running_update_job() -> Optional[str]:
 def update_run(payload: dict[str, Any]) -> tuple[Any, list]:
     """``POST /api/update/run``：登记 job 并立即返回 ``job_id``。
 
-    真正的下载 / 校验 / 解包 / 重建 venv 在后台线程做（``defer_apply=True``），
+    真正的下载 / 校验 / 解包（不重建 venv）在后台线程做（``defer_apply=True``），
     运行目录不动；完成后由后台线程请求重启，``__main__`` 退出前切换版本。
     """
     source = payload.get("source")
@@ -11314,6 +11455,8 @@ _POST_ROUTES = {
     "/api/external/cancel": external_cancel,
     "/api/analysis/table": analysis_table,
     "/api/analysis/run": analysis_run,
+    # b-1149：受控重绘（不重算统计、不覆写旧目录、写新 analysis_id）。
+    "/api/analysis/rerender": analysis_rerender,
     # b-735：原始仪器文件落盘底座（保留原文件名 + sha256 + AssetRef）。
     "/api/assets/raw": assets_raw_file,
     # b-663：执行更新（GUI「立即更新」）。

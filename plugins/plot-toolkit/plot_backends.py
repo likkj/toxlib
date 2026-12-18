@@ -22,7 +22,62 @@ from core.design.analysis import (
 
 from plot_figures import render_boxplot, render_line_chart
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+
+
+def _deep_merge(base, override):
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        return override if override is not None else base
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(out.get(key), dict) and isinstance(value, dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _canonical_format(value):
+    if not isinstance(value, Mapping):
+        return {"global": {}, "datasets": {}}
+    if "global" in value or "datasets" in value:
+        return {
+            "global": dict(value.get("global") or {}),
+            "datasets": dict(value.get("datasets") or {}),
+        }
+    return {"global": dict(value), "datasets": {}}
+
+
+def _resolve_render_options(params: Mapping[str, Any], figure_name: str):
+    """从 params.graph_specs / format_graph / format_axes 取本图表的覆盖值（b-1149）。"""
+    specs = params.get("graph_specs")
+    spec = None
+    if isinstance(specs, Mapping):
+        for key in (figure_name, "method", "figure"):
+            if isinstance(specs.get(key), Mapping):
+                spec = specs[key]
+                break
+    spec = spec or {}
+    top_format = params.get("format_graph") if isinstance(params.get("format_graph"), Mapping) else None
+    spec_format = spec.get("format") if isinstance(spec.get("format"), Mapping) else None
+    fmt = None
+    if top_format is not None or spec_format is not None:
+        top_c = _canonical_format(top_format)
+        spec_c = _canonical_format(spec_format)
+        merged = {
+            "global": _deep_merge(top_c["global"], spec_c["global"]),
+            "datasets": _deep_merge(top_c["datasets"], spec_c["datasets"]),
+        }
+        if merged["global"] or merged["datasets"]:
+            fmt = merged
+    top_axes = params.get("format_axes") if isinstance(params.get("format_axes"), Mapping) else None
+    spec_axes = spec.get("axes") if isinstance(spec.get("axes"), Mapping) else None
+    axes_spec = None
+    if top_axes is not None or spec_axes is not None:
+        merged_axes = _deep_merge(top_axes or {}, spec_axes or {})
+        if merged_axes:
+            axes_spec = merged_axes
+    return fmt, axes_spec
 
 
 def _flag(value: Any, default: bool = False) -> bool:
@@ -151,12 +206,15 @@ class BoxplotBackend:
         figure = None
         if _flag(params.get("figure"), True):
             title = params.get("title") or self.description
+            fmt, axes_spec = _resolve_render_options(params, "boxplot")
             figure = render_boxplot(
                 groups,
                 title=str(title),
                 ylabel=str(params.get("ylabel") or unit or "值"),
                 overlay_points=overlay_points,
                 show_outliers=show_outliers,
+                format=fmt,
+                axes=axes_spec,
             )
         return AnalysisResult(
             method=self.key,
@@ -306,6 +364,7 @@ class LineChartBackend:
         figure = None
         if _flag(params.get("figure"), True):
             title = params.get("title") or self.description
+            fmt, axes_spec = _resolve_render_options(params, "line_chart")
             figure = render_line_chart(
                 lines,
                 x_values,
@@ -313,6 +372,8 @@ class LineChartBackend:
                 ylabel=str(params.get("ylabel") or unit or "值"),
                 error=error,
                 overlay_points=overlay_points,
+                format=fmt,
+                axes=axes_spec,
             )
         return AnalysisResult(
             method=self.key,

@@ -19,8 +19,8 @@ Rscript 定位顺序（不把路径硬编进 core）：
 候选文件在 POSIX 下额外要求可执行位（``_is_executable``）：macOS 的
 ``r_portable/bin/Rscript`` 是 sh shim，权限丢失时 ``is_file`` 照样为真但跑不起来。
 
-R 脚本只依赖 ``drc``（及其 Imports）；JSON 由脚本内的最小序列化器手写，
-**不依赖 jsonlite**，因此随包只需装 drc 依赖树。
+R 脚本只依赖 ``drc`` 等目标 R 包（见 ``R_TARGET_PACKAGES``，b-1140）；JSON 由
+脚本内的最小序列化器手写，**不依赖 jsonlite**。
 """
 
 from __future__ import annotations
@@ -50,11 +50,19 @@ from core.design.external_call import (
 
 from .errors import AnalysisFailed
 from .rows import select_dose_rows
+from .dialog_schema import dialog_param_keys
 
 VERSION = "1.0.0"
 ALLOWED_MODELS = ("LL.4", "LL.3", "W1.4", "BC.5")
 DEFAULT_MODEL = "LL.4"
 DEFAULT_TIMEOUT = 120.0
+
+#: 目标 R 包（b-1140）：安装器 / updater / 探针共用的唯一清单。
+#: drc = 剂量效应；lme4/pbkrtest/lmerTest/emmeans = 混合模型（REML / KR / Satterthwaite / post hoc）。
+#: 只记录 CRAN 上实际装到的版本，不 pin 版本。
+R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans")
+#: 逐包探测的完整清单（多出 emmeans 的依赖 estimability，便于诊断）。
+R_PROBE_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans", "estimability")
 
 
 def _r_home_candidates() -> list[Path]:
@@ -259,6 +267,122 @@ def drc_available(rscript: Path | None = None) -> bool:
         cleanup_workspace(workdir)
 
 
+#: 多包探针（b-1140）：逐个 ``requireNamespace`` + ``packageVersion``，把
+#: ``包名<TAB>版本`` 写文件（缺失写 ``missing``）。只看写出来的文件，不信退出码。
+_PACKAGES_PROBE = r'''
+args <- commandArgs(trailingOnly = TRUE)
+out <- args[[1]]
+pkgs <- args[-1]
+lines <- character(0)
+for (p in pkgs) {
+  ok <- suppressWarnings(suppressPackageStartupMessages(
+    requireNamespace(p, quietly = TRUE)
+  ))
+  ver <- if (ok) as.character(tryCatch(utils::packageVersion(p), error = function(e) "")) else ""
+  if (!nzchar(ver)) ver <- "missing"
+  lines <- c(lines, paste0(p, "\t", ver))
+}
+writeLines(lines, con = file(out, encoding = "UTF-8"))
+'''
+
+
+def _probe_packages(
+    workdir: Path,
+    rscript: Path,
+    packages: Sequence[str] = R_PROBE_PACKAGES,
+    timeout: float = 60.0,
+) -> tuple[dict[str, str | None], str]:
+    """在 ``workdir`` 里逐包探测；返回 ``({包: 版本或 None}, 失败原因)``。
+
+    ``drc`` 的旧探针 ``_probe_drc`` 保持原样（返回 ``(ok, reason)``）；这里给
+    repeated_r / 2c-stats-ui / 安装器诊断用，记录实际版本、不 pin。
+    """
+    names = [str(item) for item in packages if str(item)]
+    versions: dict[str, str | None] = {name: None for name in names}
+    (workdir / "probe_packages.R").write_text(_PACKAGES_PROBE, encoding="utf-8")
+    call = ExternalCallRequest(
+        argv=[str(rscript), "--vanilla", "probe_packages.R", "packages_probe.txt", *names],
+        workdir=str(workdir),
+        timeout=max(1.0, min(float(timeout), 60.0)),
+        expect=("packages_probe.txt",),
+        env=_r_env(),
+    )
+    try:
+        validate_external(call)
+    except ExternalRequestInvalid as exc:
+        return versions, f"探针请求不合法：{exc}"
+    result = run_external(call)
+    if result.status != STATUS_OK:
+        detail = (result.stderr or result.message or "").strip()
+        return versions, f"Rscript 包探针没跑成（{result.status}）：{detail[-400:]}"
+    try:
+        text = (workdir / "packages_probe.txt").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return versions, f"探针产物读不了：{exc}"
+    for line in text.splitlines():
+        if "\t" not in line:
+            continue
+        name, _, value = line.partition("\t")
+        name = name.strip()
+        value = value.strip()
+        if name in versions and value and value != "missing":
+            versions[name] = value
+    return versions, ""
+
+
+def probe_packages(
+    packages: Sequence[str] | None = None,
+    *,
+    rscript: Path | None = None,
+    timeout: float = 60.0,
+) -> dict:
+    """逐个探测 R 包是否存在并返回实际版本；缺失/无 R/探针失败都不抛异常。
+
+    返回::
+
+        {
+          "rscript": "..." | None,
+          "packages": {"drc": "4.0.0", ..., "lmerTest": None},
+          "missing": ["lmerTest", ...],
+          "available": bool,   # 请求的包全部可用且探针跑成
+          "error": "",         # 探针失败原因；包只是缺失时为空
+        }
+    """
+    names = tuple(packages) if packages is not None else R_PROBE_PACKAGES
+    outcome: dict = {
+        "rscript": None,
+        "packages": {name: None for name in names},
+        "missing": list(names),
+        "available": False,
+        "error": "",
+    }
+    rscript = rscript or locate_rscript()
+    if rscript is None:
+        outcome["error"] = "未找到 Rscript"
+        return outcome
+    outcome["rscript"] = str(rscript)
+    workdir = make_workspace(prefix="tox-r-packages-")
+    try:
+        versions, reason = _probe_packages(workdir, rscript, names, timeout)
+    finally:
+        cleanup_workspace(workdir)
+    outcome["packages"] = versions
+    outcome["missing"] = [name for name in names if not versions.get(name)]
+    outcome["error"] = reason
+    outcome["available"] = (not reason) and not outcome["missing"]
+    return outcome
+
+
+def packages_available(
+    packages: Sequence[str] = R_TARGET_PACKAGES,
+    *,
+    rscript: Path | None = None,
+    timeout: float = 60.0,
+) -> bool:
+    """``packages`` 是否全部可加载；测试用它决定真 R 回归跑还是 skip。"""
+    return bool(probe_packages(packages, rscript=rscript, timeout=timeout)["available"])
+
+
 #: ``drc`` 的 ``fct`` **必须写成调用形式** ``LL.4()``，不能写裸函数名 ``LL.4``：
 #: drc 4.0-0 的 ``drc:::vec2mat`` 在 R 4.6.2 上 ``deparse(body(fct))`` 返回多行，
 #: 再 ``collapse=""`` 粘连后 ``parse`` 报 ``unexpected 'if'``（b-600 实测，portable
@@ -272,6 +396,25 @@ out_json <- args[[2]]
 out_svg <- args[[3]]
 model <- if (length(args) >= 4 && nzchar(args[[4]])) args[[4]] else "LL.4"
 reference <- if (length(args) >= 5) args[[5]] else ""
+
+# b-1149：可选 Format Graph / Format Axes 覆盖（URL 编码的 key=value;... 串）。
+# 不传时下面绘图分支与原脚本逐字一致。
+parse_kv <- function(text) {
+  out <- list()
+  if (is.na(text) || !nzchar(text)) return(out)
+  parts <- strsplit(text, ";", fixed = TRUE)[[1]]
+  for (p in parts) {
+    idx <- regexpr("=", p, fixed = TRUE)
+    if (idx > 0) {
+      key <- utils::URLdecode(substr(p, 1, idx - 1))
+      val <- utils::URLdecode(substr(p, idx + 1, nchar(p)))
+      out[[key]] <- val
+    }
+  }
+  out
+}
+fmt_opts <- parse_kv(if (length(args) >= 6) args[[6]] else "")
+axes_opts <- parse_kv(if (length(args) >= 7) args[[7]] else "")
 
 suppressPackageStartupMessages(library(drc))
 
@@ -461,10 +604,45 @@ tryCatch({
   svg(out_svg, width = 7, height = 5)
   pos <- d[d$concentration > 0, , drop = FALSE]
   if (nrow(pos) > 0) {
-    plot(pos$concentration, pos$response, log = "x", pch = 19,
-         col = as.integer(factor(pos$sample)),
-         xlab = "concentration", ylab = "response", main = model)
+    xsc <- if (!is.null(axes_opts[["xscale"]])) axes_opts[["xscale"]] else "log"
+    ysc <- if (!is.null(axes_opts[["yscale"]])) axes_opts[["yscale"]] else "linear"
+    log_arg <- if (xsc == "log" && ysc == "log") "xy" else if (xsc == "log") "x" else if (ysc == "log") "y" else ""
+    pch_val <- if (!is.null(fmt_opts[["pch"]])) suppressWarnings(as.integer(fmt_opts[["pch"]])) else 19
+    if (is.na(pch_val)) pch_val <- 19
     grid_cols <- c("#4E79A7", "#E15759", "#59A14F", "#F28E2B", "#76B7B2", "#B07AA1")
+    group_cols <- as.integer(factor(pos$sample))
+    if (!is.null(fmt_opts[["palette"]])) {
+      custom <- strsplit(fmt_opts[["palette"]], ",", fixed = TRUE)[[1]]
+      if (length(custom) > 0 && all(nzchar(custom))) {
+        grid_cols <- custom
+        group_cols <- grid_cols[((as.integer(factor(pos$sample)) - 1) %% length(grid_cols)) + 1]
+      }
+    }
+    if (!is.null(fmt_opts[["color"]])) group_cols <- rep(fmt_opts[["color"]], nrow(pos))
+    lwd_val <- if (!is.null(fmt_opts[["line_width"]])) as.numeric(fmt_opts[["line_width"]]) else 2
+    if (is.na(lwd_val)) lwd_val <- 2
+    lty_val <- if (!is.null(fmt_opts[["line_style"]])) fmt_opts[["line_style"]] else NULL
+    xlab_val <- if (!is.null(axes_opts[["xlabel"]])) axes_opts[["xlabel"]] else if (!is.null(fmt_opts[["xlabel"]])) fmt_opts[["xlabel"]] else "concentration"
+    ylab_val <- if (!is.null(axes_opts[["ylabel"]])) axes_opts[["ylabel"]] else if (!is.null(fmt_opts[["ylabel"]])) fmt_opts[["ylabel"]] else "response"
+    main_val <- if (!is.null(axes_opts[["title"]])) axes_opts[["title"]] else if (!is.null(fmt_opts[["title"]])) fmt_opts[["title"]] else model
+    extra <- list(log = log_arg, pch = pch_val, col = group_cols,
+                  xlab = xlab_val, ylab = ylab_val, main = main_val)
+    if (!is.null(axes_opts[["xmin"]]) && !is.null(axes_opts[["xmax"]])) {
+      extra$xlim <- c(as.numeric(axes_opts[["xmin"]]), as.numeric(axes_opts[["xmax"]]))
+    }
+    if (!is.null(axes_opts[["ymin"]]) && !is.null(axes_opts[["ymax"]])) {
+      extra$ylim <- c(as.numeric(axes_opts[["ymin"]]), as.numeric(axes_opts[["ymax"]]))
+    }
+    hide_axes <- if (!is.null(axes_opts[["hide_axes"]])) axes_opts[["hide_axes"]] else "none"
+    if (hide_axes != "none") extra$axes <- FALSE
+    do.call(plot, c(list(pos$concentration, pos$response), extra))
+    if (hide_axes == "hide_both") {
+      # 不画坐标轴
+    } else if (hide_axes == "hide_x") {
+      axis(2)
+    } else if (hide_axes == "hide_y") {
+      axis(1)
+    }
     for (i in seq_along(names(fits))) {
       curve <- names(fits)[[i]]
       fit <- fits[[curve]]
@@ -473,10 +651,21 @@ tryCatch({
       grid <- exp(seq(log(limits[[1]]), log(limits[[2]]), length.out = 80))
       pred <- tryCatch(predict(fit, newdata = data.frame(concentration = grid)), error = function(e) NULL)
       if (!is.null(pred)) {
-        lines(grid, pred, col = grid_cols[((i - 1) %% length(grid_cols)) + 1], lwd = 2)
+        if (is.null(lty_val)) {
+          lines(grid, pred, col = grid_cols[((i - 1) %% length(grid_cols)) + 1], lwd = lwd_val)
+        } else {
+          lines(grid, pred, col = grid_cols[((i - 1) %% length(grid_cols)) + 1], lwd = lwd_val, lty = lty_val)
+        }
       }
     }
-    legend("bottomright", legend = names(fits), col = grid_cols[seq_along(names(fits))], lwd = 2, bty = "n")
+    legend_show <- if (!is.null(fmt_opts[["legend_show"]])) fmt_opts[["legend_show"]] else "true"
+    if (legend_show != "false") {
+      if (is.null(lty_val)) {
+        legend("bottomright", legend = names(fits), col = grid_cols[seq_along(names(fits))], lwd = lwd_val, bty = "n")
+      } else {
+        legend("bottomright", legend = names(fits), col = grid_cols[seq_along(names(fits))], lwd = lwd_val, lty = lty_val, bty = "n")
+      }
+    }
   }
   dev.off()
 }, error = function(e) {
@@ -487,6 +676,87 @@ tryCatch({
 '''
 
 
+def _encode_r_plot_options(options: dict[str, str]) -> str:
+    """把 key→value 编码成 URL 编码的 ``k=v;...`` 串（R 侧 URLdecode 还原）。"""
+    from urllib.parse import quote
+
+    parts = []
+    for key, value in options.items():
+        if value is None or str(value) == "":
+            continue
+        parts.append(
+            f"{quote(str(key), safe='')}={quote(str(value), safe='')}"
+        )
+    return ";".join(parts)
+
+
+def _r_plot_option_args(params: dict) -> tuple[str, str]:
+    """从 graph_specs / format_graph / format_axes 生成 (format 串, axes 串)。
+
+    没有任何新格式/轴参数时返回 ``("", "")``，调用方不追加 argv（默认图不变）。
+    """
+    from .graph_meta import resolve_render_options
+
+    fmt, axes_spec = resolve_render_options(params, "method")
+    fmt_opts: dict[str, str] = {}
+    if isinstance(fmt, dict):
+        merged: dict = dict(fmt.get("global") or {})
+        datasets = fmt.get("datasets") or {}
+        if datasets:
+            first = next(iter(datasets.values()))
+            if isinstance(first, dict):
+                merged.update(first)
+        if merged.get("palette"):
+            fmt_opts["palette"] = ",".join(str(item) for item in merged["palette"])
+        if merged.get("title") is not None:
+            fmt_opts["title"] = str(merged["title"])
+        if merged.get("xlabel") is not None:
+            fmt_opts["xlabel"] = str(merged["xlabel"])
+        if merged.get("ylabel") is not None:
+            fmt_opts["ylabel"] = str(merged["ylabel"])
+        line = merged.get("line") if isinstance(merged.get("line"), dict) else {}
+        if line.get("width") is not None:
+            fmt_opts["line_width"] = str(line["width"])
+        if line.get("style") is not None:
+            mapping = {"solid": "solid", "dashed": "dashed", "dotted": "dotted", "dashdot": "dotdash"}
+            fmt_opts["line_style"] = mapping.get(str(line["style"]), str(line["style"]))
+        if line.get("color") is not None:
+            fmt_opts["color"] = str(line["color"])
+        legend = merged.get("legend") if isinstance(merged.get("legend"), dict) else {}
+        if "show" in legend:
+            fmt_opts["legend_show"] = "true" if legend["show"] else "false"
+    axes_opts: dict[str, str] = {}
+    if isinstance(axes_spec, dict):
+        x_cfg = axes_spec.get("x") if isinstance(axes_spec.get("x"), dict) else {}
+        y_cfg = axes_spec.get("y_left") if isinstance(axes_spec.get("y_left"), dict) else {}
+        frame = axes_spec.get("frame") if isinstance(axes_spec.get("frame"), dict) else {}
+        titles = axes_spec.get("titles") if isinstance(axes_spec.get("titles"), dict) else {}
+        if x_cfg.get("scale") is not None:
+            axes_opts["xscale"] = str(x_cfg["scale"])
+        if y_cfg.get("scale") is not None:
+            axes_opts["yscale"] = str(y_cfg["scale"])
+        if x_cfg.get("min") is not None:
+            axes_opts["xmin"] = str(x_cfg["min"])
+        if x_cfg.get("max") is not None:
+            axes_opts["xmax"] = str(x_cfg["max"])
+        if y_cfg.get("min") is not None:
+            axes_opts["ymin"] = str(y_cfg["min"])
+        if y_cfg.get("max") is not None:
+            axes_opts["ymax"] = str(y_cfg["max"])
+        x_title = titles.get("x") if isinstance(titles.get("x"), dict) else x_cfg.get("title")
+        y_title = titles.get("y_left") if isinstance(titles.get("y_left"), dict) else y_cfg.get("title")
+        graph_title = titles.get("graph") if isinstance(titles.get("graph"), dict) else None
+        if isinstance(x_title, dict) and x_title.get("text") is not None:
+            axes_opts["xlabel"] = str(x_title["text"])
+        if isinstance(y_title, dict) and y_title.get("text") is not None:
+            axes_opts["ylabel"] = str(y_title["text"])
+        if isinstance(graph_title, dict) and graph_title.get("text") is not None:
+            axes_opts["title"] = str(graph_title["text"])
+        if frame.get("hide_axes") not in (None, "", "none"):
+            axes_opts["hide_axes"] = str(frame["hide_axes"])
+    return _encode_r_plot_options(fmt_opts), _encode_r_plot_options(axes_opts)
+
+
 class DoseResponseBackend:
     """R drc 剂量效应：LL.4 / LL.3 / W1.4 / BC.5；ED10/50/90、相对毒力、平行性。"""
 
@@ -494,9 +764,7 @@ class DoseResponseBackend:
     version = VERSION
     description = "剂量效应（R drc）"
     purpose = "dose"
-    param_keys = (
-        "alpha", "series", "group_by", "model", "reference", "timeout", "figure"
-    )
+    param_keys = dialog_param_keys("dose_response")
     # 照 _R_SCRIPT：drc::drm(fct=...) + ED(..., interval="delta")。
     formula = (
         "R drc::drm 拟合浓度-效应曲线：LL.4 四参数 log-logistic、"
@@ -539,6 +807,7 @@ class DoseResponseBackend:
                 )
             _write_input(workdir, rows)
             (workdir / "analyze.R").write_text(_R_SCRIPT, encoding="utf-8")
+            plot_fmt_arg, plot_axes_arg = _r_plot_option_args(params)
             argv = [
                 str(rscript),
                 "--vanilla",
@@ -549,6 +818,8 @@ class DoseResponseBackend:
                 model,
                 reference,
             ]
+            if plot_fmt_arg or plot_axes_arg:
+                argv.extend([plot_fmt_arg, plot_axes_arg])
             try:
                 call = ExternalCallRequest(
                     argv=argv,
@@ -619,9 +890,13 @@ def _write_input(workdir: Path, rows: Sequence[dict]) -> None:
 __all__ = [
     "VERSION",
     "ALLOWED_MODELS",
+    "R_TARGET_PACKAGES",
+    "R_PROBE_PACKAGES",
     "DoseResponseBackend",
     "drc_available",
     "locate_rscript",
+    "packages_available",
+    "probe_packages",
     "r_available",
     "r_library_dirs",
 ]

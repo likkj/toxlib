@@ -109,6 +109,8 @@ def write_analysis(
     figure: str | Mapping[str, str] | None = None,
     figures: Mapping[str, str] | None = None,
     warnings: Sequence[str] = (),
+    graph_specs: Mapping[str, Any] | None = None,
+    rerendered_from: str | None = None,
 ) -> dict[str, Any]:
     """落一份分析产物并返回 manifest；同 id 已存在时拒绝（由调用方换 id）。
 
@@ -185,6 +187,11 @@ def write_analysis(
         if multi_figures:
             # 顺序即落盘顺序，读侧与前端按它排图。
             manifest["figures"] = list(multi_figures)
+        # b-1149：可选图规格（不传不写，旧 manifest 逐字兼容）。
+        if graph_specs:
+            manifest["graph_specs"] = dict(graph_specs)
+        if rerendered_from:
+            manifest["rerendered_from"] = str(rerendered_from)
         (staging / MANIFEST_NAME).write_bytes(_json_bytes(manifest))
         os.replace(staging, final_dir)
         return manifest

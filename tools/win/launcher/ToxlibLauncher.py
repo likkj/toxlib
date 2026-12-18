@@ -7,7 +7,8 @@
 做的事：
 
 1. 找仓库根：``TOXLIB_HOME`` > exe 同级 ``installdir.txt`` > ``%LOCALAPPDATA%\\toxlib``
-   > ``<exe 目录>\\..``；判据是 ``adapters/ui/server.py`` 存在；
+   > ``<exe 目录>``（b-1120 A1 根级薄壳） > ``<exe 目录>\\..``（旧子目录布局）；
+   判据是 ``adapters/ui/server.py`` 存在；
 2. 用 ``<仓库>\\.venv\\Scripts\\python.exe``（或 ``TOXLIB_PYTHON``）跑 ``-m adapters.ui``；
 3. 命令行参数原样转发，cwd 设为仓库根；
 4. 注入 ``TOXLIB_LAUNCHER``（本 exe 的绝对路径），供软件内「重启」重新拉起；
@@ -33,6 +34,7 @@ import ctypes
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -110,7 +112,13 @@ def _message_box(text: str) -> None:
 
 
 def _fail(message: str, root: Path | None, code: int) -> int:
-    """致命错误统一出口：中文提示 + 日志文件 + MessageBox，返回退出码。"""
+    """致命错误统一出口：中文提示 + 日志文件 + MessageBox，返回退出码。
+
+    b-1120：版本口径取 ``core/version.py``（薄壳 exe 更新时不重建，FileVersion 滞后）。
+    """
+    version = _source_version(root)
+    if version:
+        message = f"{message}\n版本：{version}"
     _say(message)
     path = _log_path(root)
     if _write_log(path, message):
@@ -165,6 +173,9 @@ def _find_root() -> Path | None:
     local = _local_appdata_dir()
     if local is not None:
         candidates.append(local)
+    # b-1120 A1：根级 toxlib.exe 的 exe 目录本身就是安装根；旧布局
+    # ``<root>\toxlib\toxlib.exe`` 仍在 parent。两者都列，根级优先。
+    candidates.append(_exe_dir())
     candidates.append(_exe_dir().parent)
 
     for candidate in candidates:
@@ -174,6 +185,18 @@ def _find_root() -> Path | None:
         except OSError:
             continue
     return None
+
+
+def _source_version(root: Path | None) -> str:
+    """版本真源：``<root>/core/version.py`` 的 TOOL_VERSION_NUMBER（不读 exe 资源）。"""
+    if root is None:
+        return ""
+    try:
+        text = (root / "core" / "version.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    match = re.search(r"TOOL_VERSION_NUMBER\s*=\s*[\"']([^\"']+)[\"']", text)
+    return match.group(1) if match else ""
 
 
 def _settings_path() -> Path:
@@ -255,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         return _fail(message, None, EXIT_USAGE)
     _ROOT = root
+    _debug(f"root={root} version={_source_version(root)} launcher={sys.executable}")
 
     python = _find_python(root)
     if python is None:

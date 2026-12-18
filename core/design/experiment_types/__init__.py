@@ -190,8 +190,6 @@ _QPCR_ANALYSIS_STEP = ("qpcr_analysis", "shell.tree.qpcr", STEP_HOST_ANALYSIS)
 _ACUTE_DESIGN_STEP = ("acute_design", "shell.tree.acute_design", STEP_HOST_DESIGN)
 #: 慢性设计子树（b-812）：周期 / 给药频率 / 观察时点 / 终点的编辑入口，挂在「设计」步骤下。
 _CHRONIC_DESIGN_STEP = ("chronic_design", "shell.tree.chronic_design", STEP_HOST_DESIGN)
-#: 半致死（LC50）结果录入（b-773 · 6-2）：挂在「实验记录」节点下，与 RNA / qPCR 录入同级。
-_LC50_ENTRY_STEP = ("lc50_entry", "shell.tree.lc50_entry", STEP_HOST_RECORDS)
 
 #: 设计字段键（B-2 口径，b-762）。键名与 ``Design`` / ``DesignGroup`` 的落盘键一致；
 #: ``groups`` 代表设计组表本身（``animals_per_group`` / ``role`` / ``dose`` 都在组行里）。
@@ -224,11 +222,12 @@ REGISTRY: dict[str, ExperimentType] = {
     "acute_toxicity": _info(
         "acute_toxicity",
         display_name="急性毒性",
-        # b-773（6-2）：「设计」下挂急性设计子树；「实验记录」下挂 LC50 结果录入。
-        # 其它目的不声明这两项，树里天然不出现（选基因定量就看不到半致死）。
+        # b-773（6-2）：「设计」下挂急性设计子树。b-1109：LC50 录入迁入实验记录表单，
+        # 独立「LC50结果录入」树子项（原 _LC50_ENTRY_STEP）已移除。
+        # 其它目的不声明设计子树，树里天然不出现（选基因定量就看不到急性设计）。
         # b-863：本目的按动物分组 / 剂量 / 观察与 LC50 建模，设计字段里没有板或孔
         # 概念，也不走比色法板链路 → 不声明 _PLATE_STEP。
-        tree_steps=(_DESIGN_STEP, _ACUTE_DESIGN_STEP, _LC50_ENTRY_STEP),
+        tree_steps=(_DESIGN_STEP, _ACUTE_DESIGN_STEP),
         # 按急性视图实际编辑的字段声明（b-762）：route 在急性页可写，其余是急性判据输入。
         design_fields=(
             "groups", "animals_per_group", "role", "dose", "dose_unit", "replicates",

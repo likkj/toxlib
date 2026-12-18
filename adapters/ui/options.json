@@ -1,4 +1,13 @@
 {
+  "analysis.figure.captions": {
+    "relative_expression": "相对表达量（2^(−ΔΔCt)）",
+    "melt_curves": "熔解曲线（−dF/dT）",
+    "amplification_curves": "扩增曲线（ΔRn 与 Ct 阈值）",
+    "residual_plot": "残差图",
+    "qq_plot": "Q-Q 图",
+    "difference_ci": "差异置信区间图",
+    "regression_residuals": "回归残差图"
+  },
   "exposure.medium": {
     "water": "水体",
     "sediment": "沉积物",
@@ -35,7 +44,13 @@
   "analysis.test.t_test": {
     "student": "Student（等方差）",
     "welch": "Welch（不等方差）",
-    "paired": "配对"
+    "paired": "配对",
+    "lognormal_welch": "Lognormal Welch t 检验",
+    "lognormal_t": "Lognormal t 检验（等方差）",
+    "ratio_paired": "Ratio paired t 检验",
+    "mannwhitney": "Mann-Whitney 检验",
+    "wilcoxon": "Wilcoxon 配对符号秩检验",
+    "kolmogorov_smirnov": "Kolmogorov-Smirnov 检验"
   },
   "analysis.test.rank_test": {
     "mannwhitney": "Mann-Whitney U",
@@ -55,13 +70,24 @@
     "tukey": "Tukey HSD",
     "dunn": "Dunn（Holm 校正）",
     "games_howell": "Games-Howell",
-    "dunnett": "Dunnett（vs 对照）"
+    "dunnett": "Dunnett（vs 对照）",
+    "bonferroni": "Bonferroni",
+    "sidak": "Sidak",
+    "holm_sidak": "Holm-Sidak",
+    "newman_keuls": "Newman-Keuls",
+    "dunnett_t3": "Dunnett T3",
+    "tamhane_t2": "Tamhane T2",
+    "lsd": "Fisher LSD",
+    "welch_t": "Welch t 检验",
+    "fdr": "FDR 校正",
+    "linear_trend": "线性趋势"
   },
   "analysis.mc.question": {
     "none": "不比较",
     "all": "所有两两",
     "control": "每组 vs 对照",
-    "trend": "线性趋势"
+    "trend": "线性趋势",
+    "pairs": "预选配对"
   },
   "analysis.purpose.dose": {
     "dose": "剂量反应"
@@ -117,11 +143,6 @@
     "reference": "参照",
     "ratio": "相对效价",
     "log_ratio": "对数比"
-  },
-  "analysis.figure.captions": {
-    "relative_expression": "相对表达量（2^(−ΔΔCt)）",
-    "melt_curves": "熔解曲线（−dF/dT）",
-    "amplification_curves": "扩增曲线（ΔRn 与 Ct 阈值）"
   },
   "analysis.subcaliber": {
     "describe": "分组描述统计",
@@ -254,5 +275,131 @@
   "plugin_manager.source": {
     "user": "用户安装",
     "builtin": "随软件分发"
+  },
+  "analysis.opt.distribution": {
+    "normal": "正态（Gaussian）",
+    "lognormal": "对数正态",
+    "nonparametric": "非参数"
+  },
+  "analysis.opt.mc_approach": {
+    "hypothesis": "假设检验校正",
+    "fdr": "FDR 控制",
+    "none": "不校正"
+  },
+  "analysis.opt.fdr_method": {
+    "bh": "BH（Benjamini-Hochberg）",
+    "by": "BY（Benjamini-Yekutieli）",
+    "tsbky": "TSBKY（两阶段）"
+  },
+  "analysis.test.one_sample_test": {
+    "t": "单样本 t 检验",
+    "wilcoxon": "Wilcoxon 符号秩检验"
+  },
+  "analysis.opt.design": {
+    "unpaired": "不配对（完全随机）",
+    "paired": "配对 / 重复测量"
+  },
+  "analysis.opt.alternative": {
+    "two-sided": "双侧（two-sided）",
+    "less": "单侧（小于 / less）",
+    "greater": "单侧（大于 / greater）"
+  },
+  "analysis.opt.difference_order": {
+    "first_minus_second": "第一组 − 第二组",
+    "second_minus_first": "第二组 − 第一组"
+  },
+  "analysis.opt.rm_method": {
+    "it_depends": "It depends（自动选择）",
+    "glm": "重复测量 ANOVA（GLM）",
+    "mixed": "混合效应模型（REML）"
+  },
+  "analysis.opt.rm_variance": {
+    "restrict": "约束方差为 0 并保留项（Restrict）",
+    "remove_term": "移除受影响项（暂不支持）",
+    "remove_interaction_only": "仅移除受影响交互（暂不支持）",
+    "negative_variance": "允许负方差（暂不支持）"
+  },
+  "analysis.opt.rm_df": {
+    "satterthwaite": "Satterthwaite",
+    "kenward_roger": "Kenward-Roger",
+    "asymptotic": "Asymptotic（近似映射）",
+    "legacy": "Legacy（近似映射）"
+  },
+  "analysis.opt.sphericity_correction": {
+    "gg": "Greenhouse-Geisser",
+    "hf": "Huynh-Feldt"
+  },
+  "analysis.opt.rm_post_hoc_adjust": {
+    "tukey": "Tukey",
+    "holm": "Holm",
+    "bonferroni": "Bonferroni",
+    "sidak": "Sidak",
+    "none": "不校正"
+  },
+  "analysis.graph.enum": {
+    "sd": "SD",
+    "sem": "SEM",
+    "ci95": "95% CI",
+    "range": "极差",
+    "none": "无",
+    "solid": "实线",
+    "dashed": "虚线",
+    "dotted": "点线",
+    "dashdot": "点划线",
+    "straight": "直线",
+    "staircase": "阶梯",
+    "linear": "线性",
+    "log": "对数",
+    "decimal": "小数",
+    "scientific": "科学计数",
+    "power_of_10": "10 的幂",
+    "antilog": "反对数",
+    "row_titles": "行标题",
+    "column_titles": "列标题",
+    "row_numbers": "行号",
+    "elapsed_time": "经过时间",
+    "date": "日期",
+    "out": "向外",
+    "in": "向内",
+    "inout": "双向",
+    "short": "短",
+    "normal": "普通",
+    "long": "长",
+    "horizontal": "水平",
+    "vertical_up": "竖向上",
+    "vertical_down": "竖向下",
+    "left_centered": "左侧居中",
+    "above_center": "上居中",
+    "above_right": "上右",
+    "no_right_axis": "无右轴",
+    "standard": "标准",
+    "reverse": "反向",
+    "two_segments": "两段",
+    "three_segments": "三段",
+    "auto": "自动",
+    "manual": "手动",
+    "wide": "宽",
+    "square": "方形",
+    "tall": "高",
+    "axis": "坐标轴",
+    "box": "方框",
+    "hide_x": "隐藏 X",
+    "hide_y": "隐藏 Y",
+    "hide_both": "全隐藏",
+    "stars": "星号",
+    "numeric": "数值",
+    "all": "全部",
+    "le": "仅 ≤ 阈值",
+    "full_bracket": "完整括号",
+    "capped_bracket": "短脚括号",
+    "center_tick": "中央标记",
+    "above": "上方",
+    "outside": "图外",
+    "stacked": "堆叠",
+    "upper": "大写",
+    "lower": "小写",
+    "numbers": "数字",
+    "legacy": "旧排序",
+    "semantic": "语义排序"
   }
 }

@@ -32,9 +32,27 @@ from core.design.analysis import (  # noqa: E402
 
 from . import statistics  # noqa: E402
 from core.design.figure_renderer import get_figure_renderer  # noqa: E402
+from .annotations import build_annotations_for_figure  # noqa: E402
 from .figure import ensure_default_figure_renderer  # noqa: E402,F401  导入即注册默认渲染器
+from .figure import (  # noqa: E402
+    render_difference_ci,
+    render_qq_plot,
+    render_regression_residuals,
+    render_residual_plot,
+)
+from .graph_meta import (  # noqa: E402
+    auto_graph_any,
+    auto_graph_enabled,
+    resolve_render_options,
+)
 from .probit import DEFAULT_LEVEL, probit_analysis  # noqa: E402
-from .rows import select_groups, select_regression_rows, triplets_from_long_rows  # noqa: E402
+from .dialog_schema import dialog_param_keys  # noqa: E402
+from .rows import (  # noqa: E402
+    pick_series,
+    select_groups,
+    select_regression_rows,
+    triplets_from_long_rows,
+)
 
 VERSION = "1.0.0"
 
@@ -92,6 +110,45 @@ def _flag(value, default: bool = True) -> bool:
     return bool(value)
 
 
+_RESIDUAL_CAPABLE_KEYS = ("anova", "t_test", "one_sample_test")
+
+
+def _auto_residual_figures(method_key: str, data: dict, params: dict):
+    """auto_graphs 残差图（residual_plot / qq_plot）统一生成；缺残差降级 warning。"""
+    requested = [
+        key for key in ("residual_plot", "qq_plot") if auto_graph_enabled(params, key)
+    ]
+    if not requested:
+        return [], {}
+    if method_key not in _RESIDUAL_CAPABLE_KEYS:
+        return ["残差图未生成：当前方法不提供残差数据"], {}
+    residuals = data.get("residuals")
+    if not isinstance(residuals, dict) or not (
+        residuals.get("pooled") or residuals.get("groups")
+    ):
+        return [
+            "残差图未生成：当前结果没有残差数据（如混合模型路径暂不返回残差；GLM 路线可用）"
+        ], {}
+    fmt, axes_spec = resolve_render_options(params, "method")
+    figures: dict[str, str] = {}
+    warnings: list[str] = []
+    if "residual_plot" in requested:
+        try:
+            figures["residual_plot"] = render_residual_plot(
+                residuals, title="残差图", format=fmt, axes=axes_spec
+            )
+        except Exception as exc:
+            warnings.append(f"残差图（residual_plot）生成失败：{exc}")
+    if "qq_plot" in requested:
+        try:
+            figures["qq_plot"] = render_qq_plot(
+                residuals, title="Q-Q 图", format=fmt, axes=axes_spec
+            )
+        except Exception as exc:
+            warnings.append(f"Q-Q 图（qq_plot）生成失败：{exc}")
+    return warnings, figures
+
+
 class _GroupedBackend:
     """按 series / group 取值的后端基类；子类只实现 ``compute``。"""
 
@@ -101,7 +158,8 @@ class _GroupedBackend:
     #: 分析库分组（UI 按注册表给的 purpose 分组，不再硬编码方法白名单）。
     purpose = ""
     #: 本后端接受的 params 键；CLI ``--param`` 据此拒绝拼错的参数。
-    param_keys = ("alpha", "series", "test", "control", "equal_var", "group_by", "figure")
+    #: b-1128：与对话框 schema 同源（含 p_style / p_digits / figure_type 等）。
+    param_keys = dialog_param_keys("describe")
 
     def compute(self, groups, params, alpha):
         """返回 ``(data, annotations)``；annotations 是柱顶字母。"""
@@ -119,16 +177,25 @@ class _GroupedBackend:
         # b-630：统计层把「不可计算」的中文原因放在 data["warnings"]；提到
         # AnalysisResult.warnings，结果页才能把它当警告显示（且不丢在原始 JSON 里）。
         warnings = [str(item) for item in (data.get("warnings") or [])]
+        auto_warnings, auto_figures = _auto_residual_figures(self.key, data, params)
+        warnings.extend(auto_warnings)
+        if auto_figures:
+            data = {**data, "figures": auto_figures}
         data = {"series": series, "unit": unit, **data}
         figure = None
         if params.get("figure", True) is not False:
-            figure = get_figure_renderer().grouped_bar(
-                groups,
-                annotations=annotations,
-                alpha=alpha,
-                title=self.description or self.key,
-                ylabel=unit or "值",
-            )
+            fmt, axes_spec = resolve_render_options(params, "method")
+            render_kwargs: dict = {
+                "annotations": annotations,
+                "alpha": alpha,
+                "title": self.description or self.key,
+                "ylabel": unit or "值",
+            }
+            if fmt is not None:
+                render_kwargs["format"] = fmt
+            if axes_spec is not None:
+                render_kwargs["axes"] = axes_spec
+            figure = get_figure_renderer().grouped_bar(groups, **render_kwargs)
         return AnalysisResult(
             method=self.key,
             version=self.version,
@@ -154,25 +221,96 @@ class DescribeBackend(_GroupedBackend):
 
 class TTestBackend(_GroupedBackend):
     key = "t_test"
+    param_keys = dialog_param_keys("t_test")
     description = "t 检验"
     purpose = "compare"
-    # 照 statistics.t_test：ttest_ind(equal_var=...) / ttest_rel。
+    # 照 statistics.t_test：旧三检验 + b-1144 扩展检验矩阵与选项。
     formula = (
         "两组均值比较：t=(x̄₁−x̄₂)/SE。Student 用合并方差与 df=n₁+n₂−2；"
         "Welch 用 SE=√(s₁²/n₁+s₂²/n₂) 与 Welch–Satterthwaite 近似 df"
         "（两者均为 scipy.stats.ttest_ind）；配对用 t=d̄/(s_d/√n)、df=n−1"
-        "（scipy.stats.ttest_rel）；p 值双侧。"
+        "（scipy.stats.ttest_rel）；p 值按 alternative 取双侧/单侧。"
+        "b-1144 扩展（opt-in）：lognormal Welch / lognormal t（对 log 值做 t 检验 + 反变换几何均值比）、"
+        "ratio paired（d_i=ln(y1_i/y2_i) 单样本 t）、Mann-Whitney（Hodges-Lehmann 中位数差）、"
+        "Wilcoxon 配对符号秩、两样本 Kolmogorov-Smirnov；另给差值/置信区间"
+        "（双侧 α/2、单侧 α）、difference_order 方向、效应量（Cohen d / Hedges g（精确 J）/ "
+        "Glass Δ / R²）、AICc（通用最小二乘，经验近似）、残差与诊断（Brown-Forsythe=Levene "
+        "center=median、Bartlett、D'Agostino/AD/Shapiro/KS）；近似项标经验近似（非官方确认）。"
     )
 
     def compute(self, groups, params, alpha):
-        data = statistics.t_test(groups, test=params.get("test", "student"))
+        residuals_arg = params.get("residuals")
+        if residuals_arg in (None, "") and auto_graph_any(
+            params, ("residual_plot", "qq_plot")
+        ):
+            residuals_arg = True
+        data = statistics.t_test(
+            groups,
+            test=params.get("test") or None,
+            design=params.get("design"),
+            distribution=params.get("distribution"),
+            alpha=alpha,
+            alternative=params.get("alternative"),
+            difference_order=params.get("difference_order"),
+            ci=params.get("ci"),
+            effect_sizes=params.get("effect_sizes"),
+            aicc=params.get("aicc"),
+            residuals=residuals_arg,
+            residual_diagnostics=params.get("residual_diagnostics"),
+            control=params.get("control"),
+        )
         p_value = data.get("p_value")
         mark = "*" if p_value is not None and p_value < alpha else ""
         return data, [mark, mark]
 
 
+class OneSampleTestBackend(_GroupedBackend):
+    key = "one_sample_test"
+    param_keys = dialog_param_keys("one_sample_test")
+    description = "单样本 t 检验 / Wilcoxon 检验（与假设值比较）"
+    purpose = "compare"
+    formula = (
+        "单样本均值(或中位数)与假设值 μ₀ 比较（b-1144 新方法）：t 检验用 "
+        "t=(x̄−μ₀)/(s/√n)、df=n−1（scipy.stats.ttest_1samp）；Wilcoxon 符号秩对 "
+        "x_i−μ₀ 做检验（scipy.stats.wilcoxon）。按 alternative 取双侧/单侧 p；返回差值"
+        "（x̄−μ₀ 或中位数差）与置信区间、可选效应量（Cohen d_z / Hedges g / R²）、"
+        "AICc（经验近似）、残差（值−均值 / 值−中位数）与诊断（Brown-Forsythe/Bartlett、"
+        "D'Agostino/Anderson-Darling/Shapiro-Wilk/Kolmogorov-Smirnov）；"
+        "近似项标经验近似（非官方确认）。"
+    )
+
+    def compute(self, groups, params, alpha):
+        residuals_arg = params.get("residuals")
+        if residuals_arg in (None, "") and auto_graph_any(
+            params, ("residual_plot", "qq_plot")
+        ):
+            residuals_arg = True
+        data = statistics.one_sample_test(
+            groups,
+            test=params.get("test", "t"),
+            pop_mean=params.get("pop_mean", 0.0),
+            alpha=alpha,
+            alternative=params.get("alternative"),
+            effect_sizes=params.get("effect_sizes"),
+            aicc=params.get("aicc"),
+            residuals=residuals_arg,
+            residual_diagnostics=params.get("residual_diagnostics"),
+        )
+        results = data.get("results") or []
+        marks = [
+            "*"
+            if row.get("p_value") is not None and float(row["p_value"]) < alpha
+            else ""
+            for row in results
+        ]
+        if len(marks) != len(data.get("groups") or []):
+            marks = [""] * len(data.get("groups") or [])
+        return data, marks
+
+
 class RankTestBackend(_GroupedBackend):
     key = "rank_test"
+    param_keys = dialog_param_keys("rank_test")
     description = "秩检验（Mann-Whitney / Kruskal-Wallis）"
     purpose = "compare"
     # 照 statistics.rank_test：mannwhitneyu(alternative=two-sided) / kruskal。
@@ -191,6 +329,7 @@ class RankTestBackend(_GroupedBackend):
 
 class VarianceBackend(_GroupedBackend):
     key = "variance_homogeneity"
+    param_keys = dialog_param_keys("variance_homogeneity")
     description = "方差齐性（Levene / Bartlett / Fligner）"
     purpose = "inspect"
     # 照 statistics.variance_homogeneity：levene(center=median) / bartlett / fligner。
@@ -209,6 +348,7 @@ class VarianceBackend(_GroupedBackend):
 
 class NormalityBackend(_GroupedBackend):
     key = "normality"
+    param_keys = dialog_param_keys("normality")
     description = "正态性（Shapiro / Normaltest / Anderson）"
     purpose = "inspect"
     # 照 statistics.normality：shapiro / normaltest（D'Agostino）/ anderson。
@@ -226,6 +366,7 @@ class NormalityBackend(_GroupedBackend):
 
 class MultipleComparisonBackend(_GroupedBackend):
     key = "multiple_comparison"
+    param_keys = dialog_param_keys("multiple_comparison")
     description = "多重比较（Tukey / Dunn / Games-Howell / Dunnett）"
     purpose = "compare"
     # 照 statistics.multiple_comparison 的四条分支与 compact_letter_display。
@@ -243,7 +384,25 @@ class MultipleComparisonBackend(_GroupedBackend):
             test=params.get("test", "tukey"),
             alpha=alpha,
             control=params.get("control"),
+            question=params.get("mc_question"),
+            approach=params.get("mc_approach", "hypothesis"),
+            fdr_method=params.get("mc_fdr_method", "bh"),
+            fdr_q=params.get("mc_fdr_q", 5.0),
+            swap_direction=_flag(params.get("mc_swap_direction"), False),
+            adjusted_p=_flag(params.get("mc_adjusted_p"), True),
+            mc_alpha=params.get("mc_alpha"),
+            mc_pairs=params.get("mc_pairs"),
+            equal_var=_flag(params.get("equal_var"), True),
+            distribution=params.get("distribution", "normal"),
+            cld_sort=params.get("cld_sort"),
         )
+        structured, ann_warnings = build_annotations_for_figure(
+            params, data, data.get("groups") or list(groups), "method"
+        )
+        if ann_warnings:
+            data["warnings"] = list(data.get("warnings") or []) + list(ann_warnings)
+        if structured is not None:
+            return data, structured
         letters = data.get("letters")
         annotations = (
             [letters.get(name, "") for name in data["groups"]] if letters else None
@@ -255,6 +414,9 @@ class AnovaBackend(_GroupedBackend):
     key = "anova"
     description = "单因素 ANOVA（等方差 / Welch + Brown-Forsythe）"
     purpose = "compare"
+    #: b-1112：ANOVA 参数区内嵌多重比较可选项；CLI ``--param mc_question=...``
+    #: 与本后端共用 adapters.analysis.run_analysis_composed 的组合口径。
+    param_keys = dialog_param_keys("anova")
     # 照 statistics.anova：f_oneway；不等方差时 f_oneway(equal_var=False)
     # + _brown_forsythe（Satterthwaite 近似分母自由度）。
     formula = (
@@ -266,12 +428,240 @@ class AnovaBackend(_GroupedBackend):
     )
 
     def compute(self, groups, params, alpha):
+        residuals_arg = _flag(params.get("residuals"), False)
+        if not residuals_arg and auto_graph_any(params, ("residual_plot", "qq_plot")):
+            residuals_arg = True
         data = statistics.anova(
             groups,
             equal_var=_flag(params.get("equal_var"), True),
             alpha=alpha,
+            distribution=params.get("distribution", "normal"),
+            effect_sizes=_flag(params.get("effect_sizes"), False),
+            aicc=_flag(params.get("aicc"), False),
+            residuals=residuals_arg,
+            residual_diagnostics=params.get("residual_diagnostics"),
         )
         return data, None
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        params = dict(request.params or {})
+        design = str(params.get("design") or "unpaired").strip().lower()
+        if design in ("paired", "matched", "repeated"):
+            validate_request(request)
+            return self._analyze_matched(request, params)
+        if design not in ("unpaired", "unmatched", "independent", ""):
+            from core.design.analysis import AnalysisRequestInvalid
+            raise AnalysisRequestInvalid(
+                f"未知实验设计：{design!r}（支持 unpaired / paired）"
+            )
+        return super().analyze(request)
+
+    def _analyze_matched(self, request: AnalysisRequest, params: dict) -> AnalysisResult:
+        """Repeated Measures（b-1144 2c-stats-ui；b-1146 缺失/不平衡路由）。
+
+        受试配对复用 ``repeated_r.prepare_repeated_rows(allow_unbalanced=True)``：
+        ``sample`` → ``replicate`` 列优先且允许受试者集合不一致 / 各条件 n 不等（缺失格），
+        无受试者列时按行序且保持等 n 约束与清晰中文错误。完整平衡数据走 GLM；缺失/不平衡
+        数据 ``it_depends`` 自动转混合模型，显式 ``mixed`` 亦可处理；``glm`` 明确拒绝。
+        """
+        from core.design.analysis import AnalysisRequestInvalid, AnalysisUnavailable
+
+        from . import repeated_r
+
+        alpha = float(params.get("alpha", 0.05))
+        distribution = str(params.get("distribution") or "normal").strip().lower()
+        if distribution != "normal":
+            raise AnalysisRequestInvalid(
+                "重复测量目前仅支持正态（Gaussian）分布假设；"
+                f"distribution={distribution!r} 暂未实现"
+            )
+        rm_method = str(params.get("rm_method") or "it_depends").strip().lower()
+        if rm_method not in ("it_depends", "glm", "mixed"):
+            raise AnalysisRequestInvalid(
+                f"未知重复测量方法：{rm_method!r}（支持 it_depends / glm / mixed）"
+            )
+        rm_variance = str(params.get("rm_variance") or "restrict").strip().lower()
+        if rm_variance not in (
+            "restrict",
+            "remove_term",
+            "remove_interaction_only",
+            "negative_variance",
+        ):
+            raise AnalysisRequestInvalid(
+                f"未知随机效应方差处理：{rm_variance!r}"
+            )
+        rm_df = str(params.get("rm_df") or "satterthwaite").strip().lower()
+        if rm_df not in ("satterthwaite", "kenward_roger", "asymptotic", "legacy"):
+            raise AnalysisRequestInvalid(
+                f"未知混合模型自由度法：{rm_df!r}"
+                "（支持 satterthwaite / kenward_roger / asymptotic / legacy）"
+            )
+        assume_sphericity = _flag(params.get("assume_sphericity"), True)
+        sphericity_correction = (
+            str(params.get("sphericity_correction") or "gg").strip().lower()
+        )
+        if sphericity_correction not in ("gg", "hf"):
+            raise AnalysisRequestInvalid(
+                f"未知球形校正：{sphericity_correction!r}（支持 gg / hf）"
+            )
+        post_hoc = _flag(params.get("rm_post_hoc"), False)
+        post_hoc_adjust = (
+            str(params.get("rm_post_hoc_adjust") or "tukey").strip().lower()
+        )
+        if post_hoc_adjust not in ("tukey", "holm", "bonferroni", "sidak", "none"):
+            raise AnalysisRequestInvalid(
+                f"未知 post hoc 校正：{post_hoc_adjust!r}"
+            )
+        residuals_flag = _flag(params.get("residuals"), False)
+        diag_raw = params.get("residual_diagnostics")
+
+        series = pick_series(request)
+        observations, pairing, unit = repeated_r.prepare_repeated_rows(
+            request.rows,
+            series=series,
+            condition_column="group",
+            subject_columns=repeated_r.DEFAULT_SUBJECT_COLUMNS,
+            allow_unbalanced=True,
+        )
+        groups: dict[str, list[float]] = {}
+        for item in observations:
+            groups.setdefault(str(item["condition"]), []).append(float(item["value"]))
+        group_names = list(groups)
+        counts = {name: len(values) for name, values in groups.items()}
+        subjects_by_condition: dict[str, set[str]] = {}
+        for item in observations:
+            subjects_by_condition.setdefault(str(item["condition"]), set()).add(
+                str(item["subject"])
+            )
+        n_subjects = len(set().union(*subjects_by_condition.values()))
+        complete = (
+            len(set(counts.values())) == 1
+            and all(count == n_subjects for count in counts.values())
+            and len({frozenset(v) for v in subjects_by_condition.values()}) == 1
+        )
+        if rm_method == "glm":
+            use_glm = True
+            if not complete:
+                raise AnalysisRequestInvalid(
+                    "重复测量 ANOVA (GLM) 需要平衡完整数据（每个受试者在每个条件下都有观测）；"
+                    "请改用混合效应模型（rm_method=mixed 或 it_depends）"
+                )
+        elif rm_method == "mixed":
+            use_glm = False
+        else:
+            use_glm = complete
+
+        extra_warnings: list[str] = []
+        if use_glm:
+            data = statistics.repeated_measures(
+                observations,
+                alpha=alpha,
+                assume_sphericity=assume_sphericity,
+                sphericity_correction=sphericity_correction,
+                post_hoc=post_hoc,
+                post_hoc_adjust=post_hoc_adjust,
+                residuals=residuals_flag,
+                residual_diagnostics=diag_raw,
+                pairing=pairing,
+            )
+            if params.get("rm_df") not in (None, "", "satterthwaite"):
+                extra_warnings.append(
+                    "重复测量 ANOVA (GLM) 路线不使用混合模型自由度法（rm_df），已忽略"
+                )
+            if params.get("rm_variance") not in (None, "", "restrict"):
+                extra_warnings.append(
+                    "重复测量 ANOVA (GLM) 路线无随机效应方差选项（rm_variance），已忽略"
+                )
+            if params.get("rm_initial"):
+                extra_warnings.append(
+                    "重复测量 ANOVA (GLM) 路线不使用混合模型 GLM 初始值选项，已忽略"
+                )
+        else:
+            # ── 混合效应模型：经 2c-R 的 repeated_r 桥（lme4 REML + lmerTest / pbkrtest + emmeans）──
+            df_method = {
+                "satterthwaite": "satterthwaite",
+                "kenward_roger": "kenward-roger",
+                "asymptotic": "satterthwaite",
+                "legacy": "satterthwaite",
+            }[rm_df]
+            if rm_df in ("asymptotic", "legacy"):
+                extra_warnings.append(
+                    f"混合模型自由度法 {rm_df} 暂以 Satterthwaite 近似映射"
+                    "（非 Prism 等价，经验近似）"
+                )
+            if rm_variance != "restrict":
+                extra_warnings.append(
+                    f"随机效应方差处理 {rm_variance} 暂无等价实现，按 Restrict（方差约束到 0）处理"
+                )
+            if _flag(params.get("rm_initial"), False):
+                extra_warnings.append(
+                    "混合模型 GLM 初始值选项暂不支持（lme4/lmerTest 无直接等价），已忽略"
+                )
+            timeout = params.get("timeout")
+            data = repeated_r.repeated_r_analysis(
+                observations,
+                df_method=df_method,
+                post_hoc=post_hoc,
+                post_hoc_adjust=post_hoc_adjust,
+                alpha=alpha,
+                timeout=float(timeout) if timeout not in (None, "") else repeated_r.DEFAULT_TIMEOUT,
+                pairing=pairing,
+            )
+            raw_summary = data.get("summary") or []
+            data["summary"] = [
+                {
+                    "group": row.get("condition", row.get("group")),
+                    "n": row.get("n"),
+                    "mean": row.get("mean"),
+                    "sd": row.get("sd"),
+                }
+                for row in raw_summary
+            ]
+            data["groups"] = list(data.get("conditions") or group_names)
+            data["test"] = "mixed_model"
+            data["design"] = "matched"
+            data["rm_method"] = "mixed"
+            data["df_method"] = df_method
+            data["alpha"] = alpha
+            data["assume_sphericity"] = None
+            data["correction"] = "mixed"
+            if residuals_flag or diag_raw:
+                extra_warnings.append(
+                    "混合模型路径暂不返回残差数据 / 残差诊断（R 桥契约未含残差；"
+                    "GLM 路线可用）"
+                )
+            data_warnings = [str(item) for item in (data.get("warnings") or [])]
+            data["warnings"] = data_warnings
+
+        if extra_warnings:
+            data["warnings"] = list(data.get("warnings") or []) + extra_warnings
+        warnings = [str(item) for item in (data.get("warnings") or [])]
+        auto_warnings, auto_figures = _auto_residual_figures(self.key, data, params)
+        warnings.extend(auto_warnings)
+        if auto_figures:
+            data = {**data, "figures": auto_figures}
+        result_data = {"series": series, "unit": unit, **data}
+        figure = None
+        if params.get("figure", True) is not False:
+            fmt, axes_spec = resolve_render_options(params, "method")
+            render_kwargs: dict = {
+                "annotations": None,
+                "alpha": alpha,
+                "title": self.description or self.key,
+                "ylabel": unit or "值",
+            }
+            if fmt is not None:
+                render_kwargs["format"] = fmt
+            if axes_spec is not None:
+                render_kwargs["axes"] = axes_spec
+            figure = get_figure_renderer().grouped_bar(groups, **render_kwargs)
+        return AnalysisResult(
+            method=self.key,
+            version=self.version,
+            data=result_data,
+            figure=figure,
+            warnings=warnings,
+        )
 
 
 class LinearRegressionBackend:
@@ -286,7 +676,7 @@ class LinearRegressionBackend:
     version = VERSION
     description = "线性回归与标准曲线（含由 Y 反推 X）"
     purpose = "curve"
-    param_keys = ("alpha", "series", "group_by", "invert_y")
+    param_keys = dialog_param_keys("linear_regression")
     # 照 statistics.linear_regression：stats.linregress + 反演区间。
     formula = (
         "最小二乘直线 y=a·x+b（scipy.stats.linregress），给斜率/截距 95% CI、"
@@ -302,11 +692,27 @@ class LinearRegressionBackend:
         except (TypeError, ValueError):
             alpha = 0.05
         series, rows, unit = select_regression_rows(request)
+        auto_residuals = auto_graph_enabled(params, "regression_residuals")
         data = statistics.linear_regression(
-            rows, invert_y=params.get("invert_y"), alpha=alpha
+            rows,
+            invert_y=params.get("invert_y"),
+            alpha=alpha,
+            residuals=auto_residuals,
         )
         warnings = [str(item) for item in (data.get("warnings") or [])]
+        figures: dict[str, str] = {}
+        if auto_residuals:
+            fmt, axes_spec = resolve_render_options(params, "method")
+            curves = data.get("curves") or []
+            try:
+                figures["regression_residuals"] = render_regression_residuals(
+                    curves, title="回归残差", format=fmt, axes=axes_spec
+                )
+            except Exception as exc:
+                warnings.append(f"回归残差图（regression_residuals）生成失败：{exc}")
         data = {"series": series, "unit": unit, **data}
+        if figures:
+            data["figures"] = figures
         return AnalysisResult(
             method=self.key,
             version=self.version,
@@ -331,11 +737,7 @@ class ProbitBackend:
     version = VERSION
     description = "急性 probit / LCx（LC50 与置信区间）"
     purpose = "dose"
-    param_keys = (
-        "alpha", "figure", "series", "group_by",
-        "ndead_series", "ntested_series", "ntested_constant", "dose_column",
-        "log_base", "level",
-    )
+    param_keys = dialog_param_keys("probit")
     # 照 probit.probit_analysis 的实现写。
     formula = (
         "对 dose 取 log_base（默认 log10）后拟合二项 probit："
@@ -376,13 +778,21 @@ class ProbitBackend:
                 )
             else:
                 note = None
+            dose_kwargs: dict = {
+                "level": float(data["lc50"]["level"]),
+                "title": self.description,
+                "gof": data["goodness_of_fit"],
+                "note": note,
+            }
+            fmt, axes_spec = resolve_render_options(params, "method")
+            if fmt is not None:
+                dose_kwargs["format"] = fmt
+            if axes_spec is not None:
+                dose_kwargs["axes"] = axes_spec
             figure = get_figure_renderer().dose_response(
                 data["lcx"],
                 data["doses_used"],
-                level=float(data["lc50"]["level"]),
-                title=self.description,
-                gof=data["goodness_of_fit"],
-                note=note,
+                **dose_kwargs,
             )
 
         return AnalysisResult(
@@ -413,7 +823,7 @@ class QpcrFiguresBackend:
     version = VERSION
     description = "qPCR 三图（相对表达量 / 熔解曲线 / 扩增曲线）"
     purpose = "qpcr"
-    param_keys = ("raw_files", "figure", "series")
+    param_keys = dialog_param_keys("qpcr_figures")
     formula = (
         "① 相对表达量：ΔCt = Ct(靶基因) − mean(Ct(内参 GAPDH/RPL13))；"
         "ΔΔCt = ΔCt − 校准组同一基因的 ΔCt 均值；rel = 2^(−ΔΔCt)。"
@@ -442,8 +852,14 @@ class QpcrFiguresBackend:
             "与「先聚合 Ct 再算 ΔCt」口径并列，本数据两者最大相对差 "
             f"{max_diff:.1%}（详见结果 comparison）"
         )
+        rel_fmt, rel_axes = resolve_render_options(params, "relative_expression")
+        rel_kwargs: dict = {}
+        if rel_fmt is not None:
+            rel_kwargs["format"] = rel_fmt
+        if rel_axes is not None:
+            rel_kwargs["axes"] = rel_axes
         figures["relative_expression"] = get_figure_renderer().relative_expression(
-            groups, title="相对表达量（2^(−ΔΔCt)）", note=note
+            groups, title="相对表达量（2^(−ΔΔCt)）", note=note, **rel_kwargs
         )
 
         # ── ②③ 熔解 / 扩增：来自记录 refs.raw 落盘的原始 xls ────────────────
@@ -489,18 +905,32 @@ class QpcrFiguresBackend:
             if not valid_wells:
                 warnings.append("原始 xls 里没有有效孔：熔解与扩增图没有可画的曲线")
 
+        melt_fmt, melt_axes = resolve_render_options(params, "melt_curves")
+        melt_kwargs: dict = {}
+        if melt_fmt is not None:
+            melt_kwargs["format"] = melt_fmt
+        if melt_axes is not None:
+            melt_kwargs["axes"] = melt_axes
         figures["melt_curves"] = get_figure_renderer().melt_curves(
             melt_curves,
             title="熔解曲线（−dF/dT，自算差分）",
             note="曲线 = 荧光对温度中心差分取负 + 3 点平滑；只画有效孔；不用仪器「导数」列",
+            **melt_kwargs,
         )
         threshold_values = sorted({round(value, 6) for value in thresholds.values()})
+        amp_fmt, amp_axes = resolve_render_options(params, "amplification_curves")
+        amp_kwargs: dict = {}
+        if amp_fmt is not None:
+            amp_kwargs["format"] = amp_fmt
+        if amp_axes is not None:
+            amp_kwargs["axes"] = amp_axes
         figures["amplification_curves"] = get_figure_renderer().amplification_curves(
             amplification,
             thresholds=thresholds,
             cts=cts,
             title="扩增曲线（ΔRn 与 Ct 阈值）",
             note="ΔRn 用仪器已算好的值（不做二次归一化）；缺测点不补 0、不插值",
+            **amp_kwargs,
         )
 
         data = {
@@ -582,6 +1012,7 @@ PYTHON_BACKENDS = (
     DescribeBackend(),
     TTestBackend(),
     RankTestBackend(),
+    OneSampleTestBackend(),
     VarianceBackend(),
     NormalityBackend(),
     MultipleComparisonBackend(),
@@ -597,6 +1028,7 @@ __all__ = [
     "DescribeBackend",
     "TTestBackend",
     "RankTestBackend",
+    "OneSampleTestBackend",
     "VarianceBackend",
     "NormalityBackend",
     "MultipleComparisonBackend",

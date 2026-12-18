@@ -185,6 +185,7 @@ def write_experiment_record(
     formulas: Any = None,
     tables: Any = None,
     exclusions: Any = None,
+    lc50: Any = None,
 ) -> str:
     """把一条实验记录落成不可变目录；返回 ``record_id``。
 
@@ -213,6 +214,7 @@ def write_experiment_record(
         instrument=(meta or {}).get("instrument"),
         photos=(meta or {}).get("photos"),
         refs=(meta or {}).get("refs"),
+        lc50=(meta or {}).get("lc50") if lc50 is None else lc50,
     )
     table_specs = _normalize_tables_input(tables, rows)
     table_map = {
@@ -272,6 +274,9 @@ def write_experiment_record(
     # b-812：老记录 / 非慢性记录不带 timepoint，保持 record.json 形状不变。
     if stored_meta.get("timepoint") is None:
         stored_meta.pop("timepoint", None)
+    # b-1109 attempt-2：lc50 录入参数可选——未给出时不落键（老记录 / 其他 kind 形状不变）。
+    if stored_meta.get("lc50") is None:
+        stored_meta.pop("lc50", None)
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "record_id": chosen,
@@ -519,6 +524,7 @@ def revise_experiment_record(
     formulas: Any = None,
     tables: Any = None,
     exclusions: Any = None,
+    lc50: Any = None,
 ) -> str:
     """以 ``record_id`` 为旧版本写一条新记录（只增不改），返回新 id。
 
@@ -540,6 +546,7 @@ def revise_experiment_record(
         formulas=formulas,
         tables=tables,
         exclusions=exclusions,
+        lc50=lc50,
     )
 
 
@@ -623,6 +630,7 @@ class ExperimentRecordChannel:
             formulas=payload.get("formulas"),
             tables=payload.get("tables"),
             exclusions=payload.get("exclusions"),
+            lc50=payload.get("lc50"),
         )
 
     def read(self, record_id: str) -> Optional[dict[str, Any]]:
@@ -651,6 +659,15 @@ class ExperimentRecordChannel:
             if "exclusions" in payload and payload.get("exclusions") is not None
             else prior.get("exclusions")
         )
+        # b-1109 attempt-2：修订未给 lc50 时沿用旧版本（与变量 / 公式同口径）；
+        # 新值可放 payload.lc50 或 payload.meta.lc50（服务端修订把 meta 带上）。
+        meta_in = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        given_lc50 = (
+            payload["lc50"]
+            if "lc50" in payload and payload.get("lc50") is not None
+            else meta_in.get("lc50")
+        )
+        lc50 = given_lc50 if given_lc50 is not None else prior.get("lc50")
         # b-844：多表修订。给了 tables 就用它（忽略 rows）；两边都没给时沿用旧版本
         # 的全部表，避免 CLI 改元信息把表 2 之后静默丢掉。
         tables = payload.get("tables") if payload.get("tables") is not None else None
@@ -697,6 +714,7 @@ class ExperimentRecordChannel:
             formulas=formulas,
             tables=tables,
             exclusions=exclusions,
+            lc50=lc50,
         )
 
     def list(self, *, include_history: bool = False) -> list[dict[str, Any]]:

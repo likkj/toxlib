@@ -41,10 +41,14 @@ DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_SKILL_SOURCE_DIR = "~/.toxlib/skill-source/toxlib"
 
 #: 安装器在安装根创建的程序目录（包内容 + 运行时）。根内用户自建的其它文件不删。
+#: ``.toxlib-update`` 是 b-1120 方案 A 的更新产物目录（staging/backup/rollback 与
+#: applied-manifest.json 都在其内），卸载时整目录清理。
 ROOT_DIR_NAMES = (
     ".python",
     ".venv",
+    ".toxlib-update",
     "r_portable",
+    "_internal",
     "toxlib",
     "adapters",
     "core",
@@ -54,8 +58,9 @@ ROOT_DIR_NAMES = (
     "tools",
     "docs",
 )
-#: 安装器在安装根创建的文件。
+#: 安装器在安装根创建的文件（b-1120 A1：toxlib.exe 摊平到根，与 uninstaller.exe 同级）。
 ROOT_FILE_NAMES = (
+    "toxlib.exe",
     "uv.exe",
     "uninstaller.exe",
     "install.log",
@@ -285,7 +290,11 @@ def discover_desktop_shortcut(root: Path, config: dict | None = None) -> Path | 
     if not candidate.is_file() or candidate.name.lower() != DESKTOP_LINK_NAME:
         return None
     target = _shortcut_target_path(candidate)
-    if target and _same_path(target, Path(root) / "toxlib" / "toxlib.exe"):
+    # b-1120 A1：根级 toxlib.exe；旧布局 toxlib\toxlib.exe 也兼容识别。
+    if target and (
+        _same_path(target, Path(root) / "toxlib.exe")
+        or _same_path(target, Path(root) / "toxlib" / "toxlib.exe")
+    ):
         return candidate
     return None
 

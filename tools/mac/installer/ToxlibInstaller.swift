@@ -1,7 +1,7 @@
 // toxlib-installer（b-658；b-662 加图形向导与 skill 共享源）。
 //
 // 一个 swiftc 编的 Mach-O，跑在 Mac 上完成「查版 → 下载 → 校验 → 解包 → 装依赖 →
-// 建 venv → 装 R+drc → 编 .app → 建 CLI shim → 装 skill 共享源 + 项目级链接 → 验收」。
+// 建 venv → 装 R+目标包（drc 等）→ 编 .app → 建 CLI shim → 装 skill 共享源 + 项目级链接 → 验收」。
 //
 // 双模式（b-662）：同一个二进制放进 ToxlibInstaller.app 时，双击（无参数）开
 // SwiftUI 图形向导；带参数或在 bundle 外运行时走下面的 CLI。GUI 不复制安装逻辑，
@@ -33,7 +33,7 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.3.0"
+let kInstallerVersion = "1.4.0"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -74,6 +74,11 @@ let kTunaPyPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 let kAliyunPyPI = "https://mirrors.aliyun.com/pypi/simple"
 let kTunaCranRoot = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
 let kUstcCranRoot = "https://mirrors.ustc.edu.cn/CRAN"
+// b-1140：R 目标包（drc 剂量效应 + 混合模型 lme4/pbkrtest/lmerTest/emmeans）。
+// 只在目标机现场从 CRAN 二进制装，不复制包源码；Mac 侧改动本机无法实测（未核）。
+let kRTargetPackages = ["drc", "lme4", "pbkrtest", "lmerTest", "emmeans"]
+let kRTargetPackagesR = kRTargetPackages.map { "\"\($0)\"" }.joined(separator: ",")
+let kRProbePackages = kRTargetPackages + ["estimability"]
 let kPythonTarballName = "cpython-3.12.16+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz"
 let kPythonTarballNJU = "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/LatestRelease/" + kPythonTarballName
 let kPythonTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/LatestRelease/" + kPythonTarballName
@@ -1112,7 +1117,7 @@ func printHelp() {
 
     子命令：
       install             首次安装：查版 → 下载 → 校验 → 解包 → 装依赖 → 建 venv
-                          → 装 R+drc → 编 .app → 建 CLI shim
+                          → 装 R+目标包 → 编 .app → 建 CLI shim
                           → 装 skill 共享源 + 项目级链接 → 验收
       update              已停用：请用 toxlib update 或 app「设置 → 关于 → 检查更新」
       doctor              只做体检并打印，不改任何东西
@@ -1615,17 +1620,18 @@ final class Installer {
     // MARK: R / drc
 
     func stepR() throws {
-        section("3/6 R 与 drc")
+        section("3/6 R 与目标 R 包")
         if dryRun {
             plan("探测本机 R 候选（需 >=4.2）：--rscript > 标准/Homebrew/R.framework/conda 目录；适用则复用并只装私有库")
             plan("找真 Rscript：--rscript > /opt/homebrew/bin/Rscript > /usr/local/bin > R.framework > brew --prefix")
             plan("没有 R 但有 brew：brew install r（免 sudo）")
             plan("没有 brew：打印需要管理员密码的命令后退出（不静默跳过）")
             plan("CRAN 二进制仓库：\(kTunaCranRoot)（备 \(kUstcCranRoot)），按 R 版本 + macOS flavor 解析")
+            plan("目标 R 包：\(kRTargetPackages.joined(separator: ", "))（含 CRAN 闭包，排除 base + recommended）")
             plan("R CMD INSTALL --library=\(rLibraryDir) *.tgz")
             plan("对每个 .so 按 otool -L 基线名改 install_name_tool -change → codesign -f -s -")
             plan("写 \(rShimPath)（设 R_LIBS 后 exec 真 Rscript）")
-            plan("验收：\(rShimPath) --vanilla -e 'library(drc); cat(as.character(packageVersion(\"drc\")))'")
+            plan("验收：\(rShimPath) --vanilla -e 'library(drc); library(lme4); cat(as.character(packageVersion(\"drc\")))'（逐目标包）")
             return
         }
 
@@ -1679,9 +1685,11 @@ final class Installer {
         config.dependencies = deps
         print("[ OK ] 真 Rscript：\(realRscript)（R \(rVersion)，来源 \(realCandidate.source)，私有库 \(rLibraryDir)）")
 
-        if isExecutable(rShimPath), fileExists(rLibraryDir + "/drc") {
-            if let version = verifyDrc(rShimPath) {
-                print("[ OK ] 复用 \(rPortableDir)（drc \(version)）")
+        if isExecutable(rShimPath),
+           kRTargetPackages.allSatisfy({ fileExists(rLibraryDir + "/" + $0) }) {
+            if let versions = verifyPackages(rShimPath) {
+                let summary = kRTargetPackages.map { "\($0) \(versions[$0] ?? "")" }.joined(separator: ", ")
+                print("[ OK ] 复用 \(rPortableDir)（\(summary)）")
                 return
             }
             print("[WARN] 现有 r_portable 校验失败，重建 library")
@@ -1705,7 +1713,7 @@ final class Installer {
 
         let resolution = try resolveCranPackages(realRscript: realRscript, roots: cranRoots)
         print("CRAN 二进制仓库：\(resolution.contrib)")
-        print("依赖闭包（排除 R 自带的 base + recommended）：\(resolution.packages.count) 个包（含 drc）")
+        print("依赖闭包（排除 R 自带的 base + recommended）：\(resolution.packages.count) 个包（目标包：\(kRTargetPackages.joined(separator: ", "))）")
 
         // 主源解析成功后，备源用同一段路径后缀拼（两个镜像的 CRAN 树布局一致）。
         let backupContrib: String?
@@ -1749,10 +1757,11 @@ final class Installer {
         print("[ OK ] 已修补 \(patched) 个 .so 的 dylib 引用并重签")
 
         try writeRShim(realRscript: realRscript)
-        guard let version = verifyDrc(rShimPath) else {
-            throw InstallerError(message: "drc 验收失败：\(rShimPath) 加载 library(drc) 不成功")
+        guard let versions = verifyPackages(rShimPath) else {
+            throw InstallerError(message: "R 包验收失败：\(rShimPath) 加载目标包（\(kRTargetPackages.joined(separator: ", "))）不成功")
         }
-        print("[ OK ] drc \(version)（\(rShimPath)）")
+        let summary = kRTargetPackages.map { "\($0) \(versions[$0] ?? "")" }.joined(separator: ", ")
+        print("[ OK ] R 包：\(summary)（\(rShimPath)）")
     }
 
     func rMissingMessage() -> String {
@@ -1792,6 +1801,7 @@ final class Installer {
         args <- commandArgs(trailingOnly = TRUE)
         root <- args[[1]]
         out <- args[[2]]
+        targets <- c(\(kRTargetPackagesR))
         ver <- paste(R.version$major, strsplit(R.version$minor, ".", fixed = TRUE)[[1]][1], sep = ".")
         flavors <- c("sonoma-arm64", "ventura-arm64", "big-sur-arm64")
         ap <- NULL
@@ -1800,15 +1810,17 @@ final class Installer {
           candidate <- paste0(root, "/bin/macosx/", flavor, "/contrib/", ver)
           maybe <- tryCatch(available.packages(contriburl = candidate, type = "mac.binary"),
                             error = function(e) NULL)
-          if (!is.null(maybe) && "drc" %in% rownames(maybe)) {
+          if (!is.null(maybe) && all(targets %in% rownames(maybe))) {
             ap <- maybe
             contrib <- candidate
             break
           }
         }
-        if (is.null(ap)) stop("CRAN 镜像里没有 drc 的 macOS 二进制包")
-        deps <- tools::package_dependencies("drc", db = ap, recursive = TRUE)[[1]]
-        pkgs <- sort(unique(c("drc", deps)))
+        if (is.null(ap)) stop(paste("CRAN 镜像里缺少目标 R 包的 macOS 二进制:", paste(targets, collapse = ", ")))
+        deps <- unique(unlist(lapply(targets, function(p) {
+          tools::package_dependencies(p, db = ap, recursive = TRUE)[[1]]
+        })))
+        pkgs <- sort(unique(c(targets, deps)))
         skip <- union(rownames(installed.packages(priority = "base")),
                       rownames(installed.packages(lib.loc = .Library, priority = "recommended")))
         pkgs <- setdiff(pkgs, skip)
@@ -1970,13 +1982,30 @@ final class Installer {
         print("[ OK ] 写 shim：\(rShimPath)")
     }
 
-    func verifyDrc(_ rscript: String) -> String? {
-        let code = "suppressPackageStartupMessages(library(drc)); cat(as.character(packageVersion(\"drc\")))"
+    func verifyPackages(_ rscript: String) -> [String: String]? {
+        let probeR = kRProbePackages.map { "\"\($0)\"" }.joined(separator: ",")
+        let code = """
+        for (p in c(\(probeR))) {
+          ok <- suppressWarnings(suppressPackageStartupMessages(requireNamespace(p, quietly = TRUE)))
+          v <- if (ok) as.character(tryCatch(packageVersion(p), error = function(e) "")) else ""
+          cat(p, "=", if (nzchar(v)) v else "missing", "\\n", sep = "")
+        }
+        """
         let result = runCommand(rscript, ["--vanilla", "-e", code])
         guard result.ok else { return nil }
-        let output = trim(result.output)
-        guard !output.isEmpty, !output.contains("Error"), !output.contains("错误") else { return nil }
-        return output
+        var versions: [String: String] = [:]
+        for line in trim(result.output).split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1).map { trim(String($0)) }
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, parts[1] != "missing" else { continue }
+            versions[parts[0]] = parts[1]
+        }
+        guard kRTargetPackages.allSatisfy({ versions[$0] != nil }) else { return nil }
+        return versions
+    }
+
+    func verifyDrc(_ rscript: String) -> String? {
+        guard let versions = verifyPackages(rscript) else { return nil }
+        return versions["drc"]
     }
 
     // MARK: .app
@@ -2458,10 +2487,14 @@ final class Installer {
             check("R 版本", !version.isEmpty, version.isEmpty ? "Rscript 无法执行" : version)
         }
         if isExecutable(rShimPath) {
-            let version = verifyDrc(rShimPath)
-            check("drc", version != nil, version.map { "drc \($0)（\(rShimPath)）" } ?? "library(drc) 失败")
+            if let versions = verifyPackages(rShimPath) {
+                let summary = kRTargetPackages.map { "\($0) \(versions[$0] ?? "")" }.joined(separator: ", ")
+                check("R 包", true, "\(summary)（\(rShimPath)）")
+            } else {
+                check("R 包", false, "目标 R 包不全（需 \(kRTargetPackages.joined(separator: ", "))）：\(rShimPath) 加载失败")
+            }
         } else {
-            check("drc", false, "\(rShimPath) 不存在/不可执行")
+            check("R 包", false, "\(rShimPath) 不存在/不可执行")
         }
 
         let appExecutable = appPath + "/Contents/MacOS/toxlib"

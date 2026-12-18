@@ -51,7 +51,7 @@ stdout 只有一个对象：
   GUI 或后台进程；对方释放后重跑即可。**不要写重试循环**。
 - 只读命令（`list` / `show` / `info` / `export`）不取写锁，可用来继续调查。
 
-## R / drc（剂量效应）
+## R 与目标 R 包（剂量效应 + 混合模型）
 
 表现与处理：
 
@@ -59,12 +59,17 @@ stdout 只有一个对象：
 |:--|:--|:--|
 | `E_ANALYSIS_UNAVAILABLE`，消息「未找到 Rscript」 | 这台机器没装 R 或 PATH / 候选路径都找不到 | 装 R（macOS：`brew install r`；或官方 pkg）；或设 `TOXLIB_RSCRIPT` / `TOXLIB_R_HOME` |
 | `E_ANALYSIS_UNAVAILABLE`，消息「找到 Rscript（…）但 drc 不可用」 | R 在，但这个 R 的 library 里没有 drc | 给这个 R 装 drc（见安装文档 R 段），或指到带 drc 的 R |
+| `E_ANALYSIS_UNAVAILABLE`，消息「混合模型依赖不可用：缺少 R 包：…」 | R 在，但缺 `lme4` / `pbkrtest` / `lmerTest` / `emmeans` 之一 | 重跑安装器或更新器（b-1140 更新后自动补装缺失目标包）；或按下文自查命令确认缺哪个 |
 | `E_ANALYSIS_FAILED` | R 起来了、drc 也在，但**分析本身**失败（输入 / 拟合 / 输出） | 看 `details` 与 R stderr；先检查长表（≥4 个有限浓度点、模型合法） |
+
+目标 R 包（b-1140）：`drc`（剂量效应）+ `lme4` / `pbkrtest` / `lmerTest` / `emmeans`（混合模型栈）。
+更新器（updater）在更新成功后会逐包检测，只对缺失包跑 `install.packages` 补装到既有
+`r_portable/library`（只增不改；失败只记 warning）。
 
 自查命令（注意 R 4.6 里 `cat(packageVersion("drc"))` 会报错，要套 `as.character`）：
 
 ```bash
-Rscript --vanilla -e 'suppressPackageStartupMessages(library(drc)); cat(as.character(packageVersion("drc")))'
+Rscript --vanilla -e 'for (p in c("drc","lme4","pbkrtest","lmerTest","emmeans")) { ok <- suppressWarnings(suppressPackageStartupMessages(requireNamespace(p, quietly=TRUE))); cat(p, if (ok) as.character(packageVersion(p)) else "missing", "\n") }'
 ```
 
 macOS 私有 library 形态：`<状态根>/r_portable/bin/Rscript` 是一个 sh shim（导出
@@ -98,16 +103,22 @@ SVG 里中文是方框。
 | 换源 | `toxlib update --source URL`（默认读 `~/.toxlib/installer.json`） |
 
 - **更新会重启才生效**：更新完成后退出并重新打开 `Toxlib.app`。
-- **旧版本保留整份、上限一版**：当前版本在 `<install-dir>`，旧版本在
-  `<install-dir>-versions/<旧版本号>/`（含 `.venv` / `.python`）。
+- **就地覆写、不保留旧版整目录、不重建 `.venv`**：更新只把新版本源码集覆写进
+  `<install-dir>`，所有更新目录都在安装根内 `<install-dir>/.toxlib-update/`：
+  - `staging/<版本>/`：准备阶段解包 + 校验清单，应用成功后清掉；
+  - `backup/<stamp>/`：应用前备份的受影响旧文件与 `manifest.json`（`files` 列出相对路径
+    与 `existed`）；应用成功后清掉，失败（含回滚失败）时保留供排查与手工恢复；
+  - `rollback/`：成功后保留的上一版压缩包（zip）一份，供手动回滚（首个迁移版本或缓存已清
+    时无旧包、不报错）；
+  - `applied-manifest.json`：上次成功应用的文件集清单（应用失败时回滚到旧内容）。
 - **更新失败会自动回滚**到旧版，报 `E_UPDATE_INSTALL`。只有回滚也失败才报
-  `E_UPDATE_ROLLBACK`——此时手动把 `-versions/<旧版本号>` 移回 `<install-dir>`。
-- **手动切回旧版**：
-
-  ```sh
-  mv ~/toxlib ~/toxlib.failed
-  mv ~/toxlib-versions/<旧版本号> ~/toxlib
-  ```
+  `E_UPDATE_ROLLBACK`（`details.backup_dir` 指向保留的备份目录）——此时按
+  `<install-dir>/.toxlib-update/backup/<stamp>/manifest.json` 的 `files` 手工恢复：
+  `existed=true` 的从 `backup/<stamp>/<相对路径>` 拷回 `<install-dir>/<相对路径>`，
+  `existed=false` 的新增文件删掉；`manifest.json` 的 `rollback_errors` 列出未恢复项。
+- **手动回到上一版**：把 `<install-dir>/.toxlib-update/rollback/` 里的上一版 zip 解包，
+  将包内源码文件覆写回 `<install-dir>`（`.venv` / `.python` / `r_portable` 等运行时不动；
+  更新成功后只向 `r_portable/library` 补装缺失的 R 目标包，失败不拖垮更新）。
 
 - 安装器的 `update` 子命令已停用（只打印提示）；它仍负责首次安装 / doctor / uninstall。
 
@@ -120,8 +131,8 @@ SVG 里中文是方框。
 | `E_UPDATE_DOWNLOAD` | 下载失败：检查网络后重试 |
 | `E_UPDATE_CHECKSUM` | 包损坏：删除 `<状态根>/cache` 里同名文件后重试 |
 | `E_UPDATE_ARCHIVE` | 安装包不是合法 tar / 含不安全路径 |
-| `E_UPDATE_INSTALL` | 解包 / venv / 依赖失败，**已回滚**；看 `details` 后重试 |
-| `E_UPDATE_ROLLBACK` | 回滚失败：按上面「手动切回旧版」处理 |
+| `E_UPDATE_INSTALL` | 解包 / 覆写源码 / 增量装依赖失败，**已回滚**；看 `details` 后重试 |
+| `E_UPDATE_ROLLBACK` | 回滚失败：按上面「更新失败会自动回滚」条手工恢复 |
 | `E_UPDATE_NOT_INSTALLED` | 还没首次安装：先跑安装器 |
 
 ## 不要做的三件事

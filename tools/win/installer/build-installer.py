@@ -289,9 +289,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(f"版本：{version}")
 
-    if not (launcher / "toxlib.exe").is_file():
+    if not (launcher / "toxlib.exe").is_file() or not (launcher / "_internal").is_dir():
         print(
-            f"缺少 {launcher / 'toxlib.exe'}：先运行 python tools/win/launcher/build-launcher.py",
+            f"缺少 {launcher / 'toxlib.exe'} 或 {launcher / '_internal'}："
+            "先运行 python tools/win/launcher/build-launcher.py",
             file=sys.stderr,
         )
         return 2

@@ -10,6 +10,7 @@ import * as pluginManager from './plugin_manager.mjs';
 import * as iconCrop from './icon_crop.mjs';
 import { downloadPluginGuide } from './plugin_guide.mjs';
 import { openTourCatalog } from './tour.mjs';
+import { OPEN_SOURCE_REFS } from './open_source_refs.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -878,6 +879,59 @@ function renderNetwork(body) {
   body.appendChild(guideRow);
 }
 
+/* ---------------- 设置 → 关于：开源参考与致谢（b-1157，1.4.0） ---------------- */
+function renderOpenSourceRefs(body) {
+  const box = el('div', {
+    className: 'field about-open-source-refs',
+    id: 'about-open-source-refs',
+  });
+  box.appendChild(el('label', { textContent: term('shell.settings.about.open_source_refs') }));
+  const details = el('details', {
+    className: 'about-references reference-collapse',
+    id: 'about-open-source-refs-details',
+  });
+  details.appendChild(el('summary', {
+    id: 'about-open-source-refs-summary',
+    textContent: app.msg('analysis.references.summary', { count: OPEN_SOURCE_REFS.length }),
+  }));
+  const list = el('ul', {
+    className: 'reference-list',
+    id: 'about-open-source-refs-list',
+  });
+  OPEN_SOURCE_REFS.forEach((ref) => {
+    const item = el('li', { className: 'reference-item' });
+    item.setAttribute('data-reference-project', ref.name);
+    item.appendChild(el('a', {
+      href: ref.url,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      textContent: ref.name,
+    }));
+    item.appendChild(document.createTextNode(' '));
+    item.appendChild(el('span', { className: 'reference-license', textContent: ref.license }));
+    item.appendChild(document.createTextNode(' '));
+    item.appendChild(el('span', {
+      className: 'reference-date',
+      textContent: app.msg('analysis.references.date', { date: ref.date }),
+    }));
+    item.appendChild(document.createTextNode(' '));
+    item.appendChild(el('span', { className: 'reference-url', textContent: ref.url }));
+    item.appendChild(document.createTextNode(' '));
+    item.appendChild(el('span', {
+      className: 'reference-usage',
+      textContent: app.msg(ref.usageCode),
+    }));
+    list.appendChild(item);
+  });
+  details.appendChild(list);
+  box.appendChild(details);
+  box.appendChild(el('p', {
+    className: 'hint',
+    textContent: helpText('shell.settings.about.open_source_refs'),
+  }));
+  body.appendChild(box);
+}
+
 function renderAbout(body) {
   const info = panel.version || { version: '—', display: '—' };
   const versionBox = el('div', { className: 'field' });
@@ -893,6 +947,7 @@ function renderAbout(body) {
 
   renderUpdate(body);
   renderAppIcon(body);
+  renderOpenSourceRefs(body);
 
   const pathsBox = el('div', { className: 'field' });
   pathsBox.appendChild(el('label', { textContent: term('shell.settings.about.paths') }));

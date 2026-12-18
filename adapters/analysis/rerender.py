@@ -1,0 +1,674 @@
+"""受控重绘（rerender）：读既有 analysis_id → 不重算统计 → 按新图规格重绘 → 写新 analysis_id（b-1149）。
+
+边界：
+
+- **不重算统计**：新目录的 ``stats.json`` 是源 ``stats.json`` 的逐字拷贝（同一 dict
+  经同一序列化写回）；只从记录的原始长表重新投影绘图所需的组/曲线（不改任何检验量）。
+- **不覆写旧目录**：旧 ``analysis/<id>/`` 只读；新产物写到另一个 ``analysis_id``
+  （``write_analysis`` 目录已存在即拒绝，天然保证）。
+- 方法图、boxplot/line_chart 附加图、auto_graphs 自动图（残差/QQ/差异 CI/回归残差）
+  可按新 ``graph_specs`` / ``format_*`` 重绘；不支持的图（如 R drc 图 / 熔解扩增曲线）
+  沿用源 SVG 并写 warning，不伪造、不重算。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any, Mapping
+
+from . import statistics
+from .annotations import build_annotations_for_figure
+from .graph_meta import (
+    GraphSpecInvalid,
+    auto_graph_enabled,
+    resolve_annotation_configs,
+    resolve_render_options,
+    validate_auto_graphs,
+    validate_format_axes,
+    validate_format_cld,
+    validate_format_graph,
+    validate_format_pairwise,
+    validate_graph_specs,
+)
+from .storage import (
+    AnalysisStorageError,
+    new_analysis_id as _allocate_analysis_id,
+    read_analysis,
+    validate_analysis_id,
+    write_analysis,
+)
+
+_AUTO_FIGURE_NAMES = ("residual_plot", "qq_plot", "difference_ci", "regression_residuals")
+_AUTO_FIGURE_KEYS = _AUTO_FIGURE_NAMES
+
+
+def _auto_graph_override_map(value: Any) -> dict[str, bool]:
+    """把本次 ``auto_graphs`` 覆盖归一成 {键: 布尔}；未提及的键不出现。"""
+    if value is True:
+        return {key: True for key in _AUTO_FIGURE_KEYS}
+    if value is False:
+        return {key: False for key in _AUTO_FIGURE_KEYS}
+    if isinstance(value, Mapping):
+        return {
+            str(key): bool(item)
+            for key, item in value.items()
+            if str(key) in _AUTO_FIGURE_KEYS
+        }
+    return {}
+
+
+def _merge_auto_graphs(base: Any, override: Any) -> dict[str, bool]:
+    """源 ``params.auto_graphs`` 与本次覆盖逐键合并（未给键沿用源值）。"""
+    merged: dict[str, bool] = {}
+    if base is True:
+        merged.update({key: True for key in _AUTO_FIGURE_KEYS})
+    elif isinstance(base, Mapping):
+        merged.update(
+            {
+                str(key): bool(item)
+                for key, item in base.items()
+                if str(key) in _AUTO_FIGURE_KEYS
+            }
+        )
+    if override is True:
+        merged.update({key: True for key in _AUTO_FIGURE_KEYS})
+    elif override is False:
+        merged.update({key: False for key in _AUTO_FIGURE_KEYS})
+    elif isinstance(override, Mapping):
+        merged.update({str(key): bool(item) for key, item in override.items()})
+    return merged
+
+
+_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugins" / "plot-toolkit"
+_ALLOWED_OVERRIDE_KEYS = {
+    "graph_specs",
+    "format_graph",
+    "format_axes",
+    "format_pairwise",
+    "format_cld",
+    "cld_sort",
+    "auto_graphs",
+    "p_style",
+    "p_digits",
+    "alpha",
+}
+
+
+def _flag(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off", "")
+    return bool(value)
+
+
+def _load_plugin_module(name: str):
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    if not _PLUGIN_DIR.is_dir():
+        return None
+    if str(_PLUGIN_DIR) not in sys.path:
+        sys.path.insert(0, str(_PLUGIN_DIR))
+    path = _PLUGIN_DIR / f"{name}.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(f"_toxlib_rerender_{name}", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _validate_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
+    unknown = set(overrides) - _ALLOWED_OVERRIDE_KEYS
+    if unknown:
+        raise GraphSpecInvalid(
+            f"rerender 不接受这些参数：{sorted(unknown)}（只允许图规格/格式/标注覆盖）"
+        )
+    cleaned: dict[str, Any] = {}
+    for key, value in overrides.items():
+        if value in (None, ""):
+            continue
+        try:
+            if key == "graph_specs":
+                cleaned[key] = validate_graph_specs(value)
+            elif key == "format_graph":
+                cleaned[key] = validate_format_graph(value)
+            elif key == "format_axes":
+                cleaned[key] = validate_format_axes(value)
+            elif key == "format_pairwise":
+                cleaned[key] = validate_format_pairwise(value)
+            elif key == "format_cld":
+                cleaned[key] = validate_format_cld(value)
+            elif key == "auto_graphs":
+                cleaned[key] = validate_auto_graphs(value)
+            elif key == "cld_sort":
+                normalized = str(value).strip().lower()
+                if normalized not in ("legacy", "semantic"):
+                    raise GraphSpecInvalid(
+                        f"cld_sort 的取值 {value!r} 不在可选值（legacy / semantic）内"
+                    )
+                cleaned[key] = normalized
+            else:
+                cleaned[key] = value
+        except GraphSpecInvalid:
+            raise
+    return cleaned
+
+
+def _rows_for_records(root: Path, manifest: Mapping[str, Any]):
+    record_ids = [str(item) for item in (manifest.get("record_ids") or [])]
+    if not record_ids:
+        return [], []
+    from adapters.ui.server import _analysis_record_rows_split
+    from core.presentation.stats_input import build_stats_input
+
+    load_warnings: list[str] = []
+    measured, derived, _exps = _analysis_record_rows_split(
+        str(root), record_ids, manifest.get("experiment"), load_warnings
+    )
+    stats = build_stats_input(measured, derived_rows=derived)
+    return list(stats["rows"]), list(load_warnings)
+
+
+def _method_description(method: str) -> str:
+    try:
+        from adapters.analysis import ensure_builtin_analyses
+        from core.design.analysis import get_analysis
+
+        ensure_builtin_analyses()
+        backend = get_analysis(method)
+        return str(getattr(backend, "description", "") or method)
+    except Exception:
+        return str(method)
+
+
+def _groups_for_method(method: str, rows, params):
+    """只做数据投影（不跑检验）：返回 (groups OrderedDict, unit)。"""
+    from core.design.analysis import AnalysisRequest
+    from .rows import select_groups
+
+    request = AnalysisRequest(method=method, rows=rows, params=params)
+    design = str(params.get("design") or "").strip().lower()
+    if method == "anova" and design in ("paired", "matched", "repeated"):
+        try:
+            from . import repeated_r
+            from .rows import pick_series
+
+            series = pick_series(request)
+            observations, _pairing, unit = repeated_r.prepare_repeated_rows(
+                rows,
+                series=series,
+                condition_column="group",
+                subject_columns=repeated_r.DEFAULT_SUBJECT_COLUMNS,
+                allow_unbalanced=True,
+            )
+            groups: dict[str, list[float]] = {}
+            for item in observations:
+                groups.setdefault(str(item["condition"]), []).append(float(item["value"]))
+            return groups, unit
+        except Exception:
+            pass
+    _series, groups, unit = select_groups(request)
+    return dict(groups), unit
+
+
+def _legacy_annotations(method: str, result_data: Mapping[str, Any], names):
+    if method == "multiple_comparison":
+        letters = result_data.get("letters")
+        if isinstance(letters, Mapping):
+            return [letters.get(name, "") for name in names]
+        return None
+    if method == "t_test":
+        p_value = result_data.get("p_value")
+        alpha = float(result_data.get("alpha", 0.05)) if result_data.get("alpha") is not None else 0.05
+        mark = "*" if p_value is not None and float(p_value) < alpha else ""
+        return [mark, mark][: len(names)] or None
+    if method == "one_sample_test":
+        results = result_data.get("results") or []
+        alpha = float(result_data.get("alpha", 0.05)) if result_data.get("alpha") is not None else 0.05
+        marks = [
+            "*" if row.get("p_value") is not None and float(row["p_value"]) < alpha else ""
+            for row in results
+        ]
+        if len(marks) != len(names):
+            marks = [""] * len(names)
+        return marks
+    if method == "rank_test":
+        p_value = result_data.get("p_value")
+        alpha = float(result_data.get("alpha", 0.05)) if result_data.get("alpha") is not None else 0.05
+        mark = "*" if p_value is not None and float(p_value) < alpha else ""
+        return [mark for _name in names]
+    return None
+
+
+def _semantic_and_legacy_mc_letters(
+    mc_data: Mapping[str, Any], params: Mapping[str, Any]
+) -> dict[str, Any]:
+    """cld_sort=semantic 时从存储的 matrix/means 自算语义字母（不重算检验）。"""
+    matrix = mc_data.get("matrix")
+    groups = mc_data.get("groups")
+    if not isinstance(matrix, list) or not isinstance(groups, list):
+        return dict(mc_data)
+    order = str(params.get("cld_sort") or "").strip().lower()
+    if order != "semantic":
+        return dict(mc_data)
+    summary = mc_data.get("summary") or []
+    means = {
+        str(row.get("group")): row.get("mean")
+        for row in summary
+        if isinstance(row, Mapping) and row.get("mean") is not None
+    }
+    try:
+        semantic = statistics.compact_letters_semantic(
+            matrix,
+            [str(name) for name in groups],
+            float(mc_data.get("mc_alpha", mc_data.get("alpha", 0.05))),
+            means=means or None,
+            identifier="upper",
+        )
+        out = dict(mc_data)
+        out["letters"] = semantic
+        return out
+    except Exception:
+        return dict(mc_data)
+
+
+def _method_annotations(method: str, result_data: Mapping[str, Any], params: Mapping[str, Any], names):
+    pair_cfg, cld_cfg, _order = resolve_annotation_configs(params, "method")
+    if method in ("multiple_comparison", "anova"):
+        source = result_data if method == "multiple_comparison" else (result_data.get("multiple_comparisons") or {})
+        mc_data = _semantic_and_legacy_mc_letters(source, params)
+        if pair_cfg is not None or cld_cfg is not None:
+            ann, warnings = build_annotations_for_figure(params, mc_data, list(names), "method")
+            return ann, warnings
+        order = str(params.get("cld_sort") or "").strip().lower()
+        if method == "multiple_comparison":
+            if order == "semantic" and isinstance(mc_data.get("letters"), Mapping):
+                return [mc_data["letters"].get(name, "") for name in names], []
+            return _legacy_annotations(method, result_data, names), []
+        if order == "semantic" and isinstance(mc_data.get("letters"), Mapping):
+            return [mc_data["letters"].get(name, "") for name in names], []
+        return None, []
+    if pair_cfg is not None or cld_cfg is not None:
+        # 无多重比较数据的方法：显式降级（不造数）。
+        ann, warnings = build_annotations_for_figure(params, {}, list(names), "method")
+        return ann, warnings
+    return _legacy_annotations(method, result_data, names), []
+
+
+def _render_grouped_method(method, rows, params, result_data, figure_name="method"):
+    from core.design.figure_renderer import get_figure_renderer
+
+    groups, unit = _groups_for_method(method, rows, params)
+    if not groups:
+        raise ValueError("没有可画的组")
+    annotations, warnings = _method_annotations(method, result_data, params, list(groups))
+    fmt, axes_spec = resolve_render_options(params, figure_name)
+    title = params.get("title") or _method_description(method)
+    kwargs: dict[str, Any] = {
+        "annotations": annotations,
+        "alpha": params.get("alpha", 0.05),
+        "title": title,
+        "ylabel": unit or "值",
+    }
+    if fmt is not None:
+        kwargs["format"] = fmt
+    if axes_spec is not None:
+        kwargs["axes"] = axes_spec
+    return get_figure_renderer().grouped_bar(groups, **kwargs), warnings
+
+
+def _render_probit_figure(rows, params, result_data, figure_name="method"):
+    from core.design.figure_renderer import get_figure_renderer
+
+    lcx = result_data.get("lcx") or []
+    doses = result_data.get("doses_used") or []
+    if not lcx:
+        raise ValueError("结果里没有 LCx 数据，无法重绘概率单位图")
+    lc50 = result_data.get("lc50") or {}
+    level = float(lc50.get("level", params.get("level", 0.5)))
+    note = None
+    if any(row.get("ci_low") is None for row in lcx):
+        raw_warnings = [str(item) for item in (result_data.get("warnings") or [])]
+        note = (
+            "死亡率过低，置信区间不可靠"
+            if "死亡率过低，置信区间不可靠" in raw_warnings
+            else "部分概率档的置信区间不可用"
+        )
+    kwargs: dict[str, Any] = {
+        "level": level,
+        "title": params.get("title") or _method_description("probit"),
+        "gof": result_data.get("goodness_of_fit"),
+        "note": note,
+    }
+    fmt, axes_spec = resolve_render_options(params, figure_name)
+    if fmt is not None:
+        kwargs["format"] = fmt
+    if axes_spec is not None:
+        kwargs["axes"] = axes_spec
+    return get_figure_renderer().dose_response(lcx, doses, **kwargs), []
+
+
+def _render_boxplot_extra(rows, params, figure_name="boxplot"):
+    plot_backends = _load_plugin_module("plot_backends")
+    plot_figures = _load_plugin_module("plot_figures")
+    if plot_backends is None or plot_figures is None:
+        raise RuntimeError("plot-toolkit 插件模块不可用")
+    from core.design.analysis import AnalysisRequest
+
+    request = AnalysisRequest(method="boxplot", rows=rows, params=params)
+    series, groups, unit = plot_backends.select_box_groups(request)
+    overlay_points = _flag(params.get("overlay_points", params.get("points")), False)
+    show_outliers = _flag(params.get("show_outliers"), True)
+    fmt, axes_spec = resolve_render_options(params, figure_name)
+    kwargs: dict[str, Any] = {
+        "title": str(params.get("title") or "箱线图"),
+        "ylabel": str(params.get("ylabel") or unit or "值"),
+        "overlay_points": overlay_points,
+        "show_outliers": show_outliers,
+    }
+    if fmt is not None:
+        kwargs["format"] = fmt
+    if axes_spec is not None:
+        kwargs["axes"] = axes_spec
+    return plot_figures.render_boxplot(groups, **kwargs)
+
+
+def _render_line_chart_extra(rows, params, figure_name="line_chart"):
+    plot_backends = _load_plugin_module("plot_backends")
+    plot_figures = _load_plugin_module("plot_figures")
+    if plot_backends is None or plot_figures is None:
+        raise RuntimeError("plot-toolkit 插件模块不可用")
+    from core.design.analysis import AnalysisRequest
+
+    request = AnalysisRequest(method="line_chart", rows=rows, params=params)
+    series, x_axis, x_values, lines, unit = plot_backends.select_line_series(request)
+    error = plot_backends._pick_error(params)
+    overlay_points = _flag(params.get("overlay_points", params.get("points")), False)
+    fmt, axes_spec = resolve_render_options(params, figure_name)
+    kwargs: dict[str, Any] = {
+        "title": str(params.get("title") or "折线图"),
+        "ylabel": str(params.get("ylabel") or unit or "值"),
+        "error": error,
+        "overlay_points": overlay_points,
+    }
+    if fmt is not None:
+        kwargs["format"] = fmt
+    if axes_spec is not None:
+        kwargs["axes"] = axes_spec
+    return plot_figures.render_line_chart(lines, x_values, **kwargs)
+
+
+def _regression_residual_curves(rows, params, result_data):
+    from core.design.analysis import AnalysisRequest
+    from .rows import select_regression_rows
+
+    request = AnalysisRequest(method="linear_regression", rows=rows, params=params)
+    _series, input_rows, _unit = select_regression_rows(request)
+    stored = {
+        str(curve.get("sample")): curve
+        for curve in (result_data.get("curves") or [])
+        if isinstance(curve, Mapping)
+    }
+    grouped: dict[str, list[tuple[float, float]]] = {}
+    for item in input_rows:
+        sample = str(item.get("sample") or "curve1")
+        grouped.setdefault(sample, []).append(
+            (float(item["concentration"]), float(item["response"]))
+        )
+    curves = []
+    for sample, pairs in grouped.items():
+        curve = stored.get(sample)
+        if not curve:
+            continue
+        slope = float(curve.get("slope"))
+        intercept = float(curve.get("intercept"))
+        xs = [item[0] for item in pairs]
+        ys = [item[1] for item in pairs]
+        fitted = [slope * value + intercept for value in xs]
+        curves.append(
+            {
+                "sample": sample,
+                "residuals": {
+                    "x": xs,
+                    "fitted": fitted,
+                    "values": [y - fit for y, fit in zip(ys, fitted)],
+                },
+            }
+        )
+    if not curves:
+        raise ValueError("结果里没有可用的回归系数，无法重绘回归残差")
+    return curves
+
+
+def _render_auto_figure(name, params, result_data, rows, figure_name=None):
+    from .figure import (
+        render_difference_ci,
+        render_qq_plot,
+        render_regression_residuals,
+        render_residual_plot,
+    )
+
+    key = figure_name or name
+    fmt, axes_spec = resolve_render_options(params, key)
+    if name == "difference_ci":
+        mc = result_data.get("multiple_comparisons") or {}
+        pairs = mc.get("pairs") or result_data.get("pairs") or []
+        return render_difference_ci(
+            pairs,
+            title="均值差 95% CI",
+            alpha=params.get("alpha", 0.05),
+            format=fmt,
+            axes=axes_spec,
+        )
+    if name in ("residual_plot", "qq_plot"):
+        residuals = result_data.get("residuals")
+        if not isinstance(residuals, Mapping):
+            raise ValueError("结果里没有残差数据（如混合模型路径或残差未生成）")
+        if name == "residual_plot":
+            return render_residual_plot(residuals, title="残差图", format=fmt, axes=axes_spec)
+        return render_qq_plot(residuals, title="Q-Q 图", format=fmt, axes=axes_spec)
+    if name == "regression_residuals":
+        curves = _regression_residual_curves(rows, params, result_data)
+        return render_regression_residuals(
+            curves, title="回归残差", format=fmt, axes=axes_spec
+        )
+    raise ValueError(f"未知自动图：{name}")
+
+
+def _render_method_figure(method, rows, params, result_data, figure_name="method"):
+    grouped_methods = {
+        "describe",
+        "t_test",
+        "rank_test",
+        "one_sample_test",
+        "variance_homogeneity",
+        "normality",
+        "multiple_comparison",
+        "anova",
+    }
+    if method in grouped_methods:
+        return _render_grouped_method(method, rows, params, result_data, figure_name)
+    if method == "probit":
+        return _render_probit_figure(rows, params, result_data, figure_name)
+    if method == "boxplot":
+        return _render_boxplot_extra(rows, params, figure_name), []
+    if method == "line_chart":
+        return _render_line_chart_extra(rows, params, figure_name), []
+    if method == "linear_regression":
+        return None, []
+    return None, [f"方法 {method} 的图不支持受控重绘（沿用原图）"]
+
+
+def rerender_analysis(
+    root: Path | str,
+    analysis_id: str,
+    overrides: Mapping[str, Any] | None = None,
+    *,
+    new_analysis_id: str | None = None,
+) -> dict[str, Any]:
+    """受控重绘主入口；返回与 ``read_analysis`` 同形的结果（附 figure_names / rerendered_from）。"""
+    validate_analysis_id(analysis_id)
+    root_path = Path(root).resolve()
+    source = read_analysis(root_path, analysis_id)
+    manifest = dict(source.get("manifest") or {})
+    result_data = source.get("result")
+    if not isinstance(result_data, dict):
+        raise AnalysisStorageError("源分析的 stats.json 不是对象，无法重绘")
+    result_data = dict(result_data)
+    source_figures = dict(source.get("figures") or {})
+    source_figure = source.get("figure") or ""
+    method = str(manifest.get("method") or "")
+    source_id = str(manifest.get("analysis_id") or analysis_id)
+
+    cleaned = _validate_overrides(dict(overrides or {}))
+    source_params = dict(manifest.get("params") or {})
+    new_params = dict(source_params)
+    for key, value in cleaned.items():
+        new_params[key] = value
+    has_auto_override = "auto_graphs" in cleaned
+    auto_override_map = (
+        _auto_graph_override_map(cleaned.get("auto_graphs")) if has_auto_override else {}
+    )
+    if has_auto_override:
+        # 逐键合并：未给键沿用源 auto_graphs（不丢源设置），给 false 的键关闭。
+        new_params["auto_graphs"] = _merge_auto_graphs(
+            source_params.get("auto_graphs"), cleaned.get("auto_graphs")
+        )
+
+    target_id = str(new_analysis_id) if new_analysis_id else _allocate_analysis_id()
+    validate_analysis_id(target_id)
+    if target_id == source_id:
+        raise AnalysisStorageError("新 analysis_id 不能与源分析相同（旧目录不可覆写）")
+
+    new_warnings: list[str] = []
+    rows: list[dict[str, Any]] = []
+    try:
+        rows, load_warnings = _rows_for_records(root_path, manifest)
+        new_warnings.extend(load_warnings)
+    except Exception as exc:
+        new_warnings.append(f"重绘读取源记录失败：{exc}")
+
+    original_names = [str(name) for name in (manifest.get("figures") or [])]
+    had_single = bool(manifest.get("has_figure")) and not original_names
+
+    method_svg = None
+    try:
+        method_svg, method_warnings = _render_method_figure(
+            method, rows, new_params, result_data, "method"
+        )
+        new_warnings.extend(method_warnings or [])
+    except Exception as exc:
+        new_warnings.append(f"方法图重绘失败（{method}）：{exc}")
+        method_svg = None
+
+    figures_out: dict[str, str] | None = None
+    figure_out: str | None = None
+    if original_names:
+        produced: dict[str, str] = {}
+        for name in original_names:
+            if name == "method":
+                if method_svg:
+                    produced["method"] = method_svg
+                elif source_figures.get("method"):
+                    produced["method"] = source_figures["method"]
+                    new_warnings.append("方法图重绘不可用，沿用源图")
+            elif name in ("boxplot", "line_chart"):
+                try:
+                    renderer = (
+                        _render_boxplot_extra if name == "boxplot" else _render_line_chart_extra
+                    )
+                    produced[name] = renderer(rows, new_params, name)
+                except Exception as exc:
+                    new_warnings.append(f"图 {name}（{method}）暂不支持受控重绘（沿用源图）")
+                    if source_figures.get(name):
+                        produced[name] = source_figures[name]
+            elif name in _AUTO_FIGURE_NAMES:
+                if auto_override_map.get(name) is False:
+                    # 本次覆盖显式关闭该自动图：不重绘、不出现在新结果。
+                    continue
+                try:
+                    produced[name] = _render_auto_figure(
+                        name, new_params, result_data, rows, name
+                    )
+                except Exception as exc:
+                    new_warnings.append(f"自动图 {name} 暂不支持受控重绘（沿用源图）")
+                    if source_figures.get(name):
+                        produced[name] = source_figures[name]
+            else:
+                if source_figures.get(name):
+                    produced[name] = source_figures[name]
+                new_warnings.append(f"图 {name} 暂不支持受控重绘（沿用源图）")
+        figures_out = produced or None
+        figure_out = None
+    elif had_single:
+        if method_svg:
+            figure_out = method_svg
+        else:
+            figure_out = source_figure or None
+            new_warnings.append("方法图重绘不可用，沿用源图")
+    else:
+        figure_out = None
+
+    # 新请求的 auto_graphs（源分析没有这些图时追加；已有则由上面的原图名循环重绘）。
+    auto_figures: dict[str, str] = {}
+    for name in _AUTO_FIGURE_NAMES:
+        if not auto_graph_enabled(new_params, name):
+            continue
+        if figures_out and name in figures_out:
+            continue
+        if not had_single and not original_names and name != "difference_ci":
+            # 只有本次覆盖显式开启该自动图键才为原本无图的分析新增图。
+            if auto_override_map.get(name) is not True:
+                continue
+        try:
+            auto_figures[name] = _render_auto_figure(
+                name, new_params, result_data, rows, name
+            )
+        except Exception as exc:
+            new_warnings.append(f"自动图 {name} 未生成：{exc}")
+    if auto_figures:
+        merged = dict(figures_out or {})
+        if figure_out:
+            merged["method"] = figure_out
+            figure_out = None
+        merged.update(auto_figures)
+        figures_out = merged
+
+    graph_specs_out = None
+    if new_params.get("graph_specs"):
+        graph_specs_out = validate_graph_specs(new_params.get("graph_specs"))
+
+    combined_warnings = [str(item) for item in (manifest.get("warnings") or [])] + new_warnings
+    manifest_out = write_analysis(
+        root_path,
+        target_id,
+        method=manifest.get("method") or "",
+        method_version=manifest.get("method_version") or "",
+        experiment=manifest.get("experiment"),
+        record_ids=manifest.get("record_ids") or [],
+        params=new_params,
+        data=result_data,
+        figure=figure_out,
+        figures=figures_out,
+        warnings=combined_warnings,
+        graph_specs=graph_specs_out,
+        rerendered_from=source_id,
+    )
+    read_back = read_analysis(root_path, target_id)
+    read_back["figure_names"] = (
+        list(figures_out) if figures_out else (["figure"] if figure_out else [])
+    )
+    read_back["rerendered_from"] = source_id
+    read_back["manifest"] = manifest_out
+    read_back["warnings"] = combined_warnings
+    return read_back
+
+
+__all__ = ["rerender_analysis"]

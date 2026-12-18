@@ -40,7 +40,7 @@ toxlib settings set --payload settings.json --json
 
 ```bash
 toxlib update --check-only --json   # 只查版，不动任何文件
-toxlib update --json                # 有新版就更新（备份旧版 → 替换 → 重建 venv）
+toxlib update --json                # 有新版就更新（安装根内备份 → 就地覆写源码 → 仅依赖变化时增量装依赖）
 toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/installer.json）
 ```
 
@@ -48,8 +48,9 @@ toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/inst
   （`updater.rebuild_app()` 负责重建薄壳 app）。
 - **GUI 正在运行时 CLI 拒绝就地更新**（`E_UPDATE_APP_RUNNING`）：先退出 app，
   或在 app 里点「立即更新」。
-- 更新完成后要重启 toxlib / `Toxlib.app` 才生效；旧版本保留一版，失败自动回滚。
-  错误码与手动切回旧版见 `references/troubleshooting.md` 的「怎么更新 toxlib」。
+- 更新完成后要重启 toxlib / `Toxlib.app` 才生效；不保留旧版整目录、不重建 venv，失败
+  自动回滚并在 `<install-dir>/.toxlib-update/rollback/` 留上一版 zip。
+  错误码与手动恢复见 `references/troubleshooting.md` 的「怎么更新 toxlib」。
 - **没有 CLI 的「重建应用」**：只能在 GUI 点（实现是 `updater.rebuild_app()`）。
 
 ### GUI：设置 → 关于

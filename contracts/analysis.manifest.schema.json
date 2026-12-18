@@ -31,6 +31,35 @@
       "items": { "type": "string" }
     },
     "has_figure": { "type": "boolean" },
+    "figures": {
+      "type": "array",
+      "description": "多图落盘 figures/<名>.svg 时的图名顺序（可选；旧单图 manifest 无此键）。",
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+    },
+    "graph_specs": {
+      "type": "object",
+      "description": "可选：按逻辑图名记录的 toxlib.graph/1 图规格（b-1149）。不传新参数时不写此键。",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["schema", "family"],
+        "properties": {
+          "schema": { "type": "string", "const": "toxlib.graph/1" },
+          "family": { "type": "string", "minLength": 1 },
+          "subtype": { "type": ["string", "null"] },
+          "plot": { "type": ["string", "null"] },
+          "format": { "type": "object" },
+          "axes": { "type": "object" },
+          "annotations": { "type": "object" },
+          "data": { "type": "object" },
+          "meta": { "type": "object" }
+        }
+      }
+    },
+    "rerendered_from": {
+      "type": "string",
+      "description": "可选：受控 rerender 产物的源 analysis_id（b-1149）。",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
     "artifacts": {
       "type": "array",
       "items": {

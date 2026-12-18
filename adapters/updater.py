@@ -6,22 +6,29 @@
 只用标准库（urllib / hashlib / tarfile / json / shutil / subprocess）；
 外部工具 ``uv`` 通过 subprocess 调用（安装器已保证装好）。
 
-版本目录布局（用户拍板，上限一版）::
+版本与更新目录布局（b-1120 方案 A：薄壳/运行时不动，源码就地覆写，上限一版 zip）::
 
-    <install-dir>/                 # 当前版本（例 ~/toxlib）
-    <install-dir>-versions/        # 旧版本（例 ~/toxlib-versions/）
-      <旧版本号>/                    # 完整一份（含 .venv）
+    <install-dir>/                     # 安装根（例 ~/toxlib）
+      .toxlib-update/
+        staging/<新版本>/               # 解包 + 清单校验（准备阶段只碰这里）
+        backup/<时间戳>/                # 事务备份（受影响旧文件 + manifest）
+        rollback/<上一版>.zip           # 上一版 zip，供手动回滚
+        applied-manifest.json          # 上次成功应用的文件集清单
+      .venv/ .python/ r_portable/      # 运行时：源码覆写不改动、不重建、不复制；r_portable 只增不删，更新后仅补装缺失 R 目标包
+      toxlib.exe / _internal/          # Windows 薄壳：A1 起与 uninstaller.exe 同级
 
-更新流程（任何一步失败都回滚）::
+更新流程（任何一步失败都按备份 + 清单回滚，旧版未被替换）::
 
-    查清单 → 下载 → 校验 sha256+size → 清旧版（只留将移入的这一份）
-    → 当前 install-dir 整份移到 -versions/<当前版本>
-    → 解包新版本到 install-dir → 复制 .python → 重建 venv + 装依赖
-    → 写回版本记录
+    查清单 → 下载 → 校验 sha256+size → 解包到 <install-dir>/.toxlib-update/staging/<版本>
+    → 生成文件集清单（新增/覆盖/删除）
+    → 进程退出后由外部 helper（%TEMP%）调用新版本代码：
+      备份受影响旧文件到 backup/<stamp>/ → 逐文件覆写/删除源码集
+      → 仅在 pyproject.toml 依赖声明变化时对既有 .venv 做增量 uv pip install
+      → 写回版本记录 → 保留上一版 zip 到 rollback/ → 清理 staging/backup 与旧兄弟 -staging/-versions
 
-``.python``（python-build-standalone）随旧版一起被移走；新版本目录需要自己的
-解释器才能重建 venv，所以从刚移走的备份里复制一份回来（不是软链：软链会在
-下一次更新删旧版时断掉）。备份里的 ``.venv`` 不动，供手动切回旧版时使用。
+Windows 旧布局（b-930 的 ``<root>\\toxlib\\toxlib.exe``）在应用更新前自动迁移到
+根级 A1 布局（``<root>\\toxlib.exe`` + ``<root>\\_internal\\`` + ``<root>\\installdir.txt``），
+桌面快捷方式目标同步改写；失败则迁移本身回滚。
 """
 
 from __future__ import annotations
@@ -48,8 +55,10 @@ from typing import Any, Callable, Optional
 
 __all__ = [
     "DEFAULT_SOURCE",
+    "R_TARGET_PACKAGES",
     "UpdateError",
     "append_update_log",
+    "ensure_r_packages",
     "app_running",
     "apply_staged",
     "check_update",
@@ -109,6 +118,11 @@ PYWEBVIEW_VERSION = "6.2.1"
 IS_WINDOWS = os.name == "nt"
 TUNA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 ALIYUN_PYPI = "https://mirrors.aliyun.com/pypi/simple"
+#: R 目标包（b-1140，与 r_engine.R_TARGET_PACKAGES / 双端安装器同清单）与 CRAN 镜像。
+R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans")
+R_PROBE_PACKAGES = R_TARGET_PACKAGES + ("estimability",)
+TUNA_CRAN = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
+USTC_CRAN = "https://mirrors.ustc.edu.cn/CRAN"
 
 #: 本机更新状态（上次检查、预下载、暂存版本）；放 ``state_home()``，不放安装目录。
 UPDATE_STATE_NAME = "update-state.json"
@@ -127,8 +141,58 @@ UPDATE_HELPER_LOCK_STALE_SECONDS = 600
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 #: ``last_check_at`` 比现在晚超过这个量 → 视为时钟回拨 / 手改，按损坏重查。
 CHECK_FUTURE_TOLERANCE_SECONDS = 60 * 60
-#: 暂存目录后缀：``<install-dir>-staging/<版本>``，准备阶段只碰这里。
+#: 更新目录（b-1120 方案 A）：全部更新暂存/备份/回滚目录都在安装根内部。
+UPDATE_DIR_NAME = ".toxlib-update"
+UPDATE_STAGING_DIR_NAME = "staging"
+UPDATE_BACKUP_DIR_NAME = "backup"
+UPDATE_ROLLBACK_DIR_NAME = "rollback"
+UPDATE_MANIFEST_SCHEMA = "toxlib.update-manifest/1"
+UPDATE_MANIFEST_SUFFIX = ".manifest.json"
+UPDATE_BACKUP_MANIFEST_NAME = "manifest.json"
+UPDATE_APPLIED_MANIFEST_NAME = "applied-manifest.json"
+#: 源码集根目录与已知顶层文件：只在这些范围里判断「旧版有、新版没有 → 删除」。
+UPDATE_SOURCE_ROOTS = (
+    "adapters",
+    "core",
+    "plugins",
+    "contracts",
+    "tests",
+    "docs",
+    "tools",
+)
+UPDATE_KNOWN_TOP_FILES = (
+    "pyproject.toml",
+    "README.md",
+    "start-ui.bat",
+    "LICENSE",
+    ".gitignore",
+)
+#: 不属于源码集、更新绝不动的目录/文件（运行时、薄壳、更新自身、安装器产物）。
+#: b-1140：r_portable 仍在源码覆写/回滚之外；更新成功后仅由 ``ensure_r_packages``
+#: 往 ``r_portable/library`` 补装缺失的 R 目标包（只增不改，失败只记 warning）。
+UPDATE_RUNTIME_NAMES = (
+    ".venv",
+    ".python",
+    "r_portable",
+    "_internal",
+    "toxlib",
+    "toxlib.exe",
+    "uninstaller.exe",
+    "uv.exe",
+    "installdir.txt",
+    "install.log",
+    "launcher.log",
+    "toxlib.egg-info",
+    UPDATE_DIR_NAME,
+)
+_UPDATE_IGNORE_PARTS = {"__pycache__", UPDATE_DIR_NAME, ".venv", ".python", "r_portable", "toxlib.egg-info"}
+#: 旧版（b-1120 前）兄弟目录后缀：成功后清理，不再新建。
 STAGING_SUFFIX = "-staging"
+#: b-930 旧薄壳布局：子目录 ``<root>\\toxlib\\toxlib.exe``（A1 迁移目标为根级）。
+LEGACY_LAUNCHER_DIR_NAME = "toxlib"
+LAUNCHER_EXE_NAME = "toxlib.exe"
+LAUNCHER_INTERNAL_NAME = "_internal"
+LAUNCHER_POINTER_NAME = "installdir.txt"
 #: 反馈 id 形状（``YYYYMMDDTHHMMSSffffffZ``）；同时挡住路径分隔符与 ``..``。
 FEEDBACK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -746,9 +810,45 @@ def _extract_zip(path: Path, target: Path) -> None:
         ) from exc
 
 
-def versions_dir(install_dir: Path) -> Path:
-    """``<install-dir>-versions``（例 ``~/toxlib`` → ``~/toxlib-versions``）。"""
-    return Path(str(install_dir) + "-versions")
+def update_root_dir(install_dir: Path | str) -> Path:
+    """安装根内的更新专属目录：``<install-dir>/.toxlib-update``（b-1120）。"""
+    return Path(_expand(str(install_dir))) / UPDATE_DIR_NAME
+
+
+def staging_root(install_dir: Path | str) -> Path:
+    """更新暂存根：``<install-dir>/.toxlib-update/staging``（在安装根内部）。"""
+    return update_root_dir(install_dir) / UPDATE_STAGING_DIR_NAME
+
+
+def backup_root(install_dir: Path | str) -> Path:
+    """事务备份根：``<install-dir>/.toxlib-update/backup``。"""
+    return update_root_dir(install_dir) / UPDATE_BACKUP_DIR_NAME
+
+
+def rollback_root(install_dir: Path | str) -> Path:
+    """上一版 zip 留存目录：``<install-dir>/.toxlib-update/rollback``。"""
+    return update_root_dir(install_dir) / UPDATE_ROLLBACK_DIR_NAME
+
+
+def applied_manifest_path(install_dir: Path | str) -> Path:
+    """上次成功应用的文件集清单：``<install-dir>/.toxlib-update/applied-manifest.json``。"""
+    return update_root_dir(install_dir) / UPDATE_APPLIED_MANIFEST_NAME
+
+
+def staging_manifest_path(staged_dir: Path | str) -> Path:
+    """某次暂存树的清单文件：``staging/<版本>.manifest.json``（与暂存目录同级）。"""
+    staged = Path(staged_dir)
+    return staged.with_name(staged.name + UPDATE_MANIFEST_SUFFIX)
+
+
+def legacy_staging_root(install_dir: Path | str) -> Path:
+    """旧布局兄弟暂存目录 ``<install-dir>-staging``（只用于成功后清理）。"""
+    return Path(str(_expand(str(install_dir))) + STAGING_SUFFIX)
+
+
+def versions_dir(install_dir: Path | str) -> Path:
+    """旧布局兄弟版本目录 ``<install-dir>-versions``（仅兼容清理；新备份在安装根内）。"""
+    return Path(str(_expand(str(install_dir))) + "-versions")
 
 
 def _safe_label(version: Optional[str]) -> str:
@@ -758,18 +858,21 @@ def _safe_label(version: Optional[str]) -> str:
 
 
 def _prune_versions(root: Path) -> None:
-    """上限一版：进入本次移动前清掉所有已有旧版本目录。"""
+    """兼容旧调用：清空旧兄弟版本目录内容（新流程不再生成该目录）。"""
     if not root.is_dir():
         return
     for child in root.iterdir():
         if child.is_dir():
-            shutil.rmtree(child)
+            shutil.rmtree(child, ignore_errors=True)
         else:
-            child.unlink()
+            try:
+                child.unlink()
+            except OSError:
+                pass
 
 
 def _copy_python(backup_dir: Path, install_dir: Path) -> bool:
-    """把旧版的独立 Python 复制进新目录（供重建 venv）。没有就返回 False。"""
+    """把旧版的独立 Python 复制进新目录（旧方案辅助；方案 A 不再调用）。没有就返回 False。"""
     source = backup_dir / ".python"
     target = install_dir / ".python"
     if not source.is_dir() or target.exists():
@@ -778,52 +881,666 @@ def _copy_python(backup_dir: Path, install_dir: Path) -> bool:
     return True
 
 
-#: Windows 安装根里的运行时落位物（批②安装器生成，**不在**发布包里）。
-#: b-930 起薄壳是 onedir 目录 ``<root>\toxlib\``（含 toxlib.exe + _internal + 指针）。
-WINDOWS_ROOT_RUNTIME = ("toxlib", "uv.exe", "r_portable")
-
-#: b-930 之前的单文件薄壳落位（存量安装仍是这个形状）。更新时要连同复制，
-#: 否则旧安装升上来后新根里没有可启动的薄壳。它不解决 CWD 占用问题——存量用户
-#: 需要重跑一次新版安装器，由 ``step_shell`` 清掉根内旧 ``toxlib.exe`` 并换成目录。
-LEGACY_WINDOWS_ROOT_RUNTIME = ("toxlib.exe", "installdir.txt")
+#: Windows 安装根里的运行时落位物（A1 起薄壳摊平到根级，与 uninstaller.exe 同级）。
+#: b-1120 方案 A：运行时（薄壳 / .venv / .python / r_portable / uv.exe）在更新时
+#: **完全不动**——不重建 venv、不复制大运行目录、不换 exe；清单仅作口径说明。
+WINDOWS_ROOT_RUNTIME = ("toxlib.exe", "_internal", "installdir.txt", "uv.exe", "r_portable")
+#: b-930 旧薄壳布局（存量安装仍是 ``<root>\\toxlib\\toxlib.exe``）；更新应用前自动迁移。
+LEGACY_WINDOWS_ROOT_RUNTIME = ("toxlib", "toxlib.exe", "installdir.txt")
 
 
-def _copy_root_runtime(backup_dir: Path, target: Path) -> list[str]:
-    """把 Windows 安装根内的运行时文件复制进暂存目录（Mac 根内没有 → 空操作）。
+# --------------------------------------------------------------------------- #
+# b-1120 方案 A：源码集清单 / 备份 / 回滚 / 旧版薄壳布局迁移
+# --------------------------------------------------------------------------- #
+def _sha256_file_or_none(path: Path) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
 
-    zip 里只有源码；不先把这些搬进暂存目录，整根替换后就是「更新成功但软件消失」。
-    ``r_portable`` 约 365MB，按用户拍板全量复制（简单、可回滚），换来的是新根一落地
-    就能启动。旧根里的原件随备份留在 ``-versions/<旧版>``，回滚时仍在。
 
-    b-930：薄壳由单文件变 onedir 目录，搬的是整个 ``toxlib`` 目录。存量安装没有该
-    目录（只有根内 ``toxlib.exe`` + ``installdir.txt``），此时按旧清单兼容复制，
-    保证升级后旧薄壳仍能拉起；真正换成 onedir 由新版安装器完成。
-    """
-    names = list(WINDOWS_ROOT_RUNTIME)
-    if not (backup_dir / "toxlib").is_dir():
-        # 存量（b-930 之前）布局：搬运旧单文件薄壳与指针。
-        names += list(LEGACY_WINDOWS_ROOT_RUNTIME)
-    copied: list[str] = []
-    for name in names:
-        source = backup_dir / name
-        destination = target / name
-        if not source.exists() or destination.exists():
+def _is_safe_rel_path(rel: str) -> bool:
+    """清单里只允许相对 POSIX 路径，拒绝绝对路径 / 盘符 / ``..`` / 反斜杠。"""
+    if not rel or rel.startswith("/") or "\\" in rel or _DRIVE_RE.match(rel):
+        return False
+    parts = PurePosixPath(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return False
+    return True
+
+
+def _iter_source_files(root: Path) -> list[str]:
+    """枚举源码集文件（相对 POSIX 路径，排除 __pycache__/.pyc 与更新目录）。"""
+    found: list[str] = []
+    root = Path(root)
+    if not root.is_dir():
+        return found
+    for current, dirnames, filenames in os.walk(root):
+        current_path = Path(current)
+        rel_dir = current_path.relative_to(root)
+        if any(part in _UPDATE_IGNORE_PARTS for part in rel_dir.parts):
+            dirnames[:] = []
+            continue
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in _UPDATE_IGNORE_PARTS
+        )
+        for name in sorted(filenames):
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            rel = (rel_dir / name).as_posix()
+            if rel.startswith("./"):
+                rel = rel[2:]
+            if _is_safe_rel_path(rel):
+                found.append(rel)
+    return sorted(found)
+
+
+def _build_update_manifest(root: Path, version: Optional[str] = None) -> dict[str, Any]:
+    """生成源码集清单：文件相对路径 + sha256 + size（用于覆盖/删除/校验/回滚）。"""
+    files: list[dict[str, Any]] = []
+    for rel in _iter_source_files(root):
+        path = Path(root) / rel
+        digest = _sha256_file_or_none(path)
+        if digest is None:
             continue
         try:
-            if source.is_dir():
-                shutil.copytree(source, destination, symlinks=True)
-            else:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        files.append({"path": rel, "sha256": digest, "size": size})
+    return {
+        "schema": UPDATE_MANIFEST_SCHEMA,
+        "version": str(version or (read_version_at(root) or "")),
+        "files": files,
+        "created_at": _now_utc(),
+    }
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    os.replace(temp, path)
+
+
+def _load_json_file(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _verify_staged_manifest(staged: Path) -> tuple[dict[str, Any], Optional[Path]]:
+    """校验暂存目录文件集与清单：清单存在则逐文件校验 sha256+size 且文件集一致；
+    清单缺失（手工/旧测试夹具）时按目录现生成一份。"""
+    manifest_path = staging_manifest_path(staged)
+    raw = _load_json_file(manifest_path)
+    if raw is not None:
+        entries = raw.get("files")
+        if not isinstance(entries, list):
+            raise UpdateError(
+                "E_UPDATE_STAGED",
+                "暂存清单格式非法（缺少 files 列表）",
+                details={"manifest": str(manifest_path)},
+            )
+        listed: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise UpdateError(
+                    "E_UPDATE_STAGED",
+                    "暂存清单条目格式非法",
+                    details={"manifest": str(manifest_path)},
+                )
+            rel = str(entry.get("path") or "")
+            if not _is_safe_rel_path(rel):
+                raise UpdateError(
+                    "E_UPDATE_STAGED",
+                    f"暂存清单含不安全路径，拒绝应用：{rel}",
+                    details={"manifest": str(manifest_path), "path": rel},
+                )
+            target = staged / rel
+            if not target.is_file():
+                raise UpdateError(
+                    "E_UPDATE_STAGED",
+                    f"暂存目录缺少清单内文件：{rel}",
+                    hint="重新在设置 → 关于里点「立即更新」",
+                    details={"staged": str(staged), "path": rel},
+                )
+            digest = _sha256_file_or_none(target)
+            if digest != str(entry.get("sha256") or ""):
+                raise UpdateError(
+                    "E_UPDATE_STAGED",
+                    f"暂存文件校验失败（sha256 不一致）：{rel}",
+                    hint="重新在设置 → 关于里点「立即更新」",
+                    details={"staged": str(staged), "path": rel},
+                )
+            listed.add(rel)
+        actual = set(_iter_source_files(staged))
+        if actual != listed:
+            missing = sorted(listed - actual)
+            extra = sorted(actual - listed)
+            raise UpdateError(
+                "E_UPDATE_STAGED",
+                "暂存目录文件集与清单不一致",
+                hint="重新在设置 → 关于里点「立即更新」",
+                details={
+                    "staged": str(staged),
+                    "missing": missing[:20],
+                    "extra": extra[:20],
+                },
+            )
+        return raw, manifest_path
+    return _build_update_manifest(staged), None
+
+
+def _previous_source_files(install: Path) -> set[str]:
+    """旧版源码集候选：上次应用清单 + 源码根目录现存文件 + 已知顶层文件。
+
+    只在这些范围里删除「旧版有、新版没有」的文件；运行时、用户文件、未知顶层
+    文件一律不删。
+    """
+    paths: set[str] = set()
+    previous = _load_json_file(applied_manifest_path(install))
+    if previous is not None and isinstance(previous.get("files"), list):
+        for entry in previous["files"]:
+            if isinstance(entry, dict):
+                rel = str(entry.get("path") or "")
+                if _is_safe_rel_path(rel):
+                    paths.add(rel)
+    for root_name in UPDATE_SOURCE_ROOTS:
+        base = install / root_name
+        if base.is_dir() and not base.is_symlink():
+            for rel in _iter_source_files(base):
+                paths.add(f"{root_name}/{rel}")
+    for name in UPDATE_KNOWN_TOP_FILES:
+        try:
+            if (install / name).is_file():
+                paths.add(name)
+        except OSError:
+            continue
+    return paths
+
+
+def _new_backup_dir(install: Path) -> Path:
+    root = backup_root(install)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = root / stamp
+    index = 1
+    while candidate.exists():
+        candidate = root / f"{stamp}-{index}"
+        index += 1
+    candidate.mkdir(parents=True, exist_ok=True)
+    return candidate
+
+
+def _create_backup(
+    install: Path,
+    *,
+    new_paths: set[str],
+    delete_paths: list[str],
+    version_from: Optional[str],
+    version_to: str,
+    staged: Path,
+) -> tuple[Path, dict[str, Any]]:
+    """备份所有受影响旧文件（覆盖目标 + 将删除文件）并写备份清单。"""
+    backup_dir = _new_backup_dir(install)
+    records: list[dict[str, Any]] = []
+    for rel in sorted(set(new_paths) | set(delete_paths)):
+        source = install / rel
+        existed = False
+        digest: Optional[str] = None
+        size = 0
+        try:
+            if source.is_file():
+                existed = True
+                digest = _sha256_file_or_none(source)
+                size = source.stat().st_size
+                destination = backup_dir / rel
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, destination)
         except OSError as exc:
-            # 复制失败就中止更新：旧根还在，比「更新成功但薄壳/R 消失」安全。
             raise UpdateError(
                 "E_UPDATE_INSTALL",
-                f"保留安装根运行时文件失败：{name}",
-                hint="检查磁盘空间 / 关闭占用该文件的程序后重试",
-                details={"name": name, "error": str(exc)},
+                f"备份旧文件失败：{rel}",
+                hint="检查安装目录可写与磁盘空间后重试",
+                details={"path": rel, "error": str(exc)},
             ) from exc
-        copied.append(name)
-    return copied
+        records.append(
+            {
+                "path": rel,
+                "existed": existed,
+                "sha256": digest,
+                "size": size,
+                "backed_up": existed,
+            }
+        )
+    manifest = {
+        "schema": "toxlib.update-backup/1",
+        "version_from": version_from,
+        "version_to": version_to,
+        "staged_path": str(staged),
+        "install_dir": str(install),
+        "created_at": _now_utc(),
+        "files": records,
+        "rolled_back": False,
+    }
+    _write_json_atomic(backup_dir / UPDATE_BACKUP_MANIFEST_NAME, manifest)
+    return backup_dir, manifest
+
+
+def _copy_file_atomic(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temp = destination.with_name(
+        destination.name + f".toxlib-new-{os.getpid()}"
+    )
+    try:
+        shutil.copyfile(source, temp)
+        try:
+            shutil.copystat(source, temp)
+        except OSError:
+            pass
+        os.replace(str(temp), str(destination))
+    except BaseException:
+        # 失败路径不留 ``*.toxlib-new-<pid>`` 临时文件（成功走 os.replace 已被移走）。
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _rollback_files(
+    install: Path, backup_dir: Optional[Path], manifest: Optional[dict[str, Any]]
+) -> list[str]:
+    """按备份清单回滚：曾存在的文件拷回，本次新增的文件删除。返回错误列表。"""
+    errors: list[str] = []
+    if manifest is None or backup_dir is None:
+        return errors
+    for record in manifest.get("files") or []:
+        if not isinstance(record, dict):
+            continue
+        rel = str(record.get("path") or "")
+        if not _is_safe_rel_path(rel):
+            continue
+        destination = install / rel
+        try:
+            if record.get("existed"):
+                backed = backup_dir / rel
+                if backed.is_file():
+                    _copy_file_atomic(backed, destination)
+                else:
+                    errors.append(f"{rel}: 备份文件缺失")
+            else:
+                if destination.is_file():
+                    destination.unlink()
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
+    return errors
+
+
+def _pyproject_digest(path: Path) -> Optional[str]:
+    """依赖声明指纹：归一 CRLF→LF 后取 sha256（只用于判断是否需要增量装依赖）。"""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _venv_python(install: Path) -> Optional[Path]:
+    for candidate in (
+        install / ".venv" / "Scripts" / "python.exe",
+        install / ".venv" / "bin" / "python",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _install_dependencies(install: Path) -> None:
+    """依赖声明变化时在既有 ``.venv`` 上增量安装（不重建 venv）。"""
+    uv = _find_uv(install)
+    if uv is None:
+        raise UpdateError(
+            "E_UPDATE_INSTALL",
+            "找不到 uv，无法增量安装依赖",
+            hint="把 uv 放进 PATH、保留安装根内的 uv.exe，或设 TOXLIB_UV",
+        )
+    python = _venv_python(install)
+    if python is None:
+        raise UpdateError(
+            "E_UPDATE_INSTALL",
+            "找不到既有 .venv 的解释器，无法增量安装依赖",
+            hint="重新运行安装器补回虚拟环境",
+            details={"venv": str(install / ".venv")},
+        )
+    proxy_env = _subprocess_env()
+    failures: list[str] = []
+    for index in (TUNA_PYPI, ALIYUN_PYPI):
+        installed = _run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--index-url",
+                index,
+                "-e",
+                ".[analysis]",
+                f"pywebview=={PYWEBVIEW_VERSION}",
+            ],
+            cwd=install,
+            env=proxy_env,
+        )
+        if installed.returncode == 0:
+            return
+        failures.append(
+            f"{index}：{(installed.stderr or installed.stdout or '')[-800:]}"
+        )
+    raise UpdateError(
+        "E_UPDATE_INSTALL",
+        "增量安装依赖失败（所有源）",
+        details={"failures": failures},
+    )
+
+
+def _archive_matches_version(name: str, version: str) -> bool:
+    if not version:
+        return False
+    pattern = r"(?<![0-9A-Za-z.])" + re.escape(version) + r"(?![0-9A-Za-z.])"
+    return re.search(pattern, name) is not None
+
+
+def _find_previous_archive(
+    install: Path, version: Optional[str], data_dir: Optional[str] = None
+) -> Optional[Path]:
+    """在安装根 rollback 目录或数据根 cache 里找当前（将被替换）版本的 zip/tar。"""
+    if not version:
+        return None
+    directories: list[Path] = []
+    cache = None
+    if data_dir:
+        cache = Path(_expand(str(data_dir))) / "cache"
+    if cache is not None:
+        directories.append(cache)
+    directories.append(rollback_root(install))
+    for directory in directories:
+        try:
+            if not directory.is_dir():
+                continue
+            for item in sorted(directory.iterdir()):
+                if (
+                    item.is_file()
+                    and _archive_matches_version(item.name, version)
+                    and (
+                        item.suffix.lower() in {".zip", ".gz", ".tgz"}
+                        or item.name.lower().endswith(".tar.gz")
+                    )
+                ):
+                    return item
+        except OSError:
+            continue
+    return None
+
+
+def _save_rollback_zip(
+    install: Path,
+    version_from: Optional[str],
+    archive_hint: Optional[str],
+    data_dir: Optional[str],
+) -> Optional[Path]:
+    """成功后把「上一版」（本次被替换的版本）zip 留一份到安装根内 rollback/。
+
+    同时清掉更早的 zip（rollback 目录始终只留一份）。找不到上一版 zip（首个迁移
+    版本或缓存已清）时清空该目录、不报错。
+    """
+    target_dir = rollback_root(install)
+    found: Optional[Path] = None
+    if archive_hint:
+        candidate = Path(_expand(str(archive_hint)))
+        if (
+            candidate.is_file()
+            and _archive_matches_version(candidate.name, version_from or "")
+        ):
+            found = candidate
+    if found is None:
+        found = _find_previous_archive(install, version_from, data_dir)
+    if target_dir.exists():
+        for child in target_dir.iterdir():
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink()
+            except OSError:
+                pass
+    if found is None:
+        append_update_log(
+            "apply",
+            "rollback_zip_missing",
+            version=version_from,
+            message="未找到上一版 zip（首个迁移版本或缓存已清），不保留手动回滚包",
+            details={"rollback_dir": str(target_dir)},
+        )
+        return None
+    target_dir.mkdir(parents=True, exist_ok=True)
+    destination = target_dir / found.name
+    try:
+        shutil.copy2(found, destination)
+    except OSError as exc:
+        append_update_log(
+            "apply",
+            "rollback_zip_failed",
+            version=version_from,
+            error=exc,
+            details={"source": str(found), "destination": str(destination)},
+        )
+        return None
+    append_update_log(
+        "apply",
+        "rollback_zip_saved",
+        version=version_from,
+        details={"path": str(destination)},
+    )
+    return destination
+
+
+def _cleanup_legacy_update_dirs(install: Path) -> list[str]:
+    """成功后清掉旧版方案留下的兄弟 ``-staging`` / ``-versions``（仅本安装根的）。"""
+    removed: list[str] = []
+    install = Path(install)
+    for legacy in (legacy_staging_root(install), versions_dir(install)):
+        try:
+            if (
+                legacy.exists()
+                and legacy.is_dir()
+                and not legacy.is_symlink()
+                and legacy.parent == install.parent
+                and legacy != install
+            ):
+                shutil.rmtree(legacy, ignore_errors=True)
+                if not legacy.exists():
+                    removed.append(str(legacy))
+        except OSError:
+            continue
+    return removed
+
+
+def _cleanup_update_artifacts(install: Path, staged: Path, backup_dir: Path) -> None:
+    """成功后清理本次 staging / backup（空目录一并删除；rollback 与清单保留）。"""
+    for path in (staged, staging_manifest_path(staged)):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            elif path.is_file() or path.is_symlink():
+                path.unlink()
+        except OSError:
+            pass
+    try:
+        staging_root(install).rmdir()
+    except OSError:
+        pass
+    try:
+        if backup_dir.is_dir():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        backup_root(install).rmdir()
+    except OSError:
+        pass
+
+
+def _ps_single_quote(text: str) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def _update_desktop_shortcut_target(
+    old_exe: Path, new_exe: Path, shortcut_path: Optional[Path] = None
+) -> bool:
+    """桌面 toxlib.lnk 目标从旧子目录 exe 改到根级 exe（无快捷方式/未命中返回 False）。"""
+    old_text = str(old_exe)
+    new_text = str(new_exe)
+    if shortcut_path is not None:
+        lnk = str(shortcut_path)
+        prefix = ""
+    else:
+        prefix = (
+            "$desktop = [Environment]::GetFolderPath('Desktop'); "
+            "$lnk = Join-Path $desktop 'toxlib.lnk'; "
+        )
+    script = (
+        prefix
+        + f"$lnk = {_ps_single_quote(lnk) if shortcut_path is not None else '$lnk'}; "
+        + "if (-not (Test-Path -LiteralPath $lnk -PathType Leaf)) { exit 0 }; "
+        + "$ws = New-Object -ComObject WScript.Shell; "
+        + "$sc = $ws.CreateShortcut($lnk); "
+        + f"$target = [string]$sc.TargetPath; "
+        + f"if ($target -ieq {_ps_single_quote(old_text)}) {{ "
+        + f"$sc.TargetPath = {_ps_single_quote(new_text)}; $sc.Save(); Write-Output 'UPDATED' "
+        + f"}} elseif ($target -ieq {_ps_single_quote(new_text)}) {{ Write-Output 'OK' }} "
+        + "else { Write-Output 'UNCHANGED' }"
+    )
+    powershell = _find_powershell()
+    if not powershell:
+        return False
+    try:
+        completed = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if completed.returncode != 0:
+        return False
+    return "UPDATED" in (completed.stdout or "") or "OK" in (completed.stdout or "")
+
+
+def migrate_legacy_launcher_layout(
+    install: Path | str, *, shortcut_path: Optional[Path] = None
+) -> dict[str, Any]:
+    """把 b-930 旧布局 ``<root>\\toxlib\\toxlib.exe`` 迁移到根级 A1 布局。
+
+    - 移动 ``toxlib.exe`` / ``_internal`` 到安装根（与 ``uninstaller.exe`` 同级）；
+    - 根级 ``installdir.txt`` 重写为安装根，清掉旧子目录里的指针与空目录；
+    - 更新桌面快捷方式目标（旧子目录 exe → 根级 exe，失败只记日志）；
+    - 任一步失败按已移动项逆序恢复、恢复原指针，再抛 ``E_UPDATE_MIGRATE``。
+    - 非 Windows / 已是新布局 / 无旧布局 → 原样空操作（Mac .app 结构不动）。
+    """
+    install = Path(install)
+    result: dict[str, Any] = {
+        "migrated": False,
+        "moved": [],
+        "shortcut_updated": False,
+    }
+    if os.name != "nt":
+        return result
+    legacy_dir = install / LEGACY_LAUNCHER_DIR_NAME
+    legacy_exe = legacy_dir / LAUNCHER_EXE_NAME
+    legacy_internal = legacy_dir / LAUNCHER_INTERNAL_NAME
+    root_exe = install / LAUNCHER_EXE_NAME
+    root_internal = install / LAUNCHER_INTERNAL_NAME
+    root_pointer = install / LAUNCHER_POINTER_NAME
+    move_exe = legacy_exe.is_file() and not root_exe.exists()
+    move_internal = legacy_internal.is_dir() and not root_internal.exists()
+    if not move_exe and not move_internal:
+        return result
+    pointer_old = root_pointer.read_bytes() if root_pointer.is_file() else None
+    moved: list[tuple[Path, Path]] = []
+    try:
+        if move_exe:
+            os.replace(str(legacy_exe), str(root_exe))
+            moved.append((legacy_exe, root_exe))
+        if move_internal:
+            os.replace(str(legacy_internal), str(root_internal))
+            moved.append((legacy_internal, root_internal))
+        root_pointer.write_text(str(install) + "\n", encoding="utf-8")
+        legacy_pointer = legacy_dir / LAUNCHER_POINTER_NAME
+        if legacy_pointer.is_file():
+            try:
+                legacy_pointer.unlink()
+            except OSError:
+                pass
+        if legacy_dir.is_dir():
+            try:
+                if not any(legacy_dir.iterdir()):
+                    legacy_dir.rmdir()
+            except OSError:
+                pass
+    except Exception as exc:  # noqa: BLE001 - 迁移失败必须恢复旧布局
+        for source, destination in reversed(moved):
+            try:
+                if destination.exists() and not source.exists():
+                    os.replace(str(destination), str(source))
+            except OSError:
+                pass
+        try:
+            if pointer_old is None:
+                if root_pointer.exists():
+                    root_pointer.unlink()
+            else:
+                root_pointer.write_bytes(pointer_old)
+        except OSError:
+            pass
+        raise UpdateError(
+            "E_UPDATE_MIGRATE",
+            f"迁移旧版薄壳布局失败：{exc}",
+            hint=f"关闭占用 {legacy_dir} 的程序后重试",
+            details={
+                "install_dir": str(install),
+                "legacy_dir": str(legacy_dir),
+                "error": str(exc),
+            },
+        ) from exc
+    result["migrated"] = True
+    result["moved"] = [str(destination) for _source, destination in moved]
+    try:
+        result["shortcut_updated"] = bool(
+            _update_desktop_shortcut_target(
+                legacy_exe, root_exe, shortcut_path=shortcut_path
+            )
+        )
+    except Exception:  # noqa: BLE001 - 快捷方式失败不影响更新
+        result["shortcut_updated"] = False
+    append_update_log(
+        "apply",
+        "legacy_layout_migrated",
+        details={
+            "install_dir": str(install),
+            "moved": result["moved"],
+            "shortcut_updated": result["shortcut_updated"],
+        },
+    )
+    return result
 
 
 def _find_uv(root: Optional[Path] = None) -> Optional[str]:
@@ -868,6 +1585,7 @@ def _run(
     *,
     cwd: Optional[Path] = None,
     env: Optional[dict[str, str]] = None,
+    timeout: Optional[float] = None,
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
         command,
@@ -875,7 +1593,200 @@ def _run(
         capture_output=True,
         text=True,
         env=env,
+        timeout=timeout,
     )
+
+
+def _r_package_probe_code(packages: tuple[str, ...] = R_PROBE_PACKAGES) -> str:
+    """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。"""
+    names = ",".join("'" + str(name) + "'" for name in packages)
+    return (
+        f"for (p in c({names})) {{ "
+        "ok <- suppressWarnings(suppressPackageStartupMessages("
+        "requireNamespace(p, quietly = TRUE))); "
+        "v <- if (ok) as.character(tryCatch(packageVersion(p), "
+        "error = function(e) NULL)) else NULL; "
+        "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = '') }"
+    )
+
+
+def _parse_r_package_versions(text: str) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        if "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        name = name.strip()
+        value = value.strip()
+        if name and value and value != "missing":
+            versions[name] = value
+    return versions
+
+
+def _locate_r_runtime(
+    install: Path, data_dir: Optional[str]
+) -> tuple[Optional[Path], Optional[Path]]:
+    """找一个既有 ``r_portable``（Windows 在安装根，Mac 在数据根）+ library。
+
+    两者任一缺失返回 ``(None, None)``：没有 r_portable 的安装不归 updater 管，
+    不新建、不重建。
+    """
+    roots: list[Path] = [install / "r_portable"]
+    if data_dir:
+        roots.append(Path(_expand(str(data_dir))) / "r_portable")
+    for root in roots:
+        library = root / "library"
+        if not library.is_dir():
+            continue
+        for rel in (
+            "bin/x64/Rscript.exe",
+            "bin/x64/Rscript.cmd",
+            "bin/Rscript.exe",
+            "bin/Rscript",
+            "bin/Rscript.cmd",
+        ):
+            candidate = root / rel
+            if not candidate.is_file():
+                continue
+            if os.name != "nt" and not os.access(candidate, os.X_OK):
+                continue
+            return candidate, library
+    return None, None
+
+
+def _probe_r_packages_for_update(
+    rscript: Path, *, timeout: float = 120.0
+) -> tuple[dict[str, str], str]:
+    command = [str(rscript), "--vanilla", "-e", _r_package_probe_code()]
+    try:
+        proc = _run(command, env=_subprocess_env(), timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, str(exc)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        return {}, f"退出码 {proc.returncode}：{detail}"
+    return _parse_r_package_versions(proc.stdout or ""), ""
+
+
+def _install_missing_r_packages(
+    rscript: Path,
+    library: Path,
+    missing: list[str],
+    *,
+    timeout: float = 1800.0,
+) -> str:
+    """只对缺失包调 ``install.packages``（带 Depends/Imports/LinkingTo 闭包）。
+
+    成功返回空串，失败返回中文错误文本。
+    """
+    repos = [os.environ.get("TOXLIB_CRAN_REPO") or TUNA_CRAN, USTC_CRAN]
+    packages_r = ", ".join(f'"{name}"' for name in missing)
+    lib = str(library).replace("\\", "/").replace('"', '\\"')
+    failures: list[str] = []
+    for repo in repos:
+        code = (
+            f'install.packages(c({packages_r}), lib="{lib}", '
+            f'repos="{repo}", '
+            'dependencies=c("Depends","Imports","LinkingTo"))'
+        )
+        try:
+            proc = _run(
+                [str(rscript), "--vanilla", "-e", code],
+                env=_subprocess_env(),
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            failures.append(f"{repo}：超时（{int(timeout)}s）")
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            failures.append(f"{repo}：{exc}")
+            continue
+        if proc.returncode == 0:
+            return ""
+        failures.append((f"{repo}：{(proc.stderr or proc.stdout or '').strip()[-600:]}"))
+    return "R 包补装失败（所有 CRAN 镜像）：" + "；".join(failures)
+
+
+def ensure_r_packages(
+    install_dir: Path | str,
+    data_dir: Optional[str] = None,
+    *,
+    timeout: float = 1800.0,
+) -> dict[str, Any]:
+    """更新后检查缺失的 R 目标包并补装（b-1140）。
+
+    只增不改：已有包目录不动、不重建 r_portable；全部已装时不跑 install.packages。
+    任何失败都转成 ``warnings`` 返回，**永不抛异常**，不拖垮更新。返回::
+
+        {
+          "checked": bool,          # 找到 r_portable + library 才检查
+          "rscript": str | None,
+          "library": str | None,
+          "missing": [...],         # 检测时缺的目标包
+          "installed": [...],       # 本次补装成功的包
+          "packages": {包名: 实际版本 | None},
+          "warnings": [...],
+        }
+    """
+    outcome: dict[str, Any] = {
+        "checked": False,
+        "rscript": None,
+        "library": None,
+        "missing": [],
+        "installed": [],
+        "packages": {},
+        "warnings": [],
+    }
+    try:
+        install = Path(install_dir)
+        rscript, library = _locate_r_runtime(install, data_dir)
+        if rscript is None or library is None:
+            return outcome
+        outcome["checked"] = True
+        outcome["rscript"] = str(rscript)
+        outcome["library"] = str(library)
+        versions, error = _probe_r_packages_for_update(
+            rscript, timeout=min(120.0, timeout)
+        )
+        if error:
+            outcome["warnings"].append(f"R 包检测失败（{rscript}）：{error}")
+            return outcome
+        outcome["packages"] = {
+            name: versions.get(name) for name in R_PROBE_PACKAGES
+        }
+        missing = [name for name in R_TARGET_PACKAGES if not versions.get(name)]
+        outcome["missing"] = missing
+        if not missing:
+            return outcome
+        failure = _install_missing_r_packages(
+            rscript, library, missing, timeout=timeout
+        )
+        if failure:
+            outcome["warnings"].append(failure)
+            return outcome
+        versions_after, error_after = _probe_r_packages_for_update(
+            rscript, timeout=min(120.0, timeout)
+        )
+        if error_after:
+            outcome["warnings"].append(f"R 包补装后复检失败：{error_after}")
+            return outcome
+        outcome["packages"] = {
+            name: versions_after.get(name) for name in R_PROBE_PACKAGES
+        }
+        still_missing = [
+            name for name in R_TARGET_PACKAGES if not versions_after.get(name)
+        ]
+        outcome["installed"] = [
+            name for name in missing if name not in still_missing
+        ]
+        if still_missing:
+            outcome["warnings"].append(
+                "R 包补装后仍缺：" + "、".join(still_missing)
+            )
+        return outcome
+    except Exception as exc:  # noqa: BLE001 - 补包失败不能拖垮更新
+        outcome["warnings"].append(f"R 包补装异常：{exc}")
+        return outcome
 
 
 def _python_for_venv(install_dir: Path, backup_dir: Path) -> str:
@@ -1513,13 +2424,8 @@ def _record_check_error(state: dict[str, Any], exc: UpdateError) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 准备 / 应用分离（b-670）：准备只写暂存目录，进程退出后才切换运行目录
+# 准备 / 应用分离（b-670；b-1120 方案 A：暂存/备份/回滚均在安装根内）
 # --------------------------------------------------------------------------- #
-def staging_root(install_dir: Path | str) -> Path:
-    """``<install-dir>-staging``（与安装目录同卷，切换用 rename）。"""
-    return Path(str(_expand(str(install_dir))) + STAGING_SUFFIX)
-
-
 def _prune_staging(root: Path, keep: Optional[Path]) -> None:
     if not root.is_dir():
         return
@@ -1620,9 +2526,10 @@ def _prepare_update_impl(
     archive: Optional[Path] = None,
     stage: Optional[ProgressFn] = None,
 ) -> dict[str, Any]:
-    """下载（如需）+ 校验 + 解包 + 重建 venv，全部做在 ``-staging/<版本>``。
+    """下载（如需）+ 校验 + 解包到安装根内暂存目录，并生成文件集清单。
 
-    **不碰运行目录**——调用方之后可以继续使用当前进程，切换留给应用阶段。
+    b-1120 方案 A：**不碰运行目录、不重建 venv、不复制运行时/薄壳**——只准备
+    ``<install>/.toxlib-update/staging/<版本>`` 与清单，切换留给进程退出后。
     """
     emit = stage or (lambda _message: None)
     if not result.get("update_available"):
@@ -1645,6 +2552,8 @@ def _prepare_update_impl(
     latest = str(result.get("latest_version") or "")
     root = staging_root(install)
     target = root / _safe_label(latest)
+    manifest_path = staging_manifest_path(target)
+    current_version = result.get("current_version")
     append_update_log(
         "prepare",
         "start",
@@ -1652,7 +2561,7 @@ def _prepare_update_impl(
         details={
             "install_dir": str(install),
             "staged_path": str(target),
-            "current_version": result.get("current_version"),
+            "current_version": current_version,
         },
     )
     emit("准备暂存目录")
@@ -1660,6 +2569,8 @@ def _prepare_update_impl(
     _prune_staging(root, target)
     if target.exists():
         shutil.rmtree(target)
+    if manifest_path.exists():
+        manifest_path.unlink()
     if archive is None:
         archive = prefetch_update(result, data_dir=data_dir, stage=emit)
     archive_path = Path(archive)
@@ -1671,23 +2582,40 @@ def _prepare_update_impl(
     else:
         _validate_archive(archive_path)
     emit("解包到暂存目录")
-    target.mkdir(parents=True, exist_ok=False)
+    target.mkdir(parents=True, exist_ok=True)
     if is_zip:
         _extract_zip(archive_path, target)
     else:
         _extract_archive(archive_path, target)
-    # 先建 venv（用运行目录的 .python，路径在切换后仍有效），再复制 .python 进暂存目录。
-    emit("重建虚拟环境")
-    _rebuild_venv(target, install)
-    if _copy_python(install, target):
-        emit("已复制独立 Python 到暂存目录")
-    kept = _copy_root_runtime(install, target)
-    if kept:
-        emit(f"已保留安装根运行时文件（{', '.join(kept)}）")
+    disk_version = read_version_at(target)
+    if not disk_version:
+        raise UpdateError(
+            "E_UPDATE_ARCHIVE",
+            "安装包缺少 core/version.py，无法校验版本",
+            details={"staged": str(target)},
+        )
+    if latest and disk_version != latest:
+        raise UpdateError(
+            "E_UPDATE_VERSION_MISMATCH",
+            f"安装包版本 {disk_version} 与清单版本 {latest} 不一致",
+            details={"staged": str(target), "disk_version": disk_version, "expected": latest},
+        )
+    emit("生成更新清单")
+    manifest = _build_update_manifest(target, version=latest or disk_version)
+    _write_json_atomic(manifest_path, manifest)
+    previous_archive = _find_previous_archive(
+        install,
+        str(current_version) if current_version else None,
+        str(data_dir) if data_dir else None,
+    )
     result["staged"] = {
         "version": latest,
         "path": str(target),
         "staging_root": str(root),
+        "manifest": str(manifest_path),
+        "file_count": len(manifest["files"]),
+        "previous_version": current_version,
+        "previous_archive": str(previous_archive) if previous_archive else "",
         "prepared_at": _now_utc(),
         # b-712：版本清单随包携带「已解决的反馈 id」，切换后由 apply_staged 应用。
         "resolved_feedback_ids": [
@@ -1702,7 +2630,12 @@ def _prepare_update_impl(
         "prepare",
         "staged",
         version=latest or None,
-        details={"staged_path": str(target), "staging_root": str(root)},
+        details={
+            "staged_path": str(target),
+            "staging_root": str(root),
+            "manifest": str(manifest_path),
+            "file_count": len(manifest["files"]),
+        },
     )
     return result
 
@@ -1714,7 +2647,7 @@ def prepare_update(
     archive: Optional[Path] = None,
     stage: Optional[ProgressFn] = None,
 ) -> dict[str, Any]:
-    """下载/校验/解包/重建 venv 到暂存目录；任何失败都写 ``update.log`` 再抛。"""
+    """下载/校验/解包到安装根内暂存目录（不重建 venv）；任何失败都写 ``update.log`` 再抛。"""
     try:
         return _prepare_update_impl(
             result, data_dir=data_dir, archive=archive, stage=stage
@@ -1982,12 +2915,299 @@ def _commit_applied_version(
     return marked
 
 
-def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
-    """Windows helper 完成目录交换后调用（跑在新安装根之外的临时 Python 脚本里）。
+def _apply_update_in_place(
+    install: Path,
+    staged: Path,
+    version: str,
+    *,
+    emit: Optional[ProgressFn] = None,
+    previous_version: Optional[str] = None,
+    previous_archive: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    resolved_feedback_ids: Optional[list[Any]] = None,
+    shortcut_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """方案 A 事务应用：迁移旧薄壳布局 → 备份 → 覆写/删除源码集 → 增量依赖 → 提交。
 
-    校验安装根 ``core/version.py`` → 重写 venv 路径（staging → install）→ 仅在
-    成功后写 installer.json 与 update-state → 清理空 staging 根 → 拉起新版本。
-    任何一步抛错都会让 PowerShell helper 把目录回滚并把暂存版本挪回原 staged 路径。
+    失败时用备份 + 清单回滚文件并恢复 applied-manifest，抛 ``E_UPDATE_INSTALL``
+    （消息含「已回滚」）；回滚本身不完整时抛 ``E_UPDATE_ROLLBACK`` 并保留备份目录。
+    运行时（.venv/.python/r_portable/薄壳/uv.exe/uninstaller.exe）不在源码覆写与回滚
+    范围内；依赖声明（pyproject.toml）变化且既有 .venv 存在时才增量 ``uv pip install``。
+    更新成功后（b-1140）``ensure_r_packages`` 只检测并补装缺失 R 目标包到既有
+    ``r_portable/library``（只增不改；失败只记 warning，不拖垮更新）。
+    """
+    emit = emit or (lambda _message: None)
+    install = Path(install)
+    staged = Path(staged)
+    if not install.is_dir():
+        raise UpdateError(
+            "E_UPDATE_NOT_INSTALLED",
+            f"安装目录不存在：{install}",
+            details={"install_dir": str(install)},
+        )
+    if not staged.is_dir():
+        raise UpdateError(
+            "E_UPDATE_STAGED",
+            "暂存更新目录不存在",
+            hint="重新在设置 → 关于里点「立即更新」",
+            details={"staged": str(staged)},
+        )
+    disk_version = read_version_at(staged)
+    if not version or not disk_version or disk_version != version:
+        raise UpdateError(
+            "E_UPDATE_VERSION_MISMATCH",
+            f"暂存目录版本 {disk_version or '缺失'} 与记录 {version or '缺失'} 不一致",
+            hint="重新在设置 → 关于里点「立即更新」",
+            details={"staged": str(staged), "disk_version": disk_version, "version": version},
+        )
+    manifest, manifest_path = _verify_staged_manifest(staged)
+    files = manifest.get("files") or []
+    new_entries = [entry for entry in files if isinstance(entry, dict)]
+    new_paths = {str(entry.get("path")) for entry in new_entries}
+    emit("检查旧版薄壳布局")
+    migration = migrate_legacy_launcher_layout(install, shortcut_path=shortcut_path)
+    if migration.get("migrated"):
+        emit("已迁移旧版薄壳到根级")
+    old_version = read_version_at(install) or previous_version
+    delete_paths = sorted(
+        rel for rel in _previous_source_files(install) if rel and rel not in new_paths
+    )
+    applied_path = applied_manifest_path(install)
+    old_applied_bytes = (
+        applied_path.read_bytes() if applied_path.is_file() else None
+    )
+    backup_dir: Optional[Path] = None
+    backup_manifest: Optional[dict[str, Any]] = None
+    old_pyproject = install / "pyproject.toml"
+    old_pyproject_sha = _pyproject_digest(old_pyproject)
+    staged_pyproject = staged / "pyproject.toml"
+    new_pyproject_sha = (
+        _pyproject_digest(staged_pyproject) if staged_pyproject.is_file() else None
+    )
+    try:
+        emit("备份受影响的旧文件")
+        backup_dir, backup_manifest = _create_backup(
+            install,
+            new_paths=new_paths,
+            delete_paths=delete_paths,
+            version_from=old_version,
+            version_to=version,
+            staged=staged,
+        )
+        append_update_log(
+            "apply",
+            "backup_created",
+            version=version,
+            details={
+                "backup_dir": str(backup_dir),
+                "files": len(backup_manifest.get("files") or []),
+                "delete_count": len(delete_paths),
+            },
+        )
+        emit(f"覆写源码文件（{len(new_entries)} 个）")
+        for entry in new_entries:
+            rel = str(entry.get("path") or "")
+            _copy_file_atomic(staged / rel, install / rel)
+        for rel in delete_paths:
+            target = install / rel
+            try:
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+            except OSError as exc:
+                raise UpdateError(
+                    "E_UPDATE_INSTALL",
+                    f"删除旧版文件失败：{rel}",
+                    details={"path": rel, "error": str(exc)},
+                ) from exc
+        applied_version = read_version_at(install)
+        if applied_version != version:
+            raise UpdateError(
+                "E_UPDATE_VERSION_MISMATCH",
+                f"覆写后安装目录版本 {applied_version or '缺失'} 与目标 {version} 不一致",
+                details={"install_dir": str(install), "applied": applied_version},
+            )
+        append_update_log(
+            "apply",
+            "files_written",
+            version=version,
+            details={
+                "written": len(new_entries),
+                "deleted": len(delete_paths),
+                "deleted_paths": delete_paths[:50],
+            },
+        )
+        deps_updated = False
+        pyproject_changed = (
+            old_pyproject_sha != new_pyproject_sha and new_pyproject_sha is not None
+        )
+        if pyproject_changed and (install / ".venv").is_dir():
+            emit("依赖声明已变化，增量更新虚拟环境")
+            _install_dependencies(install)
+            deps_updated = True
+            append_update_log(
+                "deps",
+                "installed",
+                version=version,
+                message="pyproject.toml 依赖声明变化 → 既有 .venv 上增量安装",
+            )
+        else:
+            emit("依赖声明未变，保留现有虚拟环境")
+            append_update_log(
+                "deps",
+                "skipped",
+                version=version,
+                details={
+                    "pyproject_changed": bool(pyproject_changed),
+                    "venv_exists": (install / ".venv").is_dir(),
+                },
+            )
+        _write_json_atomic(applied_path, manifest)
+        emit("写回版本记录")
+        marked = _commit_applied_version(
+            str(version), resolved_feedback_ids=resolved_feedback_ids
+        )
+    except Exception as exc:  # noqa: BLE001 - 统一回滚文件后按 UpdateError 抛
+        emit("应用失败，按备份回滚")
+        rollback_errors = _rollback_files(install, backup_dir, backup_manifest)
+        try:
+            if old_applied_bytes is None:
+                if applied_path.exists():
+                    applied_path.unlink()
+            else:
+                applied_path.parent.mkdir(parents=True, exist_ok=True)
+                applied_path.write_bytes(old_applied_bytes)
+        except OSError:
+            rollback_errors.append("applied-manifest.json: 恢复失败")
+        if backup_manifest is not None and backup_dir is not None:
+            backup_manifest["rolled_back"] = True
+            backup_manifest["rollback_errors"] = rollback_errors
+            try:
+                _write_json_atomic(
+                    backup_dir / UPDATE_BACKUP_MANIFEST_NAME, backup_manifest
+                )
+            except OSError:
+                pass
+        if rollback_errors:
+            append_update_log(
+                "rollback",
+                "files_restore_failed",
+                version=version,
+                error=exc,
+                details={"errors": rollback_errors, "backup_dir": str(backup_dir)},
+            )
+            raise UpdateError(
+                "E_UPDATE_ROLLBACK",
+                f"应用更新失败且回滚不完整：{exc}；未恢复：{'；'.join(rollback_errors[:5])}",
+                hint=f"备份保留在 {backup_dir}，可手工恢复",
+                details={
+                    "error": str(exc),
+                    "backup_dir": str(backup_dir),
+                    "rollback_errors": rollback_errors,
+                    "install_dir": str(install),
+                },
+            ) from exc
+        append_update_log(
+            "rollback",
+            "files_restored",
+            version=version,
+            error=exc,
+            details={"backup_dir": str(backup_dir)},
+        )
+        if isinstance(exc, UpdateError):
+            message = str(exc)
+            if "已回滚" not in message:
+                message = f"应用更新失败，已回滚：{message}"
+            raise UpdateError(
+                str(exc.code or "E_UPDATE_INSTALL"),
+                message,
+                hint=str(exc.hint or ""),
+                details=dict(exc.details or {}),
+            ) from exc
+        raise UpdateError(
+            "E_UPDATE_INSTALL",
+            f"应用更新失败，已回滚：{exc}",
+            hint="旧版本保持不变；可查看更新日志后重试",
+            details={"error": str(exc), "backup_dir": str(backup_dir)},
+        ) from exc
+
+    emit("保留上一版 zip 供手动回滚")
+    try:
+        _save_rollback_zip(
+            install,
+            old_version,
+            previous_archive,
+            data_dir,
+        )
+    except Exception as exc:  # noqa: BLE001 - 回滚包失败不否定已完成更新
+        append_update_log(
+            "apply", "rollback_zip_failed", version=old_version, error=exc
+        )
+    emit("清理更新暂存与备份")
+    if backup_dir is not None:
+        _cleanup_update_artifacts(install, staged, backup_dir)
+    removed_legacy = _cleanup_legacy_update_dirs(install)
+    if removed_legacy:
+        append_update_log(
+            "apply",
+            "legacy_dirs_removed",
+            version=version,
+            details={"paths": removed_legacy},
+        )
+    emit("检查 R 目标包（缺失时补装，不重建 r_portable）")
+    try:
+        r_packages = ensure_r_packages(install, data_dir)
+    except Exception as exc:  # noqa: BLE001 - 补包失败不能拖垮已完成的更新
+        r_packages = {
+            "checked": False,
+            "rscript": None,
+            "library": None,
+            "missing": [],
+            "installed": [],
+            "packages": {},
+            "warnings": [f"R 包补装异常：{exc}"],
+        }
+    if r_packages.get("checked"):
+        append_update_log(
+            "apply",
+            "r_packages",
+            version=version,
+            details={
+                "missing": r_packages.get("missing") or [],
+                "installed": r_packages.get("installed") or [],
+                "warnings": r_packages.get("warnings") or [],
+                "packages": r_packages.get("packages") or {},
+            },
+        )
+    append_update_log(
+        "apply",
+        "applied",
+        version=version,
+        details={
+            "install_dir": str(install),
+            "backup_dir": str(backup_dir) if backup_dir else "",
+            "deps_updated": bool(deps_updated),
+            "r_packages_installed": r_packages.get("installed") or [],
+            "r_package_warnings": r_packages.get("warnings") or [],
+            "manifest": str(manifest_path) if manifest_path else "",
+        },
+    )
+    return {
+        "updated": True,
+        "version": str(version),
+        "backup_dir": str(backup_dir) if backup_dir else "",
+        "pending_apply": False,
+        "resolved_feedback_ids": marked,
+        "deps_updated": deps_updated,
+        "migrated_layout": bool(migration.get("migrated")),
+        "r_packages": r_packages,
+    }
+
+
+def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
+    """Windows helper 完成等待后调用（跑在临时目录里的新版本更新器代码）。
+
+    校验暂存目录版本 → 方案 A 就地覆写（备份/回滚/增量依赖/提交/清理）→
+    校验安装根版本 → 拉起新版本。
     """
     install = Path(str(config.get("install_dir") or ""))
     staged_path = Path(str(config.get("staged_path") or ""))
@@ -1996,22 +3216,26 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
         raise UpdateError(
             "E_UPDATE_INSTALL", f"安装目录不存在：{install}", details={"install_dir": str(install)}
         )
-    installed = read_version_at(install)
-    if not installed:
+    if not staged_path.is_dir():
         raise UpdateError(
-            "E_UPDATE_INSTALL",
-            "安装目录缺少 core/version.py，无法确认新版本",
-            details={"install_dir": str(install)},
+            "E_UPDATE_STAGED",
+            "暂存更新目录不存在",
+            hint="重新在设置 → 关于里点「立即更新」",
+            details={"staged": str(staged_path)},
         )
-    if latest and installed != latest:
+    staged_disk = read_version_at(staged_path)
+    if not staged_disk or (latest and staged_disk != latest):
         raise UpdateError(
             "E_UPDATE_VERSION_MISMATCH",
-            f"安装目录版本 {installed} 与暂存版本 {latest} 不一致",
-            details={"install_dir": str(install), "installed_version": installed, "staged_version": latest},
+            f"暂存目录版本 {staged_disk or '缺失'} 与记录 {latest} 不一致",
+            details={"staged": str(staged_path), "disk_version": staged_disk, "staged_version": latest},
         )
-    append_update_log("finalize", "start", version=installed, details={"install_dir": str(install)})
-    _relocate_venv(install / ".venv", staged_path, install)
-    append_update_log("finalize", "venv_relocated", version=installed)
+    append_update_log(
+        "finalize",
+        "start",
+        version=latest or staged_disk,
+        details={"install_dir": str(install), "staged_path": str(staged_path)},
+    )
     resolved_ids = config.get("resolved_feedback_ids")
     if not isinstance(resolved_ids, list):
         staged_state = load_update_state().get("staged")
@@ -2020,13 +3244,23 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
             if isinstance(staged_state, dict)
             else None
         )
-    marked = _commit_applied_version(
-        str(installed), resolved_feedback_ids=resolved_ids, log_phase="finalize"
+    outcome = _apply_update_in_place(
+        install,
+        staged_path,
+        str(latest or staged_disk),
+        previous_version=str(config.get("current_version") or "") or None,
+        previous_archive=str(config.get("previous_archive") or "") or None,
+        data_dir=str(config.get("data_dir") or "") or None,
+        resolved_feedback_ids=resolved_ids,
     )
-    try:
-        staging_root(install).rmdir()
-    except OSError:
-        pass
+    installed = read_version_at(install)
+    if not installed or (latest and installed != latest):
+        raise UpdateError(
+            "E_UPDATE_VERSION_MISMATCH",
+            f"安装目录版本 {installed or '缺失'} 与暂存版本 {latest} 不一致",
+            details={"install_dir": str(install), "installed_version": installed, "staged_version": latest},
+        )
+    append_update_log("finalize", "applied", version=installed)
     _launch_process(
         config.get("launch_command"),
         config.get("launch_cwd") or str(install),
@@ -2036,9 +3270,11 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
     return {
         "updated": True,
         "version": str(installed),
-        "backup_dir": config.get("backup_dir"),
+        "backup_dir": outcome.get("backup_dir"),
         "pending_apply": False,
-        "resolved_feedback_ids": marked,
+        "resolved_feedback_ids": outcome.get("resolved_feedback_ids", []),
+        "deps_updated": outcome.get("deps_updated", False),
+        "r_packages": outcome.get("r_packages", {}),
     }
 
 
@@ -2285,38 +3521,12 @@ if ($oldPid -gt 0) {
     Start-Sleep -Milliseconds 400
 }
 
-$movedOld = $false
-$movedNew = $false
-
 try {
-    Write-UpdateLog 'swap' 'start' ("install=" + $install + ";staged=" + $staged + ";backup=" + $backup)
-    if (Test-Path -LiteralPath $versions) {
-        $versionsItem = Get-Item -LiteralPath $versions -Force
-        if ($versionsItem.PSIsContainer) {
-            $children = @(Get-ChildItem -LiteralPath $versions -Force)
-            foreach ($child in $children) {
-                Remove-PathWithRetry -Target $child.FullName
-            }
-        } else {
-            Remove-PathWithRetry -Target $versions
-        }
-    }
-    if (-not (Test-Path -LiteralPath $versions -PathType Container)) {
-        [System.IO.Directory]::CreateDirectory($versions) | Out-Null
-    }
-    if (Test-Path -LiteralPath $backup) {
-        Remove-PathWithRetry -Target $backup
-    }
-    Move-DirectoryWithRetry -Source $install -Destination $backup -TimeoutSeconds 60
-    $movedOld = $true
-    Write-UpdateLog 'swap' 'old_moved' ("backup=" + $backup)
-    Move-DirectoryWithRetry -Source $staged -Destination $install -TimeoutSeconds 60
-    $movedNew = $true
-    Write-UpdateLog 'swap' 'staged_moved' ("install=" + $install)
+    Write-UpdateLog 'apply' 'start' ("install=" + $install + ";staged=" + $staged)
     $code = Invoke-Finalizer -Mode 'apply' -Root $install -ResultPath ''
     Write-UpdateLog 'finalize' 'exit' ("code=" + $code)
     if ($code -ne 0) {
-        $detailMessage = "finalize failed with exit code " + $code
+        $detailMessage = "apply failed with exit code " + $code
         $detailType = 'FinalizeError'
         $detailTraceback = ''
         if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
@@ -2327,8 +3537,8 @@ try {
                 if ($detail.traceback) { $detailTraceback = [string]$detail.traceback }
             } catch { }
         }
-        Write-UpdateLog 'finalize' 'failed' $detailMessage $detailType $detailTraceback
-        throw ("finalize failed with exit code " + $code + ": " + $detailMessage)
+        Write-UpdateLog 'apply' 'failed' $detailMessage $detailType $detailTraceback
+        throw ("apply failed with exit code " + $code + ": " + $detailMessage)
     }
     Write-UpdateLog 'helper' 'done' 'update applied'
     Remove-HelperLock
@@ -2339,48 +3549,7 @@ try {
     $errorMessage = $err.Exception.Message
     $errorType = $err.Exception.GetType().FullName
     $errorTraceback = $err.Exception.ToString()
-    Write-UpdateLog 'swap' 'failed' $errorMessage $errorType $errorTraceback
-}
-
-if ($movedNew -and (Test-Path -LiteralPath $install)) {
-    try {
-        $stagedParent = Split-Path -Parent $staged
-        if ($stagedParent -and (-not (Test-Path -LiteralPath $stagedParent))) {
-            [System.IO.Directory]::CreateDirectory($stagedParent) | Out-Null
-        }
-        if (Test-Path -LiteralPath $staged) {
-            Remove-PathWithRetry -Target $staged
-        }
-        Move-DirectoryWithRetry -Source $install -Destination $staged -TimeoutSeconds 60
-        Write-UpdateLog 'rollback' 'staged_restored' ("path=" + $staged)
-    } catch {
-        $rb = $_
-        Write-UpdateLog 'rollback' 'staged_restore_failed' $rb.Exception.Message $rb.Exception.GetType().FullName $rb.Exception.ToString()
-        try {
-            if (Test-Path -LiteralPath $failed) {
-                Remove-PathWithRetry -Target $failed
-            }
-            Move-DirectoryWithRetry -Source $install -Destination $failed -TimeoutSeconds 60
-            Write-UpdateLog 'rollback' 'new_moved_to_failed' ("path=" + $failed)
-        } catch {
-            $rb2 = $_
-            Write-UpdateLog 'rollback' 'failed_move_failed' $rb2.Exception.Message $rb2.Exception.GetType().FullName $rb2.Exception.ToString()
-        }
-    }
-}
-
-if ($movedOld) {
-    try {
-        if (Test-Path -LiteralPath $install) {
-            Write-UpdateLog 'rollback' 'install_still_exists' ("path=" + $install)
-        } else {
-            Move-DirectoryWithRetry -Source $backup -Destination $install -TimeoutSeconds 60
-            Write-UpdateLog 'rollback' 'old_restored' ("path=" + $install)
-        }
-    } catch {
-        $rb3 = $_
-        Write-UpdateLog 'rollback' 'old_restore_failed' $rb3.Exception.Message $rb3.Exception.GetType().FullName $rb3.Exception.ToString()
-    }
+    Write-UpdateLog 'apply' 'failed' $errorMessage $errorType $errorTraceback
 }
 
 if (-not (Test-Path -LiteralPath $resultPath)) {
@@ -2403,11 +3572,7 @@ if (-not (Test-Path -LiteralPath $resultPath)) {
     }
 }
 
-$failureRoot = $install
-if (-not (Test-Path -LiteralPath $failureRoot)) {
-    if (Test-Path -LiteralPath $backup) { $failureRoot = $backup }
-}
-$failureCode = Invoke-Finalizer -Mode 'failure' -Root $failureRoot -ResultPath $resultPath
+$failureCode = Invoke-Finalizer -Mode 'failure' -Root $install -ResultPath $resultPath
 Write-UpdateLog 'helper' 'failure_recorded' ("code=" + $failureCode)
 Remove-HelperLock
 Cleanup-HelperBundle
@@ -2440,7 +3605,11 @@ def main():
         return 2
     result_path = Path(str(config.get("result_path") or ""))
     install = Path(str(config.get("install_dir") or ""))
-    sys.path.insert(0, str(install))
+    staged = Path(str(config.get("staged_path") or ""))
+    # b-1120 方案 A：应用逻辑来自**新版本**暂存目录（旧安装根此刻仍是旧代码）；
+    # 暂存缺失（失败重试场景）才回退到安装根。
+    code_root = staged if staged.is_dir() else install
+    sys.path.insert(0, str(code_root))
     try:
         from adapters import updater
     except Exception as exc:
@@ -2672,6 +3841,7 @@ def _write_helper_bundle(
     old_pid: Optional[int],
     python_exe: Optional[str] = None,
     lock_path: Optional[Path] = None,
+    data_dir: Optional[str] = None,
 ) -> tuple[Path, Path, Path]:
     """在安装目录之外写 helper 脚本 / finalize 脚本 / 配置，返回 (config, script, bundle)。"""
     install_resolved = install.resolve()
@@ -2699,10 +3869,6 @@ def _write_helper_bundle(
 
     staged_path = Path(str(staged.get("path") or ""))
     staged_version = str(staged.get("version") or "")
-    versions = versions_dir(install)
-    backup = versions / _safe_label(current_version)
-    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    failed = versions / f"failed-{_safe_label(current_version)}-{stamp}"
     ps1_path = bundle / "apply_update.ps1"
     finalize_path = bundle / "finalize_update.py"
     config_path = bundle / "config.json"
@@ -2715,9 +3881,12 @@ def _write_helper_bundle(
         "staged_path": str(staged_path),
         "staged_version": staged_version,
         "current_version": current_version,
-        "versions_dir": str(versions),
-        "backup_dir": str(backup),
-        "failed_dir": str(failed),
+        "update_dir": str(update_root_dir(install)),
+        "staging_root": str(staging_root(install)),
+        "backup_root": str(backup_root(install)),
+        "rollback_dir": str(rollback_root(install)),
+        "previous_archive": str(staged.get("previous_archive") or ""),
+        "data_dir": str(data_dir or ""),
         "pid": int(old_pid) if old_pid else 0,
         "wait_timeout_seconds": 120,
         "log_path": str(update_log_path()),
@@ -2754,10 +3923,10 @@ def spawn_windows_apply_helper(
     python_exe: Optional[str] = None,
     wait: bool = False,
 ) -> dict[str, Any]:
-    """在安装目录外启动 PowerShell helper：等旧 PID 退出 → 交换目录 → 回滚/拉起。
+    """在安装目录外启动 PowerShell helper：等旧 PID 退出 → 由新版本代码就地覆写。
 
-    运行中进程绝不自己 rename 安装根。``wait=True`` 仅用于测试（等待 helper 退出），
-    生产路径立即返回，由 helper 独立完成切换并拉起新版本。
+    运行中进程绝不自己改安装根源码文件。``wait=True`` 仅用于测试（等待 helper 退出），
+    生产路径立即返回，由 helper 独立完成迁移/备份/覆写/回滚并拉起新版本。
     """
     if os.name != "nt":
         raise UpdateError(
@@ -2817,6 +3986,7 @@ def spawn_windows_apply_helper(
             old_pid=old_pid,
             python_exe=python_exe,
             lock_path=lock_path,
+            data_dir=str(config.get("data_dir") or "") or None,
         )
         append_update_log(
             "helper",
@@ -2941,119 +4111,30 @@ def _apply_staged_inner(
             f"安装目录不存在：{install}",
             details={"install_dir": str(install)},
         )
-    current = read_version_at(install) or config.get("version")
-    versions = versions_dir(install)
-    backup = versions / _safe_label(current)
-    emit("切换版本")
-    moved = False
-    restored_staged = False
-    # b-925：本进程 CWD 被改动前的原值（None = 从未改动）。finally 里恢复——
-    # CLI 调用方在 apply 之后还要继续跑，不能把它的 CWD 留在临时目录。
-    cwd_before: Optional[str] = None
-
-    def rename_dir(src: Path, dst: Path) -> None:
-        """同卷目录改名：只用 ``os.rename``，失败即失败，绝不做复制后删除的兜底。
-
-        Windows 上只要有进程的 CWD 停在安装根（或它的任意子目录）里，``os.rename``
-        就会报 WinError 32/5（b-924 Q1-a/g/l/m 实测）；复制式移动遇到这类 OSError
-        会退化成「先完整复制、再删源目录」，删源撞锁时会把源目录删掉一半——
-        所以这里的目录切换一律用 ``os.rename``。只有这种锁定类错误才把本进程 CWD
-        移到安装根之外后重试一次；POSIX 改名目录不受 CWD 影响、首次即成功，永远
-        不会进入 chdir 分支，Mac 路径与改前等价。
-        """
-        nonlocal cwd_before
-        try:
-            os.rename(str(src), str(dst))
-            return
-        except OSError as exc:
-            winerror = getattr(exc, "winerror", None)
-            if not IS_WINDOWS or winerror not in (5, 32):
-                raise
-        if cwd_before is None:
-            cwd_before = os.getcwd()
-            # 必须出安装根：CWD 停在任意子目录里同样会挡住 rename（Q1-l）。
-            os.chdir(tempfile.gettempdir())
-        os.rename(str(src), str(dst))
-
-    try:
-        _prune_versions(versions)
-        versions.mkdir(parents=True, exist_ok=True)
-        rename_dir(install, backup)
-        moved = True
-        rename_dir(target, install)
-        _relocate_venv(install / ".venv", target, install)
-        marked = _commit_applied_version(
-            str(latest),
-            resolved_feedback_ids=(
-                staged.get("resolved_feedback_ids") if isinstance(staged, dict) else None
-            ),
-        )
-    except Exception as exc:  # noqa: BLE001 - 统一回滚后按 UpdateError 抛
-        if moved:
-            emit("切换失败，回滚到旧版本")
-            # 新根先挪开（不删除：万一它里面有锁，删除会再失败一次），再把旧版挪回。
-            # b-1081：优先把新根挪回原暂存路径，保证暂存目录不被破坏、可直接重试；
-            # 原路径也移不动时才落到 -versions/failed-<旧版> 保留现场。
-            failed = versions / f"failed-{_safe_label(current)}"
-            try:
-                if install.exists():
-                    try:
-                        rename_dir(install, target)
-                        restored_staged = True
-                    except Exception:  # noqa: BLE001 - 回退到失败目录留存现场
-                        if failed.exists():
-                            shutil.rmtree(failed, ignore_errors=True)
-                        rename_dir(install, failed)
-                rename_dir(backup, install)
-            except Exception as rollback_error:  # noqa: BLE001
-                raise UpdateError(
-                    "E_UPDATE_ROLLBACK",
-                    f"切换失败且回滚失败：{exc}；回滚错误：{rollback_error}；"
-                    f"旧版本完整保留在 {backup}",
-                    hint=f"把 {backup} 移回 {install} 即可恢复旧版",
-                    details={
-                        "install_dir": str(install),
-                        "backup_dir": str(backup),
-                        "failed_dir": str(failed),
-                        "error": str(exc),
-                        "rollback_error": str(rollback_error),
-                        "staged_restored": restored_staged,
-                    },
-                ) from exc
-            # 只有真回滚成功才允许说「已回滚」。
-            if isinstance(exc, UpdateError):
-                raise
-            raise UpdateError(
-                "E_UPDATE_INSTALL",
-                f"切换版本失败，已回滚：{exc}",
-                details={"error": str(exc), "staged_restored": restored_staged},
-            ) from exc
-        # moved=False：旧安装根原封未动（rename 失败，或 _prune_versions 就失败了）。
-        if isinstance(exc, UpdateError):
-            raise
-        raise UpdateError(
-            "E_UPDATE_INSTALL",
-            f"切换版本失败，旧版本未改动：{exc}",
-            details={"error": str(exc), "install_dir": str(install)},
-        ) from exc
-    finally:
-        if cwd_before is not None:
-            try:
-                os.chdir(cwd_before)
-            except OSError:
-                # 原 CWD 落在被换掉的旧根子目录里 → 退回临时目录，不让调用方卡死。
-                os.chdir(tempfile.gettempdir())
-
-    try:
-        staging_root(install).rmdir()
-    except OSError:
-        pass
+    outcome = _apply_update_in_place(
+        install,
+        target,
+        str(latest),
+        emit=emit,
+        previous_version=(
+            str(staged.get("previous_version") or "") or read_version_at(install)
+        ),
+        previous_archive=str(staged.get("previous_archive") or "") or None,
+        data_dir=str(config.get("data_dir") or "") or None,
+        resolved_feedback_ids=(
+            staged.get("resolved_feedback_ids")
+            if isinstance(staged, dict)
+            else None
+        ),
+    )
     return {
         "updated": True,
         "version": str(latest),
-        "backup_dir": str(backup),
+        "backup_dir": outcome.get("backup_dir", ""),
         "pending_apply": False,
-        "resolved_feedback_ids": marked,
+        "resolved_feedback_ids": outcome.get("resolved_feedback_ids", []),
+        "deps_updated": outcome.get("deps_updated", False),
+        "r_packages": outcome.get("r_packages", {}),
     }
 
 
@@ -3063,11 +4144,13 @@ def apply_staged(
     staged: Optional[dict[str, Any]] = None,
     stage: Optional[ProgressFn] = None,
 ) -> dict[str, Any]:
-    """进程退出后调用：把暂存目录 rename 成安装目录，旧目录移入 ``-versions``。
+    """进程退出后调用：把安装根内暂存的新版本源码就地覆写到安装根（b-1120 方案 A）。
 
-    Windows 上运行中的软件内更新不再直接调用本函数改名自身安装根，而是由
-    :func:`spawn_windows_apply_helper` 放在安装目录外的 PowerShell helper 执行；
-    本函数保留给 POSIX 路径、CLI / 测试与 helper 失败模式下的核心切换语义。
+    只覆写/删除源码集并备份受影响旧文件；不重建 venv、不搬运运行时/薄壳、不整根
+    改名、不保留旧版整目录（在 rollback/ 留上一版 zip）。Windows 运行中的软件内更新
+    由 :func:`spawn_windows_apply_helper` 放在安装目录外的 PowerShell helper 执行
+    （helper 会以新版本暂存代码调用 :func:`finalize_applied_update`）；本函数保留给
+    POSIX / CLI / 测试与直接调用路径，逻辑与 Windows 共用同一份事务实现。
     """
     staged_for_log = staged
     if staged_for_log is None:
@@ -3675,8 +4758,8 @@ def run_update(
 ) -> dict[str, Any]:
     """查版并在需要时更新；返回结果 dict（含 ``warnings``）。
 
-    ``defer_apply=True`` 只做「准备」（暂存目录里下载/校验/解包/建 venv），把切换
-    留给进程退出后的 :func:`apply_staged`；GUI 的 job 用这个模式。默认
+    ``defer_apply=True`` 只做「准备」（安装根内暂存目录里下载/校验/解包，不重建 venv），
+    把切换留给进程退出后的 :func:`apply_staged`；GUI 的 job 用这个模式。默认
     （``defer_apply=False``）立即切换，CLI ``toxlib update`` 用这个模式。
 
     ``platform`` / ``arch`` 缺省时用 :func:`host_platform` 的检测值；测试与跨平台

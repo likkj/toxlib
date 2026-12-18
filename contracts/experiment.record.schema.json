@@ -18,8 +18,8 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["general", "rna", "qpcr"],
-      "description": "实验类别：元信息标签，不是不同通道；所有记录走同一条通道 experiment_records。rna 于 b-631 按用户拍板加回（RNA 测量以「一条记录=一批」并入记录层）。"
+      "enum": ["general", "rna", "qpcr", "lc50"],
+      "description": "实验类别：元信息标签，不是不同通道；所有记录走同一条通道 experiment_records。rna 于 b-631 按用户拍板加回（RNA 测量以「一条记录=一批」并入记录层）。lc50 于 b-1109 加入：LC50 录入迁入实验记录表单（两块宽表 → 7 列长表），录入参数存顶层可选 lc50 对象（b-1109 attempt-2）。旧的 kind=general + refs.records 记录仍合法可读。"
     },
     "record_id": {
       "type": "string",
@@ -119,7 +119,7 @@
         },
         "records": {
           "type": "array",
-          "description": "关联的其他实验记录 id（b-769 · R1：结果录入与它所属的实验记录关联）。语义与 plates/reagents 一致，只存引用不复制内容；可选——老记录没有它也合法，空值不写入 record.json。数据层不校验被引用 id 是否存在（悬空 id 在界面显示为「不在库中」并原样保留）。",
+          "description": "关联的其他实验记录 id（b-769 · R1：结果录入与它所属的实验记录关联）。语义与 plates/reagents 一致，只存引用不复制内容；可选——老记录没有它也合法，空值不写入 record.json。数据层不校验被引用 id 是否存在（悬空 id 在界面显示为「不在库中」并原样保留）。b-1109 起 LC50 录入迁入实验记录表单、不再写该字段；仅为旧 LC50 记录兼容保留（读回 / linked_records 反查 / 修订沿用）。",
           "items": {
             "type": "string",
             "minLength": 1
@@ -277,6 +277,24 @@
             "type": "string",
             "description": "禁用时间（ISO 8601）；仅作显示，不参与计算。"
           }
+        }
+      }
+    },
+    "lc50": {
+      "type": "object",
+      "description": "LC50 / probit 录入参数（b-1109 attempt-2，可选；仅 kind=lc50 记录写入，旧记录 / 其他 kind 缺该键仍合法，读侧回落 log_base=10、level=0.5）。",
+      "additionalProperties": false,
+      "required": ["log_base", "level"],
+      "properties": {
+        "log_base": {
+          "type": ["number", "string"],
+          "description": "probit 前对剂量取对数的底：大于 1 的数（默认 10），或 'e' 表示自然对数。"
+        },
+        "level": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1,
+          "description": "LC 水平（0–1 之间，默认 0.5 即 LC50）。"
         }
       }
     },
