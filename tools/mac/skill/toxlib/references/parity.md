@@ -117,6 +117,11 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 | 92 | external run | 外部命令 | `toxlib external run` | parity | |
 | 93 | external cancel | 外部命令 | — | defer | CLI 靠 `--timeout` 杀进程树 |
 | 94 | 应用图标自定义 | 设置 → 关于 | — | exempt | 纯 GUI 交互（`GET/POST /api/app/icon`、`POST /api/app/icon/shortcut`）；b-1033 |
+| 95 | 只读实时跟随刷新（树 / 运行记录 / 当前视图 / 分析结果） | 插件状态栏 + 自动刷新 | — | exempt | b-1185 / b-1187：迁入内置可停用插件 `live-follow`（插件 SSE `/api/plugins/live-follow/events`）；纯只读 UI 展示，不新增 CLI 写能力，停用插件即无实时 |
+| 96 | 任务进度展示（运行中 / 最近完成或失败） | 插件任务浮层 | — | exempt | b-1185 / b-1187：内部进度元数据 `.toxlocal/task-status/`（CLI 写命令自动写、best-effort，无独立 CLI 命令）；`GET /api/plugins/live-follow/tasks` 同源 |
+| 97 | 手动重新载入（重拉当前视图与数据） | 插件状态栏 `#live-follow-refresh` | — | exempt | b-1185 / b-1187：纯 UI 重拉；CLI 无会话态 |
+| 98 | UI 状态读取（多窗口 / 含草稿实际值） | 插件 `ui-inspector` 采集上报 | `toxlib ui state` | parity | b-1187：`toxlib ui state [--window ID 或 --all] --json` 薄包装调 `ui-inspector.state`，等价 `toxlib plugin action ui-inspector.state`；状态只落本地 `plugin-state/ui-inspector/windows.json`（15s TTL），停用插件给 `E_PLUGIN` |
+| 99 | 界面截图（toxlib 自身窗口 / 无头渲染） | 显式命令（无 UI 按钮） | `toxlib ui screenshot` | parity | b-1187：`toxlib ui screenshot --out PATH --json [--method auto / window / render]` 薄包装调 `ui-inspector.screenshot`；`--out` 必填、目录不自动创建；Windows 窗口实测、无头 render 可用、Mac 路径未实机核 |
 
 ## 待办与降级（按状态归拢）
 
@@ -130,7 +135,7 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
   - 理由：#88 依赖 macOS `swiftc`、Windows 侧无对等物；#93 CLI 无长驻进程，取消靠 `--timeout`。
   - 注：b-1181 起 #45 板图 SVG、#67 分析导出、#89 反馈已补 CLI，不再是 defer；试剂表 xlsx
     在 GUI 与 CLI 都不存在（#50 已由 `reagent plan` HTML/MD 覆盖）。
-- **exempt（17 项）**：纯交互、会话态、OS 原生或仅后端 API，不属于数据能力缺口；
+- **exempt（20 项）**：纯交互、会话态、OS 原生或仅后端 API，不属于数据能力缺口；b-1187 起 #95–#97 为 live-follow 插件自有能力（停用即无实时）；#98–#99 新增 ui-inspector 状态 / 截图 CLI 对等入口；
   底层数据能力已在其余行判定。
 
 ## 防过时

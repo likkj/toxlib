@@ -1,0 +1,17 @@
+{
+  "manifestVersion": 1,
+  "plugin_id": "live-follow",
+  "name": "只读实时跟随与任务进度",
+  "version": "1.0.0",
+  "host_api_version": "1.5.0",
+  "description": "内置默认启用、可停用：提供项目数据只读 SSE 路由（/api/plugins/live-follow/events）与任务状态查询（/api/plugins/live-follow/tasks），前端用原生 EventSource 连接并通过宿主 UI 刷新 hook 自动更新树/列表/当前视图；编辑态改为提示条，任务进度展示在插件自有 DOM。停用后重启即无实时能力。",
+  "author": "toxlib",
+  "entry": {
+    "backend": "plugin.py",
+    "frontend": "web/plugin.mjs"
+  },
+  "provides": [
+    { "registry": "http_route", "key": "live-follow.events", "replace": false },
+    { "registry": "http_route", "key": "live-follow.tasks", "replace": false }
+  ]
+}

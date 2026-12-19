@@ -59,10 +59,10 @@ class RegistryInfo:
     since_host_api: str = "1.0.0"
 
 
-#: 27 套注册表 + 1 个挂载点声明（``declareSlotHost``；它本身不是注册表，
+#: 28 套注册表 + 1 个挂载点声明（``declareSlotHost``；它本身不是注册表，
 #: 但插件若要「造新宿主」必须经过它，所以同表管理）。
 REGISTRIES: dict[str, RegistryInfo] = {
-    # ---- 扩展点：后端（12 套） --------------------------------------------
+    # ---- 扩展点：后端（13 套） --------------------------------------------
     "assay": RegistryInfo(
         "assay", EXTENSION_POINT, "backend",
         "core/design/assay_registry.py:register_assay；compute_count 每次 get_assay() 读它，"
@@ -132,6 +132,16 @@ REGISTRIES: dict[str, RegistryInfo] = {
         "provides[].registry='service'、key=<服务键> 声明，冲突按 registry_choices 裁决；"
         "前端镜像在 adapters/ui/web/services.mjs。",
         since_host_api="1.2.3",
+    ),
+    "http_route": RegistryInfo(
+        "http_route", EXTENSION_POINT, "backend",
+        "adapters/ui/plugin_http.py:register_plugin_route(method, path, handler, *, stream=False)；"
+        "插件自有 HTTP/SSE 路由，自动挂到 /api/plugins/<plugin_id>/<path>，只绑回环；"
+        "按 plugin_id 隔离（不同插件同 key 不冲突），同插件内同方法同路径重复注册报错。"
+        "停用插件不加载入口、不注册路由（b-1187）。",
+        conflict=CONFLICT_ADDITIVE,
+        owner=OWNER_PLUGIN,
+        since_host_api="1.5.0",
     ),
     # ---- 扩展点：前端（10 套，并存型 / id 唯一） ---------------------------
     "command": RegistryInfo(

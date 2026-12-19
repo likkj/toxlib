@@ -1,8 +1,8 @@
 """toxlib CLI 主体（11 §1–§8）。
 
-20 组命令：``project / experiment / trash / compound / reagent / solution / plate /
+21 组命令：``project / experiment / trash / compound / reagent / solution / plate /
 run / rules / assay / plugin / settings / external / analysis / exposure / acute /
-record / qpcr / update / feedback``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
+record / qpcr / update / feedback / ui``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
 stdout 只输出这一个 JSON），退出码 0/1/2/3。计算、板投影、序列化一律调用
 ``core/`` 与 ``adapters/storage/``。
 
@@ -100,6 +100,12 @@ from adapters.storage.dir_manifest.photos import (
 )
 from adapters.storage.dir_manifest.raw_files import copy_raw_file
 from adapters.storage.dir_manifest.schema import check_major
+from adapters.storage.task_status import (
+    TaskTracker,
+    current_tracker,
+    set_current_tracker,
+    update_current_tracker,
+)
 from core.calculators import CountInput, compute_count
 from core.calculators.plate.adapters import export_plate
 from core.calculators.plate.labels import build_label_map
@@ -434,13 +440,28 @@ def _resolve_root(project_arg: Optional[str]) -> Path:
     return root
 
 
+def _cli_task_kind(args: argparse.Namespace) -> str:
+    """从解析结果派生任务 kind（``group.verb[.sub]``）；缺失时回落 ``cli``。"""
+    group = str(getattr(args, "group", "") or "").strip()
+    verb = str(getattr(args, "verb", "") or "").strip()
+    sub = str(getattr(args, "sub", "") or "").strip()
+    parts = [part for part in (group, verb, sub) if part]
+    return ".".join(parts) or "cli"
+
+
 @contextmanager
 def _project_session(
     args: argparse.Namespace, *, write: bool
 ) -> Iterator[tuple[Path, ProjectStore]]:
-    """解析项目根；写命令先取写锁，锁被他人持有时抛 ``ProjectLocked``（退 2）。"""
+    """解析项目根；写命令先取写锁，锁被他人持有时抛 ``ProjectLocked``（退 2）。
+
+    b-1185：写会话统一包一层任务状态（best-effort，``.toxlocal/task-status/``）：
+    开始 ``running``、正常结束 ``done``、异常 / 中断 ``failed``；``--dry-run`` 不写；
+    嵌套写会话（如 ``analysis run`` 外层已起任务）复用外层任务不重复建。
+    """
     root = _resolve_root(getattr(args, "project", None))
     store = get_project_store(root)
+    tracker: Optional[TaskTracker] = None
     if write:
         store.acquire()
         if store.read_only:
@@ -448,9 +469,31 @@ def _project_session(
                 store.lock_holder or {},
                 "项目被另一实例锁定，写命令被拒绝",
             )
+        if not getattr(args, "dry_run", False):
+            active = current_tracker()
+            same_root = False
+            if active is not None:
+                try:
+                    same_root = active.root.resolve() == root.resolve()
+                except OSError:
+                    same_root = False
+            if not same_root:
+                kind = _cli_task_kind(args)
+                tracker = TaskTracker(root, kind=kind, label=kind, source="cli")
+                tracker.start()
+                set_current_tracker(tracker)
     try:
         yield root, store
+    except BaseException as exc:
+        if tracker is not None:
+            tracker.fail(f"{type(exc).__name__}: {exc}")
+        raise
+    else:
+        if tracker is not None:
+            tracker.finish("done")
     finally:
+        if tracker is not None:
+            set_current_tracker(None)
         store.release()
 
 
@@ -2539,6 +2582,78 @@ def cmd_plugin_action(args: argparse.Namespace) -> tuple[Any, list]:
     )
 
 
+def _require_loaded_plugin(plugin_id: str, what: str) -> None:
+    """CLI 薄包装先确认插件已启用且已加载；否则给可读错误而不是「未知动作」。"""
+    from adapters.plugins import loaded_plugin_ids, plugin_records
+
+    records = {record.get("plugin_id"): record for record in plugin_records()}
+    record = records.get(plugin_id)
+    if record is None:
+        raise CliError(
+            "E_PLUGIN",
+            f"{what} 需要内置插件 {plugin_id!r}（当前未安装/未发现）",
+            hint=f"确认插件目录 plugins/{plugin_id}/ 存在并重启",
+        )
+    if not record.get("enabled") or plugin_id not in loaded_plugin_ids():
+        reason = record.get("error") or record.get("manifest_error") or ""
+        extra = f"（{reason}）" if reason else ""
+        raise CliError(
+            "E_PLUGIN",
+            f"{what} 需要插件 {plugin_id!r}，但它未启用或未加载{extra}",
+            hint=f"运行 toxlib plugin enable {plugin_id} 并重启界面/进程后重试",
+        )
+
+
+def cmd_ui_state(args: argparse.Namespace) -> tuple[Any, list]:
+    """读取当前 / 多窗口 UI 状态 JSON（经 ui-inspector 插件动作）。"""
+    _require_loaded_plugin("ui-inspector", "ui state")
+    from adapters.ui.server import _post_plugin_action
+
+    payload: dict[str, Any] = {"op": "state"}
+    window = getattr(args, "window_id", None)
+    if window:
+        payload["window"] = str(window)
+    if getattr(args, "all_windows", False):
+        payload["all"] = True
+    return _shared_write(
+        _post_plugin_action,
+        {"action": "ui-inspector.state", "payload": payload},
+    )
+
+
+def cmd_ui_screenshot(args: argparse.Namespace) -> tuple[Any, list]:
+    """截取 toxlib 窗口 PNG 到 --out（经 ui-inspector 插件动作；显式触发、不自动上传）。"""
+    _require_loaded_plugin("ui-inspector", "ui screenshot")
+    from adapters.ui.server import _post_plugin_action
+
+    out = getattr(args, "out", None)
+    if not out:
+        raise CliError(
+            "E_USAGE",
+            "ui screenshot 需要 --out PATH",
+            hint="例：toxlib ui screenshot --out D:/tmp/shot.png --json",
+        )
+    method = str(getattr(args, "method", None) or "auto")
+    payload: dict[str, Any] = {
+        "op": "screenshot",
+        "out": str(out),
+        "method": method,
+    }
+    window = getattr(args, "window_id", None)
+    if window:
+        payload["window"] = str(window)
+    url = getattr(args, "url", None)
+    if url:
+        payload["url"] = str(url)
+    project = getattr(args, "project", None)
+    if project:
+        payload["project"] = str(project)
+    return _shared_write(
+        _post_plugin_action,
+        {"action": "ui-inspector.screenshot", "payload": payload},
+    )
+
+
 # --------------------------------------------------------------------------- #
 # b-969：UI→CLI 对等补齐
 #
@@ -4059,6 +4174,37 @@ def build_parser() -> argparse.ArgumentParser:
     paction.add_argument("action_id", metavar="ACTION_ID")
     paction.add_argument("--payload", default=None, metavar="FILE", help="操作 payload JSON 文件")
     paction.add_argument("--value", default=None, metavar="JSON", help="操作 payload 内联 JSON")
+
+    ui = groups.add_parser("ui", help="界面状态读取与截图（经 ui-inspector 插件；显式命令）")
+    _add_common(ui)
+    uisub = ui.add_subparsers(dest="verb", required=True)
+    uistate = uisub.add_parser("state", help="读取当前 / 多窗口 UI 状态 JSON")
+    _add_common(uistate)
+    ustate_group = uistate.add_mutually_exclusive_group()
+    ustate_group.add_argument(
+        "--window", dest="window_id", default=None, metavar="ID",
+        help="只取指定窗口 id 的状态（缺失报 E_WINDOW_NOT_FOUND）",
+    )
+    ustate_group.add_argument(
+        "--all", dest="all_windows", action="store_true",
+        help="返回全部已上报窗口（默认也返回 windows[] + selected_window_id）",
+    )
+    ushot = uisub.add_parser(
+        "screenshot", help="截取 toxlib 自身窗口 PNG 到 --out（--out 必填，不自动建目录）"
+    )
+    _add_common(ushot)
+    ushot.add_argument(
+        "--method", choices=("auto", "window", "render"), default="auto",
+        help="截图方法：auto（Windows/macOS 窗口，其它平台无头渲染）/ window / render",
+    )
+    ushot.add_argument(
+        "--window", dest="window_id", default=None, metavar="ID",
+        help="--method window 时的标题匹配串（必须含 toxlib）或 UI 状态窗口 id",
+    )
+    ushot.add_argument(
+        "--url", default=None, metavar="URL",
+        help="--method render 打开的页面 URL（省略用本机服务地址）",
+    )
 
     settings = groups.add_parser("settings", help="本机设置（写入生效；路径类改动要迁移用 --value '{\"migrate\":true}'）")
     _add_common(settings)
@@ -6005,6 +6151,36 @@ def cmd_external_run(args: argparse.Namespace) -> tuple[Any, list]:
 
 
 def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
+    """b-1185：外层包任务状态（跨进程进度），覆盖计算 + 落盘全程。"""
+    root = _resolve_root(getattr(args, "project", None))
+    method = str(getattr(args, "method", None) or "analysis").strip() or "analysis"
+    tracker = TaskTracker(
+        root,
+        kind="analysis.run",
+        label=f"analysis run · {method}",
+        source="cli",
+    )
+    tracker.start()
+    set_current_tracker(tracker)
+    try:
+        data, warnings = _cmd_analysis_run_body(args)
+    except BaseException as exc:
+        tracker.fail(f"{type(exc).__name__}: {exc}")
+        raise
+    else:
+        tracker.update(
+            step="done",
+            current=4,
+            total=4,
+            message=str(data.get("analysis_id") or "") if isinstance(data, dict) else "",
+        )
+        tracker.finish("done")
+        return data, warnings
+    finally:
+        set_current_tracker(None)
+
+
+def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
     """对选中的实验记录跑一种分析，产物落 ``analysis/<analysis_id>/``（b-596）。"""
     from core.design.analysis import (
         AnalysisRequest,
@@ -6073,6 +6249,7 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
     from adapters.ui.server import ApiError, _analysis_record_rows_split
 
     analysis_warnings: list[str] = []
+    update_current_tracker(root, step="load_records", current=1, total=4)
     try:
         # b-872：与 GUI ``analysis_run`` 走同一份实测/派生拆分，再分别交给
         # ``build_stats_input`` 标 source；不再先拼回一张合并长表。
@@ -6082,11 +6259,13 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
     except ApiError as exc:
         raise CliError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
 
+    update_current_tracker(root, step="prepare_stats", current=2, total=4)
     try:
         stats = build_stats_input(measured_rows, derived_rows=derived_rows)
     except ValueError as exc:
         raise CliError("E_SCHEMA_INVALID", str(exc)) from None
 
+    update_current_tracker(root, step="analyze", current=3, total=4)
     try:
         # b-1112：与 GUI / API 共用同一组合逻辑 —— ANOVA + mc_question=all/control
         # 时同一批 rows 再跑 multiple_comparison，合并进 result_data。
@@ -6126,6 +6305,7 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
             graph_specs_value = validate_graph_specs(params.get("graph_specs"))
         except GraphSpecInvalid as exc:
             raise CliError("E_SCHEMA_INVALID", str(exc)) from None
+    update_current_tracker(root, step="write", current=4, total=4)
     try:
         with _project_session(args, write=True) as (root, _store):
             manifest = write_analysis(
@@ -6408,6 +6588,8 @@ _HANDLERS = {
     ("plugin", "restart"): cmd_plugin_restart,
     ("plugin", "registrations"): cmd_plugin_registrations,
     ("plugin", "action"): cmd_plugin_action,
+    ("ui", "state"): cmd_ui_state,
+    ("ui", "screenshot"): cmd_ui_screenshot,
     ("settings", "set"): cmd_settings_set,
     ("external", "run"): cmd_external_run,
     ("analysis", "run"): cmd_analysis_run,

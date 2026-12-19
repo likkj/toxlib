@@ -39,7 +39,8 @@ manifest（``plugin.json``）形状::
     }
 
 ``entry`` 至少给一个方向；``provides`` 可以是空列表（纯副作用插件），但只要有条目，
-``registry`` 必须出现在 :mod:`core.plugins.catalog` 且 ``kind == extension_point``。
+``registry`` 必须出现在 :mod:`core.plugins.catalog` 且 ``kind == extension_point``
+（b-1187 起含插件自有 HTTP/SSE 路由 ``http_route``）。
 ``contributions`` 可选（旧 manifest 零改动合法），子键固定 7 个：
 ``menus`` / ``menuItems`` / ``activityBar`` / ``layoutControls`` / ``views`` /
 ``tree`` / ``commands``；每条 ``id`` 非空且在**同一子键内**唯一。

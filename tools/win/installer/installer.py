@@ -65,7 +65,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.4.4"
+INSTALLER_VERSION = "1.5.0"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -164,6 +164,11 @@ R_PROBE_PACKAGES = R_TARGET_PACKAGES + ("estimability",)
 #: 下载/重试参数：connect 短超时 + read 长超时；可重试错误按指数退避。
 CONNECT_TIMEOUT = 20.0
 READ_TIMEOUT = 120.0
+#: b-1192：总停滞超时——连续 N 秒无字节增长按超时计入重试/切镜像。
+#: 可用 TOXLIB_DOWNLOAD_STALL_TIMEOUT 覆盖（秒，仅用于诊断/测试）。
+DOWNLOAD_STALL_TIMEOUT = 120.0
+#: 长子进程心跳/进度输出间隔（秒）。
+HEARTBEAT_INTERVAL = 30.0
 RETRY_BACKOFF_INITIAL = 0.5
 RETRY_BACKOFF_CAP = 30.0
 #: 无持久进展的失败最多重试次数（共 1 + 4 次尝试，等待 0.5→1→2→4s）。
@@ -186,6 +191,10 @@ _DOWNLOAD_LOCKS_GUARD = threading.Lock()
 
 class InstallerError(Exception):
     """安装失败（中文文案；main 捕获后打印并退 1，不甩 traceback）。"""
+
+
+class InstallerNonFatalError(InstallerError):
+    """核心安装已完成，但非核心步骤（如 skill 建链）有失败；文案区分并提示。"""
 
 
 # --------------------------------------------------------------------------- #
@@ -684,22 +693,42 @@ class _RetryExhaustedError(Exception):
         self.cause = cause
 
 
+def _download_stall_timeout() -> float:
+    """当前下载停滞超时（环境变量可覆盖；<=0 关闭）。"""
+    raw = (os.environ.get("TOXLIB_DOWNLOAD_STALL_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return float(DOWNLOAD_STALL_TIMEOUT)
+
+
 def _download_chunked(
     url: str,
     temp: Path,
     *,
     timeout: float = READ_TIMEOUT,
     connect_timeout: float = CONNECT_TIMEOUT,
+    stall_timeout: float | None = None,
     progress=None,
     cancel_event: threading.Event | None = None,
     proxy: str | None = None,
 ) -> None:
-    """把 URL 流式写入 ``temp``，逐块回报字节进度并响应取消。"""
+    """把 URL 流式写入 ``temp``，逐块回报字节进度并响应取消。
+
+    b-1192：连续 ``stall_timeout`` 秒无字节增长按超时（抛出可重试的 TimeoutError）。
+    同时把 socket 读超时压到不超过 stall_timeout，避免单次 read 卡到 READ_TIMEOUT。
+    """
     report = progress or (lambda done, total: None)
     if cancel_event is not None and cancel_event.is_set():
         raise InstallerError("已取消（用户请求停止）")
+    stall_limit = _download_stall_timeout() if stall_timeout is None else max(0.0, float(stall_timeout))
+    read_timeout = timeout
+    if stall_limit > 0:
+        read_timeout = min(timeout, stall_limit) if timeout else stall_limit
     with _open_url(
-        url, timeout, connect_timeout=connect_timeout, proxy=proxy
+        url, read_timeout, connect_timeout=connect_timeout, proxy=proxy
     ) as response:
         headers = getattr(response, "headers", None)
         raw_total = None
@@ -715,16 +744,31 @@ def _download_chunked(
         if total < 0:
             total = 0
         done = 0
+        last_progress = time.monotonic()
         report(0, total)
         with temp.open("wb") as handle:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InstallerError("已取消（用户请求停止）")
-                chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                if stall_limit > 0 and time.monotonic() - last_progress >= stall_limit:
+                    raise TimeoutError(
+                        f"下载停滞（连续 {stall_limit:.0f}s 无字节增长）：{url}"
+                    )
+                try:
+                    chunk = response.read(DOWNLOAD_CHUNK_SIZE)
+                except (socket.timeout, TimeoutError) as exc:
+                    raise TimeoutError(
+                        f"下载停滞/读超时（{stall_limit or timeout:.0f}s 无响应）：{url}"
+                    ) from exc
                 if not chunk:
                     break
+                if stall_limit > 0 and time.monotonic() - last_progress >= stall_limit:
+                    raise TimeoutError(
+                        f"下载停滞（连续 {stall_limit:.0f}s 无字节增长）：{url}"
+                    )
                 handle.write(chunk)
                 done += len(chunk)
+                last_progress = time.monotonic()
                 report(done, total)
         if total and done != total:
             raise http.client.IncompleteRead(b"", total - done)
@@ -784,19 +828,29 @@ def fetch_manifest(
     timeout: float = 20,
     retries: int = 2,
     proxy: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
-    """取版本清单（复制自 updater.py:266-283）。"""
+    """取版本清单（复制自 updater.py:266-283）；b-1192 支持取消。"""
     url = join_url(source, MANIFEST_NAME)
     last = None
-    for _attempt in range(max(1, retries + 1)):
+    for attempt in range(max(1, retries + 1)):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InstallerError("已取消（用户请求停止）")
         try:
             with _open_url(url, timeout, proxy=proxy) as response:
                 data = response.read()
+            if cancel_event is not None and cancel_event.is_set():
+                raise InstallerError("已取消（用户请求停止）")
             return _parse_manifest(json.loads(data.decode("utf-8")))
         except InstallerError:
             raise
         except (urllib.error.URLError, OSError, ValueError) as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InstallerError("已取消（用户请求停止）") from exc
             last = exc
+            if attempt < retries:
+                delay = _retry_delay(attempt + 1)
+                _sleep_or_cancel(min(delay, 1.0), cancel_event)
     raise InstallerError(
         f"取版本清单失败：{url}（{_redact_text(str(last), proxy)}）"
     )
@@ -1157,18 +1211,18 @@ def validate_zip(path: Path) -> None:
         raise InstallerError(f"安装包损坏（CRC 校验失败）：{bad}")
 
 
-def extract_zip(
-    path: Path, target: Path, *, cancel_event: threading.Event | None = None
+def _extract_zip_tree(
+    path: Path, staging: Path, *, cancel_event: threading.Event | None = None
 ) -> None:
-    target = Path(target).resolve()
-    target.mkdir(parents=True, exist_ok=True)
+    """把 zip 安全解到 staging（不碰最终目标；失败由调用方清 staging）。"""
+    staging_root = staging.resolve()
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             if cancel_event is not None and cancel_event.is_set():
                 raise InstallerError("已取消（用户请求停止）")
             _check_member(info.filename, "安装包")
-            dest = target.joinpath(*PurePosixPath(info.filename).parts).resolve()
-            if dest != target and target not in dest.parents:
+            dest = staging_root.joinpath(*PurePosixPath(info.filename).parts).resolve()
+            if dest != staging_root and staging_root not in dest.parents:
                 raise InstallerError(f"安装包条目越界，拒绝解包：{info.filename}")
             if info.is_dir():
                 _retry_io(
@@ -1190,11 +1244,86 @@ def extract_zip(
 
                 try:
                     _retry_io(_do, cancel_event=cancel_event)
-                except InstallerError:
+                except Exception:
                     _discard_file(dest)
                     raise
 
             _extract_one()
+
+
+def extract_zip(
+    path: Path, target: Path, *, cancel_event: threading.Event | None = None
+) -> None:
+    """安全解 zip：先完整解到 staging，成功后逐文件落位；失败回滚已落位文件。
+
+    b-1192：不再直接往安装根半写——取消/损坏/落位失败都清理 staging 并回滚，
+    目标目录不留半成品。
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        raise InstallerError("已取消（用户请求停止）")
+    target = Path(target).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    staging = Path(
+        tempfile.mkdtemp(prefix=f".{target.name}.staging-", dir=str(target.parent))
+    )
+    backup = Path(
+        tempfile.mkdtemp(prefix=f".{target.name}.backup-", dir=str(target.parent))
+    )
+    moved: list[Path] = []
+    backed_up: list[tuple[Path, Path]] = []
+    created_dirs: list[Path] = []
+    try:
+        _extract_zip_tree(path, staging, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InstallerError("已取消（用户请求停止）")
+        # 提交：先建目录，再备份并原子替换文件；任何一步失败都回滚。
+        for directory in sorted(staging.rglob("*")):
+            if not directory.is_dir():
+                continue
+            rel = directory.relative_to(staging)
+            dest_dir = target / rel
+            if not dest_dir.exists():
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                created_dirs.append(dest_dir)
+        for source in sorted(staging.rglob("*")):
+            if source.is_dir():
+                continue
+            if cancel_event is not None and cancel_event.is_set():
+                raise InstallerError("已取消（用户请求停止）")
+            rel = source.relative_to(staging)
+            dest = target / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists() or dest.is_symlink():
+                saved = backup / rel
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                _retry_io(os.replace, dest, saved, cancel_event=cancel_event)
+                backed_up.append((saved, dest))
+            _retry_io(os.replace, source, dest, cancel_event=cancel_event)
+            moved.append(dest)
+    except BaseException:
+        # 回滚：删本次新落位文件，恢复被覆盖的原文件，删除本次新建空目录。
+        for dest in reversed(moved):
+            try:
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink()
+            except OSError:
+                pass
+        for saved, dest in reversed(backed_up):
+            try:
+                if saved.exists() or saved.is_symlink():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(saved, dest)
+            except OSError:
+                pass
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def _tar_executable() -> str:
@@ -1219,24 +1348,32 @@ def extract_tar_gz(
     先 ``tar -tzf`` 列表并逐条做与 zip 相同的路径安全检查，再解包。
     不依赖 PATH 上的裸 ``tar``：优先 ``%SystemRoot%\\System32\\tar.exe``，
     不存在才回退 ``shutil.which("tar")``（b-1071）。解包子进程可被取消中断。
+    b-1192：列表/解包/取消失败时清理半解包目录，不留半成品。
     """
-    target.mkdir(parents=True, exist_ok=True)
-    tar = _tar_executable()
-    rc, listing = _run_capture([tar, "-tzf", str(path)], cancel_event=cancel_event)
-    if rc != 0:
-        raise InstallerError(f"无法读取 Python 安装包：{listing[-400:]}")
-    for line in listing.splitlines():
-        name = line.strip()
-        if name:
-            _check_member(name, "Python 包")
-    if cancel_event is not None and cancel_event.is_set():
-        raise InstallerError("已取消（用户请求停止）")
-    rc = _run(
-        [tar, "-xzf", str(path), "-C", str(target), "--strip-components", str(strip)],
-        cancel_event=cancel_event,
-    )
-    if rc != 0:
-        raise InstallerError(f"解包 Python 运行时失败（tar 退出码 {rc}）")
+    target = Path(target)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        tar = _tar_executable()
+        rc, listing = _run_capture([tar, "-tzf", str(path)], cancel_event=cancel_event)
+        if rc != 0:
+            raise InstallerError(f"无法读取 Python 安装包：{listing[-400:]}")
+        for line in listing.splitlines():
+            name = line.strip()
+            if name:
+                _check_member(name, "Python 包")
+        if cancel_event is not None and cancel_event.is_set():
+            raise InstallerError("已取消（用户请求停止）")
+        rc = _run(
+            [tar, "-xzf", str(path), "-C", str(target), "--strip-components", str(strip)],
+            cancel_event=cancel_event,
+        )
+        if rc != 0:
+            raise InstallerError(f"解包 Python 运行时失败（tar 退出码 {rc}）")
+        if cancel_event is not None and cancel_event.is_set():
+            raise InstallerError("已取消（用户请求停止）")
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
 
 
 # --------------------------------------------------------------------------- #
@@ -1256,7 +1393,30 @@ def _command_failure_error(command: list[str], returncode: int, output: str) -> 
 
 
 def _terminate_process(proc) -> None:
-    """取消/超时时终止子进程：先 terminate，等不到再 kill。"""
+    """取消/超时时终止子进程及其进程树（只针对本次启动的 PID）。
+
+    b-1192：Windows 用 ``taskkill /PID <pid> /T /F`` 杀本次启动的整棵进程树
+    （uv / R 安装器 / Rscript 会再起子进程），失败回退 terminate/kill；
+    POSIX 优先杀进程组（Popen 以 start_new_session 启动）。
+    """
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:  # noqa: BLE001 - taskkill 不可用则回退
+            pass
+    elif pid and os.name != "nt":
+        try:
+            import signal
+
+            os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         if proc.poll() is None:
             proc.terminate()
@@ -1264,9 +1424,26 @@ def _terminate_process(proc) -> None:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=2)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
     except OSError:
         pass
+
+
+def _collect_after_kill(proc) -> str:
+    """终止后尽量收集已产生的输出（用于错误文案与日志）。"""
+    try:
+        stdout, stderr = proc.communicate(timeout=2)
+        return (stdout or "") + (stderr or "")
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+            stdout, stderr = proc.communicate(timeout=2)
+            return (stdout or "") + (stderr or "")
+        except Exception:  # noqa: BLE001
+            return ""
 
 
 def _proxy_subprocess_env(proxy: str | None) -> dict[str, str] | None:
@@ -1286,8 +1463,13 @@ def _run_cancellable(
     timeout: float = 600,
     cancel_event: threading.Event | None = None,
     env: dict[str, str] | None = None,
+    heartbeat_interval: float = 0.0,
+    heartbeat_fn=None,
 ) -> tuple[int, str, str]:
-    """Popen + 轮询：支持取消与超时，取消时终止子进程并清理。"""
+    """Popen + 轮询：支持取消、超时与心跳；取消/超时终止整棵进程树并收集已输出内容。"""
+    popen_kwargs: dict = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(
             command,
@@ -1299,17 +1481,37 @@ def _run_cancellable(
             errors="replace",
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **popen_kwargs,
         )
     except FileNotFoundError as exc:
         raise InstallerError(f"找不到命令：{command[0]}（{exc}）") from exc
-    deadline = time.monotonic() + timeout if timeout else None
+    started = time.monotonic()
+    deadline = started + timeout if timeout else None
+    last_heartbeat = started
     while True:
         if cancel_event is not None and cancel_event.is_set():
             _terminate_process(proc)
-            raise InstallerError("已取消（用户请求停止）")
-        if deadline is not None and time.monotonic() >= deadline:
+            partial = _collect_after_kill(proc)
+            raise InstallerError(
+                f"已取消（用户请求停止）：{command[0]}"
+                + (f"\n{_tail(partial, 600)}" if partial.strip() else "")
+            )
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
             _terminate_process(proc)
-            raise InstallerError(f"命令超时（{timeout:.0f}s）：{command[0]}")
+            partial = _collect_after_kill(proc)
+            detail = _tail(partial, 800) if partial.strip() else ""
+            message = f"命令超时（{timeout:.0f}s）：{command[0]}"
+            if detail:
+                message += f"\n{detail}"
+            raise InstallerError(message)
+        if heartbeat_interval > 0 and heartbeat_fn is not None:
+            if now - last_heartbeat >= heartbeat_interval:
+                last_heartbeat = now
+                try:
+                    heartbeat_fn(now - started)
+                except Exception:  # noqa: BLE001 - 心跳失败不影响命令
+                    pass
         try:
             stdout, stderr = proc.communicate(timeout=0.2)
             return proc.returncode, stdout or "", stderr or ""
@@ -1324,10 +1526,18 @@ def _run(
     timeout: float = 600,
     cancel_event: threading.Event | None = None,
     env: dict[str, str] | None = None,
+    heartbeat_interval: float = 0.0,
+    heartbeat_fn=None,
 ) -> int:
-    if cancel_event is not None:
+    if cancel_event is not None or heartbeat_interval > 0:
         rc, stdout, stderr = _run_cancellable(
-            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event, env=env
+            command,
+            cwd=cwd,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            env=env,
+            heartbeat_interval=heartbeat_interval,
+            heartbeat_fn=heartbeat_fn,
         )
         if rc != 0:
             raise _command_failure_error(command, rc, stderr + stdout)
@@ -1347,7 +1557,17 @@ def _run(
     except FileNotFoundError as exc:
         raise InstallerError(f"找不到命令：{command[0]}（{exc}）") from exc
     except subprocess.TimeoutExpired as exc:
-        raise InstallerError(f"命令超时（{timeout:.0f}s）：{command[0]}") from exc
+        partial = ""
+        for stream in (exc.stdout, exc.stderr):
+            if isinstance(stream, bytes):
+                partial += stream.decode("utf-8", errors="replace")
+            elif stream:
+                partial += str(stream)
+        detail = _tail(partial, 800) if partial.strip() else ""
+        raise InstallerError(
+            f"命令超时（{timeout:.0f}s）：{command[0]}"
+            + (f"\n{detail}" if detail else "")
+        ) from exc
     if result.returncode != 0:
         raise _command_failure_error(
             command, result.returncode, (result.stderr or "") + (result.stdout or "")
@@ -1362,10 +1582,18 @@ def _run_capture(
     timeout: float = 600,
     cancel_event: threading.Event | None = None,
     env: dict[str, str] | None = None,
+    heartbeat_interval: float = 0.0,
+    heartbeat_fn=None,
 ) -> tuple[int, str]:
-    if cancel_event is not None:
+    if cancel_event is not None or heartbeat_interval > 0:
         rc, stdout, stderr = _run_cancellable(
-            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event, env=env
+            command,
+            cwd=cwd,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            env=env,
+            heartbeat_interval=heartbeat_interval,
+            heartbeat_fn=heartbeat_fn,
         )
         return rc, stdout + stderr
     try:
@@ -1383,7 +1611,17 @@ def _run_capture(
     except FileNotFoundError as exc:
         raise InstallerError(f"找不到命令：{command[0]}（{exc}）") from exc
     except subprocess.TimeoutExpired as exc:
-        raise InstallerError(f"命令超时（{timeout:.0f}s）：{command[0]}") from exc
+        partial = ""
+        for stream in (exc.stdout, exc.stderr):
+            if isinstance(stream, bytes):
+                partial += stream.decode("utf-8", errors="replace")
+            elif stream:
+                partial += str(stream)
+        detail = _tail(partial, 800) if partial.strip() else ""
+        raise InstallerError(
+            f"命令超时（{timeout:.0f}s）：{command[0]}"
+            + (f"\n{detail}" if detail else "")
+        ) from exc
     return result.returncode, (result.stdout or "") + (result.stderr or "")
 
 
@@ -1416,6 +1654,7 @@ class Context:
         use_rscript: str | None = None,
         download_python: bool = False,
         download_r: bool = False,
+        dependency_preferences: dict | None = None,
         scan_root: str = "~",
         dependency_plan: dict | None = None,
         # b-1168：下载器网络代理（仅 http/https，不落盘）与本地 Python 运行时包。
@@ -1441,6 +1680,23 @@ class Context:
         self.use_rscript = str(use_rscript) if use_rscript else None
         self.download_python = bool(download_python)
         self.download_r = bool(download_r)
+        # b-1192：显式选择偏好（auto / download / reuse），写入 installer.json 供下次预填；
+        # 明确区分「用户显式下载官方」与「自动扫描无候选后下载」。
+        prefs = {"python": "auto", "r": "auto"}
+        if self.download_python:
+            prefs["python"] = "download"
+        elif self.use_python:
+            prefs["python"] = "reuse"
+        if self.download_r:
+            prefs["r"] = "download"
+        elif self.use_rscript:
+            prefs["r"] = "reuse"
+        if isinstance(dependency_preferences, dict):
+            for key in ("python", "r"):
+                value = dependency_preferences.get(key)
+                if value in ("auto", "download", "reuse"):
+                    prefs[key] = value
+        self.dependency_preferences = prefs
         self.scan_root = str(scan_root or "~")
         self.dependency_plan = dependency_plan
         # b-1168：代理经 _normalize_proxy_url 校验（空/None → None）；不写入任何配置。
@@ -1568,14 +1824,77 @@ def _dependency_probe():
 
 
 def scan_dependencies(**kwargs) -> dict:
-    """扫描本机 Python/R 候选；模块不可用时返回空结果（不联网、不崩）。"""
+    """扫描本机 Python/R 候选；模块不可用时明确标记并返回空结果（不联网、不崩）。"""
     module = _dependency_probe()
     if module is None:
-        return {"python": [], "r": [], "candidates": []}
+        return {
+            "python": [],
+            "r": [],
+            "candidates": [],
+            "module_missing": True,
+            "error": "依赖探测模块不可用（dependency_probe.py 缺失），默认下载官方依赖",
+        }
     try:
         return module.scan_dependencies(**kwargs)
     except Exception as exc:  # noqa: BLE001 - 扫描失败不阻塞安装
-        return {"python": [], "r": [], "candidates": [], "error": str(exc)}
+        return {
+            "python": [],
+            "r": [],
+            "candidates": [],
+            "error": f"扫描本机依赖失败：{exc}",
+        }
+
+
+def dedupe_dependency_candidates(kind: str, candidates: list) -> list:
+    """按安装去重（同一 R 的 bin/x64 与 bin 只留一条）；共享 dependency_probe。"""
+    module = _dependency_probe()
+    if module is not None:
+        try:
+            return module.dedupe_candidates(list(candidates or []), kind=kind)
+        except Exception:  # noqa: BLE001 - 降级仍可用
+            pass
+    seen: set[str] = set()
+    out: list = []
+    for item in candidates or []:
+        if not isinstance(item, dict):
+            continue
+        key = os.path.normcase(
+            os.path.abspath(str(item.get("executable") or item.get("path") or ""))
+        )
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def group_dependency_candidates(candidates: list) -> dict:
+    """按来源分组（保持发现顺序）；共享 dependency_probe.group_by_source。"""
+    module = _dependency_probe()
+    if module is not None:
+        try:
+            return module.group_by_source(list(candidates or []))
+        except Exception:  # noqa: BLE001
+            pass
+    groups: dict = {}
+    for item in candidates or []:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "unknown")
+        groups.setdefault(source, []).append(item)
+    return groups
+
+
+def _r_probe_env(proxy: str | None = None) -> dict[str, str]:
+    """探针 / R 安装子进程环境：去掉用户 R_LIBS*，避免外部 R 自带包让验收失真。"""
+    env = dict(os.environ)
+    for key in list(env):
+        if key.upper() in ("R_LIBS", "R_LIBS_USER", "R_LIBS_SITE"):
+            env.pop(key, None)
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env[key] = proxy
+    return env
 
 
 def _inspect_dependency(kind: str, executable: str, *, source: str = "selected") -> dict:
@@ -1614,19 +1933,33 @@ def _pick_applicable(candidates: list, kind: str) -> dict | None:
 def resolve_gui_dependency_choice(choice: str, candidates: list, kind: str) -> dict:
     """把 GUI 依赖选择串解析成 ``{mode, executable, download}``（可测试）。
 
-    ``choice`` 取值：``reuse::<path>``（选中候选）、``download``（显式下载）或空串。
-    空串只在扫描尚未落地/尚未渲染时出现——此时按候选重新解析：有适用候选就复用
-    首个，真的没有才下载，避免扫描线程与点击「开始安装」的竞态把空选择强制成
-    ``download``。
+    ``choice`` 取值三态：``auto``（空串 / ``null`` 等价，自动复用首个适用候选，无候选
+    才下载）、``download``（显式下载官方）、``reuse::<path>`` / ``reuse:<path>``（显式
+    选中候选）。b-1192 起委托共享契约 ``dependency_probe.resolve_selection``，与设置页
+    同一纯函数；模块不可用时本地降级。保留原有三元返回结构。
     """
-    if choice.startswith("reuse::"):
-        path = choice[len("reuse::"):]
-        if path:
-            return {"mode": "reuse", "executable": path, "download": False}
+    deduped = dedupe_dependency_candidates(kind, list(candidates or []))
+    module = _dependency_probe()
+    if module is not None:
+        try:
+            resolved = module.resolve_selection(kind, choice, deduped)
+            return {
+                "mode": str(resolved.get("mode") or "download"),
+                "executable": resolved.get("executable"),
+                "download": bool(resolved.get("download")),
+            }
+        except Exception:  # noqa: BLE001 - 降级到本地等价解析
+            pass
+    raw = "" if choice is None else str(choice).strip()
+    if raw.lower() == "download":
         return {"mode": "download", "executable": None, "download": True}
-    if choice == "download":
-        return {"mode": "download", "executable": None, "download": True}
-    picked = _pick_applicable(list(candidates or []), kind)
+    for prefix in ("reuse::", "reuse:"):
+        if raw.startswith(prefix):
+            path = raw[len(prefix):].strip()
+            if path:
+                return {"mode": "reuse", "executable": path, "download": False}
+            break
+    picked = _pick_applicable(deduped, kind)
     if picked is not None:
         return {
             "mode": "reuse",
@@ -1634,6 +1967,70 @@ def resolve_gui_dependency_choice(choice: str, candidates: list, kind: str) -> d
             "download": False,
         }
     return {"mode": "download", "executable": None, "download": True}
+
+
+def dependency_preference_from_choice(choice: str) -> str:
+    """把选择串映射成可持久化偏好：``auto`` / ``download`` / ``reuse``。"""
+    module = _dependency_probe()
+    if module is not None:
+        try:
+            return str(module.choice_to_preference(choice))
+        except Exception:  # noqa: BLE001
+            pass
+    raw = "" if choice is None else str(choice).strip()
+    if raw.lower() == "download":
+        return "download"
+    if raw.startswith("reuse:") and raw.split(":", 1)[1].lstrip(":").strip():
+        return "reuse"
+    return "auto"
+
+
+def read_dependency_preferences(
+    *,
+    settings_path: Path | None = None,
+    installer_config: dict | None = None,
+) -> dict:
+    """读取运行时 ``settings.json``（尊重 ``TOXLIB_SETTINGS``）与 ``installer.json``
+    偏好，返回 GUI 启动预填三态（只读，不写任何文件）。
+
+    ``choice``：``reuse::<path>``（settings 已存路径优先）→ ``download``（上次显式
+    下载官方偏好）→ ``auto``。``mode`` 偏好记录在 ``installer.json`` 的
+    ``dependencies.mode = {"python": ..., "r": ...}``（不改变 settings.json schema）。
+    """
+    path = Path(settings_path) if settings_path else default_settings_path()
+    try:
+        raw_settings = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw_settings = {}
+    if not isinstance(raw_settings, dict):
+        raw_settings = {}
+    deps = raw_settings.get("dependencies")
+    if not isinstance(deps, dict):
+        deps = {}
+    config = installer_config if isinstance(installer_config, dict) else _read_installer_config()
+    cfg_deps = config.get("dependencies") if isinstance(config.get("dependencies"), dict) else {}
+    mode_info = cfg_deps.get("mode") if isinstance(cfg_deps.get("mode"), dict) else {}
+    result: dict = {}
+    for kind in ("python", "r"):
+        saved = deps.get(kind)
+        saved_text = str(saved) if saved else None
+        pref = str(mode_info.get(kind) or "auto")
+        if pref not in ("auto", "download", "reuse"):
+            pref = "auto"
+        if saved_text:
+            choice, source = f"reuse::{saved_text}", "settings"
+        elif pref == "download":
+            choice, source = "download", "installer-preference"
+        else:
+            choice, source = "auto", "installer-preference"
+        result[kind] = {
+            "choice": choice,
+            "saved": saved_text,
+            "preference": pref,
+            "source": source,
+            "settings_file": str(path),
+        }
+    return result
 
 
 def build_dependency_plan(ctx: Context, existing: dict) -> dict:
@@ -1668,7 +2065,9 @@ def build_dependency_plan(ctx: Context, existing: dict) -> dict:
                        "version": None, "source": "existing", "reason": "安装根已有可用 Python 运行时"}
     else:
         scanned = scan_once()
-        picked = _pick_applicable(scanned.get("python", []), "python")
+        picked = _pick_applicable(
+            dedupe_dependency_candidates("python", scanned.get("python", [])), "python"
+        )
         if picked is not None:
             python_plan = {"mode": "reuse", "executable": picked["executable"], "auto": True,
                            "version": picked.get("version"), "source": picked.get("source"),
@@ -1701,7 +2100,9 @@ def build_dependency_plan(ctx: Context, existing: dict) -> dict:
                   "version": None, "source": "existing", "reason": "安装根已有可用 R 运行时（缺目标包时补齐）"}
     else:
         scanned = scan_once()
-        picked = _pick_applicable(scanned.get("r", []), "r")
+        picked = _pick_applicable(
+            dedupe_dependency_candidates("r", scanned.get("r", [])), "r"
+        )
         if picked is not None:
             r_plan = {"mode": "reuse", "executable": picked["executable"], "auto": True,
                       "version": picked.get("version"), "source": picked.get("source"),
@@ -1736,21 +2137,54 @@ def _probe_existing(
     timeout: float = 120,
     cancel_event: threading.Event | None = None,
 ) -> tuple[bool, str]:
+    """探活子进程：返回 ``(ok, output_or_reason)``。
+
+    失败时第二项给出可读原因（超时 / 找不到命令 / 退出码 / 输出无标记），不再吞成
+    空串，调用方据此区分「探活超时」与「不可用」并写日志。取消照常抛出。
+    """
     try:
         rc, out = _run_capture(command, timeout=timeout, cancel_event=cancel_event)
-    except InstallerError:
+    except InstallerError as exc:
         if cancel_event is not None and cancel_event.is_set():
             raise
-        return False, ""
-    except OSError as exc:
         return False, str(exc)
+    except OSError as exc:
+        return False, f"无法启动命令：{exc}"
     ok = rc == 0 and (expected is None or expected in out)
-    return ok, out
+    if ok:
+        return True, out
+    detail = _tail(out, 400) if (out or "").strip() else "无输出"
+    return False, f"退出码 {rc}：{detail}"
 
 
-def _r_package_probe_code(packages: tuple[str, ...] = R_PROBE_PACKAGES) -> str:
-    """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。"""
+def _r_package_probe_code(
+    packages: tuple[str, ...] = R_PROBE_PACKAGES,
+    library: Path | str | None = None,
+) -> str:
+    """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。
+
+    b-1192：``library`` 给出时把私有库放到 ``.libPaths()`` 首位，并要求
+    ``find.package()`` 解析结果确实位于该私有库（避免外部 R 自带包让验收失真）。
+    """
     names = ",".join("'" + str(name) + "'" for name in packages)
+    if library is not None:
+        lib_text = str(library).replace("\\", "/").replace('"', '\\"')
+        return (
+            f".probe_lib <- '{lib_text}'; "
+            ".libPaths(c(.probe_lib, .libPaths())); "
+            ".probe_lib_norm <- normalizePath(.probe_lib, winslash = '/', mustWork = FALSE); "
+            f"for (p in c({names})) {{ "
+            "ok <- suppressWarnings(suppressPackageStartupMessages("
+            "requireNamespace(p, quietly = TRUE))); "
+            "if (ok) { "
+            "pp <- tryCatch(normalizePath(find.package(p), winslash = '/', mustWork = FALSE), "
+            "error = function(e) ''); "
+            "ok <- startsWith(tolower(pp), paste0(tolower(.probe_lib_norm), '/')); "
+            "}; "
+            "v <- if (ok) as.character(tryCatch(packageVersion(p), "
+            "error = function(e) NULL)) else NULL; "
+            "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = '') }"
+        )
     return (
         f"for (p in c({names})) {{ "
         "ok <- suppressWarnings(suppressPackageStartupMessages("
@@ -1777,26 +2211,39 @@ def _parse_r_package_versions(text: str) -> dict[str, str]:
 def _probe_r_packages(
     rscript: Path,
     *,
+    library: Path | str | None = None,
     timeout: float = 180,
     cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, str], list[str], str]:
-    """探测目标 R 包：返回 ``(已装版本表, 缺失包列表, 失败输出尾)``。"""
-    code = _r_package_probe_code()
+    """探测目标 R 包：返回 ``(已装版本表, 缺失包列表, 失败输出尾)``。
+
+    b-1192：探针超时 / 启动失败 / 非零退出都抛出明确 ``InstallerError``，不再折算成
+    「5 个包全缺 + detail 空」；缺包只在探针成功执行后按版本表判定。``library``
+    给出时用显式私有库过滤，并清掉用户 ``R_LIBS*`` 避免外部库干扰。
+    """
+    code = _r_package_probe_code(library=library)
     try:
         rc, out = _run_capture(
             [str(rscript), "--vanilla", "-e", code],
             timeout=timeout,
             cancel_event=cancel_event,
+            env=_r_probe_env(),
         )
-    except InstallerError:
+    except InstallerError as exc:
         if cancel_event is not None and cancel_event.is_set():
             raise
-        rc, out = 1, ""
+        raise InstallerError(
+            f"R 包探针失败（无法执行 Rscript）：{exc}"
+        ) from exc
     except OSError as exc:
-        rc, out = 1, str(exc)
-    versions = _parse_r_package_versions(out) if rc == 0 else {}
+        raise InstallerError(f"R 包探针失败（无法启动 Rscript）：{exc}") from exc
+    if rc != 0:
+        raise InstallerError(
+            f"R 包探针失败（Rscript 退出码 {rc}）：{_tail(out, 600)}"
+        )
+    versions = _parse_r_package_versions(out)
     missing = [name for name in R_TARGET_PACKAGES if not versions.get(name)]
-    detail = "" if (rc == 0 and not missing) else _tail(out, 600)
+    detail = "" if not missing else _tail(out, 600)
     return versions, missing, detail
 
 
@@ -1821,23 +2268,28 @@ def detect_existing_environment(ctx: Context) -> dict:
         "reuse_python": False,
         "reuse_r": False,
         "reuse_dependencies": False,
+        "probe_errors": {},
     }
+    probes_errors: dict[str, str] = result["probe_errors"]
     config = _read_installer_config()
     if config.get("install_dir") and _same_path(config["install_dir"], root):
         result["config_points_to_root"] = True
 
     python_exe = root / ".python" / "python.exe"
     if python_exe.is_file():
-        ok, _out = _probe_existing(
+        ok, reason = _probe_existing(
             [str(python_exe), "-c", "import sys; print(sys.version_info[0])"],
             timeout=60,
             cancel_event=ctx.cancel_event,
         )
         result["python_runtime_ok"] = ok
+        if not ok:
+            probes_errors["python_runtime"] = reason
+            ctx.log(f"探活失败（Python 运行时）：{reason}")
 
     venv_python = root / ".venv" / "Scripts" / "python.exe"
     if venv_python.is_file():
-        ok, _out = _probe_existing(
+        ok, reason = _probe_existing(
             [
                 str(venv_python),
                 "-c",
@@ -1848,17 +2300,34 @@ def detect_existing_environment(ctx: Context) -> dict:
             cancel_event=ctx.cancel_event,
         )
         result["venv_ok"] = ok
+        if not ok:
+            probes_errors["venv"] = reason
+            ctx.log(f"探活失败（虚拟环境依赖）：{reason}")
 
     rscript = root / "r_portable" / "bin" / "x64" / "Rscript.exe"
+    library = root / "r_portable" / "library"
     if rscript.is_file():
-        ok_r, _out = _probe_existing(
+        ok_r, reason_r = _probe_existing(
             [str(rscript), "--version"], timeout=60, cancel_event=ctx.cancel_event
         )
         result["rscript_ok"] = ok_r
+        if not ok_r:
+            probes_errors["rscript"] = reason_r
+            ctx.log(f"探活失败（R 运行时）：{reason_r}")
         if ok_r:
-            versions, missing, _detail = _probe_r_packages(
-                rscript, timeout=180, cancel_event=ctx.cancel_event
-            )
+            try:
+                versions, missing, _detail = _probe_r_packages(
+                    rscript,
+                    library=library,
+                    timeout=180,
+                    cancel_event=ctx.cancel_event,
+                )
+            except InstallerError as exc:
+                if ctx.cancel_event.is_set():
+                    raise
+                versions, missing = {}, list(R_TARGET_PACKAGES)
+                probes_errors["r_packages"] = str(exc)
+                ctx.log(f"探活失败（R 目标包）：{exc}")
             result["r_packages"] = versions
             result["r_packages_ok"] = not missing
             result["drc_ok"] = bool(versions.get("drc"))
@@ -1880,7 +2349,9 @@ def detect_existing_environment(ctx: Context) -> dict:
 def step_package(ctx: Context) -> dict:
     """1/6 安装包：取清单 → 选 windows/x64 → 下载 → 校验 size+sha256 → 安全解 zip。"""
     ctx.begin(1, "获取安装包")
-    manifest = fetch_manifest(ctx.source, proxy=getattr(ctx, "proxy", None))
+    manifest = fetch_manifest(
+        ctx.source, proxy=getattr(ctx, "proxy", None), cancel_event=ctx.cancel_event
+    )
     version = manifest["version"]
     asset = select_asset(manifest["assets"], platform="windows", arch="x64")
     if asset is None:
@@ -2149,28 +2620,105 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
     return {"uv": str(uv), "venv_python": str(venv_python), "python": str(selected_python)}
 
 
+def _windows_short_path(text: str) -> str | None:
+    """GetShortPathNameW：把非 ASCII 路径缩成 8.3 短路径（仅当结果是纯 ASCII 时返回）。"""
+    if os.name != "nt" or not text:
+        return None
+    try:
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(
+            str(text), buffer, len(buffer)
+        )
+        if not length or length >= len(buffer):
+            return None
+        result = buffer.value
+    except Exception:  # noqa: BLE001
+        return None
+    if result and all(ord(ch) < 128 for ch in result) and result != text:
+        return result
+    return None
+
+
+def _encode_r_shim_cmd(content: str) -> bytes:
+    """按系统 ANSI 代码页编码 .cmd（b-1192 根因修复）。
+
+    cmd.exe 按系统代码页（中文 Windows=GBK/936）读取批处理；UTF-8 写非 ASCII
+    库路径会被误读并破坏 R_LIBS。这里用 Python ``mbcs``（Windows ANSI 代码页）
+    编码；若内容含该代码页无法表示的字符，调用方应先用 8.3 短路径替换路径。
+    """
+    for encoding in ("mbcs", "gbk"):
+        try:
+            return content.encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            continue
+    raise InstallerError(
+        "写入 R_LIBS shim 失败：路径含系统代码页无法表示的字符，且无可用 8.3 短路径"
+    )
+
+
 def _write_r_shim(shim: Path, real_rscript: Path, library: Path) -> None:
-    """写 R_LIBS shim：复用外部 R 时只把私有库塞进 R_LIBS，不碰系统 R。"""
+    """写 R_LIBS shim：复用外部 R 时只把私有库塞进 R_LIBS，不碰系统 R。
+
+    b-1192：Windows 不再以 UTF-8 写 .cmd（中文库路径会被 cmd.exe 误读）；先尝试
+    8.3 短路径消除非 ASCII，再按系统 ANSI 代码页编码（实测中文路径下
+    ``R_LIBS`` 与 ``.libPaths()`` 正确）。
+    """
     shim.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
+        real_text = str(real_rscript)
+        lib_text = str(library)
+        if not (real_text.isascii() and lib_text.isascii()):
+            real_text = _windows_short_path(real_text) or real_text
+            lib_text = _windows_short_path(lib_text) or lib_text
         content = (
             "@echo off\r\n"
             "setlocal\r\n"
-            f'set "R_LIBS={library};%R_LIBS%"\r\n'
-            f'"{real_rscript}" %*\r\n'
+            f'set "R_LIBS={lib_text};%R_LIBS%"\r\n'
+            f'"{real_text}" %*\r\n'
         )
-    else:
-        content = (
-            "#!/bin/sh\n"
-            f'R_LIBS="{library}${{R_LIBS:+:$R_LIBS}}"\n'
-            f'exec "{real_rscript}" "$@"\n'
-        )
+        shim.write_bytes(_encode_r_shim_cmd(content))
+        return
+    content = (
+        "#!/bin/sh\n"
+        f'R_LIBS="{library}${{R_LIBS:+:$R_LIBS}}"\n'
+        f'exec "{real_rscript}" "$@"\n'
+    )
     shim.write_text(content, encoding="utf-8", newline="")
-    if os.name != "nt":
-        try:
-            shim.chmod(0o755)
-        except OSError:
-            pass
+    try:
+        shim.chmod(0o755)
+    except OSError:
+        pass
+
+
+def _clear_r_install_artifacts(library: Path, packages: list[str], ctx: Context) -> None:
+    """删除可疑锁目录与缺失/损坏包目录（b-1192：不信任 is_dir()，强制重装）。"""
+    try:
+        entries = list(library.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name.startswith("00LOCK"):
+            ctx.log(f"清理可疑 R 包锁目录：{entry}")
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink()
+            except OSError:
+                pass
+    for name in packages:
+        target = library / name
+        if target.exists() or target.is_symlink():
+            ctx.log(f"删除缺失/损坏的目标 R 包目录以便强制重装：{target}")
+            try:
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink()
+            except OSError:
+                pass
 
 
 def _install_drc_to_library(
@@ -2178,40 +2726,103 @@ def _install_drc_to_library(
     rscript: Path,
     library: Path,
     packages: tuple[str, ...] = R_TARGET_PACKAGES,
+    *,
+    timeout: float = 2400.0,
+    verify_timeout: float = 180.0,
 ) -> str | None:
-    """把缺失的目标 R 包（drc + 混合模型栈）及 CRAN 依赖装进指定私有库。
+    """把目标 R 包（drc + 混合模型栈）及 CRAN 依赖装进指定私有库。
 
-    已存在的包目录跳过（幂等：只补缺的，不重装全量）；全部就位返回 None，
-    失败返回错误文本。
+    b-1192：
+    - 以探针/可加载性为真值（不再以目录存在为准）；探针报 missing 的包删除对应
+      目录（含 00LOCK* 锁目录）并强制重装；
+    - 安装 ``rc == 0`` 后仍要求可加载（再次探针全部存在）才算成功；
+    - 超时/非零退出按 CRAN 镜像捕获并切换下一个镜像；超时杀进程树、保留超时前
+      输出，安装期间定期写心跳日志；
+    - 取消照常抛出（不当作镜像失败）。
     """
     targets = tuple(packages)
-    missing = [name for name in targets if not (library / name).is_dir()]
+    library.mkdir(parents=True, exist_ok=True)
+    versions, missing, _detail = _probe_r_packages(
+        rscript,
+        library=library,
+        timeout=verify_timeout,
+        cancel_event=ctx.cancel_event,
+    )
     if not missing:
+        # 所有目标包可加载；顺手清理陈旧锁目录（不影响已加载包）。
+        try:
+            for entry in library.glob("00LOCK*"):
+                ctx.log(f"清理陈旧 R 包锁目录：{entry}")
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
         ctx.log(
-            f"目标 R 包已存在于私有库，跳过安装：{library}（{', '.join(targets)}）"
+            f"目标 R 包已存在于私有库并可加载，跳过安装：{library}（{', '.join(targets)}）"
         )
         return None
-    missing_r = ", ".join(f'"{name}"' for name in missing)
+
     repos = [os.environ.get("TOXLIB_CRAN_REPO") or CRAN_PRIMARY, CRAN_FALLBACK]
     failures: list[str] = []
+    remaining = list(missing)
     for repo in repos:
         ctx.check()
+        if not remaining:
+            break
+        _clear_r_install_artifacts(library, remaining, ctx)
+        missing_r = ", ".join(f'"{name}"' for name in remaining)
         code = (
             f'install.packages(c({missing_r}), lib="{library.as_posix()}", '
             f'repos="{repo}", '
             'dependencies=c("Depends","Imports","LinkingTo"))'
         )
-        ctx.log(f"安装 R 包 {', '.join(missing)}（CRAN：{repo}）到私有库 {library} …")
-        rc, out = _run_capture(
-            [str(rscript), "--vanilla", "-e", code],
-            timeout=2400,
-            cancel_event=ctx.cancel_event,
-            env=_proxy_subprocess_env(getattr(ctx, "proxy", None)),
-        )
-        still = [name for name in targets if not (library / name).is_dir()]
-        if rc == 0 and not still:
+        ctx.log(f"安装 R 包 {', '.join(remaining)}（CRAN：{repo}）到私有库 {library} …")
+
+        def _heartbeat(elapsed: float, _repo=repo, _pkgs=", ".join(remaining)) -> None:
+            ctx.log(
+                f"  R 包安装进行中（{int(elapsed)}s，镜像 {_repo}，包：{_pkgs}）…"
+            )
+
+        try:
+            rc, out = _run_capture(
+                [str(rscript), "--vanilla", "-e", code],
+                timeout=timeout,
+                cancel_event=ctx.cancel_event,
+                env=_r_probe_env(getattr(ctx, "proxy", None)),
+                heartbeat_interval=HEARTBEAT_INTERVAL,
+                heartbeat_fn=_heartbeat,
+            )
+        except InstallerError as exc:
+            if ctx.cancel_event.is_set():
+                raise
+            failures.append(f"{repo}：{exc}")
+            ctx.log(f"CRAN 镜像 {repo} 安装失败/超时：{exc}；尝试下一个镜像")
+            continue
+        # rc==0 仍须可加载（探针为真值）。
+        try:
+            post_versions, post_missing, post_detail = _probe_r_packages(
+                rscript,
+                library=library,
+                timeout=verify_timeout,
+                cancel_event=ctx.cancel_event,
+            )
+        except InstallerError as exc:
+            if ctx.cancel_event.is_set():
+                raise
+            failures.append(f"{repo}：安装后探针失败：{exc}")
+            ctx.log(f"CRAN 镜像 {repo} 安装后探针失败：{exc}")
+            continue
+        remaining = [name for name in targets if not post_versions.get(name)]
+        if rc == 0 and not remaining:
             return None
-        failures.append(f"{repo}：{_tail(out, 600)}")
+        reason = (
+            f"退出码 {rc}；仍不可加载：{'、'.join(remaining) if remaining else '无'}"
+            f"：{_tail(post_detail or out, 600)}"
+        )
+        failures.append(f"{repo}：{reason}")
+        ctx.log(
+            f"CRAN 镜像 {repo} 安装后验收未通过"
+            f"（仍缺/不可加载：{'、'.join(remaining) or '无'}），尝试下一个镜像"
+        )
     return "R 包安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures)
 
 
@@ -2228,11 +2839,9 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
     library = ctx.root / "r_portable" / "library"
     plan = ((getattr(ctx, "dependency_plan", None) or {}).get("r")) or {}
     rscript_ready = bool(existing.get("rscript_ok")) if existing else rscript.is_file()
-    packages_ready = (
-        bool(existing.get("r_packages_ok"))
-        if existing
-        else all((library / name).is_dir() for name in R_TARGET_PACKAGES)
-    )
+    # b-1192：跳过决策只信探针结果（detect_existing_environment 的 r_packages_ok），
+    # 不再用 (library/name).is_dir() 当「已安装」。
+    packages_ready = bool(existing.get("r_packages_ok")) if existing else False
 
     if rscript_ready and packages_ready:
         ctx.skip(3, "安装 R 与目标 R 包", "已有可用环境，复用（不重复下载 R 安装器与 R 包）")
@@ -2263,12 +2872,20 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
             f"复用外部 R（私有库 + R_LIBS shim，不修改系统 R）：{real_rscript}"
             f"（R {plan.get('version') or '未知版本'}，来源 {plan.get('source')}）"
         )
-        if shim.is_file() and all(
-            (private_library / name).is_dir() for name in R_TARGET_PACKAGES
-        ):
-            versions, missing, _detail = _probe_r_packages(
-                shim, timeout=180, cancel_event=ctx.cancel_event
-            )
+        private_library.mkdir(parents=True, exist_ok=True)
+        if shim.is_file():
+            try:
+                versions, missing, _detail = _probe_r_packages(
+                    shim,
+                    library=private_library,
+                    timeout=180,
+                    cancel_event=ctx.cancel_event,
+                )
+            except InstallerError as exc:
+                if ctx.cancel_event.is_set():
+                    raise
+                versions, missing = {}, list(R_TARGET_PACKAGES)
+                ctx.log(f"现有 R shim/私有库探针失败（将重写 shim 并补齐）：{exc}")
             if not missing and versions:
                 ctx.log(
                     f"复用已有 R 私有库与 shim：{shim}（{_format_r_versions(versions)}）"
@@ -2299,7 +2916,10 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
         _write_r_shim(shim, real_rscript, private_library)
         ctx.log(f"写入 R_LIBS shim：{shim}")
         versions, missing, detail = _probe_r_packages(
-            shim, timeout=180, cancel_event=ctx.cancel_event
+            shim,
+            library=private_library,
+            timeout=180,
+            cancel_event=ctx.cancel_event,
         )
         if missing:
             raise InstallerError(
@@ -2348,16 +2968,12 @@ def step_r(ctx: Context, *, existing: dict | None = None) -> dict:
     if not rscript.is_file():
         raise InstallerError(f"R 安装后没有找到 Rscript：{rscript}")
 
-    missing_dirs = [name for name in R_TARGET_PACKAGES if not (library / name).is_dir()]
-    if missing_dirs:
-        failure = _install_drc_to_library(ctx, rscript, library)
-        if failure:
-            raise InstallerError(failure)
-    else:
-        ctx.log("目标 R 包已存在，跳过安装")
+    failure = _install_drc_to_library(ctx, rscript, library)
+    if failure:
+        raise InstallerError(failure)
 
     versions, missing, detail = _probe_r_packages(
-        rscript, timeout=180, cancel_event=ctx.cancel_event
+        rscript, library=library, timeout=180, cancel_event=ctx.cancel_event
     )
     if missing:
         raise InstallerError(f"R 包验收失败，缺：{'、'.join(missing)}：{detail}")
@@ -2563,16 +3179,19 @@ def _create_desktop_shortcut(ctx: Context, destination: Path | None = None) -> P
         "$sc.Description = 'toxlib'; "
         "$sc.Save()"
     )
-    completed = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if completed.returncode != 0 or not lnk.is_file():
-        detail = (completed.stderr or completed.stdout or "").strip()
-        raise OSError(f"PowerShell 退出码 {completed.returncode}：{detail[:200]}")
+    try:
+        rc, out = _run_capture(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            timeout=60,
+            cancel_event=getattr(ctx, "cancel_event", None),
+        )
+    except InstallerError as exc:
+        if getattr(ctx, "cancel_event", None) is not None and ctx.cancel_event.is_set():
+            raise
+        raise OSError(f"PowerShell 快捷方式失败：{exc}") from exc
+    if rc != 0 or not lnk.is_file():
+        detail = (out or "").strip()
+        raise OSError(f"PowerShell 退出码 {rc}：{detail[:200]}")
     return lnk
 
 
@@ -2751,13 +3370,24 @@ def _link_project_skill(
             failures.append(f"{dest} 冲突")
         return
     # Windows 建目录链接要提权（符号链接）；junction（mklink /J）免提权。
-    rc, _out = _run_capture(
-        ["cmd", "/c", "mklink", "/J", str(dest), str(shared)],
-        cancel_event=ctx.cancel_event,
-    )
-    if rc == 0:
+    # b-1192：显式短超时 + 可取消；超时/失败降级为复制（取消照常抛出）。
+    mklink_error: str | None = None
+    try:
+        rc, out = _run_capture(
+            ["cmd", "/c", "mklink", "/J", str(dest), str(shared)],
+            timeout=30,
+            cancel_event=ctx.cancel_event,
+        )
+        if rc != 0:
+            mklink_error = _tail(out, 300)
+    except InstallerError as exc:
+        if ctx.cancel_event.is_set():
+            raise
+        mklink_error = str(exc)
+    if mklink_error is None:
         ctx.log(f"[ OK ] {dest} → {shared}（junction）")
     else:
+        ctx.log(f"提示：mklink 建链接不可用（{mklink_error}），改用复制")
         try:
             _retry_io(shutil.copytree, shared, dest, cancel_event=ctx.cancel_event)
         except OSError as exc:
@@ -2975,6 +3605,16 @@ def write_installer_config(
     for key, info in (("python", python_info), ("r", r_info)):
         if info:
             dep_record[key] = info
+    prefs = getattr(ctx, "dependency_preferences", None)
+    if isinstance(prefs, dict) and prefs:
+        dep_record["mode"] = {
+            key: (
+                prefs.get(key)
+                if prefs.get(key) in ("auto", "download", "reuse")
+                else "auto"
+            )
+            for key in ("python", "r")
+        }
     config = {
         "source": ctx.source,
         "install_dir": str(ctx.root),
@@ -3143,7 +3783,12 @@ def run_steps(ctx: Context) -> dict:
         ctx.log(f"提示：写入应用设置失败（{exc}）；安装不受影响")
     _install_uninstaller(ctx)
     if failures:
-        raise InstallerError("skill 步骤有失败：" + "；".join(failures))
+        raise InstallerNonFatalError(
+            "核心安装已完成（Python / R / R 包 / 薄壳 / CLI 已就位，settings 与 installer.json 已写入），"
+            "但非核心步骤失败：skill 链接："
+            + "；".join(failures)
+            + "。可稍后手动处理或重试建链。"
+        )
     # 六步之外的收尾：可选的桌面快捷方式（失败只提示，绝不影响安装结果）。
     shortcut = _maybe_create_shortcut(ctx)
     if shortcut is not None:
@@ -3210,6 +3855,9 @@ def run_cli(ctx: Context, log) -> int:
     ctx._byte_progress_fn = _make_byte_progress_logger(log)  # type: ignore[attr-defined]
     try:
         result = run_steps(ctx)
+    except InstallerNonFatalError as exc:
+        log(f"\n[WARN] {exc}", err=True)
+        return EXIT_FAIL
     except InstallerError as exc:
         log(f"\n[FAIL] {exc}", err=True)
         return EXIT_FAIL
@@ -3404,19 +4052,27 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     data_var.trace_add("write", refresh_data_root_hints)
     refresh_data_root_hints()
 
-    # b-1086：依赖探测与复用 / 下载选择（默认复用首个适用候选）。
+    # b-1086：依赖探测与复用 / 下载选择；b-1192 三态（自动 / 候选 / 下载官方）+
+    # 读取 settings.json / installer.json 预填 + 按来源分组去重 + 非阻塞扫描。
     dep_box = tk.LabelFrame(options, text="Python / R 依赖（自动探测本机已有环境）", padx=8, pady=6)
     dep_box.pack(fill="x", padx=14, pady=(8, 0))
     tk.Label(
         dep_box,
-        text="Python 仅 3.12.x 适用、R 需 >=4.2；默认复用适用候选，不下载对应运行时。",
+        text="Python 仅 3.12.x 适用、R 需 >=4.2；三态选择：自动（复用首个适用候选，"
+        "无候选则下载官方）/ 指定候选 / 下载官方。",
         anchor="w",
         fg="#666666",
     ).pack(fill="x")
+    dep_saved_var = tk.StringVar(value="")
+    tk.Label(
+        dep_box, textvariable=dep_saved_var, anchor="w", fg="#555555", justify="left",
+        wraplength=820,
+    ).pack(fill="x", pady=(2, 0))
     dep_python_frame = tk.Frame(dep_box)
     dep_python_frame.pack(fill="x", pady=(4, 0))
     dep_r_frame = tk.Frame(dep_box)
     dep_r_frame.pack(fill="x", pady=(4, 0))
+    initial_prefs = read_dependency_preferences()
     dep_state = {
         "python": [],
         "r": [],
@@ -3425,15 +4081,42 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         "done": None,
         "result": None,
         "rendered": None,
+        "preferences": initial_prefs,
+        "user_touched": {"python": False, "r": False},
     }
-    py_choice_var = tk.StringVar(value="")
-    r_choice_var = tk.StringVar(value="")
+    py_choice_var = tk.StringVar(value=initial_prefs["python"]["choice"])
+    r_choice_var = tk.StringVar(value=initial_prefs["r"]["choice"])
+
+    def describe_saved_preferences() -> str:
+        prefs = dep_state.get("preferences") or {}
+        parts = []
+        for kind, label in (("python", "Python"), ("r", "R")):
+            item = prefs.get(kind) or {}
+            saved = item.get("saved")
+            pref = item.get("preference") or "auto"
+            if saved:
+                parts.append(f"{label} 已保存：{saved}（复用）")
+            elif pref == "download":
+                parts.append(f"{label} 已保存：自动；上次偏好：下载官方")
+            elif pref == "reuse":
+                parts.append(f"{label} 已保存：自动；上次偏好：复用（路径已失效，按自动处理）")
+            else:
+                parts.append(f"{label} 已保存：自动")
+        return "当前设置（settings.json / installer.json）：" + "；".join(parts)
+
+    dep_saved_var.set(describe_saved_preferences())
 
     def render_dependencies(result: dict) -> None:
-        dep_state["python"] = list(result.get("python") or [])
-        dep_state["r"] = list(result.get("r") or [])
+        dep_state["python"] = dedupe_dependency_candidates(
+            "python", list(result.get("python") or [])
+        )
+        dep_state["r"] = dedupe_dependency_candidates(
+            "r", list(result.get("r") or [])
+        )
         dep_state["scanned"] = True
         dep_state["rendered"] = result
+        dep_state["error"] = result.get("error")
+        dep_state["module_missing"] = bool(result.get("module_missing"))
         for frame in (dep_python_frame, dep_r_frame):
             for child in frame.winfo_children():
                 child.destroy()
@@ -3445,38 +4128,102 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         )
         for kind, var, frame, title, download_label in specs:
             tk.Label(frame, text=title, anchor="w", font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w")
-            candidates = dep_state[kind]
+            candidates = list(dep_state[kind])
+            current = (var.get() or "").strip() or "auto"
+            # 已保存但不在扫描结果里的复用路径也展示（避免静默丢失当前选择）。
+            if current.startswith("reuse:"):
+                saved_path = current.split(":", 1)[1].lstrip(":")
+                if saved_path and not any(
+                    str(c.get("executable")) == saved_path for c in candidates
+                ):
+                    candidates = [
+                        {
+                            "kind": kind,
+                            "executable": saved_path,
+                            "path": saved_path,
+                            "version": "未知版本",
+                            "source": "settings",
+                            "applicable": True,
+                            "reason": "当前保存的选择（未在本次扫描结果中）",
+                        },
+                        *candidates,
+                    ]
             applicable = [item for item in candidates if item.get("applicable")]
-            current = var.get()
-            if applicable and not current.startswith("reuse::"):
-                var.set("reuse::" + str(applicable[0]["executable"]))
-            if not applicable:
-                var.set("download")
-            for cand in candidates:
-                text = (
-                    f"{cand.get('version') or '未知版本'} · {cand.get('source')} · "
-                    f"{cand.get('executable')}"
-                )
-                if not cand.get("applicable"):
-                    text += f"（不适用：{cand.get('reason')}）"
-                radio = tk.Radiobutton(
-                    frame,
-                    text=text,
-                    variable=var,
-                    value="reuse::" + str(cand.get("executable")),
-                    anchor="w",
-                    justify="left",
-                )
-                if not cand.get("applicable"):
-                    radio.configure(state="disabled")
-                radio.pack(fill="x", padx=(10, 0))
+            if not dep_state["user_touched"].get(kind):
+                if current == "auto" and not applicable and result.get("module_missing"):
+                    # 模块缺失/扫描为空：默认下载官方（状态显示仍保留 auto 语义）
+                    pass
+            # 三态：自动 / 每个候选（按来源分组）/ 下载官方
+            effective_label = tk.Label(frame, anchor="w", fg="#2b579a")
+            effective_label.pack(fill="x", padx=(10, 0))
+
+            def refresh_effective(_kind=kind, _var=var, _cands=candidates,
+                                  _label=effective_label) -> None:
+                dep_state["user_touched"][_kind] = True
+                resolved = resolve_gui_dependency_choice(_var.get(), _cands, _kind)
+                if resolved.get("mode") == "reuse":
+                    _label.configure(text=f"生效：复用 {resolved.get('executable')}")
+                else:
+                    _label.configure(text="生效：下载官方依赖（安装时下载）")
+
+            auto_radio = tk.Radiobutton(
+                frame,
+                text="自动选择（复用首个适用候选；无适用候选则下载官方）",
+                variable=var,
+                value="auto",
+                anchor="w",
+                justify="left",
+                command=refresh_effective,
+            )
+            auto_radio.pack(fill="x", padx=(10, 0))
+            groups = group_dependency_candidates(candidates)
+            for source, items in groups.items():
+                tk.Label(
+                    frame, text=f"来源：{source}", anchor="w", fg="#666666"
+                ).pack(fill="x", padx=(20, 0))
+                for cand in items:
+                    text = (
+                        f"{cand.get('version') or '未知版本'} · "
+                        f"{cand.get('executable')}"
+                    )
+                    if not cand.get("applicable"):
+                        text += f"（不适用：{cand.get('reason')}）"
+                    radio = tk.Radiobutton(
+                        frame,
+                        text=text,
+                        variable=var,
+                        value="reuse::" + str(cand.get("executable")),
+                        anchor="w",
+                        justify="left",
+                        command=refresh_effective,
+                    )
+                    if not cand.get("applicable"):
+                        radio.configure(state="disabled")
+                    radio.pack(fill="x", padx=(30, 0))
             tk.Radiobutton(
-                frame, text=download_label, variable=var, value="download", anchor="w"
+                frame, text=download_label, variable=var, value="download", anchor="w",
+                command=refresh_effective,
             ).pack(fill="x", padx=(10, 0))
+            refresh_effective()
             if result.get("error"):
                 tk.Label(
-                    frame, text=f"扫描提示：{result['error']}", fg="#b00020", anchor="w"
+                    frame, text=f"扫描提示：{result['error']}", fg="#b00020", anchor="w",
+                    wraplength=800, justify="left",
                 ).pack(fill="x")
+            if not candidates:
+                hint = (
+                    "未发现本机可用 Python/R 候选，默认按「自动选择」下载官方依赖；"
+                    "可点「重新扫描本机依赖」或手动选择候选。"
+                )
+                tk.Label(
+                    frame, text=hint, fg="#b00020", anchor="w", wraplength=800,
+                    justify="left",
+                ).pack(fill="x", padx=(10, 0))
+            elif not applicable:
+                tk.Label(
+                    frame, text="本机候选均不适用对应版本范围，将按「自动选择」下载官方依赖。",
+                    fg="#b06000", anchor="w", wraplength=800, justify="left",
+                ).pack(fill="x", padx=(10, 0))
 
     def rescan_dependencies() -> None:
         for frame in (dep_python_frame, dep_r_frame):
@@ -3791,21 +4538,49 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     def worker() -> None:
         try:
             result = run_steps(ctx)
+        except InstallerNonFatalError as exc:
+            events.put(("partial", str(exc)))
         except InstallerError as exc:
             events.put(("error", str(exc)))
         except Exception as exc:  # noqa: BLE001
             events.put(("error", f"意外错误：{exc}"))
         else:
             events.put(("done", result))
+        finally:
+            done_event = state.get("worker_done")
+            if done_event is not None:
+                done_event.set()
 
-    def ensure_dependency_scan_ready() -> None:
-        """扫描线程未完成 / 事件尚未 drain 时先等结果落地并渲染（b-1086 attempt-2）。"""
+    def ensure_dependency_scan_ready() -> bool:
+        """非阻塞检查扫描是否完成（b-1192）：完成则渲染并返回 True，未完成立即返回 False。
+
+        不再在 Tk 主线程阻塞等待扫描（旧实现最长 120s）；未完成时由 start() 登记待开始并
+        ``app.after`` 轮询（超时 120s 给出提示，不冻结界面）。
+        """
         done = dep_state.get("done")
         if done is not None and not done.is_set():
-            done.wait(timeout=120.0)
+            return False
         result = dep_state.get("result")
         if result is not None and dep_state.get("rendered") is not result:
             render_dependencies(result)
+        return True
+
+    def poll_pending_start(elapsed: float = 0.0) -> None:
+        if not state.get("pending_start"):
+            return
+        if ensure_dependency_scan_ready():
+            state["pending_start"] = False
+            start_button.configure(state="normal")
+            start()
+            return
+        if elapsed >= 120.0:
+            state["pending_start"] = False
+            start_button.configure(state="normal")
+            dep_saved_var.set(
+                "依赖扫描超过 120s 仍未完成：已取消本次开始；可点「重新扫描本机依赖」或重试。"
+            )
+            return
+        app.after(100, lambda: poll_pending_start(elapsed + 0.1))
 
     def start() -> None:
         if state["started"]:
@@ -3818,7 +4593,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 state["code"] = EXIT_FAIL
                 app.after(100, app.destroy)  # 校验失败必须退 1，不能走 close() 的“未开始=0”
                 return
-            messagebox.showerror("安装目录不可用", problem)
+            messagebox.showerror("安装目录不可用", problem, parent=app)
             return
         raw_data = data_var.get().strip() or DEFAULT_DATA_DIR
         data_problem = _validate_data_root(raw_data)
@@ -3828,7 +4603,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 state["code"] = EXIT_FAIL
                 app.after(100, app.destroy)
                 return
-            messagebox.showerror("数据目录不可用", data_problem)
+            messagebox.showerror("数据目录不可用", data_problem, parent=app)
             return
         try:
             proxy_value = _normalize_proxy_url(proxy_var.get())
@@ -3838,7 +4613,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 state["code"] = EXIT_FAIL
                 app.after(100, app.destroy)
                 return
-            messagebox.showerror("代理地址无效", str(exc))
+            messagebox.showerror("代理地址无效", str(exc), parent=app)
             return
         data_dir = Path(os.path.expandvars(raw_data)).expanduser()
         root = Path(os.path.expandvars(raw)).expanduser()
@@ -3851,12 +4626,20 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 "目录非空",
                 f"{root} 已经存在且不是空的。\n"
                 "继续会在该目录里解包，不删除其它文件。是否继续？",
+                parent=app,
             ):
                 return
         source = source_var.get().strip()
-        # b-1086 attempt-2：先确保扫描结果落地（点击早于扫描完成时等待并渲染），
-        # 再按选择/候选解析，消除空选择被强制成 download 的竞态。
-        ensure_dependency_scan_ready()
+        # b-1192：扫描未完成不阻塞主线程——登记待开始、禁用按钮、app.after 轮询。
+        if not ensure_dependency_scan_ready():
+            if not state.get("pending_start"):
+                state["pending_start"] = True
+                start_button.configure(state="disabled")
+                dep_saved_var.set(
+                    "正在后台扫描本机依赖…完成后自动继续安装（界面不阻塞）。"
+                )
+                app.after(100, poll_pending_start)
+            return
         selection = resolve_gui_start_selection(
             data_root_raw=raw_data,
             skill_source_explicit=getattr(ctx, "skill_source_explicit", True),
@@ -3883,6 +4666,11 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         ctx.download_python = selection["download_python"]
         ctx.use_rscript = selection["use_rscript"]
         ctx.download_r = selection["download_r"]
+        # b-1192：记录显式偏好（auto / download / reuse）供下次预填。
+        ctx.dependency_preferences = {
+            "python": dependency_preference_from_choice(py_choice_var.get()),
+            "r": dependency_preference_from_choice(r_choice_var.get()),
+        }
         ctx.scan_root = selection["scan_root"]
         ctx.create_claude = bool(create_claude_var.get())
         ctx.projects = [
@@ -3891,6 +4679,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
         state["started"] = True
         state["running"] = True
+        state["worker_done"] = threading.Event()
         if start_log is not None:
             start_log(ctx.root)
         info_root.configure(text=f"安装根：{ctx.root}")
@@ -3907,10 +4696,43 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     def cancel() -> None:
         ctx.cancel_event.set()
-        cancel_button.configure(state="disabled")
+        try:
+            cancel_button.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
         append("正在取消…（立即中断当前下载 / 安装并清理临时文件）")
 
+    def _wait_worker_then_destroy(elapsed: float = 0.0) -> None:
+        done_event = state.get("worker_done")
+        if done_event is None or done_event.is_set():
+            app.destroy()
+            return
+        if elapsed >= 30.0:
+            append("提示：后台任务 30s 内未退出；仍关闭窗口，残留临时文件会在下次启动时清理/覆盖")
+            app.destroy()
+            return
+        app.after(100, lambda: _wait_worker_then_destroy(elapsed + 0.1))
+
     def close() -> None:
+        if state.get("running"):
+            if state.get("closing"):
+                return
+            if not test_start and not messagebox.askyesno(
+                "安装进行中",
+                "正在安装 / 下载。关闭会先请求取消当前操作并等待后台清理临时文件，"
+                "确定退出？",
+                parent=app,
+            ):
+                return
+            state["closing"] = True
+            cancel()
+            try:
+                close_button.configure(state="disabled")
+            except Exception:  # noqa: BLE001
+                pass
+            append("等待后台任务退出并清理后关闭窗口…")
+            app.after(100, _wait_worker_then_destroy)
+            return
         if not state["started"]:
             state["code"] = EXIT_OK  # 未点开始就关窗：什么都没发生，不算失败
         app.destroy()
@@ -3918,6 +4740,20 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     def simulate_click() -> None:
         """测试缝：模拟用户点「开始安装」（只在 TOXLIB_INSTALLER_TEST_START 时被调度）。"""
         start()
+
+    def show_result_dialog(kind: str, message: str) -> None:
+        try:
+            app.lift()
+            app.attributes("-topmost", True)
+            app.after(10, lambda: app.attributes("-topmost", False))
+        except Exception:  # noqa: BLE001
+            pass
+        if kind == "done":
+            messagebox.showinfo("安装完成", message, parent=app)
+        elif kind == "partial":
+            messagebox.showwarning("安装完成（非核心步骤有失败）", message, parent=app)
+        else:
+            messagebox.showerror("安装失败", message, parent=app)
 
     def drain() -> None:
         try:
@@ -3949,11 +4785,22 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                     close_button.configure(state="normal")
                     if test_quiet:
                         app.after(50, close)
-                    else:
-                        messagebox.showinfo(
-                            "安装完成",
-                            f"toxlib {item[1]['version']} 已安装到：\n{item[1]['root']}",
+                    elif not state.get("closing"):
+                        show_result_dialog(
+                            "done",
+                            f"toxlib {item[1]['version']} 已安装到：\n{item[1]['root']}\n\n请点「关闭」退出。",
                         )
+                elif kind == "partial":
+                    state["code"] = EXIT_FAIL
+                    state["running"] = False
+                    status.configure(text="安装完成（非核心步骤有失败）")
+                    append(f"[WARN] {item[1]}")
+                    cancel_button.configure(state="disabled")
+                    close_button.configure(state="normal")
+                    if test_quiet:
+                        app.after(50, close)
+                    elif not state.get("closing"):
+                        show_result_dialog("partial", item[1] + "\n\n请点「关闭」退出。")
                 elif kind == "error":
                     state["code"] = EXIT_FAIL
                     state["running"] = False
@@ -3963,12 +4810,23 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                     close_button.configure(state="normal")
                     if test_quiet:
                         app.after(50, close)
-                    else:
-                        messagebox.showerror("安装失败", item[1])
+                    elif not state.get("closing"):
+                        show_result_dialog(
+                            "error", f"{item[1]}\n\n安装失败，请点「关闭」退出。"
+                        )
         except queue.Empty:
             pass
-        if app.winfo_exists():
-            app.after(100, drain)
+        except Exception as exc:  # noqa: BLE001 - drain 异常不能阻止后续调度
+            try:
+                append(f"[WARN] 界面刷新异常：{exc}")
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            try:
+                if app.winfo_exists():
+                    app.after(100, drain)
+            except Exception:  # noqa: BLE001
+                pass
 
     start_button.configure(command=start)
     cancel_button.configure(command=cancel)

@@ -41,3 +41,28 @@ toxlib plugin action        ACTION_ID --value '{"x":1}' --json
   不在项目里；换项目不影响已装插件。
 - 不要手改 `installed.json`；启停走 `enable` / `disable`。
 - `plugin` 是本机级命令，不需要 `--project`。
+
+## UI 状态读取 / 截图（b-1187，经 ui-inspector 插件）
+
+```bash
+toxlib ui state --json
+toxlib ui state --window WINDOW_ID --json
+toxlib ui state --all --json
+toxlib ui screenshot --out /tmp/shot.png --json
+toxlib ui screenshot --out /tmp/shot.png --method render --json
+toxlib plugin action ui-inspector.state --value '{"op":"state"}' --json
+toxlib plugin action ui-inspector.screenshot --value '{"op":"screenshot","out":"/tmp/shot.png","method":"window"}' --json
+```
+
+- `ui state`：读本机多窗口 UI 状态（活动视图 / 标签、选中实验 / 板 / 选区、对话框、布局、窗口焦点
+  可见性与未保存草稿实际值）；返回 `windows[]` / `selected_window_id`（focused && visible 且最新）
+  / `front` / `ttl_seconds`；状态只落 `<state_home>/plugin-state/ui-inspector/windows.json`（15s TTL），
+  草稿值仅本地、不上传。`--window ID` 缺失报 `E_WINDOW_NOT_FOUND`。
+- `ui screenshot`：显式触发截图；`--out` **必填**且父目录必须已存在（不自动创建，缺报
+  `E_OUTPUT_DIR_NOT_FOUND`）；`--method auto|window|render`（Windows OS 窗口实测；无头 Chrome/Edge
+  重渲染不含未保存草稿；Mac `screencapture` 路径未实机核）；只截 toxlib 自身窗口；临时文件清理；
+  错误码 `E_WINDOW_NOT_FOUND` / `E_CAPTURE_DENIED` / `E_BROWSER_UNAVAILABLE` /
+  `E_SCREENSHOT_FAILED`。`--out` 由薄包装放进插件 payload（宿主不转发顶层 `--out`）。
+- 两者都要求 `ui-inspector` 插件已启用并加载；停用 / 未加载给可读 `E_PLUGIN`。内置 `live-follow`
+  （实时跟随 / 任务进度）与 `ui-inspector` 默认启用，可在设置 → 插件停用（重启生效）；停用
+  `live-follow` 后无实时端点 / 无实时刷新 / 无任务 UI。详见 `docs/插件制作指南.md` 的插件路由 / 状态目录 / UI hook / CLI 与隐私各小节。

@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 #: 处理器签名：``(payload: dict) -> JSON-able``；抛 ``ValueError`` 会被转成 E_USAGE。
 PluginAction = Callable[[dict], Any]
@@ -30,6 +30,30 @@ class UnknownPluginAction(LookupError):
         super().__init__(
             f"未注册的插件操作 {action_id!r}；已注册：{', '.join(self.registered)}"
         )
+
+
+class PluginActionError(ValueError):
+    """插件操作可携带稳定错误码的失败（b-1187）。
+
+    继承 ``ValueError`` 保持既有捕获兼容；宿主 ``_post_plugin_action`` 优先按本类
+    转成带 code / hint / details 的 API 错误信封（CLI 同样得到可读错误码）。
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        hint: str = "",
+        action: str = "",
+        details: Optional[dict] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = str(code)
+        self.message = str(message)
+        self.hint = str(hint)
+        self.action = str(action)
+        self.details = dict(details or {})
 
 
 def register_plugin_action(action_id: str, handler: PluginAction) -> None:
@@ -57,6 +81,7 @@ def registered_plugin_actions() -> list[str]:
 __all__ = [
     "PluginAction",
     "UnknownPluginAction",
+    "PluginActionError",
     "register_plugin_action",
     "get_plugin_action",
     "registered_plugin_actions",

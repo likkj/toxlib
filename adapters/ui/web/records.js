@@ -2,6 +2,7 @@
 import { term, msg, opt } from './app.js';
 import { getService } from './services.mjs';
 import { emit } from './events.mjs';
+import { emitUiEvent, registerUiStateProvider } from './ui_host.mjs';
 
 import {
   GRID_SHAPES,
@@ -1273,6 +1274,7 @@ function closeForm(host) {
     box.hidden = true;
     box.innerHTML = '';
   }
+  emitUiEvent('dialog.changed', { id: 'records-form', open: false });
 }
 
 async function openDetail(host, recordId) {
@@ -1835,6 +1837,7 @@ async function openForm(host, detail, preferredKind) {
   const editing = detail && detail.record ? detail : null;
   state.formOpen = true;
   state.editingId = editing ? editing.record.record_id : null;
+  emitUiEvent('dialog.changed', { id: 'records-form', open: true });
   const headerLine = COLUMNS.map(([, code]) => label(host, code)).join('\t');
   /* 默认实验：新建用当前实验，编辑沿用记录里的归属。 */
   const selectedExp = editing ? editing.record.experiment || '' : host.app.state.exp || '';
@@ -5188,6 +5191,16 @@ async function commitInstrumentImport(host) {
   }
 }
 
+/** b-1185：记录视图是否有未提交的表单草稿（外部变化到达时不自动重建列表）。 */
+export function hasRecordsDraft() {
+  return Boolean(state.formOpen);
+}
+
+/** b-1185：只读跟随刷新——重拉当前筛选条件下的记录列表（保留已打开表单与草稿）。 */
+export function refreshRecordsList(host) {
+  return loadList(host);
+}
+
 export function renderRecordsView(host, preferredKind) {
   /* b-908：默认组列名的显示文本由调用方注入（record_grid 是纯函数模块）。 */
   setDefaultGroupColumnNames([
@@ -5203,3 +5216,67 @@ export function renderRecordsView(host, preferredKind) {
     return undefined;
   });
 }
+
+/* b-1187：向宿主 UI 状态 hook 提供记录筛选 / 详情 / 表单草稿实际值。 */
+function recordDraftInput(id) {
+  if (typeof document === 'undefined') return null;
+  const el = document.getElementById(id);
+  return el ? el.value : null;
+}
+
+registerUiStateProvider('records', () => {
+  let draft = null;
+  if (state.formOpen) {
+    const gridRows = state.grid && state.grid.value ? gridToRows(state.grid.value) : [];
+    const tables = (state.formTables || []).map((table, index) => ({
+      name: table && table.name ? table.name : `#${index + 1}`,
+      rows: table && table.grid && table.grid.value ? gridToRows(table.grid.value) : [],
+    }));
+    draft = {
+      editingId: state.editingId || null,
+      experiment: recordDraftInput('records-form-experiment'),
+      kind: recordDraftInput('records-form-kind'),
+      date: recordDraftInput('records-form-date'),
+      timepoint: recordDraftInput('records-form-timepoint'),
+      operator: recordDraftInput('records-form-operator'),
+      purpose: recordDraftInput('records-form-purpose'),
+      summary: recordDraftInput('records-form-summary'),
+      notes: recordDraftInput('records-form-notes'),
+      method: recordDraftInput('records-form-method'),
+      instrument: recordDraftInput('records-form-instrument'),
+      rows: gridRows,
+      tables,
+      activeTable: state.activeTable || 0,
+      photos: (state.formPhotos || []).map((photo) =>
+        (photo && (photo.path || photo.name)) || String(photo || '')),
+      variables: Array.isArray(state.formVariables) ? state.formVariables.slice() : [],
+      formulas: Array.isArray(state.formFormulas) ? state.formFormulas.slice() : [],
+      rnaRows: state.rnaGrid && Array.isArray(state.rnaGrid.rows)
+        ? state.rnaGrid.rows.slice() : null,
+      lc50: state.lc50
+        ? {
+            logBase: state.lc50.logBase,
+            level: state.lc50.level,
+            ntestedSeries: state.lc50.ntestedSeries,
+            ndeadSeries: state.lc50.ndeadSeries,
+          }
+        : null,
+    };
+  }
+  return {
+    records: {
+      kindFilter: state.kind || '',
+      since: state.since || '',
+      until: state.until || '',
+      query: state.q || '',
+      itemCount: state.items ? state.items.length : null,
+      detailOpen: Boolean(state.detail),
+      detailId: state.detail && state.detail.record
+        ? state.detail.record.record_id || null
+        : null,
+      formOpen: Boolean(state.formOpen),
+      editingId: state.editingId || null,
+      draft,
+    },
+  };
+});

@@ -576,6 +576,59 @@ function renderStorage(body) {
   );
 }
 
+function normalizeDependencyPath(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return '';
+  return raw.replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+}
+
+function dependencyIdentity(kind, item) {
+  const norm = normalizeDependencyPath(item && (item.executable || item.path));
+  if (!norm) return '';
+  if (kind === 'r') {
+    const match = norm.match(/^(.*?)\/(?:bin\/(?:x64\/)?rscript(?:\.exe|\.cmd)?|resources\/bin\/rscript)$/);
+    if (match) return `install:${match[1]}`;
+  }
+  return `exe:${norm}`;
+}
+
+function dedupeDependencyCandidates(kind, candidates) {
+  // 与 adapters/dependency_probe.py dedupe_candidates 同口径：同一安装只列一次。
+  const seen = new Set();
+  const out = [];
+  (Array.isArray(candidates) ? candidates : []).forEach((item) => {
+    if (!item || typeof item !== 'object') return;
+    const key = dependencyIdentity(kind, item);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(item);
+  });
+  return out;
+}
+
+function groupDependencyCandidates(candidates) {
+  const groups = {};
+  (Array.isArray(candidates) ? candidates : []).forEach((item) => {
+    const key = item.source || 'unknown';
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(item);
+  });
+  return groups;
+}
+
+function resolveDependencySelection(kind, selected, candidates) {
+  // 与 dependency_probe.resolve_selection 同口径（auto/null → 首个适用候选，否则下载官方）。
+  if (selected) {
+    return { mode: 'reuse', executable: selected, download: false, auto: false };
+  }
+  const list = dedupeDependencyCandidates(kind, candidates);
+  const picked = list.find((item) => item && item.applicable);
+  if (picked) {
+    return { mode: 'reuse', executable: picked.executable || picked.path, download: false, auto: true };
+  }
+  return { mode: 'download', executable: null, download: true, auto: true };
+}
+
 function renderDependencyKind(kind, candidates) {
   const titleCode = kind === 'python' ? 'shell.settings.dependencies.python' : 'shell.settings.dependencies.r';
   const box = el('div', { className: 'field' });
@@ -599,16 +652,11 @@ function renderDependencyKind(kind, candidates) {
   autoLabel.appendChild(document.createTextNode(term('shell.settings.dependencies.auto', '自动选择')));
   box.appendChild(autoLabel);
 
-  let list = Array.isArray(candidates) ? candidates.slice() : [];
+  let list = dedupeDependencyCandidates(kind, Array.isArray(candidates) ? candidates : []);
   if (selected && current && !list.some((item) => item.executable === selected)) {
     list = [current, ...list];
   }
-  const groups = {};
-  list.forEach((item) => {
-    const key = item.source || 'unknown';
-    if (!groups[key]) groups[key] = [];
-    groups[key].push(item);
-  });
+  const groups = groupDependencyCandidates(list);
   Object.keys(groups).forEach((source) => {
     box.appendChild(el('p', { className: 'hint', textContent: `${term('shell.settings.dependencies.source', '来源')}：${source}` }));
     groups[source].forEach((item) => {
@@ -631,6 +679,25 @@ function renderDependencyKind(kind, candidates) {
       box.appendChild(row);
     });
   });
+  if (!list.length) {
+    box.appendChild(el('p', {
+      className: 'hint',
+      textContent: term('shell.settings.dependencies.scan_empty', '未发现可用候选，将下载官方依赖'),
+    }));
+  }
+  const resolved = (panel.dependencies.resolved && panel.dependencies.resolved[kind])
+    || resolveDependencySelection(kind, selected, list);
+  const resolvedText = resolved.mode === 'reuse'
+    ? `${term('shell.settings.dependencies.resolved', '生效方式')}：复用 ${resolved.executable || ''}`
+    : `${term('shell.settings.dependencies.resolved', '生效方式')}：${term('shell.settings.dependencies.download', '下载官方依赖')}`;
+  box.appendChild(el('p', { className: 'hint', textContent: resolvedText }));
+  const scanError = panel.dependencies.scan_error;
+  if (scanError) {
+    box.appendChild(el('p', {
+      className: 'hint error',
+      textContent: `${term('shell.settings.dependencies.error', '扫描失败')}：${scanError}`,
+    }));
+  }
   const effective = panel.dependencies.effective ? panel.dependencies.effective[kind] : '';
   if (effective) {
     box.appendChild(el('p', { className: 'hint', textContent: `${term('shell.settings.dependencies.effective', '生效时机')}：${effective}` }));

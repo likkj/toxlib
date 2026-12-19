@@ -86,6 +86,9 @@ from adapters.storage.dir_manifest.photos import (
 )
 from adapters.storage.dir_manifest.schema import check_major
 from adapters.storage.dir_manifest.store import PLATE_ID_RE
+from adapters.storage.task_status import TaskTracker
+from adapters.ui import event_stream
+from adapters.ui import plugin_http
 from adapters.export.record_xlsx import XLSX_MEDIA_TYPE, build_record_workbook
 from core.plugins.manifest import PLUGIN_ID_RE
 from core.design import events as design_events
@@ -296,6 +299,7 @@ from adapters.plugins import (
     user_plugins_root,
 )
 from adapters.ui.plugin_actions import (
+    PluginActionError,
     UnknownPluginAction,
     get_plugin_action,
     registered_plugin_actions,
@@ -470,6 +474,13 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_UPDATE_LOCAL_PATH": "检查或重新选择本地版本包路径",
     # b-1023 P3：关于页外链只放行 toxlib 的 GitHub 地址。
     "E_URL_NOT_ALLOWED": "检查链接地址",
+    # b-1187：ui-inspector 插件（UI 状态 / 截图）错误码。
+    "E_WINDOW_NOT_FOUND": "打开 toxlib 界面并确认窗口可见后重试",
+    "E_CAPTURE_DENIED": "检查桌面会话 / 屏幕录制权限",
+    "E_BROWSER_UNAVAILABLE": "换用已安装的 Chrome/Edge 或设置 TOXLIB_BROWSER",
+    "E_SCREENSHOT_FAILED": "检查错误详情后重试，或换 --method",
+    "E_OUTPUT_DIR_NOT_FOUND": "新建输出目录或换已存在目录",
+    "E_PLUGIN": "打开插件设置并启用对应插件后重试",
 }
 
 def countable_assays() -> tuple[str, ...]:
@@ -756,6 +767,14 @@ def _translate(exc: BaseException) -> ApiError:
     """把 core / storage 异常翻成 11 §5 的错误码。"""
     if isinstance(exc, ApiError):
         return exc
+    if isinstance(exc, plugin_http.PluginRouteError):
+        return ApiError(
+            exc.code,
+            exc.message,
+            hint=exc.hint,
+            action=exc.action,
+            details=exc.details,
+        )
     if isinstance(exc, RunPublishError):
         return ApiError(exc.code, exc.message, hint=exc.hint, details=exc.details)
     if isinstance(exc, ProjectLocked):
@@ -1665,6 +1684,12 @@ def settings_dependencies(refresh: bool = False) -> tuple[Any, list]:
     scanned = _DEPENDENCY_SCAN_CACHE["result"]
     settings = settings_store.load_settings()["settings"]
     deps = settings.get("dependencies") or {}
+    python_candidates = dependency_probe.dedupe_candidates(
+        scanned.get("python", []), kind=dependency_probe.KIND_PYTHON
+    )
+    r_candidates = dependency_probe.dedupe_candidates(
+        scanned.get("r", []), kind=dependency_probe.KIND_R
+    )
     result = {
         "selected": {
             "python": deps.get("python"),
@@ -1674,9 +1699,24 @@ def settings_dependencies(refresh: bool = False) -> tuple[Any, list]:
             "python": _current_dependency("python"),
             "r": _current_dependency("r"),
         },
-        "python": scanned.get("python", []),
-        "r": scanned.get("r", []),
+        "python": python_candidates,
+        "r": r_candidates,
         "candidates": scanned.get("candidates", []),
+        # b-1192：与下载器共用的纯函数分组 / 选择解析（同一 dependency_probe 契约）。
+        "groups": {
+            "python": dependency_probe.group_by_source(python_candidates),
+            "r": dependency_probe.group_by_source(r_candidates),
+        },
+        "resolved": {
+            "python": dependency_probe.resolve_selection(
+                dependency_probe.KIND_PYTHON, deps.get("python") or "auto", python_candidates
+            ),
+            "r": dependency_probe.resolve_selection(
+                dependency_probe.KIND_R, deps.get("r") or "auto", r_candidates
+            ),
+        },
+        "scan_error": scanned.get("error"),
+        "module_missing": bool(scanned.get("module_missing")),
         "effective": {
             "python": "Python 选择用于创建隔离 .venv：下次安装 / 重建虚拟环境时生效（不热切换当前进程）。",
             "r": "R 选择在下一次分析调用时重新读取设置即生效（无需重启）；当前运行进程不热替换已启动的外部调用。",
@@ -3881,6 +3921,32 @@ def analysis_tables_export(query: dict[str, list[str]]) -> tuple[bytes, str]:
 
 
 def analysis_run(payload: dict) -> tuple[Any, list]:
+    """选记录 → 跑一种分析 → 写 ``analysis/<id>/``（b-1185 外包任务状态）。"""
+    try:
+        root = _root(payload.get("path"))
+    except ApiError:
+        return _analysis_run_body(payload)
+    method = str(payload.get("method") or "analysis").strip() or "analysis"
+    tracker = TaskTracker(
+        root,
+        kind="analysis.run",
+        label=f"analysis run · {method}",
+        source="ui",
+    )
+    tracker.start()
+    try:
+        data, warnings = _analysis_run_body(payload, tracker)
+    except BaseException as exc:  # noqa: BLE001 - 任何失败都落 failed 终态后照常抛出
+        tracker.fail(f"{type(exc).__name__}: {exc}")
+        raise
+    tracker.update(step="done", current=4, total=4, message=str(data.get("analysis_id") or ""))
+    tracker.finish("done")
+    return data, warnings
+
+
+def _analysis_run_body(
+    payload: dict, tracker: Optional[TaskTracker] = None
+) -> tuple[Any, list]:
     """选记录 → 跑一种分析 → 写 ``analysis/<id>/`` 并返回结果与 SVG。
 
     payload::
@@ -3925,6 +3991,8 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
         raise ApiError("E_SCHEMA_INVALID", "params 必须是对象")
 
     preprocess_warnings: list[str] = []
+    if tracker is not None:
+        tracker.update(step="load_records", current=1, total=4)
     measured_rows, derived_rows, _exps = _analysis_record_rows_split(
         str(root), record_ids, wanted_exp, preprocess_warnings
     )
@@ -3955,6 +4023,8 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
     try:
         from adapters.analysis import run_analysis, run_analysis_composed
 
+        if tracker is not None:
+            tracker.update(step="analyze", current=2, total=4)
         # b-1112：ANOVA 选了多重比较（params.mc_question=all/control）时，用同一批
         # rows 组合执行并合并进 result_data["multiple_comparisons"]；不选时逐字不变。
         result, composed_params = run_analysis_composed(
@@ -3995,6 +4065,8 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
     extra_figure = None
     plot_warnings: list[str] = []
     if figure_type in ("boxplot", "line_chart"):
+        if tracker is not None:
+            tracker.update(step="plot", current=3, total=4)
         try:
             plot_result = run_analysis(
                 AnalysisRequest(method=figure_type, rows=stats["rows"], params=dict(params))
@@ -4034,6 +4106,8 @@ def analysis_run(payload: dict) -> tuple[Any, list]:
             raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
 
     try:
+        if tracker is not None:
+            tracker.update(step="write", current=4, total=4)
         with _write_session(path) as (write_root, _store):
             manifest = write_analysis(
                 write_root,
@@ -10256,6 +10330,24 @@ def _post_plugin_action(payload: dict) -> tuple[Any, list]:
     try:
         handler = get_plugin_action(action_id)
     except UnknownPluginAction as exc:
+        # b-1187：插件被停用 / 未加载时给可读说明（而不是只说未注册）。
+        prefix = action_id.split(".", 1)[0]
+        try:
+            from adapters.plugins import loaded_plugin_ids, plugins_by_id
+
+            record = plugins_by_id().get(prefix) or plugins_by_id().get(action_id)
+            if record is not None and (
+                not record.get("enabled") or prefix not in loaded_plugin_ids()
+            ):
+                raise ApiError(
+                    "E_PLUGIN",
+                    f"插件 {prefix!r} 未启用或未加载，插件操作 {action_id!r} 不可用",
+                    hint=f"运行 toxlib plugin enable {prefix} 并重启界面后重试",
+                ) from None
+        except ApiError:
+            raise
+        except Exception:  # noqa: BLE001 - 自省失败不影响原错误
+            pass
         raise ApiError(
             "E_NOT_FOUND",
             str(exc),
@@ -10289,6 +10381,14 @@ def _post_plugin_action(payload: dict) -> tuple[Any, list]:
         inner["_save_path"] = chosen
     try:
         result = handler(inner)
+    except PluginActionError as exc:
+        raise ApiError(
+            exc.code,
+            exc.message,
+            hint=exc.hint,
+            action=exc.action,
+            details=exc.details,
+        ) from None
     except ValueError as exc:
         raise ApiError("E_USAGE", str(exc)) from None
     # 插件只把导出结果（绝对路径）交回来；后续「打开 / 定位」也只收令牌，不收路径。
@@ -11509,6 +11609,11 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             query = parse_qs(parsed.query)
+            # b-1187：插件自有 GET 路由（含 SSE 流式路由 /api/plugins/<id>/...）。
+            plugin_route = plugin_http.find_plugin_route("GET", parsed.path)
+            if plugin_route is not None:
+                self._serve_plugin_route(plugin_route, query)
+                return
             if parsed.path in _EXPORT_ROUTES:
                 self._handle_export(query, _EXPORT_ROUTES[parsed.path])
                 return
@@ -11522,6 +11627,103 @@ class _Handler(BaseHTTPRequestHandler):
             self._run(route, query)
             return
         self._serve_static(parsed.path)
+
+    def _plugin_headers(self) -> dict[str, str]:
+        try:
+            return {str(key): str(value) for key, value in self.headers.items()}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _serve_plugin_route(
+        self, route: plugin_http.PluginRoute, query: dict[str, list[str]]
+    ) -> None:
+        """b-1187：执行插件注册的 GET / SSE 路由；停用插件不注册路由自然 404 信封。"""
+        if route.stream:
+            self._serve_plugin_stream(route, query)
+            return
+
+        def call():
+            ctx = plugin_http.PluginHttpContext(
+                plugin_id=route.plugin_id,
+                method=route.method,
+                path=route.full_path,
+                query=query,
+                headers=self._plugin_headers(),
+            )
+            result = route.handler(ctx)
+            return (result if result is not None else {}), []
+
+        self._execute(call)
+
+    def _serve_plugin_stream(
+        self, route: plugin_http.PluginRoute, query: dict[str, list[str]]
+    ) -> None:
+        """b-1187：流式插件路由（SSE）：继承 no-store / 并发上限 / 断开清理 / shutdown 唤醒。"""
+        conn = self.connection
+        state = {"headers_sent": False}
+
+        def start_headers() -> None:
+            if state["headers_sent"]:
+                return
+            state["headers_sent"] = True
+            self.close_connection = True
+            self.send_response(200)
+            for key, value in event_stream.SSE_HEADERS:
+                self.send_header(key, value)
+            self.end_headers()
+
+        def write(chunk: bytes) -> None:
+            start_headers()
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        try:
+            with plugin_http.acquire_stream_slot() as cancel:
+                ctx = plugin_http.PluginStreamContext(
+                    write=write,
+                    is_closed=lambda: cancel.is_set() or event_stream.client_gone(conn),
+                    plugin_id=route.plugin_id,
+                    method=route.method,
+                    path=route.full_path,
+                    query=query,
+                    headers=self._plugin_headers(),
+                )
+                try:
+                    route.handler(ctx)
+                except plugin_http.PluginRouteError as exc:
+                    if not state["headers_sent"]:
+                        self._send_json(
+                            _failure(
+                                ApiError(
+                                    exc.code,
+                                    exc.message,
+                                    hint=exc.hint,
+                                    action=exc.action,
+                                    details=exc.details,
+                                )
+                            )
+                        )
+                    return
+                except ApiError as exc:
+                    if not state["headers_sent"]:
+                        self._send_json(_failure(exc))
+                    return
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    OSError,
+                    ValueError,
+                ):
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if not state["headers_sent"]:
+                        self._send_json(_failure(_translate(exc)))
+                    return
+                if not state["headers_sent"]:
+                    self._send_json(_success({}, []))
+        except plugin_http.StreamSlotError as exc:
+            self._send_json(_failure(ApiError("E_USAGE", str(exc))))
 
     def do_POST(self) -> None:  # noqa: N802
         # b-655：来源校验从「插件 / 外部调用 / 分析 / 通用插件操作 5 类端点」扩到
@@ -11580,6 +11782,31 @@ class _Handler(BaseHTTPRequestHandler):
             self._execute(lambda: _project_import_scan(raw, query))
             return
         route = _POST_ROUTES.get(parsed.path)
+        if route is None and parsed.path.startswith("/api/plugins/"):
+            plugin_route = plugin_http.find_plugin_route("POST", parsed.path)
+            if plugin_route is not None:
+                try:
+                    payload = self._read_json(_POST_BODY_LIMITS.get(parsed.path))
+                except ApiError as err:
+                    self._send_json(_failure(err))
+                    return
+                query = parse_qs(parsed.query)
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+                def plugin_call():
+                    ctx = plugin_http.PluginHttpContext(
+                        plugin_id=plugin_route.plugin_id,
+                        method=plugin_route.method,
+                        path=plugin_route.full_path,
+                        query=query,
+                        headers=self._plugin_headers(),
+                        body=body,
+                    )
+                    result = plugin_route.handler(ctx)
+                    return (result if result is not None else {}), []
+
+                self._execute(plugin_call)
+                return
         if route is None:
             plugin_route = _PLUGIN_POST_RE.match(parsed.path)
             if plugin_route is not None:
@@ -11767,6 +11994,16 @@ class _UIHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
 
+    def shutdown(self) -> None:
+        plugin_http.close_active_streams()
+        plugin_http.close_event_hub()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        plugin_http.close_active_streams()
+        plugin_http.close_event_hub()
+        super().server_close()
+
 
 def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     """起一个绑定 ``host`` 的服务；``port=0`` 由系统分配。只绑回环。
@@ -11786,6 +12023,8 @@ def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     except Exception:
         pass
     server = _UIHTTPServer((host, int(port)), _Handler)
+    # b-1187：插件路由 / SSE 由 live-follow 等插件在加载期注册；共享事件中心懒创建。
+    plugin_http.reopen_streams()
     _ACTIVE_SERVER = server
     return server
 

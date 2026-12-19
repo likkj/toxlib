@@ -16,6 +16,7 @@
 import { setViewContext } from './view_context.mjs';
 import { interpretationHtml } from './analysis_interpretations.mjs';
 import { term, msg, opt, state as appState } from './app.js';
+import { emitUiEvent, registerUiStateProvider } from './ui_host.mjs';
 import {
   formatP,
   pStars as pStarsPure,
@@ -3615,6 +3616,11 @@ function paintResultView(data, method, labels, tab, host) {
   };
   ensureResultDialogs();
   updateResultToolbar();
+  emitUiEvent('analysis.result', {
+    analysisId: resultContext.analysisId || null,
+    method: resultContext.method || '',
+    recordIds: Array.isArray(resultContext.recordIds) ? resultContext.recordIds : null,
+  });
 }
 
 function clearResultContext() {
@@ -3880,8 +3886,8 @@ async function submitRerender(ui, ctx, payload) {
     delete ui.messageEl.dataset.code;
   }
   try {
-    const body = await ctx.host.app.api('/api/analysis/rerender', ctx.host.app.postOptions(payload));
-    const data = body && body.data;
+      const body = await ctx.host.app.api('/api/analysis/rerender', ctx.host.app.postOptions(payload));
+      const data = body && body.data;
     if (!data || !data.analysis_id) throw new Error(msg('analysis.graph.reason.no_analysis'));
     if (ui.dialog && ui.dialog.open) ui.dialog.close();
     const missingAuto = missingAutoGraphKeys(requestedAutoGraphKeys(payload), data);
@@ -4017,7 +4023,8 @@ function ensureResultDialogs() {
  * 调 ``/api/analysis/read`` 从磁盘读回（b-735：结果与图的磁盘身份）。异步——
  * ``onShow`` 不 await，标签切换不被阻塞；用 ``resultRenderSeq`` 防晚到覆盖。
  */
-export async function renderAnalysisResult(tab, host) {
+export async function renderAnalysisResult(tab, host, options) {
+  const force = Boolean(options && options.force);
   const body = byId('analysis-result-body');
   if (!body) return;
   const title = byId('analysis-result-title');
@@ -4039,7 +4046,7 @@ export async function renderAnalysisResult(tab, host) {
     entry && entry.data && Array.isArray(entry.data.figure_names)
       && entry.data.figure_names.length && !entry.data.figures,
   );
-  if (entry && !needsDiskFigures
+  if (!force && entry && !needsDiskFigures
       && (!analysisId || !entry.analysisId || entry.analysisId === analysisId)) {
     paintResultView(entry.data, entry.method, labels, tab, host);
     return;
@@ -4247,9 +4254,9 @@ async function runAnalysis(host) {
   if (openButton) openButton.disabled = true;
   setMessage(host, msg('analysis.l1625_0'));
   try {
-    const body = await app.api('/api/analysis/run', app.postOptions(payload));
-    const data = (body && body.data) || {};
-    openResultTab(host, method, payload.record_ids, data);
+      const body = await app.api('/api/analysis/run', app.postOptions(payload));
+      const data = (body && body.data) || {};
+      openResultTab(host, method, payload.record_ids, data);
     loadHistory(host);  // 刚落盘一条：刷新历史列表（不阻塞结果页）
     setMessage(
       host,
@@ -4413,6 +4420,35 @@ function ensure(host) {
   return true;
 }
 
+/** b-1185：分析产物在磁盘上变化后清空内存结果缓存，强制下次从磁盘重读。 */
+export function clearAnalysisResultStore() {
+  resultStore.clear();
+}
+
+/** b-1185：分析页（数据表 / 参数对话框）是否有用户正在编辑的草稿。 */
+export function hasAnalysisDraft() {
+  const active = document.activeElement;
+  if (active && active.closest && active.closest('#view-analysis')) {
+    const tag = (active.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || active.isContentEditable) {
+      return true;
+    }
+  }
+  const dialog = byId('analysis-dialog');
+  if (dialog && dialog.open) return true;
+  return false;
+}
+
+/** b-1185：只读跟随刷新——重拉分析历史列表。 */
+export function refreshAnalysisHistory(host) {
+  return loadHistory(host);
+}
+
+/** b-1185：只读跟随刷新——重拉可选实验记录列表。 */
+export function refreshAnalysisRecords(host) {
+  return loadRecords(host);
+}
+
 export function renderAnalysisView(host) {
   if (!ensure(host)) return;
   const nextExp = host.app.state.exp || null;
@@ -4436,3 +4472,92 @@ export function renderAnalysisView(host) {
   renderDataTable(host);
   loadHistory(host);
 }
+
+/* b-1187：向宿主 UI 状态 hook 提供分析页上下文、参数对话框草稿实际值与结果缓存摘要。 */
+registerUiStateProvider('analysis', () => {
+  const dialog = byId('analysis-dialog');
+  const table = activeTable();
+  let dialogDomValues = {};
+  if (dialog && typeof dialog.querySelectorAll === 'function') {
+    try {
+      dialog.querySelectorAll('[data-dialog-key]').forEach((el) => {
+        const key = el.dataset ? el.dataset.dialogKey : '';
+        if (!key) return;
+        if (el.type === 'checkbox') dialogDomValues[key] = Boolean(el.checked);
+        else dialogDomValues[key] = el.value;
+      });
+    } catch (_) {
+      dialogDomValues = {};
+    }
+  }
+  const tables = (state.tables || []).map((item) => ({
+    id: item.id,
+    title: item.title || '',
+    shape: item.shape || '',
+    series: item.series || '',
+    seriesByKind: item.seriesByKind ? { ...item.seriesByKind } : null,
+    selected: item.selected ? Array.from(item.selected) : [],
+    update: item.update == null ? null : Number(item.update),
+    hasData: Boolean(item.data),
+    message: item.message || '',
+  }));
+  const resultCache = [];
+  try {
+    resultStore.forEach((entry, key) => {
+      resultCache.push({
+        key,
+        method: entry.method || '',
+        recordIds: Array.isArray(entry.recordIds) ? entry.recordIds.slice() : [],
+        analysisId: entry.analysisId || null,
+        figureNames: entry.data && Array.isArray(entry.data.figure_names)
+          ? entry.data.figure_names.slice() : [],
+      });
+    });
+  } catch (_) {
+    /* ignore */
+  }
+  const params = { ...(state.dialogValues || {}), ...dialogDomValues };
+  return {
+    analysis: {
+      exp: state.exp || null,
+      method: state.method || '',
+      mcQuestion: state.mcQuestion || '',
+      equalVar: Boolean(state.equalVar),
+      paramTab: state.paramTab || 'design',
+      methodsLoaded: Boolean(state.methodsLoaded),
+      availableMethods: (state.availableMethods || []).map((item) => item.key || item),
+      recentMethods: (state.recentMethods || []).slice(),
+      termsOpen: Boolean(state.termsOpen),
+      collapsedGroups: { ...(state.collapsedGroups || {}) },
+      dialogOpen: Boolean(dialog && dialog.open),
+      dialogValues: { ...(state.dialogValues || {}) },
+      dialogTouched: { ...(state.dialogTouched || {}) },
+      tables,
+      activeTable: state.activeTable || 0,
+      activeTableId: table ? table.id : null,
+      activeTableShape: table ? table.shape : null,
+      activeTableSelection: table && table.selected ? Array.from(table.selected) : [],
+      records: (state.records || []).map((item) => ({
+        record_id: item.record_id || null,
+        summary: item.summary || '',
+        kind: item.kind || '',
+      })),
+      analysisId: state.analysisId || null,
+      analysisRecordIds: Array.isArray(state.analysisRecordIds)
+        ? state.analysisRecordIds.slice() : null,
+      resultCache,
+    },
+    drafts: {
+      analysis: {
+        method: state.method || '',
+        params,
+        touched: { ...(state.dialogTouched || {}) },
+        dialogOpen: Boolean(dialog && dialog.open),
+        tables: tables.map((item) => ({
+          id: item.id, shape: item.shape, series: item.series, selected: item.selected,
+        })),
+        records: (state.records || []).map((item) => item.record_id || null),
+      },
+    },
+  };
+});

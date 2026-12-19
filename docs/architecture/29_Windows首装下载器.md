@@ -1,5 +1,43 @@
 # 29 · Windows 首装下载器
 
+> **2026-12-20 · v1.15｜b-1192：验收层修复 + 卡住/阻塞修复 + 依赖扫描选择对齐（发布号仍 1.5.0，未发布）。**
+> ① 验收层：`_probe_r_packages` 不再把 Rscript 超时/启动异常/非零退出吞成「5 个包全缺 + detail 空」，
+> 改为抛出明确 `InstallerError`（区分探针失败与包缺失）；探针以可加载性为真值并显式绑定私有库
+> `lib.loc`（`find.package` 路径必须位于私有库、清掉用户 `R_LIBS*`）；`_install_drc_to_library`
+> 探针报 missing 时删除对应包目录与 `00LOCK*` 锁目录强制重装，安装 `rc==0` 后仍须可加载才算成功；
+> `_write_r_shim` 改按系统 ANSI 代码页（`mbcs`，必要时 8.3 短路径）写 `.cmd`，修复中文库路径
+> 被 cmd.exe 误读导致 `R_LIBS` 破坏（真实 Rscript 验证通过）。② 健壮性/卡住：R 包安装按 CRAN
+> 镜像捕获超时/非零退出并切换备用镜像、超时保留已输出内容、超时/取消杀本次启动的 PID 进程树
+> （Windows `taskkill /T /F`）、安装期间心跳日志；下载增加连续无字节增长停滞超时 + `fetch_manifest`
+> 支持取消；zip 解包改 staging + 失败回滚，tar 解包失败清理半解包目录，`mklink` 显式 30s 超时/可取消
+> 并降级复制；skill 非核心失败改用 `InstallerNonFatalError` 与核心失败区分；GUI 错误/完成弹窗带
+> `parent` 与明确「请点关闭」文案、`drain` 包 try/except/finally 保证重调度、运行中关窗确认并取消
+> 等待 worker 退出清理、依赖扫描不再阻塞主线程（`app.after` 轮询/120s 超时提示）、探活超时与
+> 不可用原因分开记录日志。③ 依赖扫描选择对齐：`adapters/dependency_probe.py` 抽出共享纯函数
+> `resolve_selection` / `dedupe_candidates` / `normalize_choice` / `choice_to_preference` 与
+> provider/kind 注册接口；下载器三态（`auto` / `reuse:<exe>` / `download`）、读 `settings.json`
+> 预填、按来源分组去重（同一 R 的 `bin/x64` 与 `bin` 去重）、显示当前/生效说明、扫描为空/模块
+> 缺失明确提示并默认下载官方；显式下载偏好写 `installer.json` 的
+> `dependencies.mode = {python, r}`（`settings.json` schema 仍只存路径或 `null`，运行时消费不变）；
+> 设置页服务端返回去重候选、共享分组与 `resolved`，前端用同口径去重/分组/生效方式并展示空候选
+> 提示。④ 测试：新增 `tests/tools/test_win_installer_b1192.py` /
+> `test_win_installer_b1192_e2e.py`（隔离 `--yes` 端到端 + 真实 Rscript 中文 shim），更新既有
+> 测试、`tests/ui/test_dependencies_settings.py` 与 `dependencies_settings_check.mjs`；doc 13/16/17
+> 与 25 §8 同步，`docs/插件制作指南.md` §9.2.3 补 `plugin_state_lock` 建目录/`state.lock` 说明。
+> 发布准备仍暂缓。
+>
+> **2026-12-19 · v1.14｜b-1187：发布号仍 1.5.0（插件化增量，未另定新号）。** 新增内置插件
+> `live-follow` / `ui-inspector`（含 Windows 窗口截图脚本 `window_capture.ps1`，纯 PowerShell +
+> .NET，无新依赖；截图显式 `toxlib ui screenshot --out ...`，不写安装目录）；Windows 首装下载器 /
+> 更新流程逻辑未改；四处版本真源维持 1.5.0；发布准备继续暂缓。
+>
+> **2026-12-19 · v1.13｜b-1185：发布号 1.5.0 同步。** 本批为 y 级功能更新（只读实时跟随 + 任务
+> 进度），Windows 首装下载器与更新流程逻辑未改（任务状态只落项目内 `.toxlocal/task-status/`，
+> 不改安装 / 更新语义）；四处真源同步 1.5.0；发布准备（staging / 安装器重建 / 双跑核验）按用户
+> 2026-12-19 新指示暂缓，由后续发布批执行。1.5.0 升级矩阵：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4
+> 可在软件内更新到 1.5.0；1.3.0 沿用 1.4.3 起 legacy swap 兼容口径（旧 helper 一次软件内升级或
+> 运行 1.5.0 安装器）；1.2.x 及更早未验证，请用 1.5.0 安装器。
+>
 > **2026-12-19 · v1.12｜b-1181：发布号 1.4.4 同步。** 本批只改文档校正与小 CLI 出口
 > （`plate export svg` / `analysis export` / `feedback`），Windows 首装下载器与更新流程逻辑
 > 未改；四处真源同步 1.4.4，安装器随版本号重建并核验 PE FileVersion/ProductVersion=1.4.4 与
@@ -239,10 +277,10 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 |---|---|---|---|
 | 1/6 安装包 | 读 `<source>/versions.json` → 选 windows/x64 → 下载 → 校验 size + sha256 → zip 路径预检 → 解包 | `<root>`（源码树） | 退 1 |
 | 2/6 Python | 下载（或从 `--python-archive` / 缓存复用校验通过的）python-build-standalone **Windows x64** `install_only_stripped.tar.gz`（版本化多源 + 大小/sha256 校验）→ 解到 `<root>\.python` → `uv venv` → `uv pip install -e .[analysis] pywebview==6.2.1`（TUNA→aliyun）→ `import webview,numpy,matplotlib` 自检 | `<root>\.python`、`<root>\.venv` | 退 1 |
-| 3/6 R+目标包 | CRAN 官方 `R-4.6.2-win.exe`（R_INSTALLER_MD5 校验）静默 `/VERYSILENT /CURRENTUSER /DIR="<root>\r_portable" /COMPONENTS="main,x64" /NORESTART`；`install.packages(c("drc","lme4","pbkrtest","lmerTest","emmeans"), lib="<root>/r_portable/library", repos=…, dependencies=c("Depends","Imports","LinkingTo"))`（只装缺失的目标包） | `<root>\r_portable`，目标包进 R **自带 library** | 退 1 |
+| 3/6 R+目标包 | CRAN 官方 `R-4.6.2-win.exe`（R_INSTALLER_MD5 校验）静默 `/VERYSILENT /CURRENTUSER /DIR="<root>\r_portable" /COMPONENTS="main,x64" /NORESTART`；b-1192：`_install_drc_to_library` 先以显式私有库探针判定缺失/不可加载包（删损坏目录与 `00LOCK*`），`install.packages(c(...missing), lib="<root>/r_portable/library", repos=…)`；按 CRAN 镜像捕获超时切备用镜像（杀进程树 + 心跳），`rc==0` 后仍须探针可加载才算成功 | `<root>\r_portable`，目标包进 R **自带 library**；复用外部 R 时进 `<数据根>\r_portable\library` + `R_LIBS` shim | 退 1 |
 | 4/6 薄壳 | 把预构建的 onedir 产物**摊平**到安装根：`<root>\toxlib.exe` + `<root>\_internal\` + 根级 `<root>\installdir.txt`（b-1120 A1，与 `<root>\uninstaller.exe` 同级）；清旧布局 `<root>\toxlib\` 子目录，旧单文件残留由新产物原地覆盖（不先删） | `<root>\toxlib.exe`、`<root>\_internal\`、`<root>\installdir.txt` | 退 1 |
 | 5/6 CLI | Windows 不需要 shell shim，直接用 `<root>\.venv\Scripts\toxlib.exe` | 同上 | 退 1 |
-| 6/6 skill | 复制 `<root>\tools\mac\skill\toxlib` → 共享源 `%USERPROFILE%\.toxlib\skill-source\toxlib`；项目级用 **junction（`mklink /J`）或复制** | 共享源 + `<项目>\.claude\skills\toxlib` | 记失败，整体退 1 |
+| 6/6 skill | 复制 `<root>\tools\mac\skill\toxlib` → 共享源 `%USERPROFILE%\.toxlib\skill-source\toxlib`；项目级用 **junction（`mklink /J`，30s 超时可取消）或复制** | 共享源 + `<项目>\.claude\skills\toxlib` | 记失败，核心安装已完成并报 `InstallerNonFatalError`（整体退 1，文案区分非核心失败） |
 
 ### 4.1 复用已有安装（b-1074 补充）
 
@@ -259,7 +297,10 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
   复制卸载器。
 - 部分缺失/损坏：只补缺的部分——例如 R 可用但缺某个目标包（drc 或 lmerTest/emmeans 等）
   时跳过 R 安装器下载，只对缺失包跑 `install.packages`（幂等，已装包目录不重装）；
-  venv 探活失败时重建 `.venv`；PBS 运行时探活失败才重新下载解包。
+  **b-1192：跳过与否以探针可加载性为准（不再以 `is_dir()` 为准）**，探针报 missing 的
+  包目录（含损坏目录与 `00LOCK*` 锁目录）先删除再强装，安装 `rc==0` 后仍须探针全部可加载；
+  venv 探活失败时重建 `.venv`；PBS 运行时探活失败才重新下载解包。探活失败（超时/启动异常/
+  非零退出）按原因写 `probe_errors` 并进日志，不再折算成包缺失。
 - 不改版本硬点（`INSTALLER_VERSION` 保持 1.2.2，发布准备另批处理）。
 
 **另外必须写 `%USERPROFILE%\.toxlib\installer.json`**（`source` / `install_dir` / `version` /
@@ -286,9 +327,13 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
   `adapters/analysis/r_engine.py` 探测 drc 时**不设 `R_LIBS`**（`_probe_drc` 直接跑
   `Rscript --vanilla probe_drc.R`），装私有 library 会「加载不到 drc」。Rscript 候选路径
   正是 `executable_dir()/r_portable/bin/x64/Rscript.exe`。
-- **只装缺失包**（b-1140）：`_install_drc_to_library` 逐包看 `library/<包>` 是否已存在，
-  已全在则跳过；部分缺失时 `install.packages` 只传缺失包名（幂等，不重装全量），装完逐包
-  `requireNamespace` + `packageVersion` 验收（任一缺失报错）。
+- **只装缺失包**（b-1140；b-1192 起以探针为真值）：`_install_drc_to_library` 以
+  `_probe_r_packages(library=<私有库>)` 判缺失/不可加载（R 代码显式 `.libPaths(c(lib, ...))` +
+  `find.package` 路径必须位于私有库，子进程环境清掉用户 `R_LIBS/R_LIBS_USER/R_LIBS_SITE`），
+  对缺失包删除对应目录与 `00LOCK*` 后 `install.packages` 只传缺失包名；
+  `rc==0` 后仍要再次探针全部可加载才算成功，否则按失败切下一个 CRAN 镜像（超时/非零退出
+  同样切镜像，超时杀进程树并保留已输出内容，安装中每 30s 输出心跳日志）。探针本身超时/
+  启动异常/非零退出抛 `InstallerError`（「R 包探针失败…」），不再伪装成「5 个包全缺」。
 - `install.packages` 的 `dependencies` **只取 `c("Depends","Imports","LinkingTo")`，不要
   `TRUE`**——后者会多拉 Suggests（本仓 b-596 实测 +52 包 / +220.80MiB）。闭包规模：
   `drc 4.0-0` 闭包 73 包已含 `lme4 2.1-0` + `pbkrtest 0.5.5`，再加 `lmerTest 3.2-1` +
@@ -338,7 +383,9 @@ python-build-standalone 包同样先用 `tar -tzf` 列表做同一套检查，�
 - `--help` → 0；`--version` → 0；
 - 未知参数 / 多余位置参数 → 2（argparse）；
 - 任何安装步骤失败 → 1，打印中文 `[FAIL] …`，**不甩 traceback**；
-- skill 步骤有冲突 → 配置已写，但整体退 1（与 Mac 一致）。
+- skill 步骤有冲突 → 配置已写，但整体退 1；b-1192 起抛出 `InstallerNonFatalError`，CLI 打印
+  `[WARN] 核心安装已完成…非核心步骤失败：skill 链接…`，GUI 状态为「安装完成（非核心步骤有
+  失败）」并以警告框提示，与核心安装失败（`[FAIL]` / 安装失败）区分。
 
 ## 9. 构建
 
@@ -410,13 +457,27 @@ b-936（GUI 向导化：打开不再自动开装）补充验证（2026-12-13，�
 - **控制台窗口**（见 §2）：exe 用 `--windowed` 构建（GUI 子系统），Windows 不分配控制台，
   双击不会出现黑框；stdout 可能为 `None`，由启动期 `AttachConsole` 兜底 + `--log-file`
   （默认 `<安装根>\install.log`）承载进度输出，无控制台时 `--help` 显示在 tkinter 窗口里。
-- **取消可中断（b-1074）**：点取消后立即中断当前下载（分块循环检查取消并删除 `.part`
-  临时文件）、zip 解压（清理半写文件）、tar 解包（终止 tar 子进程并清理半解包目录）与
-  长命令（`uv venv` / `uv pip` / R 安装器 / `Rscript install.packages` / `mklink` 等用
-  `Popen` + 轮询取消，取消时终止子进程）；取消后步间不再继续。网络 connect 阶段受 20s
-  短超时约束、read 阶段受 120s 超时约束（等待连接时最长约 20s 才能响应取消）。向导化
-  后仍是同一语义（b-936）：未点「开始安装」就关窗则什么都不发生；取消按钮文案已改为
-  「立即中断当前下载 / 安装并清理临时文件」。
+- **取消可中断（b-1074；b-1192 强化）**：点取消后立即中断当前下载（分块循环检查取消并删除
+  `.part` 临时文件）、zip 解压（staging 解包，失败/取消清理 staging 并回滚已落位文件）、tar
+  解包（终止 tar 子进程并清理半解包目录）与长命令（`uv venv` / `uv pip` / R 安装器 /
+  `Rscript install.packages` / `mklink` 等用 `Popen` + 轮询取消，超时/取消时 Windows 以
+  `taskkill /PID <pid> /T /F` 杀本次启动的整棵进程树并尽量回收已输出内容）；取消后步间
+  不再继续。网络 connect 阶段受 20s 短超时约束、read 阶段受 120s 超时约束；b-1192 增加
+  下载总停滞超时（默认 120s 无字节增长，`TOXLIB_DOWNLOAD_STALL_TIMEOUT` 可覆盖），停滞按
+  超时重试/切镜像；`fetch_manifest` 同样响应取消。向导化后仍是同一语义（b-936）：未点
+  「开始安装」就关窗则什么都不发生；取消按钮文案「立即中断当前下载 / 安装并清理临时文件」；
+  运行中点窗口关闭会先确认并置取消位、等待后台 worker 退出清理后再销毁窗口。
+- **R 复用 shim 编码（b-1192）**：复用了外部 R 时 `<数据根>\r_portable\bin\x64\Rscript.cmd`
+  按系统 ANSI 代码页（`mbcs`）写入（非 ASCII 路径优先 8.3 短路径，失败再按系统代码页），
+  不再用 UTF-8 写 `.cmd`（cmd.exe 按 GBK 等代码页读取会破坏中文库路径的 `R_LIBS`）；运行侧
+  `r_engine` / `updater` 的 shim 路径与 `R_LIBS` 消费口径不变。已用真实 Rscript 验证中文路径
+  下 `R_LIBS` 与 `.libPaths()`。
+- **依赖选择持久化（b-1192）**：`settings.json` 的 `dependencies.python/r` 仍只接受可执行
+  路径或 `null`（`null` = 自动；运行时 `r_engine` / `ToxlibLauncher` / `updater` 消费语义
+  不变）；GUI 预填同时读 `installer.json` 的 `dependencies.mode = {"python": "auto"|
+  "download"|"reuse", "r": ...}`，用于区分「用户显式下载官方」与「自动扫描无候选后下载」。
+  `installer.json` 除原有 `dependencies.{python,r}` 详单外新增 `dependencies.mode`，旧读侧
+  忽略未知键即可兼容。
 - **R 安装器上游只发布 MD5**（b-1074）：CRAN 官方校验文件是 `md5sum.R-4.6.2.txt`，
   没有公开 sha256；当前 pin 官方 MD5 并在下载后校验。若后续 CRAN 发布 sha256，再补常量
   并同时校验。
@@ -461,6 +522,9 @@ b-936（GUI 向导化：打开不再自动开装）补充验证（2026-12-13，�
 1.4.0 / 1.4.1 / 1.4.2 可在软件内更新到 1.4.3；1.3.0 用户可在 1.4.3 发布后由旧 helper 一次
 软件内升级或运行 1.4.3 安装器；1.2.x 及更早未验证请用 1.4.3 安装器。1.4.2 更新说明中
 「已装 1.4.0 及更早版本的机器也可通过软件内更新升级」的表述以本版口径为准。
+**1.5.0 升级矩阵**：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4 可在软件内更新到 1.5.0；1.3.0 沿用上述
+legacy swap 兼容口径（旧 helper 一次软件内升级或运行 1.5.0 安装器）；1.2.x 及更早未验证，
+请用 1.5.0 安装器安装或覆盖。发布准备（staging / 安装器重建 / 双跑）按用户 2026-12-19 要求暂缓。
 **1.4.4 升级矩阵**：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 可在软件内更新到 1.4.4；1.3.0 沿用上述
 legacy swap 兼容口径（旧 helper 一次软件内升级或运行 1.4.4 安装器）；1.2.x 及更早未验证，
 请用 1.4.4 安装器安装或覆盖。
@@ -688,10 +752,12 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   `--download-python` / `--download-r`。
 - **落盘**：`installer.json` 记录 `dependencies`（mode/executable/version/source、
   R 的 real/shim/library）与 `python` / `rscript` / `r_shim`、`scan_root`、
-  `project_roots`；运行时 `settings.json` 合并写入 `dependencies.python` /
-  `dependencies.r`（不覆盖其它键；R 写 shim 路径），`r_engine` 优先读取
-  `settings.dependencies.r` 并把私有库塞进 `R_LIBS`；`ToxlibLauncher` 在 `.venv` 缺失时
-  回退到设置页选择 / 内置 `.python`。
+  `project_roots`；b-1192 起 `dependencies.mode = {"python": "auto"|"download"|"reuse",
+  "r": ...}` 记录显式偏好，供下次 GUI 预填（区分显式下载官方与自动）。运行时
+  `settings.json` 合并写入 `dependencies.python` / `dependencies.r`（路径或 `null`，
+  不覆盖其它键；R 写 shim 路径；b-1192 不向 settings 写 preference/mode），`r_engine`
+  优先读取 `settings.dependencies.r` 并把私有库塞进 `R_LIBS`；`ToxlibLauncher` 在
+  `.venv` 缺失时回退到设置页选择 / 内置 `.python`。
 - **skill 项目扫描（对齐 Mac）**：`PROJECT_MARKERS = .git / study.toxproj / .claude`，
   从扫描根（默认用户主目录，GUI 可改）广度优先最多 2 层，跳过隐藏目录与 `SCAN_SKIP_NAMES`；
   勾选项目后建 `<项目>/.claude/skills/toxlib` junction（失败回退 copytree 并提示）；探测
@@ -699,7 +765,81 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   `.opencode/skills`、`.continue/skills` 只读列出不建链。CLI：`--scan-root`、
   `--scan-projects [--json]`。
 
+## 15. b-1192：验收层 / 健壮性 / 依赖扫描选择对齐
+
+### 15.1 验收层（R 包验收失败 / 卡住根因修复）
+
+- `_probe_r_packages(rscript, library=None, ...)`：探针超时/启动异常/非零退出一律抛
+  `InstallerError("R 包探针失败…")`，保留原错误（含超时秒数与命令）与输出尾；只有探针
+  成功执行后才按版本表判缺失。`detect_existing_environment` 捕获后写
+  `probe_errors` 并记日志（区分探针超时/不可用与包缺失）；`step_r` 让它上抛为明确失败，
+  不再伪装成「缺 5 个包 + 空 detail」。
+- 探针隔离：`library` 给出时探针 R 代码执行 `.libPaths(c(lib, .libPaths()))`，并用
+  `find.package(p)` 归一化路径前缀断言位于私有库；子进程 env 去掉
+  `R_LIBS/R_LIBS_USER/R_LIBS_SITE`。
+- 以探针可加载性为真值：`_install_drc_to_library` 不再 `is_dir()` 存在即跳过；missing
+  包删除目标目录与 `library/00LOCK*` 后强装；安装 `rc==0` 后再次探针仍缺/不可加载则
+  记失败并切换下一个 CRAN 镜像。`step_r` 跳过决策改与 `detect_existing_environment`
+  的 `r_packages_ok` 同口径。
+- `_write_r_shim`：Windows `.cmd` 先尝试 8.3 短路径消除非 ASCII，再按系统 ANSI 代码页
+  （`mbcs`）写字节（不再 UTF-8）；真实 Rscript 验证中文路径 `R_LIBS`/`.libPaths()` 正确。
+  非 Windows 仍写 UTF-8 sh shim。
+
+### 15.2 卡住与其他阻塞
+
+- 子进程：`_run_cancellable` 增加心跳回调；超时/取消终止本次启动的进程树（Windows
+  `taskkill /PID <pid> /T /F`，POSIX 进程组），并尽量回收超时前已输出内容附在错误里。
+  `_run_capture` / `_run` 透传 `heartbeat_interval` / `heartbeat_fn`。
+- R 包安装：按 CRAN 镜像捕获 `InstallerError`（超时/启动失败）并尝试下一镜像；安装期间
+  每 30s 心跳日志。
+- 下载：`_download_chunked` 增加 `stall_timeout`（默认 `DOWNLOAD_STALL_TIMEOUT=120s`，
+  `TOXLIB_DOWNLOAD_STALL_TIMEOUT` 覆盖；socket 读超时也压到不超过它），连续无字节增长抛
+  可重试 `TimeoutError` 并切镜像；`fetch_manifest(..., cancel_event=...)` 响应取消。
+- 解包/收尾：`extract_zip` 先解到同级 staging、完整成功后再逐文件落位（覆盖前备份，失败
+  回滚并清理 staging/backup）；`extract_tar_gz` 失败清理半解包目录；`mklink /J` 显式 30s
+  超时并可取消，超时/失败降级复制；`_create_desktop_shortcut` PowerShell 走可取消路径。
+- skill 非核心失败：`run_steps` 写完 installer.json / settings.json / 卸载器后抛
+  `InstallerNonFatalError`（文案明确核心已就位）；CLI `[WARN]`，GUI 单独警告状态。
+- GUI：错误/完成弹窗带 `parent=app` 与「安装失败/完成，请点关闭退出」提示；`drain`
+  try/except/finally 保证重调度；运行中关窗确认→置取消→等待 worker 退出（最多 30s）→
+  销毁；依赖扫描不再在 start 里阻塞：未完成时登记 `pending_start` 并用 `app.after` 轮询，
+  120s 超时提示；扫描为空/模块缺失明确提示并默认下载官方；探活超时与不可用原因写
+  `probe_errors` 与日志。
+
+### 15.3 依赖扫描与选择对齐（设置页 / 下载器共用契约）
+
+- 共享契约（`adapters/dependency_probe.py`，纯标准库、不 import adapters.ui/core，安装器
+  按文件路径加载）：`resolve_selection(kind, choice, candidates)`（三态 `auto` /
+  `download` / `reuse:<路径>`，兼容 `reuse::<路径>`）、`dedupe_candidates`（同一 R 安装
+  `bin/x64/Rscript.exe` 与 `bin/Rscript.exe` 去重）、`group_by_source`、`normalize_choice`、
+  `choice_to_preference`，以及 `register_provider / get_provider / list_providers` provider
+  描述注册（内置 `python` / `r`，本批不扩 R 包 / uv / 外部工具）。
+- 下载器 GUI：三态单选（自动选择 / 按来源分组的适用候选 / 下载官方），不适用候选灰显并
+  显示 reason；启动时只读读取 `settings.json`（尊重 `TOXLIB_SETTINGS`）与
+  `installer.json` 预填当前选择；显示当前保存与「生效：复用…/下载官方依赖」；扫描为空或
+  探测模块缺失时提示并默认下载官方；可重新扫描且不阻塞主线程。
+- 设置页：`server.py` 返回去重后的候选、`groups`（共享分组）、`resolved`（共享选择解析）、
+  `scan_error` / `module_missing`；`settings.js` 用同口径去重/分组/解析并展示生效方式与
+  空候选提示；`settings.py` 校验仍只接受存在且适用的路径或 `null`（API/输出向后兼容）。
+- 偏好持久化：`installer.json` 的 `dependencies.mode` 记录 `auto`/`download`/`reuse`；
+  `settings.json` 仍写 `dependencies.python/r` 路径或 `null`，运行时消费不变。
+
 ## 变更日志
+- **2026-12-20 · v1.15（b-1192）**：验收层（探针异常不吞 / 探针私有库隔离 / 损坏包目录与
+  `00LOCK*` 强制重装 / 安装后须可加载 / 中文路径 ANSI shim）、健壮性（R 安装超时切镜像 +
+  杀进程树 + 心跳、下载停滞超时与 manifest 取消、zip staging 回滚、tar 清理、mklink 超时
+  取消、skill 非核心失败区分、GUI 弹窗/drain/关窗取消/非阻塞扫描）、依赖扫描选择对齐
+  （dependency_probe 共享纯函数与 provider 接口、三态选择、预填、去重分组、偏好持久化、
+  设置页共用）；新增/更新测试与隔离 `--yes` 端到端；发布号仍 1.5.0。
+- **2026-12-19 · v1.14（b-1187）**：发布号维持 1.5.0；新增插件 `live-follow` / `ui-inspector`
+  与 Windows 窗口截图实现（PowerShell System.Drawing + user32 PrintWindow/DWM，DPI-aware），安装
+  器 / 下载器逻辑未改；发布准备仍暂缓。影响面：docs 29。
+
+
+
+- 2026-12-19（b-1185）：发布号 1.4.4 → 1.5.0 同步（`INSTALLER_VERSION` 与四处真源），
+  下载器逻辑未改；本批为只读实时跟随 + 任务进度（y 涨），补 1.5.0 升级矩阵；发布准备
+  （staging / 安装器重建 / 双跑核验）按用户要求暂缓，由后续发布批执行。
 
 - 2026-12-19（b-1181）：发布号 1.4.3 → 1.4.4 同步（`INSTALLER_VERSION` 与四处真源），
   下载器逻辑未改；补充 1.4.4 升级矩阵；随 1.4.4 重建 Windows 安装器并核验 PE

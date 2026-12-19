@@ -12,7 +12,20 @@ import * as exposureView from './exposure.js';
 import * as acuteView from './acute.js';
 import * as qpcrView from './qpcr.js';
 import * as rnaView from './rna.js';
-import { renderRecordsView } from './records.js';
+import { renderRecordsView, hasRecordsDraft, refreshRecordsList } from './records.js';
+import {
+  emitUiEvent,
+  installUiHostObservers,
+  registerUiStateProvider,
+  registerViewRefresher,
+} from './ui_host.mjs';
+import {
+  hasAnalysisDraft,
+  clearAnalysisResultStore,
+  refreshAnalysisHistory,
+  refreshAnalysisRecords,
+  renderAnalysisResult,
+} from './analysis.js';
 import { fillUnitOptions, mountUnitField } from './unit_field.js';
 import { buildForest, filterTree, renderTree, defaultExpanded, treePrefix, projectNodeId, currentTreeNodeId } from './tree.js';
 import {
@@ -276,6 +289,11 @@ function renderTabs() {
     }
     button.addEventListener('click', () => activateTab(tab.id));
     box.appendChild(button);
+  });
+  emitUiEvent('tabs.changed', {
+    activeTabId: shell.activeTabId || null,
+    count: shell.tabs.length,
+    tabs: shell.tabs.map((tab) => ({ id: tab.id, view: tab.view, key: tab.key || null })),
   });
 }
 
@@ -644,6 +662,11 @@ function renderPluginView(desc, tab) {
 
 export function onViewShown(view, tab) {
   shell.activeView = view;
+  emitUiEvent('view.changed', {
+    view,
+    activeTabId: shell.activeTabId || null,
+    tab: tab ? { id: tab.id || null, view: tab.view || view, key: tab.key || null } : null,
+  });
   const desc = hasView(view) ? getView(view) : null;
   if (desc && isBuiltinView(desc.id)) {
     if (desc.onShow) desc.onShow(tab, viewHost());
@@ -898,6 +921,7 @@ async function closeProject() {
   renderRightAssets();
   setLocked(false);
   refreshRunsList();
+  emitUiEvent('project.changed', { project: null });
   app.showErrorSummary('');
   await showWelcome();
   app.notify(app.msg('shell.l603_0'));
@@ -962,6 +986,7 @@ async function applyProject(data) {
   markSaved();
   updateStatus();
   applyMenuContext();
+  emitUiEvent('project.changed', { project: app.state.project });
 }
 
 async function restoreEditor() {
@@ -6482,6 +6507,318 @@ function bindShellEvents() {
   }
 }
 
+/* ---------------- 宿主 UI 状态 / 刷新 hook（b-1187，E2） ----------------
+ * 插件经 plugin_api.mjs 调用 getUiState / subscribeUiEvents / refreshView /
+ * refreshCurrentView。私有 render/refresh 在此收敛为公开刷新接口（带 seq 防乱序，
+ * 由 ui_host.mjs 串行化）；UI 状态 provider 汇总视图 / 标签 / 对话框 / 布局 /
+ * 编辑态标记与未保存草稿实际值。实时连接与提示条 UI 由 live-follow 插件自建。
+ */
+let uiHostObserversInstalled = false;
+
+function activeTabForView(view) {
+  const target = String(view || '');
+  return (
+    shell.tabs.find((item) => item.id === shell.activeTabId && (!target || item.view === target))
+    || shell.tabs.find((item) => item.view === target)
+    || null
+  );
+}
+
+const VIEW_AREA_AFFINITY = {
+  board: ['board', 'design', 'tree'],
+  overview: ['design', 'board', 'runs', 'records', 'tree'],
+  design: ['design', 'tree'],
+  records: ['records', 'tree'],
+  analysis: ['analysis', 'records', 'tree', 'design'],
+  'analysis-result': ['analysis'],
+  project: ['tree', 'library'],
+  run: ['runs'],
+  reagents: ['library', 'tree'],
+  entities: ['library', 'tree'],
+  trash: ['tree', 'records', 'analysis', 'board', 'design', 'runs'],
+  assets: ['tree'],
+};
+
+const viewRefreshSeq = new Map();
+
+/** 公开刷新某个视图（带 seq 防乱序；实际串行化由 ui_host.refreshView 完成）。 */
+async function performViewRefresh(view, options = {}) {
+  const target = String(view || shell.activeView || '');
+  if (!target) return { view: target, refreshed: false };
+  const force = Boolean(options && options.force);
+  const seq = (viewRefreshSeq.get(target) || 0) + 1;
+  viewRefreshSeq.set(target, seq);
+  const tab = activeTabForView(target);
+  const host = viewHost();
+  if (target === 'project') {
+    await renderProject({ force });
+  } else if (target === 'design') {
+    if (force) {
+      clearTimeout(designAutosaveTimer);
+      designAutosaveTimer = null;
+    }
+    shell.designDetail = null;
+    await renderDesign();
+  } else if (target === 'board') {
+    await app.refreshBoard();
+  } else if (target === 'records') {
+    await refreshRecordsList(host);
+  } else if (target === 'analysis') {
+    await Promise.all([refreshAnalysisRecords(host), refreshAnalysisHistory(host)]);
+  } else if (target === 'analysis-result') {
+    clearAnalysisResultStore();
+    if (tab) await renderAnalysisResult(tab, host, { force: true });
+  } else if (target === 'overview') {
+    shell.overviewDetail = null;
+    await renderOverview();
+  } else if (target === 'run') {
+    if (tab) renderRunDetail(tab);
+  } else if (target === 'reagents') {
+    await renderReagentList();
+  } else if (target === 'entities') {
+    await app.loadEntities();
+  } else if (target === 'trash') {
+    await renderTrashList();
+  } else if (target === 'assets') {
+    await renderAssetList();
+  } else {
+    const desc = hasView(target) ? getView(target) : null;
+    if (desc && typeof desc.onShow === 'function') await desc.onShow(tab, host);
+  }
+  return { view: target, seq, refreshed: viewRefreshSeq.get(target) === seq };
+}
+
+/** 宿主注册给 ui_host 的刷新回调：view = 指定视图；current = 按 areas 刷新数据与当前视图。 */
+async function hostRefresh(kind, viewId, options = {}) {
+  if (kind === 'view') return performViewRefresh(viewId, options || {});
+  if (!app.state.project) return { skipped: true, project: null };
+  const opts = options || {};
+  const areas = Array.isArray(opts.areas) ? Array.from(new Set(opts.areas.map(String))) : null;
+  if (!areas || areas.some((area) => ['tree', 'design', 'board', 'library'].includes(area))) {
+    await app.loadExperiments();
+    await refreshTree();
+  }
+  if (!areas || areas.includes('runs')) refreshRunsList();
+  if (opts.skipView) return { view: shell.activeView, viewSkipped: true, skipped: true };
+  const view = shell.activeView;
+  if (areas) {
+    const wanted = VIEW_AREA_AFFINITY[view];
+    if (!wanted || !wanted.some((area) => areas.includes(area))) {
+      return { view, skipped: true };
+    }
+  }
+  return performViewRefresh(view, { force: Boolean(opts.force) });
+}
+
+registerViewRefresher(hostRefresh);
+
+function focusInsideInput(selector) {
+  if (typeof document === 'undefined') return false;
+  const active = document.activeElement;
+  if (!active) return false;
+  const id = typeof selector === 'string' ? selector.replace(/^#/, '') : selector;
+  const host = typeof id === 'string' ? $(id) : id;
+  if (!host || !host.contains(active)) return false;
+  const tag = (active.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(active.isContentEditable);
+}
+
+function focusAnyInput() {
+  if (typeof document === 'undefined' || !document.activeElement) return false;
+  const active = document.activeElement;
+  if (active.isContentEditable) return true;
+  const tag = (active.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select';
+}
+
+function hasBlockingOverlay() {
+  if (typeof document === 'undefined') return false;
+  if (document.querySelector('dialog[open]')) return true;
+  return ['confirm-panel', 'copy-alias-panel', 'conflict-panel'].some((id) => {
+    const el = $(id);
+    return Boolean(el && !el.hidden);
+  });
+}
+
+function designIsEditing() {
+  if (designAutosaveTimer !== null || designSaveInFlight || designSaveQueued) return true;
+  return focusInsideInput('#design-content');
+}
+
+function boardIsEditing() {
+  const plateId = app.state.plate;
+  const selection = plateId && app.state.selections ? app.state.selections[plateId] : null;
+  const selected = selection && (selection.size !== undefined
+    ? selection.size
+    : (Array.isArray(selection) ? selection.length : 0));
+  if (selected) return true;
+  if (app.state.drag || app.state.pendingAssign || app.state.pendingPaste
+      || app.state.pendingCopyAlias || app.state.segmentEdit) return true;
+  return focusInsideInput('#view-board');
+}
+
+function openDialogList() {
+  if (typeof document === 'undefined') return [];
+  const out = [];
+  document.querySelectorAll('dialog').forEach((dialog) => {
+    if (dialog.open) {
+      out.push({
+        id: dialog.id || '',
+        open: true,
+        modal: Boolean(dialog.open),
+      });
+    }
+  });
+  return out;
+}
+
+function openOverlayList() {
+  if (typeof document === 'undefined') return [];
+  const out = [];
+  ['confirm-panel', 'copy-alias-panel', 'conflict-panel'].forEach((id) => {
+    const el = $(id);
+    if (el && !el.hidden) out.push({ id, open: true });
+  });
+  return out;
+}
+
+function projectDraftNow() {
+  if (typeof document === 'undefined' || !$('project-form')) return null;
+  try {
+    captureProjectBlock('background');
+    captureProjectBlock('rationale');
+    const value = (id) => {
+      const el = $(id);
+      return el ? el.value : null;
+    };
+    const block = (key) => {
+      const state = shell.projectEdit && shell.projectEdit[key];
+      if (!state) return null;
+      return {
+        mode: state.mode === 'structured' ? 'structured' : 'text',
+        text: String(state.text == null ? '' : state.text),
+        structured: { ...(state.structured || {}) },
+      };
+    };
+    return {
+      fields: {
+        study_id: value('project-field-study-id'),
+        title: value('project-field-title'),
+        purpose: value('project-field-purpose'),
+        compound_name: value('project-field-compound-name'),
+        compound_entity: value('project-field-compound-entity'),
+        ethics: value('project-field-ethics'),
+        site: value('project-field-site'),
+        period_start: value('project-field-period-start'),
+        period_end: value('project-field-period-end'),
+      },
+      background: block('background'),
+      rationale: block('rationale'),
+      dirty: shell.projectBaseline
+        ? projectFieldsDirty(shell.projectBaseline, projectFormSnapshot())
+        : false,
+      composing: Boolean(shell.projectComposing),
+      promptOpen: Boolean(shell.projectDirtyPrompt),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function designDraftNow() {
+  if (typeof document === 'undefined' || !$('design-content')) return null;
+  try {
+    const values = designEditorValues();
+    const rows = currentDesignRows();
+    return {
+      values,
+      rows,
+      route: designRouteValue(),
+      columns: shell.designColumns,
+      payload: shell.designColumns ? designWritePayload(values, rows) : null,
+      autosavePending: designAutosaveTimer !== null,
+      saveInFlight: designSaveInFlight,
+      saveQueued: designSaveQueued,
+      focusInInput: focusInsideInput('#design-content'),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function tabSnapshot(tab) {
+  if (!tab) return null;
+  return {
+    id: tab.id,
+    view: tab.view,
+    key: tab.key || null,
+    title: tab.title || '',
+    closable: Boolean(tab.closable),
+    exp: tab.exp || null,
+    plate: tab.plate || null,
+    recordKind: tab.recordKind || null,
+    analysisId: tab.analysisId || null,
+  };
+}
+
+registerUiStateProvider('shell', () => {
+  const panel = typeof document !== 'undefined' ? $('panel') : null;
+  const explorer = typeof document !== 'undefined' ? $('explorer') : null;
+  const rightPanel = typeof document !== 'undefined' ? $('right-panel') : null;
+  const activeTab = shell.tabs.find((item) => item.id === shell.activeTabId) || null;
+  return {
+    project: app.state.project || null,
+    exp: app.state.exp || null,
+    plate: app.state.plate || null,
+    activeView: shell.activeView,
+    view: { id: shell.activeView, title: viewTitle(shell.activeView) },
+    activeTabId: shell.activeTabId || null,
+    activeTab: tabSnapshot(activeTab),
+    tabs: shell.tabs.map(tabSnapshot),
+    tree: {
+      filter: shell.filter || '',
+      selectedNodeId: shell.selectedNodeId || null,
+      selectedKind: shell.selectedNode ? shell.selectedNode.kind || null : null,
+    },
+    dialogs: openDialogList(),
+    overlays: openOverlayList(),
+    editing: {
+      overlay: hasBlockingOverlay(),
+      projectDirty: Boolean(shell.projectBaseline) && projectDraftNow()
+        ? Boolean(projectDraftNow().dirty)
+        : false,
+      projectPrompt: Boolean(shell.projectDirtyPrompt),
+      design: designIsEditing(),
+      board: boardIsEditing(),
+      records: hasRecordsDraft() || focusInsideInput('#records-form'),
+      analysis: hasAnalysisDraft() || focusInsideInput('#analysis-data')
+        || focusInsideInput('#analysis-table-host'),
+      focusedInInput: focusAnyInput(),
+    },
+    drafts: {
+      project: projectDraftNow(),
+      design: designDraftNow(),
+    },
+    layout: {
+      panelHeight: panel && panel.style ? panel.style.height || '' : '',
+      panelCollapsed: panel ? panel.classList.contains('collapsed') : false,
+      explorerCollapsed: explorer ? explorer.classList.contains('hidden') : false,
+      rightPanelOpen: rightPanel ? !rightPanel.classList.contains('hidden') : false,
+      rightPanelWidth: shell.uiState.right_panel_width || 320,
+      rightPanelTab: shell.uiState.right_panel_tab || 'assets',
+      panelTab: shell.panelTab || 'problems',
+      sidebarWidth: shell.uiState.sidebar_width || 260,
+      treeExpanded: Object.keys(shell.uiState.tree_expanded || {}),
+      glossaryOpen: { ...(shell.glossaryOpen || {}) },
+    },
+    shell: {
+      calcVersion: shell.calcVersion || '',
+      designAutosaveMs: DESIGN_AUTOSAVE_MS,
+      designPending: Boolean(shell.designDetail === null && shell.activeView === 'design'),
+    },
+  };
+});
+
 /* ---------------- 版本标识 ---------------- */
 async function loadUiVersion() {
   try {
@@ -6521,6 +6858,9 @@ async function boot() {
   await loadUiVersion();
   /* b-1088：按壳层注册表渲染内置菜单 / 活动栏 / 布局按钮（此时术语表已载入）。 */
   renderShellChrome();
+  /* b-1187：宿主通用 UI 观察者（输入 / 原生 dialog 开合 / 窗口焦点）。 */
+  installUiHostObservers();
+  uiHostObserversInstalled = true;
   /* b-667：窗口模式里导出靠 <a download>，WKWebView 存到系统下载文件夹；
      状态栏说明落点，避免用户以为没反应。 */
   const downloadHint = $('status-download');

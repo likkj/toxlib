@@ -1,0 +1,14 @@
+{
+  "manifestVersion": 1,
+  "plugin_id": "ui-inspector",
+  "name": "界面状态读取与截图",
+  "version": "1.0.0",
+  "host_api_version": "1.5.0",
+  "description": "内置默认启用、可停用：前端事件驱动采集当前 UI 状态（含未保存草稿实际值与多窗口焦点/可见性）上报，后端按 window_id 原子合并写入 <state_home>/plugin-state/ui-inspector/windows.json（TTL 清理陈旧窗口），提供 ui-inspector.state / ui-inspector.report / ui-inspector.screenshot 插件动作；截图显式命令触发、不自动上传，Windows 用 PowerShell+.NET 截取 toxlib 自身窗口，可选无头浏览器渲染与 Mac screencapture 路径。",
+  "author": "toxlib",
+  "entry": {
+    "backend": "plugin.py",
+    "frontend": "web/plugin.mjs"
+  },
+  "provides": []
+}

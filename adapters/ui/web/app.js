@@ -28,6 +28,7 @@ import {
 import { formatSolubility } from './solubility.mjs';
 import { configureServiceTransport, getService } from './services.mjs';
 import { emit } from './events.mjs';
+import { emitUiEvent, registerUiStateProvider } from './ui_host.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -213,7 +214,16 @@ export function postOptions(payload) {
 }
 
 export async function api(url, options) {
-  const resp = await fetch(url, options);
+  const method = String((options && options.method) || 'GET').toUpperCase();
+  const writing = method !== 'GET' && method !== 'HEAD';
+  const urlText = String(url || '');
+  if (writing) emitUiEvent('api.write', { url: urlText, method, phase: 'start' });
+  let resp;
+  try {
+    resp = await fetch(url, options);
+  } finally {
+    if (writing) emitUiEvent('api.write', { url: urlText, method, phase: 'end' });
+  }
   const contentType = resp.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     let body;
@@ -933,6 +943,10 @@ function setSelection(next) {
   state.selections[plateKey()] = next;
   renderSelection();
   applySelectionVisual();
+  emitUiEvent('selection.changed', {
+    plateId: state.plate || null,
+    wells: sortWells(Array.from(next || [])),
+  });
 }
 
 function renderSelection() {
@@ -6589,6 +6603,57 @@ function initDialogWindows() {
   });
   applyDialogWindowLabels();
 }
+
+/* b-1187：向宿主 UI 状态 hook 提供板 / 选区 / 实验上下文（含当前选区孔与手势状态）。 */
+registerUiStateProvider('app', () => {
+  const key = state.plate || '__none__';
+  const raw = state.selections ? state.selections[key] : null;
+  const wells = raw ? sortWells(Array.from(raw)) : [];
+  const anchor = state.anchors ? state.anchors[key] || null : null;
+  const groups = Array.isArray(state.groups)
+    ? state.groups.map((group) => ({
+        id: group.id || '',
+        alias: group.alias || group.name || '',
+        name: group.name || '',
+        type: group.type || '',
+        role: group.role || '',
+        replicate_count: group.replicate_count == null ? null : group.replicate_count,
+        bio: group.bio == null ? null : group.bio,
+        tech: group.tech == null ? null : group.tech,
+        well_count: Array.isArray(group.wells) ? group.wells.length : null,
+      }))
+    : [];
+  return {
+    board: {
+      project: state.project || null,
+      exp: state.exp || null,
+      plate: state.plate || null,
+      groups,
+      plates: (state.plates || []).map((plate) => ({
+        id: plate.id || '', name: plate.name || '', linked: Boolean(plate.linked),
+      })),
+    },
+    selection: {
+      plateId: state.plate || null,
+      wells,
+      count: wells.length,
+      anchor,
+      focusWell: state.focusWell || null,
+    },
+    boardState: {
+      drag: Boolean(state.drag),
+      pendingAssign: Boolean(state.pendingAssign),
+      pendingPaste: Boolean(state.pendingPaste),
+      pendingCopyAlias: Boolean(state.pendingCopyAlias),
+      segmentEdit: Boolean(state.segmentEdit),
+      segmentCount: Number(state.segmentCount) || 0,
+      editingGroupId: state.editingGroupId || null,
+      copiedGroup: Boolean(state.copiedGroup),
+      wellClipboard: Boolean(state.wellClipboard),
+      reagentPlanStale: Boolean(state.reagentPlanStale),
+    },
+  };
+});
 
 /* b-1092：把宿主传输注入前端服务层（内置 provider 经它调既有 HTTP 端点）。 */
 configureServiceTransport({ api, withQuery, state });

@@ -51,6 +51,15 @@ R_COMPAT_LABEL = ">=4.2"
 
 DEFAULT_PROBE_TIMEOUT = 5.0
 
+#: 本批注册的依赖类型（只含 Python / R 运行时；R 包、uv、外部工具不在内）。
+KINDS = (KIND_PYTHON, KIND_R)
+
+#: 选择协议（设置页 / 下载器 / 后续 provider 共用）：
+#: ``auto``（空串 / null 等价）、``download``（显式下载官方）、``reuse:<可执行路径>``
+#: （兼容下载器历史 ``reuse::<路径>``）。
+CHOICE_AUTO = "auto"
+CHOICE_DOWNLOAD = "download"
+
 #: 来源标签（双端一致）。
 SOURCE_PATH = "path"
 SOURCE_STANDARD = "standard"
@@ -865,11 +874,148 @@ def scan_dependencies(**kwargs: Any) -> dict[str, Any]:
     }
 
 
+_R_INSTALL_RE = re.compile(
+    r"^(.*?)/(?:bin/(?:x64/)?rscript(?:\.exe|\.cmd)?|resources/bin/rscript)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_path_key(path: Any) -> str:
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        expanded = os.path.expanduser(raw)
+        return os.path.normcase(os.path.abspath(expanded)).replace("\\", "/")
+    except OSError:
+        return raw.replace("\\", "/").lower()
+
+
+def _candidate_identity(kind: str, executable: Any) -> tuple[str, str]:
+    """候选去重键：同一可执行文件；R 同一安装的 ``bin/x64/Rscript.exe`` 与
+    ``bin/Rscript(.exe|.cmd)`` 视为同一安装（避免重复列出）。"""
+    norm = _normalize_path_key(executable)
+    if not norm:
+        return (kind, "")
+    if kind == KIND_R:
+        match = _R_INSTALL_RE.match(norm)
+        if match:
+            return (kind, "install:" + match.group(1))
+    return (kind, "exe:" + norm)
+
+
+def dedupe_candidates(
+    candidates: Iterable[Mapping[str, Any]], kind: Optional[str] = None
+) -> list[dict[str, Any]]:
+    """按安装/可执行文件去重，保留首次出现顺序（不改变候选内容）。"""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in candidates or []:
+        if not isinstance(item, Mapping):
+            continue
+        item_kind = str(item.get("kind") or kind or "")
+        exe = item.get("executable") or item.get("path") or ""
+        key = _candidate_identity(item_kind, exe)
+        if not key[1] or key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(item))
+    return out
+
+
+def _find_candidate(
+    candidates: Iterable[Mapping[str, Any]], executable: Any
+) -> Optional[dict[str, Any]]:
+    target = _normalize_path_key(executable)
+    if not target:
+        return None
+    for item in candidates or []:
+        if _normalize_path_key(item.get("executable") or item.get("path")) == target:
+            return dict(item)
+    return None
+
+
+def normalize_choice(choice: Any) -> str:
+    """把设置页 / 下载器 / CLI 的选择串归一为 ``auto`` / ``download`` / ``reuse:<路径>``。"""
+    raw = "" if choice is None else str(choice).strip()
+    if not raw or raw.lower() in (CHOICE_AUTO, "null"):
+        return CHOICE_AUTO
+    if raw.lower() == CHOICE_DOWNLOAD:
+        return CHOICE_DOWNLOAD
+    for prefix in ("reuse::", "reuse:"):
+        if raw.startswith(prefix):
+            path = raw[len(prefix):].strip()
+            return f"reuse:{path}" if path else CHOICE_AUTO
+    return f"reuse:{raw}"
+
+
+def choice_to_preference(choice: Any) -> str:
+    """持久化偏好口径：``auto`` / ``download`` / ``reuse``（可区分显式下载与自动）。"""
+    normalized = normalize_choice(choice)
+    if normalized == CHOICE_DOWNLOAD:
+        return CHOICE_DOWNLOAD
+    if normalized.startswith("reuse:"):
+        return "reuse"
+    return CHOICE_AUTO
+
+
+def resolve_selection(
+    kind: str, choice: Any, candidates: Iterable[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """共享选择解析（纯函数）：``auto`` 复用首个适用候选，无候选则下载官方；
+    ``download`` 显式下载官方；``reuse:<路径>`` 复用指定候选。"""
+    deduped = dedupe_candidates(candidates, kind=kind)
+    normalized = normalize_choice(choice)
+    if normalized == CHOICE_DOWNLOAD:
+        return {
+            "kind": kind,
+            "choice": CHOICE_DOWNLOAD,
+            "mode": "download",
+            "executable": None,
+            "download": True,
+            "auto": False,
+            "reason": "用户选择下载官方依赖",
+        }
+    if normalized.startswith("reuse:"):
+        path = normalized[len("reuse:"):]
+        matched = _find_candidate(deduped, path)
+        reason = str((matched or {}).get("reason") or "显式选择候选")
+        return {
+            "kind": kind,
+            "choice": f"reuse:{path}",
+            "mode": "reuse",
+            "executable": path,
+            "download": False,
+            "auto": False,
+            "reason": reason,
+        }
+    picked = pick_default_candidate(deduped, kind)
+    if picked is not None:
+        return {
+            "kind": kind,
+            "choice": CHOICE_AUTO,
+            "mode": "reuse",
+            "executable": str(picked.get("executable")),
+            "download": False,
+            "auto": True,
+            "reason": str(picked.get("reason") or "自动复用首个适用候选"),
+        }
+    return {
+        "kind": kind,
+        "choice": CHOICE_AUTO,
+        "mode": "download",
+        "executable": None,
+        "download": True,
+        "auto": True,
+        "reason": "未找到适用的本机候选，下载官方依赖",
+    }
+
+
 def pick_default_candidate(
     candidates: Iterable[Mapping[str, Any]], kind: Optional[str] = None
 ) -> Optional[dict[str, Any]]:
-    """默认复用的候选：第一条 ``applicable=True``（可选按 kind 过滤）。"""
-    for item in candidates:
+    """默认复用的候选：去重后第一条 ``applicable=True``（可选按 kind 过滤）。"""
+    for item in dedupe_candidates(candidates, kind=kind):
         if kind is not None and item.get("kind") != kind:
             continue
         if item.get("applicable"):
@@ -877,8 +1023,10 @@ def pick_default_candidate(
     return None
 
 
-def group_by_source(candidates: Iterable[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """按来源分组（设置页展示用；保持发现顺序）。"""
+def group_by_source(
+    candidates: Iterable[Mapping[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """按来源分组（设置页 / 下载器展示用；保持发现顺序；调用方先套 dedupe）。"""
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in candidates:
         source = str(item.get("source") or "unknown")
@@ -886,9 +1034,48 @@ def group_by_source(candidates: Iterable[Mapping[str, Any]]) -> dict[str, list[d
     return groups
 
 
+# --------------------------------------------------------------------------- #
+# Provider / kind 注册表（插件友好：后续可扩展新 kind，不改选择/分组契约）
+# --------------------------------------------------------------------------- #
+_PROVIDERS: dict[str, dict[str, Any]] = {}
+
+
+def register_provider(
+    kind: str,
+    *,
+    label: str,
+    discover: Callable[..., list[dict[str, Any]]] = None,  # type: ignore[assignment]
+    classify: Optional[Callable[[Any], tuple[bool, str]]] = None,
+    inspect: Optional[Callable[..., dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """注册/覆盖一个依赖提供者描述（纯元数据，不触发扫描）。"""
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("provider kind 必须是非空字符串")
+    entry = {
+        "kind": kind.strip(),
+        "label": str(label or kind),
+        "discover": discover or discover_candidates,
+        "classify": classify,
+        "inspect": inspect or inspect_dependency,
+    }
+    _PROVIDERS[entry["kind"]] = entry
+    return dict(entry)
+
+
+def get_provider(kind: str) -> Optional[dict[str, Any]]:
+    return _PROVIDERS.get(str(kind))
+
+
+def list_providers() -> list[str]:
+    return list(_PROVIDERS)
+
+
 __all__ = [
     "KIND_PYTHON",
     "KIND_R",
+    "KINDS",
+    "CHOICE_AUTO",
+    "CHOICE_DOWNLOAD",
     "PYTHON_APPLICABLE_MAJOR",
     "PYTHON_APPLICABLE_MINOR",
     "PYTHON_COMPAT_LABEL",
@@ -912,4 +1099,28 @@ __all__ = [
     "scan_dependencies",
     "pick_default_candidate",
     "group_by_source",
+    "dedupe_candidates",
+    "normalize_choice",
+    "choice_to_preference",
+    "resolve_selection",
+    "register_provider",
+    "get_provider",
+    "list_providers",
 ]
+
+
+# 内置 provider：本批只注册现有 Python / R 运行时（不扩 R 包 / uv / 外部工具）。
+register_provider(
+    KIND_PYTHON,
+    label="Python",
+    discover=discover_candidates,
+    classify=classify_python_version,
+    inspect=inspect_dependency,
+)
+register_provider(
+    KIND_R,
+    label="R",
+    discover=discover_candidates,
+    classify=classify_r_version,
+    inspect=inspect_dependency,
+)

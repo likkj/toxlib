@@ -140,3 +140,24 @@ SVG 里中文是方框。
 1. 不要手改项目里的 JSON 来「修数据」——会绕过校验、锁、备份与撤销快照。
 2. 不要在锁冲突时循环重试；也不要删锁文件（可能删掉别人正在用的锁）。
 3. 不要解析 `message` 文本做分支；用 `code` 与退出码。
+
+## 任务状态文件（写命令自动生成，b-1185）
+
+CLI 写命令（含 `analysis run`）会在项目内 `.toxlocal/task-status/` 下每任务写一份 JSON 状态
+（running / done / failed、步骤与进度、来源 cli / ui、pid / host、时间），供界面实时展示任务进度。
+它**不改变**命令的 stdout / `--json` 信封 / 退出码，写失败静默忽略（best-effort），`--dry-run` 不写。
+该目录是本机私有状态，不要手改，可安全删除；读侧会把 pid 不存在或超过 5 分钟未更新的 running 任务
+标为过期，并在该目录内清理超过 24 小时或超出最近 50 条的旧文件。
+
+## 界面状态 / 截图命令报错（b-1187，ui-inspector 插件）
+
+- `toxlib ui state` / `toxlib ui screenshot` 报 `E_PLUGIN`：`ui-inspector` 插件未启用或未加载；
+  `toxlib plugin enable ui-inspector` 后重启界面 / 进程再试；内置 `live-follow` / `ui-inspector`
+  默认启用，可在设置 → 插件停用。
+- `ui state --window ID` 报 `E_WINDOW_NOT_FOUND`：该窗口未上报或已超过 15s TTL；保持界面打开稍等
+  心跳（4s）或省略 `--window` 读当前 front（`focused && visible && updated_at` 最新）。
+- `ui screenshot` 报 `E_OUTPUT_DIR_NOT_FOUND`：`--out` 的父目录必须已存在（工具不自动创建）；
+  `E_BROWSER_UNAVAILABLE`：`--method render` 找不到 Chrome / Edge（设 `TOXLIB_BROWSER` 或用
+  `--method window`）；`E_WINDOW_NOT_FOUND`：没有标题含 `toxlib` 的可见非最小化窗口；
+  `E_CAPTURE_DENIED`：桌面会话 / 屏幕录制权限不足（Mac 路径未实机核）；`E_SCREENSHOT_FAILED`：
+  其它失败。草稿实际值与截图只落本地 / 显式 `--out`，不自动上传。

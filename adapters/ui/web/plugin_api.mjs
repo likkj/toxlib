@@ -17,6 +17,13 @@
  * 渲染上下文 ctx（view / host / term / state / navigate / api）由宿主动传入
  * render/mounted，其中 ctx.host 是容器注入点——不是本模块的导出。
  *
+ * b-1187（E2）新增 UI 状态 / 事件 / 刷新 hook：
+ *   - getUiState()：只读 UI 状态快照（视图/标签、对话框、选区、编辑态与未保存草稿
+ *     实际值、布局、窗口信息）；
+ *   - subscribeUiEvents(handler)：订阅宿主 UI 事件（返回取消订阅函数）；
+ *   - refreshView(viewId, {force}) / refreshCurrentView({areas, force})：宿主带 seq
+ *     防乱序的公开刷新接口。
+ *
  * **刻意不导出**：runAction / runCommand / handleNodeActivate / saveReagentRun
  * （会落盘的动作）、setRightPanelTab（宿主内部操作）、document、全局 fetch。
  * api 是宿主自己的 JSON 信封包装，仍受同一套信任模型约束。
@@ -51,6 +58,12 @@ export { api } from './app.js';
 export { navigate, readOnlyState } from './slot_host.mjs';
 export { getService, registerService } from './services.mjs';
 export { emit, subscribe } from './events.mjs';
+export {
+  getUiState,
+  subscribeUiEvents,
+  refreshView,
+  refreshCurrentView,
+} from './ui_host.mjs';
 
 /**
  * 声明插件自有挂载点（b-1088）。归属域校验在 slot_registry.mjs 执行：

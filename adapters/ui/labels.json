@@ -11049,6 +11049,20 @@
     "unit": null
   },
   {
+    "code": "shell.settings.dependencies.resolved",
+    "zh": "生效方式",
+    "definition": "保存选择解析出的实际复用或下载方式",
+    "help": "自动解析后的实际选择",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.dependencies.scan_empty",
+    "zh": "无候选",
+    "definition": "未探测到适用的本机依赖候选",
+    "help": "安装器将下载官方依赖",
+    "unit": null
+  },
+  {
     "code": "analysis.tab.design",
     "zh": "设计假设",
     "definition": "当前分析方法的设计前提与检验选择。",
