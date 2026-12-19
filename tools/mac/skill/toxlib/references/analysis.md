@@ -69,13 +69,13 @@ b-1144 阶段二扩展（全部新参数 opt-in；无新参数的旧请求 resul
   缺 R/缺包报 `AnalysisUnavailable`（`E_ANALYSIS_UNAVAILABLE`，中文提示含缺包清单），不静默降级。
 - 未核细节（lognormal/ratio 报告字段、Hedges 精确式、Glass Δ 对照、非参数中位数差 CI、KS Lilliefors、
   Mauchly/GG/HF 与 RM 默认值、post hoc 细节）均标经验近似（非 Prism 官方确认）；仅参考独立开源实现
-  （不复制源码，参考日期 2026-12-18）：scipy（BSD-3-Clause，https://github.com/scipy/scipy）、
-  statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels）、scikit-posthocs（MIT，
-  https://github.com/maximtrp/scikit-posthocs）、effectsize（MIT，https://github.com/easystats/effectsize）、
-  pingouin（GPL-3.0，仅公式参考，https://github.com/raphaelvallat/pingouin）、rstatix（GPL-2，
-  https://github.com/kassambara/rstatix）、lme4（GPL-2|3，https://github.com/lme4/lme4）、lmerTest
-  （GPL-2，https://github.com/runehaubo/lmerTestR）、pbkrtest（GPL-2，https://github.com/cran/pbkrtest）、
-  emmeans（GPL-2|3，https://github.com/rvlenth/emmeans）；不新增 Python 依赖。`analysis run --method`
+  （不复制源码，参考日期 2026-12-18）：scipy（BSD-3-Clause，github.com/scipy/scipy）、
+  statsmodels（BSD-3-Clause，github.com/statsmodels/statsmodels）、scikit-posthocs（MIT，
+  github.com/maximtrp/scikit-posthocs）、effectsize（MIT，github.com/easystats/effectsize）、
+  pingouin（GPL-3.0，仅公式参考，github.com/raphaelvallat/pingouin）、rstatix（GPL-2，
+  github.com/kassambara/rstatix）、lme4（GPL-2|3，github.com/lme4/lme4）、lmerTest
+  （GPL-2，github.com/runehaubo/lmerTestR）、pbkrtest（GPL-2，github.com/cran/pbkrtest）、
+  emmeans（GPL-2|3，github.com/rvlenth/emmeans）；不新增 Python 依赖。`analysis run --method`
 接受任何已注册键，但 CLI 只透传
 `--series / --group-by / --test / --control / --model / --reference / --alpha / --timeout /
 --param`；qPCR 出图走 qPCR 视图，probit 的入口见下。
@@ -176,7 +176,7 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
   （`stats_input.build_stats_input()`）只保留 7 列长表并拒绝未知列，而 CLI 不透传 probit 需要的
   `ndead_series` / `ntested_series`。要出 LC50 用上面两条入口。
 
-### 导出（GUI）
+### 导出（GUI 与 CLI）
 
 分析页只有一个「导出」按钮，点开**两段弹窗**：
 
@@ -184,8 +184,32 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
    （当前分析已落盘的图，没有图时禁用并给原因）；位置用宿主「另存为」对话框，可存到任意位置。
 2. 成功后二选一：「在 Prism 里打开」（仅 `prism`）或「定位文件」。
 
-**没有 `.pzfx`、没有复制 TSV**——旧的兼容 XML 格式与剪贴板已下线。这是 GUI 插件动作，
-不是 CLI 子命令；CLI 侧只有 `analysis run` 落盘 SVG 与 `record export` 导 xlsx。
+**没有 `.pzfx`、没有复制 TSV**——旧的兼容 XML 格式与剪贴板已下线。
+
+CLI 一等命令 `analysis export` 复用同一个插件动作（`analysis-toolkit.export`），
+插件格式与默认落盘语义不变：
+
+```bash
+toxlib analysis export --project P --format xlsx --record REC-1 --exp EXP-1 --out data.xlsx --json
+toxlib analysis export --project P --format prism --analysis-id an-... --json
+toxlib analysis export --project P --format svg --analysis-id an-... --out figure.svg --json
+```
+
+| 旗标 | 说明 |
+|:--|:--|
+| `--format` | 插件校验：`xlsx` / `prism` / `svg`（非法值插件报 `E_USAGE` 并列出可用格式） |
+| `--analysis-id` | 已落盘分析 id：数据表导出据此取该分析的 `record_ids`；`svg` 必需 |
+| `--record` | 记录 id，可重复（按 `/api/record` 同口径取记录 `rows`）；与 `--rows` 二选一 |
+| `--rows` | 长表行 JSON 数组文件（直接给插件 `rows`） |
+| `--exp` / `--shape` / `--series` / `--title` | 可选：实验归属、表型 `wide/xy/grouped`、指标名、标题 |
+| `--directory` | 项目内相对导出目录（默认 `assets/exports`；绝对路径 / 盘符 → `E_USAGE`） |
+| `--out` | 可选：把主产物复制到指定文件 / 目录（旁注 `.json` 留在项目内导出目录）；已存在需 `--force` |
+
+- `xlsx` / `prism` 导出的是**分析投影数据表**（行=重复、列=组别），不是统计结果表；
+  `.prism` 只写数据表条目的 zip，不写 analyses/graphs。
+- `svg` 读 `analysis/<analysis_id>/figures/` 已落盘的图（校验 sha256 后原样落盘）。
+- `--dry-run` 无预览实现，直接拒绝（`E_USAGE`）；输出已存在 → `E_OUTPUT_EXISTS`；
+  分析不存在 → `E_NOT_FOUND`。
 
 ### 图里中文方框
 

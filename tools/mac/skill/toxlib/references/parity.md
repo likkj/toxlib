@@ -67,12 +67,12 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 | 42 | 从实验移出 | 实验 → 板 → 移出 | `toxlib plate detach` | parity | |
 | 43 | 挂到实验 | 实验 → 挂板 | `toxlib experiment add-plate` | parity | |
 | 44 | 导出 7 列 CSV | 板页 → 导出 CSV | `toxlib plate export seven-column` | parity | |
-| 45 | 导出 SVG | 板页 → 导出 SVG | — | defer | 板图 SVG 只有 GUI；待绘图后端插件化 |
+| 45 | 导出 SVG | 板页 → 导出 SVG | `toxlib plate export svg` | parity | b-1181：与 GUI `/api/board.svg` 同源 `render_plate_svg`；支持 `--plate/--exp`、`--out`、`--paper/--orientation/--font-pt` |
 | 46 | 导出标签映射 | 板页 → 导出标签 | `toxlib plate export seven-column --out` | parity | 侧车 labels 文件 |
 | 47 | 清空选区 / 选中网格 | 板页交互 | — | exempt | 纯交互 |
 | 48 | 新建试剂 | 试剂页 → 新建 | `toxlib reagent add` | parity | |
 | 49 | 编辑试剂 | 试剂页 → 编辑 | `toxlib reagent update` | parity | b-969；ALCOA 强制 `--reason` |
-| 50 | 导出试剂 | 试剂页 → 导出 | — | missing-cli | 无 `reagent export`（CLI 待办） |
+| 50 | 导出试剂 | 试剂页 → 导出 | `toxlib reagent plan` | parity | b-1181 校正：GUI 导出仅 HTML / Markdown（`/api/reagent/export` 只收 html / md），CLI `reagent plan --format md --out` / `--format html --out` 与 GUI 同源已覆盖；**无 xlsx 实现（不是遗漏）**，要加需先定义导出对象 |
 | 51 | 试剂计划 / 计算试剂 | 试剂页 → 计划 | `toxlib reagent plan` | parity | |
 | 52 | 溶液配制 / 换算 / 稀释 | 试剂页 → 计算器 | `toxlib reagent solve` / `convert` / `dilute` | parity | |
 | 53 | 溶液产物发布 | 试剂页 → 发布产物 | `toxlib solution publish` | partial | b-969 已实现；待插件化，原生 `server.solution_publish()` |
@@ -89,7 +89,7 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 | 64 | 运行分析 | 分析页 → 运行 | `toxlib analysis run` | parity | |
 | 65 | 分析列表 / 查看 | 分析页 | `toxlib analysis list` / `show` | parity | |
 | 66 | 分析数据表 | 分析页 → 数据表 | `toxlib analysis table` | partial | b-969 已实现；待插件化，原生 `server.analysis_table()` |
-| 67 | 分析导出 xlsx/prism/svg | 分析页 → 导出 | — | defer | GUI 插件动作；CLI 仅 `analysis run` 落 SVG |
+| 67 | 分析导出 xlsx/prism/svg | 分析页 → 导出 | `toxlib analysis export` | parity | b-1181：复用插件动作 `analysis-toolkit.export`；xlsx / prism 导出投影数据表（非统计结果表；`.prism` 只写数据表 zip 不写 analyses/graphs），svg 读已落盘图；默认落项目 `assets/exports`，`--out` 复制主文件 |
 | 68 | 分析方法清单 | 分析页 → 方法 | `toxlib analysis methods` | parity | b-969 |
 | 69 | LC50 录入 / 计算 | 急性视图 / 记录树 | `toxlib analysis crosscheck-probit` | parity | 口径部分，详见 `analysis.md` |
 | 70 | qPCR 解析 / 聚合 / 投影 | qPCR 页 | `toxlib qpcr parse` / `join` / `compute` / `project` | parity | |
@@ -111,7 +111,7 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 | 86 | 重置 UI 状态 | 设置页 | — | exempt | 纯 UI 状态 |
 | 87 | 检查更新 / 立即更新 | 设置 → 关于 | `toxlib update` | parity | `--check-only` 只查版 |
 | 88 | 重建应用 | 设置 → 关于 | — | defer | 仅 GUI（`updater.rebuild_app()`，需 swiftc） |
-| 89 | 反馈提交 / 列表 / 解决 / 导出 | 反馈菜单 | — | defer | 仅 UI；无 CLI |
+| 89 | 反馈提交 / 列表 / 解决 / 导出 | 反馈菜单 | `toxlib feedback submit` / `list` / `resolve` / `export` | parity | b-1181：复用 `server.feedback_*` 纯逻辑，不起 HTTP；state_home 与 `settings` 同源；`export --out` 写 zip |
 | 90 | 关于 / 快捷键 / 欢迎 | 帮助菜单 | — | exempt | 纯交互 |
 | 91 | 参考文档（规范 / PubChem） | 参考栏 | — | exempt | 静态资料 |
 | 92 | external run | 外部命令 | `toxlib external run` | parity | |
@@ -120,17 +120,16 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 
 ## 待办与降级（按状态归拢）
 
-- **missing-cli（CLI 待办，2 项）**：#50 导出试剂、#83 插件更新。都是 UI 有、CLI 没有；
-  要做需新增子命令，代价小但需与 GUI 同实现，排进后续批次。
+- **missing-cli（CLI 待办，1 项）**：#83 插件更新。没有后端实现（`plugin install` 拒绝同 id、
+  UI 也无独立更新入口），需要先定义版本比较 / 替换 / 回滚与数据迁移语义，另立功能项。
 - **partial（6 项）**：#18 实验附件查看（只有 `experiment show`）、#21 `trash purge`
   降级（不送系统回收站，退 2）、#24 从示例整条复制（导出+导入两步）、#53 solution publish
   与 #66 analysis table 已实现但**待插件化**（原生后端 `server.solution_publish()` /
   `server.analysis_table()`）、#76 run 产物下载（只列不下载）。
-- **defer（5 项）**：#45 板图 SVG、#67 分析导出 xlsx/prism/svg、#88 重建应用、
-  #89 反馈全套、#93 external cancel。
-  - 理由：#45/#67 是绘图/导出后端，插件化后由插件提供；#88 依赖 macOS `swiftc`、
-    Windows 侧无对等物；#89 反馈是 UI 会话；#93 CLI 无长驻进程，取消靠 `--timeout`。
-  - 代价：AI 侧暂时无法产出板图 SVG、分析 xlsx/prism，需要时回 GUI 点。
+- **defer（2 项）**：#88 重建应用、#93 external cancel。
+  - 理由：#88 依赖 macOS `swiftc`、Windows 侧无对等物；#93 CLI 无长驻进程，取消靠 `--timeout`。
+  - 注：b-1181 起 #45 板图 SVG、#67 分析导出、#89 反馈已补 CLI，不再是 defer；试剂表 xlsx
+    在 GUI 与 CLI 都不存在（#50 已由 `reagent plan` HTML/MD 覆盖）。
 - **exempt（17 项）**：纯交互、会话态、OS 原生或仅后端 API，不属于数据能力缺口；
   底层数据能力已在其余行判定。
 

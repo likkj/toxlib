@@ -28,18 +28,19 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 「有哪些检测项」「这个实验目的该测哪些指标」「TG 202 的原文怎么说」 | `assay …` / `rules …` | `references/library.md` |
 | 「新建实验」「把设计改成 5 个处理」「慢性 28 天怎么配」「母液 / 工作液怎么挂」 | `experiment …` / `experiment design set` | `references/experiment.md` |
 | 「撤销设计」「重做设计」 | `experiment design undo` | `references/experiment.md` |
-| 「建一块板」「铺孔」「生成组」「批量别名」「同步设计」「板改名」「撤销板操作」「导 7 列 CSV」 | `plate …` | `references/plate.md` |
+| 「建一块板」「铺孔」「生成组」「批量别名」「同步设计」「板改名」「撤销板操作」「导 7 列 CSV / SVG」 | `plate …` | `references/plate.md` |
 | 「录一条记录」「慢性第 28 天记一条」「把这批长表录进去」「导 xlsx」「修订记录」 | `record add` / `list` / `revise` | `references/records.md` |
 | 「预处理 / 公式校验 / 派生预览」 | `record preprocess` | `references/records.md` |
 | 「导酶标仪数据」「把仪器读数录成实验记录」 | `record import-instrument` | `references/records.md` |
 | 「发布一次 run」「这条记录关联到另一条」 | `run record` / `record --record-ref` | `references/records.md` |
 | 「跑 qPCR」「仪器 .xls 跟板设计 join」「算 ΔΔCt / 相对表达量」「录 RNA / 配引物 / 算 Master Mix」 | `qpcr …` | `references/qpcr.md` |
 | 「跑 t 检验 / ANOVA / 剂量效应」「按组×时点分组」「传分析参数」 | `analysis run` | `references/analysis.md` |
-| 「有哪些分析方法」「把记录投成数据表」 | `analysis methods` / `analysis table` | `references/analysis.md` |
+| 「有哪些分析方法」「把记录投成数据表」「导出分析数据表 / 图（xlsx / prism / svg）」 | `analysis methods` / `analysis table` / `analysis export` | `references/analysis.md` |
 | 「跑 LC50 / probit」「查急性设计合不合 TG 202」 | `analysis crosscheck-probit` / `acute check` | `references/analysis.md` / `references/exposure-acute.md` |
 | 「登记一条环境暴露基准」「按基准换算浓度」 | `exposure …` | `references/exposure-acute.md` |
 | 「装插件」「启停插件」「卸载插件」「重启插件」「看注册表」「调插件动作」 | `plugin …` | `references/plugin.md` |
 | 「改本机设置」「备份保留几天」「换端口」 | `settings set` | `references/settings.md` |
+| 「提交反馈」「看反馈列表」「标记已解决」「导出反馈 zip」 | `feedback submit` / `list` / `resolve` / `export` | `references/settings.md` |
 | 「检查更新」「更新到新版」「重建应用」 | `update` | `references/settings.md` |
 | 「某个 UI 操作 CLI 能不能做」 | 查对等矩阵 | `references/parity.md` |
 | 报错 / 读不懂错误码 / 卡在锁 / 图里中文方框 | —— | `references/troubleshooting.md` |
@@ -114,7 +115,7 @@ PYTHONPATH="$HOME/toxlib" python3 -m adapters.cli project info --project "$TOXLI
 | qPCR：解析 / join / ΔΔCt / 三份 CSV / RNA / 引物 / Master Mix | `references/qpcr.md` |
 | 环境暴露基准与换算 / 急性 TG 202 判据 | `references/exposure-acute.md` |
 | 插件安装 / 启停 / **卸载** / **重启** / **注册表** / 调动作 | `references/plugin.md` |
-| 本机设置（端口、路径迁移、备份保留）/ **更新与重建应用** | `references/settings.md` |
+| 本机设置（端口、路径迁移、备份保留）/ 本机反馈（提交 / 列表 / 解决 / 导出）/ **更新与重建应用** | `references/settings.md` |
 | **UI 操作 ↔ CLI 对等矩阵**（6 状态、豁免与 defer 理由） | `references/parity.md` |
 | **报错、锁、R/drc、中文方框** | `references/troubleshooting.md` |
 

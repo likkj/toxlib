@@ -1,8 +1,8 @@
 """toxlib CLI 主体（11 §1–§8）。
 
-19 组命令：``project / experiment / trash / compound / reagent / solution / plate /
+20 组命令：``project / experiment / trash / compound / reagent / solution / plate /
 run / rules / assay / plugin / settings / external / analysis / exposure / acute /
-record / qpcr / update``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
+record / qpcr / update / feedback``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
 stdout 只输出这一个 JSON），退出码 0/1/2/3。计算、板投影、序列化一律调用
 ``core/`` 与 ``adapters/storage/``。
 
@@ -12,6 +12,7 @@ stdout 只输出这一个 JSON），退出码 0/1/2/3。计算、板投影、序
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import json
 import math
@@ -1858,6 +1859,85 @@ def cmd_plate_export(args: argparse.Namespace) -> tuple[Any, list]:
         return data, []
 
 
+def cmd_plate_export_svg(args: argparse.Namespace) -> tuple[Any, list]:
+    """板布局 SVG（与 GUI ``/api/board.svg`` 同一份纯 Python 渲染，无界面依赖）。
+
+    ``--exp`` 走 ``server.board_svg``（与 GUI 同一条取板 + 渲染路径）；只给
+    ``--plate`` 时直接读板对象调 ``render_plate_svg``。``mode`` 默认 ``export``
+    （命令行是导出命令），``paper`` / ``orientation`` / ``font_pt`` 原样透传。
+    """
+    plate_id = getattr(args, "plate_id", None)
+    exp_id = getattr(args, "exp_id", None)
+    if not plate_id and not exp_id:
+        raise CliError(
+            "E_USAGE",
+            "plate export svg 需要 --plate 或 --exp",
+            hint="给板 id（--plate），或给实验（--exp，可再用 --plate 指定其中一块板）",
+        )
+    root = _resolve_root(getattr(args, "project", None))
+    mode = getattr(args, "mode", None) or "export"
+    paper = getattr(args, "paper", None)
+    orientation = getattr(args, "orientation", None)
+    font_pt = getattr(args, "font_pt", None)
+    if exp_id:
+        from adapters.ui.server import ApiError, board_svg
+
+        try:
+            svg = board_svg(
+                str(root), exp_id, plate_id, mode, paper, orientation, font_pt
+            )
+        except ApiError as exc:
+            raise CliError(
+                exc.code, exc.message, hint=exc.hint, details=exc.details
+            ) from None
+        except ValueError as exc:
+            raise CliError("E_USAGE", str(exc)) from None
+    else:
+        from adapters.ui.render_svg import render_plate_svg
+
+        with _project_session(args, write=False) as (_root, store):
+            plate = _load_plate(store, plate_id)
+            try:
+                svg = render_plate_svg(
+                    plate,
+                    mode=mode,
+                    paper=paper,
+                    orientation=orientation,
+                    font_pt=font_pt,
+                )
+            except ValueError as exc:
+                raise CliError("E_USAGE", str(exc)) from None
+    blob = svg.encode("utf-8")
+    out = getattr(args, "out", None)
+    base = {
+        "plate": plate_id,
+        "exp": exp_id,
+        "mode": mode,
+        "paper": paper,
+        "orientation": orientation,
+        "font_pt": font_pt,
+        "bytes": len(blob),
+    }
+    if out in (None, "-"):
+        if _json_mode(args):
+            return ({**base, "svg": svg}, [])
+        print(svg, end="")
+        args._printed = True
+        return (base, [])
+    target = Path(out).expanduser()
+    if target.exists() and not getattr(args, "force", False):
+        raise CliError(
+            "E_OUTPUT_EXISTS", f"输出已存在：{out}", hint="加 --force 覆盖"
+        )
+    data = {**base, "out": str(target)}
+    if getattr(args, "dry_run", False):
+        data["would_write"] = [str(target)]
+        return data, []
+    write_atomic(target, blob)
+    data["written"] = True
+    return data, []
+
+
 def cmd_plate_import(args: argparse.Namespace) -> tuple[Any, list]:
     with _project_session(args, write=True) as (root, store):
         source = getattr(args, "input_file", None)
@@ -2776,6 +2856,354 @@ def cmd_analysis_methods(args: argparse.Namespace) -> tuple[Any, list]:
     return analysis_methods_endpoint()
 
 
+#: 分析导出经通用插件动作通道（宿主只认 action id，不认具体格式）。
+_ANALYSIS_EXPORT_ACTION = "analysis-toolkit.export"
+
+
+def _analysis_export_rows(root: Path, record_ids: list[str]) -> list[dict]:
+    """按记录取长表行（与界面插件 ``loadRows`` 同一来源：``/api/record`` 的 ``rows``）。"""
+    from adapters.ui.server import ApiError, experiment_record
+
+    rows: list[dict] = []
+    for record_id in record_ids:
+        try:
+            data, _warnings = experiment_record(str(root), record_id)
+        except ApiError as exc:
+            raise CliError(
+                exc.code, exc.message, hint=exc.hint, details=exc.details
+            ) from None
+        rows.extend(list(data.get("rows") or []))
+    return rows
+
+
+def _analysis_export_out_targets(result: dict, out: str) -> tuple[list[tuple[Path, Path]], Path]:
+    """``--out`` → [(源文件, 目标文件)] 与用于回显的 out 值（不写盘）。"""
+    files = result.get("files")
+    if isinstance(files, list) and files:
+        sources = [Path(str(item["absolute_path"])) for item in files if isinstance(item, dict)]
+    else:
+        sources = [Path(str(result["absolute_path"]))]
+    sources = [item for item in sources if str(item)]
+    if not sources:
+        raise CliError("E_UNEXPECTED", "插件导出未返回产物路径")
+    raw_out = str(out)
+    out_path = Path(raw_out).expanduser()
+    wants_dir = raw_out.endswith(("/", "\\")) or out_path.is_dir()
+    if len(sources) == 1 and not wants_dir:
+        target = out_path if out_path.suffix else out_path.with_suffix(sources[0].suffix)
+        return ([(sources[0], target)], target)
+    if out_path.exists() and not out_path.is_dir():
+        raise CliError(
+            "E_USAGE",
+            f"多张图导出时 --out 必须是目录：{out}",
+            hint="给一个目录路径（如 --out figures/）",
+        )
+    if len(sources) > 1 and not wants_dir and out_path.suffix:
+        raise CliError(
+            "E_USAGE",
+            f"多张图导出时 --out 必须是目录：{out}",
+            hint="给一个目录路径（如 --out figures/）",
+        )
+    return ([(source, out_path / source.name) for source in sources], out_path)
+
+
+def cmd_analysis_export(args: argparse.Namespace) -> tuple[Any, list]:
+    """导出分析数据表或已落盘图（复用 analysis-toolkit 插件导出动作）。
+
+    插件先把产物写入项目内 ``--directory``（默认 ``assets/exports``）并写同名
+    ``.json`` 旁注；本命令不复制插件逻辑，只负责拼契约 payload、调用
+    ``_post_plugin_action``，并在给了 ``--out`` 时把主产物安全复制到指定路径
+    （旁注留在项目内导出目录）。``--dry-run`` 没有预览实现，直接拒绝。
+    """
+    _reject_dry_run(args, "analysis export")
+    fmt = str(getattr(args, "format", None) or "").strip().lower()
+    if not fmt:
+        raise CliError(
+            "E_USAGE",
+            "analysis export 需要 --format",
+            hint="可用格式由 analysis-toolkit 导出插件校验（不支持的值会列出可用清单）",
+        )
+    root = _resolve_root(getattr(args, "project", None))
+    analysis_id = str(getattr(args, "analysis_id", None) or "").strip() or None
+    exp = getattr(args, "exp", None) or None
+    record_ids = [
+        str(item).strip()
+        for item in (getattr(args, "records", None) or [])
+        if str(item).strip()
+    ]
+    if analysis_id:
+        from adapters.analysis.storage import (
+            AnalysisNotFoundError,
+            AnalysisStorageError,
+            read_manifest,
+        )
+
+        try:
+            manifest = read_manifest(root, analysis_id)
+        except AnalysisNotFoundError:
+            raise CliError("E_NOT_FOUND", f"找不到这次分析：{analysis_id}") from None
+        except (AnalysisStorageError, ValueError) as exc:
+            raise CliError("E_USAGE", str(exc)) from None
+        record_ids = [str(item) for item in (manifest.get("record_ids") or [])]
+        if not exp:
+            exp = manifest.get("experiment") or None
+
+    rows_file = getattr(args, "rows_file", None)
+    rows: list[dict] = []
+    if rows_file:
+        source = Path(str(rows_file)).expanduser()
+        if not source.is_file():
+            raise CliError("E_IO", f"--rows 文件不存在：{rows_file}", exit_code=2)
+        try:
+            loaded = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CliError("E_SCHEMA_INVALID", f"--rows 不是合法 JSON：{exc}") from None
+        if isinstance(loaded, dict):
+            loaded = loaded.get("rows")
+        if not isinstance(loaded, list):
+            raise CliError("E_SCHEMA_INVALID", "--rows 需要长表行 JSON 数组")
+        rows = [item for item in loaded if isinstance(item, dict)]
+    elif fmt != "svg" and record_ids:
+        rows = _analysis_export_rows(root, record_ids)
+
+    if fmt != "svg" and not rows:
+        if not rows_file and not record_ids and not analysis_id:
+            raise CliError(
+                "E_USAGE",
+                "没有可导出的数据行",
+                hint="给 --analysis-id、--record ID 或 --rows FILE",
+            )
+        raise CliError(
+            "E_USAGE",
+            "没有可导出的数据行：选中的记录没有长表行",
+            hint="换有数据行的记录，或用 --rows FILE 直接给长表行",
+        )
+
+    directory = str(getattr(args, "directory", None) or "").strip()
+    if directory:
+        normalized = directory.replace("\\", "/")
+        if Path(directory).is_absolute() or ":" in normalized.split("/")[0] or normalized.startswith("/"):
+            raise CliError(
+                "E_USAGE",
+                "导出目录必须是项目内相对路径（如 assets/exports）",
+            )
+
+    out = getattr(args, "out", None)
+    if out == "-":
+        raise CliError("E_USAGE", "analysis export 的 --out 需要文件或目录路径（不支持 -）")
+
+    payload: dict[str, Any] = {
+        "path": str(root),
+        "exp": exp,
+        "record_ids": record_ids,
+        "shape": getattr(args, "shape", None) or "wide",
+        "series": getattr(args, "series", None) or "",
+        "rows": rows,
+        "format": fmt,
+        "directory": directory or "assets/exports",
+        "analysis_id": analysis_id,
+    }
+    if getattr(args, "title", None):
+        payload["title"] = args.title
+
+    from adapters.ui.server import _post_plugin_action
+
+    result, warnings = _shared_write(
+        _post_plugin_action, {"action": _ANALYSIS_EXPORT_ACTION, "payload": payload}
+    )
+    if not out:
+        return result, warnings
+
+    pairs, out_label = _analysis_export_out_targets(result, out)
+    force = bool(getattr(args, "force", False))
+    for _source, target in pairs:
+        if target.exists() and not force:
+            raise CliError(
+                "E_OUTPUT_EXISTS", f"输出已存在：{target}", hint="加 --force 覆盖"
+            )
+    copied = 0
+    for source, target in pairs:
+        blob = source.read_bytes()
+        write_atomic(target, blob)
+        copied += len(blob)
+    data = dict(result)
+    data["out"] = str(out_label)
+    data["out_files"] = [str(target) for _source, target in pairs]
+    data["copied_bytes"] = copied
+    return data, warnings
+
+
+# --------------------------------------------------------------------------- #
+# feedback（本机反馈：复用 adapters.ui.server 的既有实现，不起 HTTP 服务）
+# --------------------------------------------------------------------------- #
+_FEEDBACK_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+
+
+def _api_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """调用 UI 后端的纯函数（不经 HTTP），把 ``ApiError`` 翻成 CLI 错误码。"""
+    from adapters.ui.server import ApiError
+
+    try:
+        return fn(*args, **kwargs)
+    except ApiError as exc:
+        raise CliError(
+            exc.code, exc.message, hint=exc.hint, details=exc.details
+        ) from None
+
+
+def _feedback_context(raw: Optional[str], view: Optional[str]) -> dict:
+    context: dict[str, Any] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            candidate = Path(raw).expanduser()
+            if not candidate.is_file():
+                raise CliError(
+                    "E_SCHEMA_INVALID",
+                    "context 不是合法 JSON，也不是存在的文件",
+                    hint="传内联 JSON 对象（'{\"view\":\"main\"}'）或 JSON 文件路径",
+                ) from None
+            try:
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CliError("E_SCHEMA_INVALID", f"context 文件不是合法 JSON：{exc}") from None
+        if not isinstance(parsed, dict):
+            raise CliError("E_SCHEMA_INVALID", "context 必须是 JSON 对象")
+        context = dict(parsed)
+    if view is not None:
+        context["view"] = str(view)
+    return context
+
+
+def _feedback_screenshots(paths: list[str]) -> list[dict[str, str]]:
+    """截图路径 → ``[{type, data}]``（base64；大小 / 类型再交后端同源校验）。"""
+    from adapters.storage.dir_manifest.photos import MAX_PHOTO_BYTES
+
+    shots: list[dict[str, str]] = []
+    for index, raw in enumerate(paths, start=1):
+        source = Path(str(raw)).expanduser()
+        if not source.is_file():
+            raise CliError("E_IO", f"第 {index} 张截图不存在：{raw}", exit_code=2)
+        mime = _FEEDBACK_MIME_BY_SUFFIX.get(source.suffix.lower())
+        if mime is None:
+            raise CliError(
+                "E_FEEDBACK_IMAGE",
+                f"第 {index} 张截图类型不支持：{source.name}",
+                hint="只支持 PNG / JPEG / WebP / BMP",
+            )
+        try:
+            blob = source.read_bytes()
+        except OSError as exc:
+            raise CliError("E_IO", f"读不了截图 {raw}：{exc}", exit_code=2) from None
+        if not blob:
+            raise CliError("E_FEEDBACK_IMAGE", f"第 {index} 张截图是空的")
+        if len(blob) > MAX_PHOTO_BYTES:
+            raise CliError("E_FEEDBACK_IMAGE", f"第 {index} 张截图超过 20 MB")
+        shots.append({"type": mime, "data": base64.b64encode(blob).decode("ascii")})
+    return shots
+
+
+def cmd_feedback_submit(args: argparse.Namespace) -> tuple[Any, list]:
+    """保存一条反馈（``<state_home>/feedback/<stamp>/``；与界面 feedback_submit 同源）。"""
+    _reject_dry_run(args, "feedback submit")
+    from adapters.ui.server import feedback_submit
+
+    payload = {
+        "description": args.description,
+        "screenshots": _feedback_screenshots(list(getattr(args, "screenshot", None) or [])),
+        "context": _feedback_context(
+            getattr(args, "context", None), getattr(args, "view", None)
+        ),
+    }
+    return _shared_write(feedback_submit, payload)
+
+
+def cmd_feedback_list(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui.server import feedback_list
+
+    data, warnings = _api_call(feedback_list, {})
+    if not _json_mode(args):
+        items = data.get("items") or []
+        if not items:
+            print("没有反馈记录。")
+        else:
+            lines = []
+            for item in items:
+                mark = "已解决" if item.get("resolved") else "未解决"
+                lines.append(
+                    f"{item.get('id')}  {item.get('created_at')}  [{mark}]  "
+                    f"{item.get('screenshot_count')} 张截图  "
+                    f"{item.get('view') or '—'}  {item.get('description')}"
+                )
+            print("\n".join(lines))
+        args._printed = True
+    return data, warnings
+
+
+def cmd_feedback_resolve(args: argparse.Namespace) -> tuple[Any, list]:
+    _reject_dry_run(args, "feedback resolve")
+    from adapters.ui.server import feedback_resolve
+
+    payload = {
+        "ids": list(getattr(args, "ids", None) or []),
+        "resolved": not bool(getattr(args, "unresolve", False)),
+    }
+    return _shared_write(feedback_resolve, payload)
+
+
+def cmd_feedback_export(args: argparse.Namespace) -> tuple[Any, list]:
+    """把反馈打成 zip（``_feedback_zip`` 与浏览器下载 / 另存共用同一份逻辑）。"""
+    from adapters.ui.server import _feedback_ids, _feedback_zip, feedback_list
+
+    out = getattr(args, "out", None)
+    if not out or out == "-":
+        raise CliError(
+            "E_USAGE",
+            "feedback export 需要 --out PATH.zip",
+            hint="给出 zip 输出文件路径",
+        )
+    raw_ids = getattr(args, "ids", None) or []
+    ids = _feedback_ids(",".join(str(item) for item in raw_ids))
+    if getattr(args, "all_items", False):
+        if ids:
+            raise CliError("E_USAGE", "--all 与 --ids 只能给一个")
+        data, _warnings = _api_call(feedback_list, {})
+        ids = [str(item.get("id")) for item in (data.get("items") or []) if item.get("id")]
+        if not ids:
+            raise CliError("E_USAGE", "没有可导出的反馈")
+    elif not ids:
+        raise CliError(
+            "E_USAGE", "feedback export 需要 --ids ID[,ID...] 或 --all",
+            hint="例：--ids 20261219T101500000000Z 或 --all",
+        )
+    body, filename = _api_call(_feedback_zip, ids)
+    target = Path(out).expanduser()
+    if target.exists() and not getattr(args, "force", False):
+        raise CliError(
+            "E_OUTPUT_EXISTS", f"输出已存在：{out}", hint="加 --force 覆盖"
+        )
+    data_out = {
+        "ids": ids,
+        "count": len(ids),
+        "filename": filename,
+        "out": str(target),
+        "bytes": len(body),
+    }
+    if getattr(args, "dry_run", False):
+        data_out["would_write"] = [str(target)]
+        return data_out, []
+    write_atomic(target, body)
+    data_out["written"] = True
+    return data_out, []
+
+
 def cmd_plugin_uninstall(args: argparse.Namespace) -> tuple[Any, list]:
     """卸载用户层插件；内置 / 共享层只能停用（与 GUI 同一实现）。"""
     from adapters.ui.server import _post_plugin_uninstall
@@ -2858,7 +3286,16 @@ def _assay_arg(value: str) -> str:
     return value
 
 
-def _add_common(parser: argparse.ArgumentParser, *, json_envelope: bool = True) -> None:
+#: 通用 ``--format`` 的默认取值（产物格式；``analysis export`` 的格式由插件定义，传 None 放开）。
+_COMMON_FORMAT_CHOICES = ("json", "md", "html", "csv", "png")
+
+
+def _add_common(
+    parser: argparse.ArgumentParser,
+    *,
+    json_envelope: bool = True,
+    format_choices: Optional[tuple[str, ...]] = _COMMON_FORMAT_CHOICES,
+) -> None:
     parser.add_argument("--project", metavar="PATH", default=argparse.SUPPRESS)
     if json_envelope:
         parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -2866,9 +3303,16 @@ def _add_common(parser: argparse.ArgumentParser, *, json_envelope: bool = True) 
     parser.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--dry-run", dest="dry_run", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
-    parser.add_argument(
-        "--format", choices=("json", "md", "html", "csv", "png"), default=argparse.SUPPRESS
-    )
+    if format_choices is None:
+        # 格式清单由调用方（插件）定义：宿主不硬编码具体格式名。
+        parser.add_argument(
+            "--format", metavar="FORMAT", default=argparse.SUPPRESS,
+            help="产物格式（可用值由插件校验，不支持的值会列出可用清单）",
+        )
+    else:
+        parser.add_argument(
+            "--format", choices=format_choices, default=argparse.SUPPRESS
+        )
 
 
 def _add_qpcr_spec_args(parser: argparse.ArgumentParser) -> None:
@@ -3522,6 +3966,31 @@ def build_parser() -> argparse.ArgumentParser:
     seven = exsub.add_parser("seven-column", help="7 列 CSV")
     _add_common(seven)
     seven.add_argument("--plate", dest="plate_id", required=True)
+    psvg = exsub.add_parser(
+        "svg", help="板布局 SVG（与界面 /api/board.svg 同源渲染，纯 Python 无界面）"
+    )
+    _add_common(psvg)
+    psvg.add_argument("--plate", dest="plate_id", default=None, help="板 id（与 --exp 至少给一个）")
+    psvg.add_argument(
+        "--exp", dest="exp_id", default=None,
+        help="实验 exp_id：与界面同一条取板路径；不给 --plate 时取该实验第一块板",
+    )
+    psvg.add_argument(
+        "--mode", choices=("export", "screen"), default="export",
+        help="渲染档位：export（导出纸面自适应，默认）/ screen（屏幕网格固定 40px）",
+    )
+    psvg.add_argument(
+        "--paper", default=None, metavar="PAPER",
+        help="导出纸面：A5 / A4 / A3 / A2 / A1 / Letter（mode=export 生效）",
+    )
+    psvg.add_argument(
+        "--orientation", default=None, metavar="ORIENT",
+        help="方向：portrait（竖版）/ landscape（横版）",
+    )
+    psvg.add_argument(
+        "--font-pt", dest="font_pt", default=None, metavar="PT",
+        help="孔内目标字号 3–24 pt（mode=export 生效，缺省 9）",
+    )
 
     run = groups.add_parser("run", help="运行记录")
     _add_common(run)
@@ -3718,6 +4187,60 @@ def build_parser() -> argparse.ArgumentParser:
     atable.add_argument("--exp", dest="exp_id", default=None, help="校验记录归属的实验 exp_id（可选）")
     atable.add_argument("--shape", choices=("wide", "xy", "grouped"), default=None)
     atable.add_argument("--series", default=None, help="指标名（可选）")
+    aexport = ansub.add_parser(
+        "export",
+        help="导出分析数据表或已落盘图（经 analysis-toolkit 插件导出动作，格式由插件校验）",
+    )
+    _add_common(aexport, format_choices=None)
+    aexport.add_argument(
+        "--analysis-id", dest="analysis_id", default=None, metavar="ANALYSIS_ID",
+        help="已落盘分析 id（svg 必需；数据表导出时据此取该分析的 record_ids）",
+    )
+    aexport.add_argument("--exp", default=None, help="实验 exp_id（可选；不给且给了 --analysis-id 时取分析记录里的）")
+    aexport.add_argument(
+        "--record", dest="records", action="append", default=[], metavar="ID",
+        help="实验记录 id，可重复（数据表导出的行来源；与 --rows 二选一）",
+    )
+    aexport.add_argument(
+        "--rows", dest="rows_file", default=None, metavar="FILE",
+        help="长表行 JSON 数组文件（直接给插件 rows，替代 --record 取数）",
+    )
+    aexport.add_argument("--shape", choices=("wide", "xy", "grouped"), default=None, help="表型（默认 wide）")
+    aexport.add_argument("--series", default=None, help="指标名（可选）")
+    aexport.add_argument(
+        "--directory", default=None, metavar="REL",
+        help="项目内导出子目录（默认 assets/exports；必须是相对路径）",
+    )
+    aexport.add_argument("--title", default=None, help="数据表标题（可选）")
+
+    feedback = groups.add_parser("feedback", help="本机反馈：提交 / 列表 / 标记已解决 / 导出 zip")
+    _add_common(feedback)
+    fbsub = feedback.add_subparsers(dest="verb", required=True)
+    fbsubmit = fbsub.add_parser("submit", help="保存一条反馈（描述 + 可选截图）")
+    _add_common(fbsubmit)
+    fbsubmit.add_argument("--description", required=True, help="反馈描述（不能为空）")
+    fbsubmit.add_argument(
+        "--screenshot", action="append", default=[], metavar="PATH",
+        help="截图路径（PNG / JPEG / WebP / BMP，可重复；读取后转 base64 交后端校验）",
+    )
+    fbsubmit.add_argument(
+        "--context", default=None, metavar="JSON|FILE",
+        help="上下文 JSON 对象（内联或文件路径；可选）",
+    )
+    fbsubmit.add_argument("--view", default=None, help="当前界面视图（写入 context.view 的快捷写法）")
+    fblist = fbsub.add_parser("list", help="列出本机反馈（时间倒序）")
+    _add_common(fblist)
+    fbresolve = fbsub.add_parser("resolve", help="把反馈标为已解决（--unresolve 取消标记）")
+    _add_common(fbresolve)
+    fbresolve.add_argument("ids", nargs="+", metavar="ID", help="反馈 id（可多个）")
+    fbresolve.add_argument("--unresolve", action="store_true", help="取消已解决标记")
+    fbexport = fbsub.add_parser("export", help="把一条或多条反馈打包成 zip 写到 --out")
+    _add_common(fbexport)
+    fbexport.add_argument(
+        "--ids", action="append", default=[], metavar="ID",
+        help="反馈 id（可重复或逗号分隔）",
+    )
+    fbexport.add_argument("--all", dest="all_items", action="store_true", help="导出全部本机反馈")
 
     exposure = groups.add_parser("exposure", help="环境暴露基准与换算")
     _add_common(exposure)
@@ -5892,7 +6415,12 @@ _HANDLERS = {
     ("analysis", "show"): cmd_analysis_show,
     ("analysis", "table"): cmd_analysis_table,
     ("analysis", "methods"): cmd_analysis_methods,
+    ("analysis", "export"): cmd_analysis_export,
     ("analysis", "crosscheck-probit"): cmd_analysis_crosscheck_probit,
+    ("feedback", "submit"): cmd_feedback_submit,
+    ("feedback", "list"): cmd_feedback_list,
+    ("feedback", "resolve"): cmd_feedback_resolve,
+    ("feedback", "export"): cmd_feedback_export,
     ("exposure", "baseline-add"): cmd_exposure_baseline_add,
     ("exposure", "baseline-list"): cmd_exposure_baseline_list,
     ("exposure", "baseline-show"): cmd_exposure_baseline_show,
@@ -5921,8 +6449,12 @@ _HANDLERS = {
 def dispatch(args: argparse.Namespace) -> tuple[Any, list]:
     if args.group == "update":
         return cmd_update(args)
-    if args.group == "plate" and args.verb == "export" and getattr(args, "sub", None) == "seven-column":
-        return cmd_plate_export(args)
+    if args.group == "plate" and args.verb == "export":
+        sub = getattr(args, "sub", None)
+        if sub == "seven-column":
+            return cmd_plate_export(args)
+        if sub == "svg":
+            return cmd_plate_export_svg(args)
     if args.group == "experiment" and args.verb == "design" and getattr(args, "sub", None) == "set":
         return cmd_experiment_design_set(args)
     if args.group == "experiment" and args.verb == "design" and getattr(args, "sub", None) == "undo":

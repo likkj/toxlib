@@ -25,6 +25,7 @@ toxlib plate batch-alias --project P --exp EXP-1 --plate plate-1 \
 toxlib plate sync-design --project P --exp EXP-1 --plate plate-1 --json
 toxlib plate undo    --project P --plate plate-1 --mode undo --json
 toxlib plate export seven-column --project P --plate plate-1 --out board.csv --json
+toxlib plate export svg --project P --plate plate-1 --paper A4 --out board.svg --json
 ```
 
 ### 建板
@@ -91,7 +92,22 @@ toxlib plate export seven-column --project P --plate plate-1 --out board.csv --j
 `data.csv`。给 `--out` 时还会在同目录写一份 labels 侧车文件；目标已存在时退 1
 `E_OUTPUT_EXISTS`，加 `--force` 才覆盖。
 
-> 板图 **SVG 导出**目前只有 GUI（`plate` 组没有 svg 子命令）；需要矢量图请在 GUI 导。
+### 导出板图 SVG
+
+```bash
+toxlib plate export svg --project P --plate plate-1 --paper A4 --out board.svg --json
+toxlib plate export svg --project P --exp EXP-1 --plate plate-1 --mode export --json
+```
+
+- 与界面 `GET /api/board.svg` 同源（`render_plate_svg`，纯 Python 无界面依赖）：
+  `--exp` 走与界面相同的取板 + 渲染路径；只给 `--plate` 直接读板对象渲染。
+- `--plate` / `--exp` 至少给一个；`--exp` 不给 `--plate` 时取该实验第一块板。
+- `--mode` 默认 `export`（纸面自适应；`screen` 为固定 40px 网格）；`--paper` 取
+  `A5/A4/A3/A2/A1/Letter`，`--orientation` 取 `portrait/landscape`，`--font-pt` 3–24；
+  这些纸面 / 字号参数只在 `mode=export` 生效，原样透传渲染层。
+- 不给 `--out`（或 `-`）时 SVG 文本写 stdout、`--json` 放 `data.svg`；给 `--out` 写 UTF-8
+  文件（已存在需 `--force`，否则 `E_OUTPUT_EXISTS`；`--dry-run` 只回 `would_write`）。
+- 非法纸张 / 方向 / 字号 / 缺 `--plate` 与 `--exp` → `E_USAGE`。
 
 ## 常见坑
 

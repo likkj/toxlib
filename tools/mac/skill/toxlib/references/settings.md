@@ -71,6 +71,31 @@ toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/inst
 - 重建需要本机 `swiftc`（Xcode Command Line Tools）；缺了报 `E_APP_REBUILD`，
   先 `xcode-select --install`。失败保留旧 `.app`（临时 bundle → 原子换入，不会留半成品）。
 
+## 本机反馈（feedback）
+
+`feedback` 是本机级命令（不需要 `--project`），状态目录与 `settings` 同源
+（`TOXLIB_UI_HOME` > `paths.state_home` > 数据根 `state/`）；反馈落在
+`<state_home>/feedback/<stamp>/`。后端复用界面同一份反馈逻辑，不起 HTTP 服务。
+
+```bash
+toxlib feedback submit --description "字段难找" --screenshot shot.png --view analysis --json
+toxlib feedback list --json
+toxlib feedback resolve FEEDBACK-ID --json
+toxlib feedback resolve FEEDBACK-ID --unresolve --json
+toxlib feedback export --ids FEEDBACK-ID --out feedback.zip --json
+toxlib feedback export --all --out all-feedback.zip --json
+```
+
+- `submit`：`--description` 必填（空 → `E_FEEDBACK_EMPTY`）；`--screenshot` 可重复
+  （PNG / JPEG / WebP / BMP，≤ 20 MB，否则 `E_FEEDBACK_IMAGE`；文件不存在 → `E_IO` 退 2）；
+  `--context` 给 JSON 对象（内联或文件），`--view` 是写入 `context.view` 的快捷写法。
+- `list`：时间倒序，每条含 `id / created_at / description / screenshot_count / view /
+  resolved / resolved_at`。
+- `resolve`：按 id 精确标记已解决（幂等，不存在进 `missing`）；`--unresolve` 取消标记。
+- `export`：`--ids`（可重复或逗号分隔）或 `--all`（互斥）；`--out` 必填（zip 路径，已存在需
+  `--force`）；单条 zip 平铺 `feedback.json` + `screenshot-*`，多条每条一个 `<id>/` 子目录；
+  `--dry-run` 只回 `would_write`。
+
 ## 常见坑
 
 - `design_undo_limit=99` → `E_USAGE`（1–10）；`backup_keep=500` → `E_USAGE`（1–200）。
