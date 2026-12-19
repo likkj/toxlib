@@ -68,6 +68,30 @@ declareSlotHost({
   empty: 'slot_host.l64_0',
 });
 
+/* b-1203：标签页头部静态挂载点（自由 HTML 逃生口）。#tab-header-path /
+ * #tab-header-mode 插件缺席时 :empty 隐藏，不显示死 UI 文案；#tab-header-start /
+ * #tab-header-end 由 renderTabHeader 渲染注册表条目并保留 .slot-region 不动。 */
+declareSlotHost({
+  id: 'header.start',
+  kind: 'static',
+  selector: '#tab-header-start',
+});
+declareSlotHost({
+  id: 'header.path',
+  kind: 'static',
+  selector: '#tab-header-path',
+});
+declareSlotHost({
+  id: 'header.mode',
+  kind: 'static',
+  selector: '#tab-header-mode',
+});
+declareSlotHost({
+  id: 'header.end',
+  kind: 'static',
+  selector: '#tab-header-end',
+});
+
 /* ---------------- 只读 projection ---------------- */
 
 /** b-521 Q5-e 的前两类：数据镜像 + 视图瞬态。第三类（写坏不变量）与第四类（11 个回调）不列。 */

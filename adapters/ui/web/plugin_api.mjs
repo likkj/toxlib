@@ -7,6 +7,7 @@
  *     registerMenuItem / registerActivityBarItem / registerLayoutControl /
  *     registerTreeProvider / registerActionHandler。每个 register* 返回可释放句柄
  *     （{ dispose / unregister }），只注销本插件条目；内置条目不可删除。
+ *   - 标签页头部（b-1203）：registerHeaderItem / registerTabMenuItem（24 → 26 个导出）。
  *   - 只读：readOnlyState（深拷贝 + 深冻结的 state 快照）；
  *   - 受控：navigate（view / experiment / plate / project，复用宿主既有流程）；
  *   - 受控请求：api（宿主现成的 JSON 信封 fetch 包装，b-596 起也给 slot ctx）；
@@ -46,8 +47,10 @@ export { registerCommand } from './command_registry.mjs';
 export { registerContextMenuItem } from './context_menu_registry.mjs';
 export { registerRightPanelTab, registerSlot } from './slot_registry.mjs';
 export {
+  registerHeaderItem,
   registerMenu,
   registerMenuItem,
+  registerTabMenuItem,
   registerActivityBarItem,
   registerLayoutControl,
   registerTreeProvider,

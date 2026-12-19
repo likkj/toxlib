@@ -14826,5 +14826,26 @@
     "definition": "取消勾选全部未解决的条目，保留已选中的已解决项",
     "help": "取消勾选全部未解决的反馈",
     "unit": null
+  },
+  {
+    "code": "shell.tab.back",
+    "zh": "返回",
+    "definition": "返回上一个标签页",
+    "help": "返回上一标签页",
+    "unit": null
+  },
+  {
+    "code": "shell.tab.forward",
+    "zh": "前进",
+    "definition": "前进到下一个标签页",
+    "help": "前进到下一标签页",
+    "unit": null
+  },
+  {
+    "code": "shell.tab.more",
+    "zh": "其他选项",
+    "definition": "标签页常用操作菜单",
+    "help": "打开标签页操作菜单",
+    "unit": null
   }
 ]

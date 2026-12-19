@@ -1,5 +1,53 @@
 # 29 · Windows 首装下载器
 
+> **2026-12-20 · v1.19｜b-1210：发布号 1.5.1 同步。** 本批将 b-1205 首装下载器三项修复（选项页
+> 可滚动布局 / 旧版本检测 / 安装完成后运行）与 b-1199 冻结态 `dependency_probe` 缺 `glob` 修复
+> 随 `1.5.1` 发布；同版含 b-1203 标签页头部（GUI 壳，见 docs 13/16/17）与 b-1201 README 重写、
+> b-1208 离屏 Tk 测试夹具稳定化。四处版本真源同步 `1.5.1`（`core/version.py` / `pyproject.toml`
+> / Mac `kInstallerVersion` / Windows `INSTALLER_VERSION`）；安装器由后续发布批（b-1211）重建并
+> 核验 PE FileVersion/ProductVersion=1.5.1 与 `--version` 输出。1.5.1 升级矩阵：1.4.0 / 1.4.1 /
+> 1.4.2 / 1.4.3 / 1.4.4 / 1.5.0 可在软件内更新到 1.5.1；1.3.0 沿用 1.4.3 起 legacy swap 兼容
+> 口径（旧 helper 一次软件内升级或运行 1.5.1 安装器）；1.2.x 及更早未验证，请用 1.5.1 安装器。
+>
+> **2026-12-20 · v1.18｜b-1208：稳定 b-1205 的 7 条离屏 Tk 测试夹具（仅测试改动，产品行为与版本不变，发布号仍 1.5.0，未发布）。**
+> 现象：同一 pytest 进程内反复创建/销毁 Tk 根会间歇抛 `_tkinter.TclError: invalid command
+> name "tcl_findLibrary"` / `Can't find a usable init.tcl`（约三成运行报红）。修复：
+> `tests/tools/test_win_installer_b1205.py` 的 7 条离屏 Tk 用例（含参数化自适应几何 2 例）
+> 在父进程中不创建 Tk，改为用 `subprocess` 逐条启动独立 Python/pytest 子进程执行测试体
+> （`TOXLIB_B1205_TK_CHILD=1` 防递归，断言子进程 `1 passed`），一条用例一个新进程、一个
+> Tk 根；原有断言与覆盖不变。`installer.py`、既有契约与版本四处真源未改。
+>
+> **2026-12-20 · v1.17｜b-1205：首装下载器三项修复——选项页可滚动布局 / 旧版本检测 / 安装完成后运行（发布号仍 1.5.0，未发布）。**
+> ① 选项页：顶部标题固定、底部操作区（开始安装 / 退出）先 `pack(side="bottom")` 固定，
+> 中间内容放进 `Canvas + ttk.Scrollbar`（鼠标滚轮可滚，`proj_canvas` 自身滚轮优先），
+> 初始几何按屏幕逻辑尺寸自适应（`w=min(900,max(700,sw-40))`、`h=min(900,max(560,sh-100))`，
+> `minsize` 相应收缩）；不改 progress 页 / `run_steps`，不加 DPI awareness。
+> ② 旧版本检测（两条途径，均只读、后台线程）：桌面快捷方式 `discover_existing_install_via_shortcut()`
+> （`installer.json` 的 `shortcut` 优先，否则桌面 `toxlib.lnk`；PowerShell
+> `WScript.Shell` 显式 UTF-8 输出读 `TargetPath`，推导 A1 / 旧 legacy 根）与指定目录扫描
+> `inspect_install_dir(path)`（纯文件级：`toxlib.exe` / `toxlib\toxlib.exe` + 源码标记，
+> 读 `core/version.py` 版本，不存在/非 toxlib/权限错安全返回 None）；安装参数框常驻提示
+> 「如果之前已经下载过软件，请指定当时的安装目录来更新」，命中且用户未改目录时预填并
+> 提示复用依赖仅更新；非 toxlib 非空目录提示按全新安装；同根旧 `installer.json` 预填
+> `data_dir`（用户未手改时）；`start()` 非空确认在命中 toxlib 时改为含版本/更新/保留数据
+> 目录的文案。不调用 `detect_existing_environment`（探活子进程仍只在点开始后跑）。
+> ③ 安装完成后运行：新增 `launch_installed_app(root, log=None)`（`DETACHED_PROCESS |
+> CREATE_NEW_PROCESS_GROUP` + DEVNULL、不 wait，失败返回原因不抛不改退出码）；GUI 新增
+> 默认勾选「安装完成后运行 toxlib」，`done` 与 `partial`（核心已装、仅非核心失败）在非
+> 测试缝时启动并在日志/弹窗说明，`error` 不启动；`--yes` 新增 `--launch`（默认关，
+> 核心完成成功/仅非核心失败时启动，硬失败不启动；测试缝不启动）；`run_cli(ctx, log)`
+> 两参数调用保持兼容。新增 `tests/tools/test_win_installer_b1205.py`（离线 + 离屏 Tk）。
+>
+> **2026-12-20 · v1.16｜b-1199：修复 1.5.0 首装下载器「依赖探测模块不可用（dependency_probe.py 缺失）」（发布号仍 1.5.0，未发布）。**
+> 根因：`adapters/dependency_probe.py` 由安装器运行时经 `importlib` 从 `_MEIPASS` 动态加载，
+> PyInstaller 静态分析看不到其 `import glob`，1.5.0 归档 PYZ / base_library 均无 `glob`；
+> 冻结态 `exec_module` 抛 `ModuleNotFoundError: No module named 'glob'` 被 `_dependency_probe`
+> 捕获吞成 `None`，扫描报 `module_missing` 并显示红字提示。修复：`build-installer.py`
+> 解析 `dependency_probe.py` 全部 import（含函数内；排除 `__future__` 与内置模块）生成
+> `--hidden-import`（含 `glob`），安装器 PyInstaller 命令抽成纯函数
+> `_installer_pyinstaller_command`；新增 `tests/tools/test_win_installer_b1199.py`。
+> 未改探测判定口径 / CLI / 版本号 / 发布资产。
+>
 > **2026-12-20 · v1.15｜b-1192：验收层修复 + 卡住/阻塞修复 + 依赖扫描选择对齐（发布号仍 1.5.0，未发布）。**
 > ① 验收层：`_probe_r_packages` 不再把 Rscript 超时/启动异常/非零退出吞成「5 个包全缺 + detail 空」，
 > 改为抛出明确 `InstallerError`（区分探针失败与包缺失）；探针以可加载性为真值并显式绑定私有库
@@ -159,15 +207,19 @@ Mac 侧对称：`Toxlib.app` ↔ `toxlib.exe`；`ToxlibInstaller.app` ↔ `toxli
   **点开始之前不下载、不建目录、也不打开日志文件**；直接关窗 = 什么都没发生。
   旧版的自动开装行为已废弃。
 - **向导暴露字段**：安装目录、数据目录（数据根，默认 `~/.toxlib`）、安装 skill（默认勾选）、
-  创建桌面快捷方式（默认不勾）、高级里的发布源（默认值 `DEFAULT_SOURCE`，打开时不自动
-  联网检查）。`--data-dir` 语义与界面一致，默认 `~/.toxlib`；`--skill-source-dir` 未显式
+  创建桌面快捷方式（默认不勾）、安装完成后运行 toxlib（默认勾选，b-1205）、高级里的发布源
+  （默认值 `DEFAULT_SOURCE`，打开时不自动联网检查）。选项页顶部标题固定、底部「开始安装 /
+  退出」固定，中间内容可滚动（Canvas + Scrollbar，鼠标滚轮可用），初始窗口尺寸按屏幕逻辑
+  尺寸自适应（b-1205，见 §17.1）；安装参数框内有旧版本检测常驻提示与检测结果状态（§17.2）。
+  `--data-dir` 语义与界面一致，默认 `~/.toxlib`；`--skill-source-dir` 未显式
   指定时取 `<数据根>/skill-source/toxlib`；安装成功把 `paths.data_root` 合并写入 OS 配置
   路径的 `settings.json`（旧 `~/.toxlocal` 仅兼容读取）。其余内部 / 进阶的
   `--skill-source-dir` / `--project` / `--create-claude` / `--log-file` / `--launcher`
   是内部 / 进阶参数，**只在命令行可用**。命令行显式传的 `--install-root` 会预填到向导
   （显式值 > 默认值）。
 - **`--yes` 非交互**：跑**完全相同**的 `run_steps`，日志打到 stdout，不弹窗。这是自动化
-  验收与脚本化的入口。
+  验收与脚本化的入口。`--yes --launch`（b-1205，默认关）：核心安装完成后启动 `toxlib.exe`，
+  硬失败不启动，启动失败只记日志、退出码不变（§17.3）。
 - **安装逻辑不在 GUI 事件里**：`run_steps` / `step_*` 是唯一实现；GUI 只起工作线程、
   贴日志、更新进度条。与 Mac 的 `InstallerGUI` 把二进制当子进程跑是同一原则。
 
@@ -386,6 +438,8 @@ python-build-standalone 包同样先用 `tar -tzf` 列表做同一套检查，�
 - skill 步骤有冲突 → 配置已写，但整体退 1；b-1192 起抛出 `InstallerNonFatalError`，CLI 打印
   `[WARN] 核心安装已完成…非核心步骤失败：skill 链接…`，GUI 状态为「安装完成（非核心步骤有
   失败）」并以警告框提示，与核心安装失败（`[FAIL]` / 安装失败）区分。
+- 安装完成后运行（b-1205）：GUI 完成（含仅非核心失败）自动启动 `toxlib.exe` 失败只在日志 /
+  弹窗提示，**不改退出码**；`--yes --launch` 同样启动失败不改 0/1 退出码，硬失败不启动。
 
 ## 9. 构建
 
@@ -522,6 +576,10 @@ b-936（GUI 向导化：打开不再自动开装）补充验证（2026-12-13，�
 1.4.0 / 1.4.1 / 1.4.2 可在软件内更新到 1.4.3；1.3.0 用户可在 1.4.3 发布后由旧 helper 一次
 软件内升级或运行 1.4.3 安装器；1.2.x 及更早未验证请用 1.4.3 安装器。1.4.2 更新说明中
 「已装 1.4.0 及更早版本的机器也可通过软件内更新升级」的表述以本版口径为准。
+**1.5.1 升级矩阵**：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4 / 1.5.0 可在软件内更新到 1.5.1；1.3.0 沿用上述
+legacy swap 兼容口径（旧 helper 一次软件内升级或运行 1.5.1 安装器）；1.2.x 及更早未验证，
+请用 1.5.1 安装器安装或覆盖。发布资产（staging / 安装器重建 / 双跑 / Release）由后续发布批
+（b-1211）执行。
 **1.5.0 升级矩阵**：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4 可在软件内更新到 1.5.0；1.3.0 沿用上述
 legacy swap 兼容口径（旧 helper 一次软件内升级或运行 1.5.0 安装器）；1.2.x 及更早未验证，
 请用 1.5.0 安装器安装或覆盖。发布准备（staging / 安装器重建 / 双跑）按用户 2026-12-19 要求暂缓。
@@ -824,7 +882,139 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
 - 偏好持久化：`installer.json` 的 `dependencies.mode` 记录 `auto`/`download`/`reuse`；
   `settings.json` 仍写 `dependencies.python/r` 路径或 `null`，运行时消费不变。
 
+## 16. b-1199：冻结态依赖探测加载修复
+
+- **根因**：`adapters/dependency_probe.py` 不 `import` 进安装器，而是运行时从
+  `_MEIPASS/dependency_probe.py` 经 `importlib.util.spec_from_file_location` 执行；PyInstaller
+  静态分析看不到其中的 `import glob`，1.5.0 归档里 `dependency_probe.py` 本身在根目录但
+  `glob` 未进 PYZ / base_library。`spec.loader.exec_module` 抛 `ModuleNotFoundError` 被
+  `_dependency_probe()` 的 `except Exception: continue` 吞掉返回 `None`，`scan_dependencies()`
+  返回 `module_missing: true` + 红字提示。
+- **修复（打包侧）**：`build-installer.py` 新增 `_dependency_probe_hidden_imports`（AST 解析
+  `dependency_probe.py` 全部 import，含函数内，排除 `__future__` 与 `sys.builtin_module_names`）
+  与 `_dependency_probe_pyinstaller_args`，构建主安装器时追加对应 `--hidden-import`（本批为
+  `glob` 及各 stdlib 依赖）；主安装器命令抽成 `_installer_pyinstaller_command` 纯函数供测试。
+  `installer.py` 加载路径 / 判定口径 / `module_missing` 降级语义不变；源码运行仍从
+  `adapters/dependency_probe.py` 加载。
+- **回归**：`tests/tools/test_win_installer_b1199.py`（离线：hidden-import 覆盖
+  dependency_probe 全部运行期 import、命令含 `--add-data dependency_probe.py;.` 与
+  `--hidden-import glob`、`_MEIPASS` 假目录加载非 None）。
+
+## 17. b-1205：选项页布局 / 旧版本检测 / 安装完成后运行
+
+### 17.1 选项页布局（只动 `run_gui` 选项页与初始几何）
+
+- **根因**：选项页无整页滚动；`bottom`（开始安装 / 退出）在内容控件之后才 pack，候选渲染后
+  pack 空腔耗尽，`bottom` 被挤出不可见（`winfo_ismapped=0`）；叠加 DPI-unaware 下 125% 缩放
+  把 900 逻辑高放大到约 1125 物理像素，1080p 屏上出屏。
+- **改法**：顶部标题保持固定；`bottom`（父仍为 `options`）先 `pack(side="bottom", fill="x")`；
+  中间内容挂 `options_scroll`（`Canvas + ttk.Scrollbar + options_inner Frame`），
+  `box / dep_box / skill_box / advanced_button / advanced` 的父级改为 `options_inner`；
+  inner `<Configure>` 更新 scrollregion、canvas `<Configure>` 同步 inner 宽度；鼠标滚轮随
+  指针进入滚动区绑定、离开（`after_idle` 确认指针不在滚动区内）或切到进度页时解绑，
+  事件目标属于 `proj_canvas` 时优先滚 `proj_canvas` 自身。初始几何自适应：
+  `w = min(900, max(700, sw-40))`、`h = min(900, max(560, sh-100))`，
+  `minsize(min(760,w), min(620,h))`；不加 `SetProcessDpiAwareness`。
+- **不动**：progress 页、`run_steps` / `step_*`、依赖选择/统计/取消/关窗/日志逻辑、既有
+  GUI 源码契约 token（`pending_start` / `poll_pending_start` / `ensure_dependency_scan_ready`
+  早于 `resolve_gui_start_selection` / 「请点「关闭」退出」/「安装失败，请点「关闭」退出。」等）
+  与 `test_start` / `test_quiet` 测试缝。
+
+### 17.2 旧版本检测（两条途径，只读 + 后台线程）
+
+- **途径 (a) 桌面快捷方式** `discover_existing_install_via_shortcut()`：候选 `.lnk` 优先
+  `installer.json["shortcut"]`（须为 `toxlib.lnk` 且存在），否则桌面 `toxlib.lnk`；用
+  PowerShell `WScript.Shell` 读 `TargetPath`（脚本头 `[Console]::OutputEncoding =
+  [System.Text.Encoding]::UTF8;`，`_run_capture` 超时 20s、`CREATE_NO_WINDOW`，失败/超时/
+  无桌面静默返回 None）；目标名须为 `toxlib.exe`，目标存在时按 A1 根（`<root>\toxlib.exe`）
+  或旧 b-930 legacy 根（`<root>\toxlib\toxlib.exe`，`<root>` 有源码标记）推导根。
+- **途径 (b) 指定目录扫描** `inspect_install_dir(path)`：纯文件级只读（不递归 walk、不运行
+  目录内程序、不调用 `detect_existing_environment`）；`<root>\toxlib.exe` → `a1`；
+  `<root>\toxlib\toxlib.exe` 且 `<root>` 有 `adapters\ui\server.py` + `core\version.py`
+  → `legacy`；仅源码标记 → `source`；否则 None。版本读 `core/version.py` 的
+  `TOOL_VERSION_NUMBER`（与 updater/launcher 同口径），读不到记「未知版本」；
+  不存在/非目录/权限错安全返回 None。
+- **不把 installer.json 当第三条自动发现来源**；仅当检测命中的根与 `installer.json` 的
+  `install_dir` 相同时，把其 `data_dir` 作为 `config_data_dir` 附带，用于界面预填。
+- **UI 联动**（`run_gui`）：安装参数框内常驻提示「如果之前已经下载过软件，请指定当时的
+  安装目录来更新」；启动时后台线程查快捷方式，root 输入防抖约 400ms 后后台线程扫目录，
+  事件经 `events` 队列回 Tk 主线程（同 `rescan_dependencies` 模式，不阻塞主线程）。命中
+  toxlib 且用户未手改目录 → 预填 `root_var` 并显示「检测到已安装的 toxlib <版本>：<目录>；
+  继续将复用已有 Python/R 依赖，仅更新程序文件」（legacy 另注将迁移到根级）；命中同根旧
+  安装且用户未手改 `data_var` → 预填 `installer.json` 的 `data_dir`；用户已手改目录 → 只
+  提示不覆盖；非 toxlib 非空目录 → 提示「该目录不是 toxlib 安装目录，将按全新安装处理」。
+- **`start()` 确认**：目录非空且命中 toxlib 时，确认框标题为「更新已有安装」，文案含版本、
+  「更新程序文件」「复用已有 Python/R 依赖」「保留数据目录，不删除其它用户文件」；非 toxlib
+  非空目录保持原「目录非空」文案。真正复用依赖仍由 `run_steps` 的
+  `detect_existing_environment` 完成，本批不改该语义。
+
+### 17.3 安装完成后运行
+
+- **`launch_installed_app(root, log=None) -> (ok, message)`**：`<root>\toxlib.exe` 存在时以
+  `subprocess.Popen([exe], cwd=root, stdin/stdout/stderr=DEVNULL, close_fds=True,
+  creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)` 分离启动，短暂等待后 `poll()`
+  判立即非零退出（0/None 视为已启动），不 `wait`；缺启动器 / `OSError` / 非零退出均返回
+  `(False, 原因)` 不抛，日志只写提示，不改安装结果或退出码。
+- **GUI**：安装参数框内新增默认勾选的「安装完成后运行 toxlib」；`done` 与 `partial`（核心已装、
+  仅非核心步骤失败）在非测试缝（`TOXLIB_INSTALLER_TEST_START` / `TOXLIB_INSTALLER_TEST_AUTO_CLOSE`
+  均未设）且未勾选取消时调用启动，日志写「已启动 toxlib：<exe>」或失败提示，结果弹窗附启动
+  结果；`error` 绝不启动；测试缝不实际拉起 GUI。
+- **`--yes --launch`**：`--launch` 默认关；`run_cli(ctx, log, *, launch=False)` 增加仅关键字
+  参数 `launch`，缺省保持两参数调用兼容。`launch=True` 时成功（退出码 0）与仅非核心失败
+  （`InstallerNonFatalError`，退出码 1）后启动；硬失败（`InstallerError` / 意外异常）不启动；
+  测试缝下不启动；启动失败只记日志、退出码不变。`main` 将 `args.launch` 传入 `run_cli`。
+
+### 17.4 验证与边界
+
+- **单测**：`tests/tools/test_win_installer_b1205.py`（离线 16 条：`inspect_install_dir`
+  布局/版本/未知版本/非 toxlib/不存在/权限错/legacy 防误判、快捷方式 UTF-8 PowerShell 与
+  根推导/失败边界、`launch_installed_app` Popen 参数与失败路径、`--yes --launch` 成功/仅
+  非核心失败/硬失败/不带 `--launch`/测试缝/启动失败不改退出码、GUI 源码契约、离屏 Tk 布局
+  候选渲染/缩到 minsize/展开高级/滚动/滚轮优先与 1536x864 自适应几何、离屏检测预填目录与
+  data_dir / 用户手改只提示 / 非 toxlib 非空提示 / start 更新确认文案）。
+- **离屏 Tk 测试夹具（b-1208）**：7 条离屏 Tk 用例（布局 1 + 参数化自适应几何 2 + 检测/确认 4）
+  各自在独立 Python/pytest 子进程执行（父进程 `subprocess.run([sys.executable, "-m", "pytest",
+  <node>, ...], env={TOXLIB_B1205_TK_CHILD: "1"})`，断言返回码 0 且输出 `1 passed`），避免
+  同进程多次 `Tk()` 初始化/销毁导致 Tcl 初始化间歇失败；测试体与断言未弱化。
+- **回归**：既有安装器相关 pytest（含 `tests/tools/test_dependency_installer.py`、
+  `test_win_installer_b1192.py`、`test_win_installer_b1192_e2e.py`、
+  `test_win_installer_download_sources.py`、`test_win_installer_improvements.py`、
+  `test_win_installer_fix.py`、`test_win_installer_b1199.py`、`test_dependency_probe.py`、
+  `test_win_layout_a1.py`、`test_win_uninstaller.py`、`test_win_launcher_pointer.py`、
+  `tests/ui/test_dependencies_settings.py`）全部通过。
+- **隔离构建与截图**：以隔离源码副本 + `build-installer.py --dist <隔离临时目录>/b-1205/build-dist`
+  重建 `toxlib-installer.exe`（版本仍 1.5.0），隔离环境启动并以 `capture_gui.py` 截窗核对
+  顶部标题、常驻提示、默认勾选「安装完成后运行 toxlib」、右侧滚动条与底部「开始安装 / 退出」
+  可见。本机 Tk 逻辑屏 2048x1152 / 窗口 900x900；1080p@125%（1536x864 逻辑）由离屏测试用
+  geometry 模拟验证 `900x764`，未在真实 125% 缩放屏实测（标未核）。
+- **边界**：不升版本（四处真源仍 1.5.0，留 1.5.1 发布批统一 bump）、不发布、不重建/替换已
+  发布 1.5.0 资产、不碰公开仓/实装/HOME/端口；不新增依赖；不改依赖选择/统计/插件/薄壳/CLI/skill。
+
 ## 变更日志
+
+- **2026-12-20 · v1.19（b-1210）**：发布号 1.5.0 → 1.5.1 同步（`INSTALLER_VERSION` 与四处
+  真源）；本批含 b-1205 下载器三项修复（选项页固定顶底 + 中间滚动 + 自适应几何 / 旧版本检测
+  两途径 + 常驻提示与预填 / 安装完成后运行 GUI 默认勾选与 `--yes --launch`）、b-1199 冻结态
+  `dependency_probe` 缺 `glob` 修复（打包侧 AST 自动 `--hidden-import`）随 1.5.1 发布，
+  b-1203 标签页头部与 b-1201 README 重写同版；新增 1.5.1 升级矩阵；安装器随 1.5.1 重建并
+  核验 PE FileVersion/ProductVersion=1.5.1 与 `--version` 输出由后续发布批（b-1211）执行。
+- **2026-12-20 · v1.18（b-1208）**：仅测试夹具稳定化——`tests/tools/test_win_installer_b1205.py`
+  的 7 条离屏 Tk 用例改为每条在独立 Python/pytest 子进程运行（父进程不创建 Tk 根，
+  `TOXLIB_B1205_TK_CHILD=1` 防递归），消除同进程反复 `Tk()`/`destroy` 导致的间歇
+  `_tkinter.TclError: tcl_findLibrary / init.tcl`；断言与覆盖不变，`installer.py`、既有契约、
+  版本号（四处真源仍 1.5.0）未改。
+- **2026-12-20 · v1.17（b-1205）**：首装下载器三项修复——选项页改为固定 header + 先 pack
+  底部操作区 + 中间 Canvas/Scrollbar 可滚动（滚轮 + `proj_canvas` 优先）并按屏幕逻辑尺寸
+  自适应初始几何；新增旧版本检测两途径（桌面快捷方式 `discover_existing_install_via_shortcut`
+  + 指定目录 `inspect_install_dir`，后台线程不阻塞，常驻提示 / 命中预填目录与版本提示 /
+  同根 `data_dir` 预填 / 用户手改只提示 / non-toxlib 全新安装提示 / `start()` 更新确认文案）；
+  新增安装完成后运行 `launch_installed_app`、GUI 默认勾选复选框（done/partial 启动、error
+  不启动、测试缝不启动）与 `--yes --launch`（核心完成即启动、硬失败不启动、默认关）；
+  新增 `tests/tools/test_win_installer_b1205.py` 与隔离构建截图核对；发布号仍 1.5.0。
+- **2026-12-20 · v1.16（b-1199）**：修复首装下载器冻结态加载 `dependency_probe.py` 失败——
+  打包侧按 `dependency_probe.py` 的 import 自动生成 PyInstaller `--hidden-import`（补 `glob`），
+  命令组装抽成 `_installer_pyinstaller_command`；新增离线回归
+  `tests/tools/test_win_installer_b1199.py`；发布号仍 1.5.0，未重打发布资产。
 - **2026-12-20 · v1.15（b-1192）**：验收层（探针异常不吞 / 探针私有库隔离 / 损坏包目录与
   `00LOCK*` 强制重装 / 安装后须可加载 / 中文路径 ANSI shim）、健壮性（R 安装超时切镜像 +
   杀进程树 + 心跳、下载停滞超时与 manifest 取消、zip staging 回滚、tar 清理、mklink 超时

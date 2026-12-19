@@ -3,7 +3,8 @@
  * 统一承载写死在 index.html / shell.js 里的壳层条目：顶部菜单（menu）、菜单项
  * （menu_item）、左侧活动栏（activity_bar）、顶栏布局按钮（layout_control）、
  * 树静态贡献节点（tree_node）、树动态 provider（registerTreeProvider）以及可执行
- * 动作 handler（action）。
+ * 动作 handler（action）；b-1203 新增标签页头部条目（header_item）与「其他选项」
+ * 标签菜单项（tab_menu_item）。
  *
  * 形状与 view_registry / command_registry / slot_registry 一致：显式 Map、重复 id
  * 默认抛错、``{ replace: true }`` 换实现、错误消息带来源插件后缀。
@@ -123,6 +124,8 @@ const DISPLAY_KINDS = {
   layout_control: 'layout control',
   tree_node: 'tree node',
   tree_provider: 'tree provider',
+  header_item: 'header item',
+  tab_menu_item: 'tab menu item',
 };
 
 function createRegistry(kind, validate) {
@@ -652,6 +655,125 @@ export function clearRegisteredActionErrors() {
   actionErrors.length = 0;
 }
 
+/* ---------------- 8. 标签页头部条目（header_item，b-1203） ---------------- */
+
+function optionalFunctionOrNull(desc, field, what) {
+  if (desc[field] === undefined || desc[field] === null) return null;
+  if (typeof desc[field] !== 'function') throw new Error(`${what} 的 ${field} 必须是函数`);
+  return desc[field];
+}
+
+function optionalDisabled(desc, what) {
+  if (desc.disabled === undefined || desc.disabled === null) return null;
+  if (typeof desc.disabled === 'boolean' || typeof desc.disabled === 'function') return desc.disabled;
+  throw new Error(`${what} 的 disabled 必须是布尔或函数`);
+}
+
+function normalizeActionableItem(desc, id, what) {
+  const separator = desc.separator === true;
+  const command = optionalString(desc, 'command', what) || '';
+  const action = optionalString(desc, 'action', what) || '';
+  const onActivate = optionalFunctionOrNull(desc, 'onActivate', what);
+  if (!separator && !command && !action && !onActivate) {
+    throw new Error(`${what} 必须提供 action / command / onActivate 之一`);
+  }
+  return { separator, command, action, onActivate };
+}
+
+function normalizeLabelFields(desc, id, what, separator) {
+  const title = typeof desc.title === 'string' ? desc.title : '';
+  const titleCode = optionalString(desc, 'titleCode', what) || '';
+  const messageCode = optionalString(desc, 'messageCode', what) || '';
+  if (!separator && !title && !titleCode && !messageCode) {
+    throw new Error(`${what} 缺少字符串字段 title（或 titleCode）`);
+  }
+  return { title, titleCode, messageCode };
+}
+
+const headerItems = createRegistry('header_item', (desc) => {
+  const id = requireString(desc, 'id', 'header item descriptor');
+  const what = `header item ${id}`;
+  const area = desc.area === undefined || desc.area === null ? 'end' : desc.area;
+  if (area !== 'start' && area !== 'end') {
+    throw new Error(`header item ${id} 的 area 必须是 start 或 end`);
+  }
+  const action = normalizeActionableItem(desc, id, what);
+  const label = normalizeLabelFields(desc, id, what, action.separator);
+  return {
+    ...desc,
+    id,
+    area,
+    separator: action.separator,
+    title: label.title,
+    titleCode: label.titleCode,
+    messageCode: label.messageCode,
+    ariaLabel: optionalString(desc, 'ariaLabel', what) || '',
+    tooltip: optionalString(desc, 'tooltip', what) || '',
+    icon: optionalString(desc, 'icon', what) || '',
+    command: action.command,
+    action: action.action,
+    onActivate: action.onActivate,
+    visible: optionalFunctionOrNull(desc, 'visible', what),
+    disabled: optionalDisabled(desc, what),
+    hidden: desc.hidden === true,
+    order: optionalOrder(desc, what),
+    when: optionalWhen(desc, what),
+  };
+});
+
+export function registerHeaderItem(desc, options = {}) {
+  return headerItems.register(desc, options);
+}
+export function registeredHeaderItems(options = {}) {
+  return headerItems.all(options);
+}
+export function hasHeaderItem(id) {
+  return headerItems.has(id);
+}
+export function getHeaderItem(id) {
+  return headerItems.get(id);
+}
+
+/* ---------------- 9. 「其他选项」标签菜单条目（tab_menu_item，b-1203） ---------------- */
+
+const tabMenuItems = createRegistry('tab_menu_item', (desc) => {
+  const id = requireString(desc, 'id', 'tab menu item descriptor');
+  const what = `tab menu item ${id}`;
+  const action = normalizeActionableItem(desc, id, what);
+  const label = normalizeLabelFields(desc, id, what, action.separator);
+  return {
+    ...desc,
+    id,
+    separator: action.separator,
+    title: label.title,
+    titleCode: label.titleCode,
+    messageCode: label.messageCode,
+    tooltip: optionalString(desc, 'tooltip', what) || '',
+    icon: optionalString(desc, 'icon', what) || '',
+    command: action.command,
+    action: action.action,
+    onActivate: action.onActivate,
+    visible: optionalFunctionOrNull(desc, 'visible', what),
+    disabled: optionalDisabled(desc, what),
+    hidden: desc.hidden === true,
+    order: optionalOrder(desc, what),
+    when: optionalWhen(desc, what),
+  };
+});
+
+export function registerTabMenuItem(desc, options = {}) {
+  return tabMenuItems.register(desc, options);
+}
+export function registeredTabMenuItems(options = {}) {
+  return tabMenuItems.all(options);
+}
+export function hasTabMenuItem(id) {
+  return tabMenuItems.has(id);
+}
+export function getTabMenuItem(id) {
+  return tabMenuItems.get(id);
+}
+
 export function workbenchSnapshot() {
   return {
     menus: menus.recorded().map((item) => ({ id: item.id, source: item.source, builtin: item.builtin, origin: item.origin })),
@@ -660,6 +782,8 @@ export function workbenchSnapshot() {
     layoutControls: layoutControls.recorded().map((item) => ({ id: item.id, source: item.source, builtin: item.builtin, origin: item.origin })),
     treeNodes: treeNodes.recorded().map((item) => ({ id: item.id, source: item.source, builtin: item.builtin, origin: item.origin })),
     treeProviders: treeProviders.recorded().map((item) => ({ id: item.id, source: item.source, builtin: item.builtin, origin: item.origin })),
+    headerItems: headerItems.recorded().map((item) => ({ id: item.id, source: item.source, builtin: item.builtin, origin: item.origin })),
+    tabMenuItems: tabMenuItems.recorded().map((item) => ({ id: item.id, source: item.source, builtin: item.builtin, origin: item.origin })),
     actionHandlers: registeredActionHandlers(),
   };
 }

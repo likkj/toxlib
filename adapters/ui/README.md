@@ -26,7 +26,9 @@ python -m adapters.ui --port 8765 --open-browser
 
 - 导航主轴是项目对象树：`项目信息 / 实验 / 试剂 / 素材`，实验下挂 `设计 / [计算试剂] / 板 / 实验记录 / 分析`（qPCR 目的的实验记录下另有「RNA 测量录入 / qPCR结果录入」，分析下有「qPCR 分析」）；项目根同级还有顶层共享入口「化合物库」（`shared:entities`）与「环境暴露」分组（`shared:exposure`，默认展开、可折叠持久化，下挂登记 / 数据库 / 换算 / 引用 4 个叶节点）。
 - 主区多标签按对象开：欢迎、板编辑器、项目信息、实验概览、实验设计、运行记录、试剂计划、溶液配制、环境暴露登记 / 数据库 / 换算 / 引用、参考文档、化合物库、设置。
-- 设置面板五个页签：通用 / 快捷键 / 存储位置 / 运行 / 关于；注册 35 条命令（`commands.json`）。
+- 设置面板 8 个页签：通用 / 快捷键 / 存储位置 / 依赖与环境 / 运行 / 网络 / 插件 / 关于
+  （`data-settings-tab`：`general` / `shortcuts` / `storage` / `dependencies` / `run` / `network` / `plugins` / `about`）；
+  注册 35 条命令（`commands.json`）。
 - `labels.json` 是界面中文的唯一来源（当前 1403 条，含 `glossary.*` 名词解释）；可见文本不出现英文代码词。
 
 ## 静态资源（`web/`）
@@ -44,7 +46,7 @@ python -m adapters.ui --port 8765 --open-browser
 | `exposure.js` | 环境暴露四视图：登记 / 数据库 / 换算 / 引用（`openRegister` / `open` / `openConvert` / `openReference`） |
 | `view_*.mjs` | 各视图描述符（design / records / analysis / qpcr / acute / exposure / exposure_register / exposure_convert / exposure_reference / …；注册到 `views_all.mjs`） |
 | `tree.js` | 树模型（纯函数）与 DOM 渲染 |
-| `settings.js` | 设置面板五页签 |
+| `settings.js` | 设置面板 8 个页签 |
 | `views.mjs` | 视图纯函数（与 `node --test tests/ui/views.test.mjs` 共用） |
 | `habits_data.mjs` | 右栏操作习惯纯数据与渲染（`GLOBAL_HABIT_CODES` / `habitsHtml`：通用习惯与视图描述符 `habits` 的本页习惯） |
 | `selection.mjs` | 板选区纯函数（与 `tests/ui/selection.test.mjs` 共用） |
@@ -58,6 +60,9 @@ API 只做参数解析与调用 `core/` / `adapters/`，不重算、不另绘。
 
 ## 变更日志
 
+- 2026-12-20（b-1197）：设置面板旧表述「五个页签」对齐为现行 8 个页签（通用 / 快捷键 / 存储位置 /
+  依赖与环境 / 运行 / 网络 / 插件 / 关于，按 `web/index.html` 的 `data-settings-tab` 实测）；
+  仅文档修正，不改代码与 DOM。
 - 2026-12-15（b-1057）：命令注册表 34 → 35 条（新增 `open-tab`，默认 `Ctrl+T`，新开欢迎标签页；
   浏览器模式可能被浏览器占用，可在设置改键）；左树行左键长按 ≥100ms 拖到主编辑区在新标签页打开
   （pointer events，无库）；`labels.json` 实测 1403 条（新增 4 条 `habit.global.*` 标签页习惯，

@@ -392,3 +392,109 @@ export const BUILTIN_LAYOUT_CONTROLS = [
     pressed: false,
   },
 ];
+
+/* b-1203：标签页头部条目（导航返回 / 前进在 start 区，「其他选项」菜单按钮在 end 区）。
+ * disabled 函数只读宿主传入的只读 ctx（history.canBack / canForward），不碰 DOM。 */
+export const BUILTIN_HEADER_ITEMS = [
+  {
+    id: 'tab.back',
+    area: 'start',
+    title: '返回',
+    titleCode: 'shell.tab.back',
+    icon: '←',
+    action: 'tab-back',
+    order: 10,
+    when: 'always',
+    disabled: (ctx) => !(ctx && ctx.history && ctx.history.canBack),
+  },
+  {
+    id: 'tab.forward',
+    area: 'start',
+    title: '前进',
+    titleCode: 'shell.tab.forward',
+    icon: '→',
+    action: 'tab-forward',
+    order: 20,
+    when: 'always',
+    disabled: (ctx) => !(ctx && ctx.history && ctx.history.canForward),
+  },
+  {
+    id: 'tab.more',
+    area: 'end',
+    title: '其他选项',
+    titleCode: 'shell.tab.more',
+    icon: '⋯',
+    action: 'tab-more-options',
+    order: 1000,
+    when: 'always',
+  },
+];
+
+/* b-1203：「其他选项」标准 7 项常用菜单（文案走 messages.json 的 messageCode）。 */
+export const BUILTIN_TAB_MENU_ITEMS = [
+  {
+    id: 'tab_menu.refresh',
+    title: '刷新当前视图',
+    messageCode: 'shell.tab_menu.refresh',
+    action: 'tab-refresh-view',
+    order: 10,
+    when: 'always',
+  },
+  {
+    id: 'tab_menu.copy_path',
+    title: '复制项目路径',
+    messageCode: 'shell.tab_menu.copy_path',
+    action: 'tab-copy-project-path',
+    order: 20,
+    when: 'project',
+  },
+  {
+    id: 'tab_menu.reveal_project',
+    title: '在文件夹中显示项目目录',
+    messageCode: 'shell.tab_menu.reveal_project',
+    action: 'tab-reveal-project',
+    order: 30,
+    when: 'project',
+  },
+  {
+    id: 'tab_menu.close',
+    title: '关闭标签页',
+    messageCode: 'shell.tab_menu.close',
+    action: 'tab-close',
+    order: 40,
+    when: 'always',
+    disabled: (ctx) => !(ctx && ctx.activeTab),
+  },
+  {
+    id: 'tab_menu.close_others',
+    title: '关闭其他标签页',
+    messageCode: 'shell.tab_menu.close_others',
+    action: 'tab-close-others',
+    order: 50,
+    when: 'always',
+    disabled: (ctx) => !(ctx && Array.isArray(ctx.tabs)
+      && ctx.tabs.some((tab) => tab.id !== ctx.activeTabId && tab.view !== 'welcome')),
+  },
+  {
+    id: 'tab_menu.close_right',
+    title: '关闭右侧标签页',
+    messageCode: 'shell.tab_menu.close_right',
+    action: 'tab-close-right',
+    order: 60,
+    when: 'always',
+    disabled: (ctx) => {
+      const tabs = (ctx && Array.isArray(ctx.tabs)) ? ctx.tabs : [];
+      const at = tabs.findIndex((tab) => tab.id === (ctx && ctx.activeTabId));
+      return at < 0 || at >= tabs.length - 1;
+    },
+  },
+  {
+    id: 'tab_menu.reopen_closed',
+    title: '重新打开关闭的标签页',
+    messageCode: 'shell.tab_menu.reopen_closed',
+    action: 'tab-reopen-closed',
+    order: 70,
+    when: 'always',
+    disabled: (ctx) => !(ctx && ctx.history && ctx.history.canReopen),
+  },
+];

@@ -65,7 +65,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.5.0"
+INSTALLER_VERSION = "1.5.1"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -3209,6 +3209,180 @@ def _maybe_create_shortcut(ctx: Context) -> Path | None:
     return path
 
 
+# --------------------------------------------------------------------------- #
+# 旧版本检测（b-1205）：两条途径（桌面快捷方式 / 指定安装目录只读扫描）
+# --------------------------------------------------------------------------- #
+_VERSION_LINE_RE = re.compile(
+    r"^\s*TOOL_VERSION_NUMBER\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE
+)
+_INSPECT_MARKERS = (
+    LAUNCHER_EXE_NAME,
+    f"{LAUNCHER_LEGACY_SUBDIR}/{LAUNCHER_EXE_NAME}",
+    LAUNCHER_INTERNAL_NAME,
+    LAUNCHER_POINTER_NAME,
+    "adapters/ui/server.py",
+    "core/version.py",
+    "pyproject.toml",
+    "uninstaller.exe",
+    ".venv/Scripts/python.exe",
+    ".python/python.exe",
+    "r_portable/bin/x64/Rscript.exe",
+    ".toxlib-update/applied-manifest.json",
+)
+
+
+def _read_install_version(root: Path) -> str | None:
+    """读 ``<root>/core/version.py`` 的 ``TOOL_VERSION_NUMBER``（与 updater/launcher 同口径）。"""
+    try:
+        text = (root / "core" / "version.py").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _VERSION_LINE_RE.search(text)
+    return match.group(1).strip() if match else None
+
+
+def inspect_install_dir(path) -> dict | None:
+    """途径 (b)：只读文件级检查目录是否为 toxlib 安装根（b-1205）。
+
+    不递归 walk、不运行目录内任何程序、不调用 ``detect_existing_environment``（探活子进程
+    最长 180s）。返回 ``{root, version, layout, legacy, markers}``；不存在 / 非目录 /
+    非 toxlib 目录 / 权限错 → None。
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    try:
+        root = Path(os.path.expandvars(raw)).expanduser()
+        if not root.is_dir():
+            return None
+        root_exe = (root / LAUNCHER_EXE_NAME).is_file()
+        legacy_exe = (root / LAUNCHER_LEGACY_SUBDIR / LAUNCHER_EXE_NAME).is_file()
+        source_root = (root / "adapters" / "ui" / "server.py").is_file() and (
+            root / "core" / "version.py"
+        ).is_file()
+        if root_exe:
+            layout = "a1"
+        elif legacy_exe and source_root:
+            layout = "legacy"
+        elif source_root:
+            layout = "source"
+        else:
+            return None
+        markers: list[str] = []
+        for rel in _INSPECT_MARKERS:
+            target = root / rel
+            try:
+                if target.is_file() or target.is_dir():
+                    markers.append(rel)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return {
+        "root": str(root),
+        "version": _read_install_version(root) or "未知版本",
+        "layout": layout,
+        "legacy": layout == "legacy",
+        "markers": markers,
+    }
+
+
+def _same_root_config_data_dir(root) -> str | None:
+    """命中同根旧安装时从 installer.json 取 ``data_dir``（仅 install_dir 与该根一致）。"""
+    config = _read_installer_config()
+    data_dir = config.get("data_dir")
+    if not isinstance(data_dir, str) or not data_dir.strip():
+        return None
+    if not _same_path(config.get("install_dir"), root):
+        return None
+    return data_dir.strip()
+
+
+def _shortcut_target_path(lnk: Path) -> str | None:
+    """读 .lnk 的 TargetPath（只读 PowerShell WScript.Shell；显式 UTF-8 输出防中文路径乱码）。"""
+    script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({_ps_quote(str(lnk))}); "
+        "Write-Output $sc.TargetPath"
+    )
+    try:
+        rc, out = _run_capture(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            timeout=20,
+        )
+    except Exception:  # noqa: BLE001 - 无 PowerShell / 超时 / 权限错 → 未检测到
+        return None
+    if rc != 0:
+        return None
+    for line in (out or "").splitlines():
+        cleaned = line.replace("\ufeff", "").strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _install_from_shortcut_target(target: str) -> dict | None:
+    try:
+        path = Path(os.path.expandvars(str(target or "").strip())).expanduser()
+    except (OSError, ValueError):
+        return None
+    if path.name.lower() != LAUNCHER_EXE_NAME.lower():
+        return None
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    parent = path.parent
+    # 旧 b-930 子目录布局：<root>\toxlib\toxlib.exe，根是 parent.parent；
+    # 默认 A1 根也叫 toxlib（<LOCALAPPDATA>\toxlib\toxlib.exe），其 parent.parent 无源码标记。
+    if parent.name.lower() == LAUNCHER_LEGACY_SUBDIR.lower():
+        legacy_info = inspect_install_dir(parent.parent)
+        if legacy_info is not None and legacy_info.get("layout") == "legacy":
+            return legacy_info
+    info = inspect_install_dir(parent)
+    if info is not None and info.get("layout") == "a1":
+        return info
+    return None
+
+
+def discover_existing_install_via_shortcut() -> dict | None:
+    """途径 (a)：从 installer.json 记录的快捷方式（优先）或桌面 ``toxlib.lnk`` 解析旧安装（只读）。"""
+    candidates: list[Path] = []
+    config = _read_installer_config()
+    configured = config.get("shortcut")
+    if isinstance(configured, str) and configured.strip():
+        try:
+            cfg_lnk = Path(os.path.expandvars(configured.strip())).expanduser()
+            if cfg_lnk.name.lower() == "toxlib.lnk" and cfg_lnk.is_file():
+                candidates.append(cfg_lnk)
+        except OSError:
+            pass
+    desktop = _desktop_dir()
+    if desktop is not None:
+        desktop_lnk = desktop / "toxlib.lnk"
+        if not any(_same_path(item, desktop_lnk) for item in candidates):
+            candidates.append(desktop_lnk)
+    for lnk in candidates:
+        try:
+            if not lnk.is_file():
+                continue
+        except OSError:
+            continue
+        target = _shortcut_target_path(lnk)
+        if not target:
+            continue
+        info = _install_from_shortcut_target(target)
+        if info is None:
+            continue
+        info["via"] = "shortcut"
+        info["shortcut"] = str(lnk)
+        info["config_data_dir"] = _same_root_config_data_dir(info["root"])
+        return info
+    return None
+
+
 def step_cli(ctx: Context) -> dict:
     """5/6 CLI：Windows 不需要 shell shim，直接用 .venv\\Scripts\\toxlib.exe。"""
     ctx.begin(5, "检查 CLI 入口")
@@ -3848,15 +4022,96 @@ def _make_byte_progress_logger(log, *, interval: float = 1.0):
     return report
 
 
-def run_cli(ctx: Context, log) -> int:
-    """``--yes``：进度走 ``log``（stdout + ``--log-file``），不依赖 stdout 重定向。"""
+def _launch_blocked_by_test_seam() -> bool:
+    """测试缝（b-936 / b-1205）：不实际拉起 toxlib GUI（避免 pytest / 隔离探针占端口）。"""
+    return _env_truthy("TOXLIB_INSTALLER_TEST_START") or _env_truthy(
+        "TOXLIB_INSTALLER_TEST_AUTO_CLOSE"
+    )
+
+
+def _log_launch_failure(log, message: str, exe: Path) -> None:
+    if log is None:
+        return
+    try:
+        log(f"提示：{message}；可手动双击 {exe} 启动")
+    except Exception:  # noqa: BLE001 - 日志回调异常不影响安装结果
+        pass
+
+
+def launch_installed_app(root, log=None) -> tuple[bool, str]:
+    """安装完成后分离启动 ``<root>\\toxlib.exe``（b-1205）。
+
+    ``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`` + DEVNULL、不 wait（薄壳常驻等 UI
+    子进程）；启动失败返回 ``(False, 原因)``，不抛异常、不改安装退出码。
+    """
+    base = Path(os.path.expandvars(str(root))).expanduser()
+    exe = base / LAUNCHER_EXE_NAME
+    try:
+        present = exe.is_file()
+    except OSError:
+        present = False
+    if not present:
+        message = f"未找到启动器：{exe}"
+        _log_launch_failure(log, message, exe)
+        return False, message
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    )
+    try:
+        proc = subprocess.Popen(
+            [str(exe)],
+            cwd=str(base),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        message = f"自动启动失败：{exc}"
+        _log_launch_failure(log, message, exe)
+        return False, message
+    time.sleep(0.3)
+    try:
+        returncode = proc.poll()
+    except Exception:  # noqa: BLE001 - 查询失败按仍在运行处理
+        returncode = None
+    if returncode not in (None, 0):
+        message = f"自动启动失败（退出码 {returncode}）"
+        _log_launch_failure(log, message, exe)
+        return False, message
+    message = f"已启动 toxlib：{exe}"
+    if log is not None:
+        try:
+            log(message)
+        except Exception:  # noqa: BLE001
+            pass
+    return True, message
+
+
+def run_cli(ctx: Context, log, *, launch: bool = False) -> int:
+    """``--yes``：进度走 ``log``（stdout + ``--log-file``），不依赖 stdout 重定向。
+
+    ``launch=True``（b-1205，``--yes --launch``）：核心安装完成（成功或仅非核心步骤失败）
+    后启动 toxlib；硬失败不启动；启动失败只记日志、退出码不变。
+    """
     ctx._log_fn = log  # type: ignore[attr-defined]
     ctx._progress_fn = lambda done, total: None  # type: ignore[attr-defined]
     ctx._byte_progress_fn = _make_byte_progress_logger(log)  # type: ignore[attr-defined]
+
+    def maybe_launch() -> None:
+        if not launch or _launch_blocked_by_test_seam():
+            return
+        try:
+            launch_installed_app(ctx.root, log)
+        except Exception as exc:  # noqa: BLE001 - 启动失败不影响安装结果
+            log(f"提示：自动启动失败：{exc}")
+
     try:
         result = run_steps(ctx)
     except InstallerNonFatalError as exc:
         log(f"\n[WARN] {exc}", err=True)
+        maybe_launch()
         return EXIT_FAIL
     except InstallerError as exc:
         log(f"\n[FAIL] {exc}", err=True)
@@ -3865,6 +4120,7 @@ def run_cli(ctx: Context, log) -> int:
         log(f"\n[FAIL] 意外错误：{exc}", err=True)
         return EXIT_FAIL
     log(f"\n安装完成：toxlib {result['version']} → {result['root']}")
+    maybe_launch()
     return EXIT_OK
 
 
@@ -3963,8 +4219,13 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     app = tk.Tk()
     app.title(f"toxlib 首装下载器 {INSTALLER_VERSION}")
-    app.geometry("900x900")
-    app.minsize(760, 680)
+    # b-1205：按屏幕逻辑尺寸自适应初始几何，避免 125% DPI 缩放下窗口超出 1080p 屏幕。
+    screen_w = app.winfo_screenwidth()
+    screen_h = app.winfo_screenheight()
+    win_w = min(900, max(700, screen_w - 40))
+    win_h = min(900, max(560, screen_h - 100))
+    app.geometry(f"{win_w}x{win_h}")
+    app.minsize(min(760, win_w), min(620, win_h))
     # --windowed 构建没有控制台，无需再隐藏任何窗口（b-929）。
 
     state = {"code": EXIT_FAIL, "running": False, "started": False}
@@ -3983,7 +4244,88 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         anchor="w",
     ).pack(fill="x", padx=14, pady=(0, 10))
 
-    box = tk.LabelFrame(options, text="安装参数", padx=10, pady=8)
+    # b-1205：底部操作区先 pack(side="bottom") 固定可见，不被中间内容挤出；
+    # 中间内容放入 Canvas + ttk.Scrollbar 可滚动区（顶部标题保持固定）。
+    bottom = tk.Frame(options)
+    bottom.pack(side="bottom", fill="x", padx=14, pady=(10, 12))
+    start_button = tk.Button(bottom, text="开始安装", width=12)
+    start_button.pack(side="left")
+    exit_button = tk.Button(bottom, text="退出", width=12, command=lambda: close())
+    exit_button.pack(side="left", padx=(8, 0))
+
+    options_scroll = tk.Frame(options)
+    options_scroll.pack(side="top", fill="both", expand=True)
+    options_canvas = tk.Canvas(options_scroll, highlightthickness=0)
+    options_scrollbar = ttk.Scrollbar(
+        options_scroll, orient="vertical", command=options_canvas.yview
+    )
+    options_canvas.configure(yscrollcommand=options_scrollbar.set)
+    options_canvas.pack(side="left", fill="both", expand=True)
+    options_scrollbar.pack(side="right", fill="y")
+    options_inner = tk.Frame(options_canvas)
+    options_window = options_canvas.create_window(
+        (0, 0), window=options_inner, anchor="nw"
+    )
+
+    def _sync_options_scrollregion(_event: object = None) -> None:
+        options_canvas.configure(scrollregion=options_canvas.bbox("all"))
+
+    def _sync_options_inner_width(event) -> None:
+        options_canvas.itemconfigure(options_window, width=event.width)
+
+    options_inner.bind("<Configure>", _sync_options_scrollregion)
+    options_canvas.bind("<Configure>", _sync_options_inner_width)
+
+    def _is_descendant_or_self(widget: object, ancestor: object) -> bool:
+        current = widget
+        try:
+            while current is not None:
+                if current is ancestor:
+                    return True
+                current = getattr(current, "master", None)
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
+    def _on_options_mousewheel(event) -> None:
+        delta = getattr(event, "delta", 0) or 0
+        if delta == 0:
+            return
+        steps = int(-delta / 120)
+        if steps == 0:
+            steps = -1 if delta > 0 else 1
+        target = getattr(event, "widget", None)
+        if target is not None and _is_descendant_or_self(target, proj_canvas):
+            proj_canvas.yview_scroll(steps, "units")
+            return
+        options_canvas.yview_scroll(steps, "units")
+
+    def _bind_options_mousewheel(_event: object = None) -> None:
+        app.bind_all("<MouseWheel>", _on_options_mousewheel)
+
+    def _unbind_options_mousewheel(_event: object = None) -> None:
+        app.unbind_all("<MouseWheel>")
+
+    def _on_options_scroll_leave(_event: object = None) -> None:
+        def check() -> None:
+            try:
+                if not options.winfo_ismapped():
+                    return
+                hovered = app.winfo_containing(*app.winfo_pointerxy())
+            except Exception:  # noqa: BLE001
+                hovered = None
+            if not _is_descendant_or_self(hovered, options_scroll):
+                _unbind_options_mousewheel()
+
+        try:
+            app.after_idle(check)
+        except Exception:  # noqa: BLE001
+            pass
+
+    options_scroll.bind("<Enter>", _bind_options_mousewheel)
+    options_scroll.bind("<Leave>", _on_options_scroll_leave)
+
+    box = tk.LabelFrame(options_inner, text="安装参数", padx=10, pady=8)
     box.pack(fill="x", padx=14)
 
     root_row = tk.Frame(box)
@@ -4004,6 +4346,20 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     tk.Button(
         root_row, text="恢复默认", width=10, command=lambda: root_var.set(default_root)
     ).pack(side="left", padx=(6, 0))
+
+    # b-1205：常驻提示 + 旧安装检测状态（后台线程 / 防抖扫描，事件经 events 队列回主线程）。
+    tk.Label(
+        box,
+        text="如果之前已经下载过软件，请指定当时的安装目录来更新",
+        anchor="w",
+        fg="#666666",
+    ).pack(fill="x", pady=(0, 4))
+    existing_hint_var = tk.StringVar(value="")
+    existing_hint_label = tk.Label(
+        box, textvariable=existing_hint_var, anchor="w", fg="#2b579a",
+        wraplength=820, justify="left",
+    )
+    existing_hint_label.pack(fill="x", pady=(0, 4))
 
     # b-1084：数据目录（数据根，默认 ~/.toxlib；可修改 / 浏览 / 恢复默认）。
     default_data = str(Path(os.path.expandvars(DEFAULT_DATA_DIR)).expanduser())
@@ -4052,9 +4408,190 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     data_var.trace_add("write", refresh_data_root_hints)
     refresh_data_root_hints()
 
+    # b-1205：旧版本检测（只两条途径：桌面快捷方式 / 指定安装目录只读扫描）。
+    # 不调用 detect_existing_environment（探活子进程最长 180s），不阻塞 Tk 主线程。
+    existing_state: dict = {
+        "root_edited": False,
+        "data_edited": False,
+        "setting_root": False,
+        "setting_data": False,
+        "generation": 0,
+        "debounce_id": None,
+        "current_info": None,
+    }
+
+    def maybe_prefill_existing_data(info: dict) -> None:
+        cfg_data = (info or {}).get("config_data_dir")
+        if not cfg_data or existing_state.get("data_edited"):
+            return
+        if data_var.get().strip() == cfg_data:
+            return
+        existing_state["setting_data"] = True
+        try:
+            data_var.set(cfg_data)
+        finally:
+            existing_state["setting_data"] = False
+
+    def prefill_existing_root(info: dict) -> bool:
+        if existing_state.get("root_edited"):
+            return False
+        target = str(info.get("root") or "")
+        if not target:
+            return False
+        existing_state["setting_root"] = True
+        try:
+            root_var.set(target)
+        finally:
+            existing_state["setting_root"] = False
+        # 作废预填前针对旧 root 的扫描结果
+        existing_state["generation"] = existing_state.get("generation", 0) + 1
+        debounce_id = existing_state.get("debounce_id")
+        if debounce_id is not None:
+            try:
+                app.after_cancel(debounce_id)
+            except Exception:  # noqa: BLE001
+                pass
+            existing_state["debounce_id"] = None
+        return True
+
+    def format_existing_hint(info: dict, *, prefilled: bool) -> str:
+        if prefilled:
+            text = (
+                f"检测到已安装的 toxlib {info.get('version') or '未知版本'}："
+                f"{info.get('root')}；继续将复用已有 Python/R 依赖，仅更新程序文件"
+            )
+        else:
+            text = (
+                f"另检测到已安装的 toxlib {info.get('version') or '未知版本'}："
+                f"{info.get('root')}（可改用该目录来更新）"
+            )
+        if info.get("layout") == "legacy":
+            text += "（旧版子目录布局，安装时将迁移到根级）"
+        return text
+
+    def show_existing_hint(text: str, color: str = "#2b579a") -> None:
+        try:
+            existing_hint_label.configure(fg=color)
+            existing_hint_var.set(text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def handle_existing_event(payload: dict) -> None:
+        kind = payload.get("kind")
+        if kind == "shortcut":
+            info = payload.get("info")
+            if not info:
+                return
+            existing_state["shortcut_info"] = info
+            if not existing_state.get("root_edited"):
+                prefill_existing_root(info)
+                maybe_prefill_existing_data(info)
+                existing_state["current_info"] = info
+                show_existing_hint(format_existing_hint(info, prefilled=True))
+            elif existing_state.get("current_info") is None:
+                # 用户已手改目录：只提示，不覆盖输入
+                show_existing_hint(format_existing_hint(info, prefilled=False))
+            return
+        if payload.get("generation") != existing_state.get("generation"):
+            return
+        raw = str(payload.get("root") or "")
+        info = payload.get("info")
+        shortcut_info = existing_state.get("shortcut_info")
+        shortcut_note = (
+            format_existing_hint(shortcut_info, prefilled=False)
+            if shortcut_info and existing_state.get("root_edited")
+            else ""
+        )
+        if info:
+            existing_state["current_info"] = info
+            maybe_prefill_existing_data(info)
+            show_existing_hint(format_existing_hint(info, prefilled=True))
+        elif payload.get("nonempty"):
+            existing_state["current_info"] = None
+            text = f"该目录不是 toxlib 安装目录，将按全新安装处理：{raw}"
+            if shortcut_note:
+                text += "\n" + shortcut_note
+            show_existing_hint(text, "#b06000")
+        else:
+            existing_state["current_info"] = None
+            show_existing_hint(shortcut_note)
+
+    def scan_root_async() -> None:
+        existing_state["debounce_id"] = None
+        raw = root_var.get().strip()
+        generation = existing_state.get("generation", 0)
+
+        def worker_existing_scan() -> None:
+            info = None
+            nonempty = False
+            if raw:
+                path = Path(os.path.expandvars(raw)).expanduser()
+                try:
+                    is_dir = path.is_dir()
+                    nonempty = bool(is_dir and any(path.iterdir()))
+                except OSError:
+                    is_dir, nonempty = False, False
+                if nonempty:
+                    try:
+                        info = inspect_install_dir(path)
+                    except Exception:  # noqa: BLE001
+                        info = None
+                    if info is not None:
+                        info["config_data_dir"] = _same_root_config_data_dir(info["root"])
+            events.put(
+                (
+                    "existing",
+                    {
+                        "kind": "scan",
+                        "generation": generation,
+                        "root": raw,
+                        "info": info,
+                        "nonempty": nonempty,
+                    },
+                )
+            )
+
+        threading.Thread(target=worker_existing_scan, daemon=True).start()
+
+    def schedule_root_scan() -> None:
+        existing_state["generation"] = existing_state.get("generation", 0) + 1
+        existing_state["current_info"] = None
+        debounce_id = existing_state.get("debounce_id")
+        if debounce_id is not None:
+            try:
+                app.after_cancel(debounce_id)
+            except Exception:  # noqa: BLE001
+                pass
+        existing_state["debounce_id"] = app.after(400, scan_root_async)
+
+    def on_root_change(*_args: object) -> None:
+        if existing_state.get("setting_root"):
+            return
+        existing_state["root_edited"] = True
+        schedule_root_scan()
+
+    def on_data_change(*_args: object) -> None:
+        if existing_state.get("setting_data"):
+            return
+        existing_state["data_edited"] = True
+
+    root_var.trace_add("write", on_root_change)
+    data_var.trace_add("write", on_data_change)
+
+    def detect_existing_shortcut_async() -> None:
+        def worker_existing_shortcut() -> None:
+            info = None
+            try:
+                info = discover_existing_install_via_shortcut()
+            except Exception:  # noqa: BLE001 - 快捷方式途径失败静默跳过
+                info = None
+            events.put(("existing", {"kind": "shortcut", "info": info}))
+
+        threading.Thread(target=worker_existing_shortcut, daemon=True).start()
+
     # b-1086：依赖探测与复用 / 下载选择；b-1192 三态（自动 / 候选 / 下载官方）+
     # 读取 settings.json / installer.json 预填 + 按来源分组去重 + 非阻塞扫描。
-    dep_box = tk.LabelFrame(options, text="Python / R 依赖（自动探测本机已有环境）", padx=8, pady=6)
+    dep_box = tk.LabelFrame(options_inner, text="Python / R 依赖（自动探测本机已有环境）", padx=8, pady=6)
     dep_box.pack(fill="x", padx=14, pady=(8, 0))
     tk.Label(
         dep_box,
@@ -4262,9 +4799,14 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     tk.Checkbutton(
         box, text="创建桌面快捷方式", variable=shortcut_var, anchor="w"
     ).pack(fill="x")
+    # b-1205：安装完成后分离启动 <root>\toxlib.exe（默认勾选；测试缝下不实际启动）。
+    launch_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        box, text="安装完成后运行 toxlib", variable=launch_var, anchor="w"
+    ).pack(fill="x")
 
     # b-1086：项目级 skill 扫描 / 勾选（对齐 Mac：markers、最多 2 层、跳过隐藏/排除目录）。
-    skill_box = tk.LabelFrame(options, text="项目 skill 链接（可选）", padx=8, pady=6)
+    skill_box = tk.LabelFrame(options_inner, text="项目 skill 链接（可选）", padx=8, pady=6)
     skill_box.pack(fill="x", padx=14, pady=(8, 0))
     scan_row = tk.Frame(skill_box)
     scan_row.pack(fill="x", pady=(0, 4))
@@ -4359,10 +4901,10 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     rescan_projects_button.configure(command=rescan_projects)
 
-    advanced_button = tk.Button(options, text="显示高级设置", width=14)
+    advanced_button = tk.Button(options_inner, text="显示高级设置", width=14)
     advanced_button.pack(anchor="w", padx=14, pady=(10, 0))
 
-    advanced = tk.LabelFrame(options, text="高级", padx=10, pady=8)
+    advanced = tk.LabelFrame(options_inner, text="高级", padx=10, pady=8)
     source_row = tk.Frame(advanced)
     source_row.pack(fill="x")
     tk.Label(source_row, text="发布源：", width=10, anchor="w").pack(side="left")
@@ -4481,13 +5023,6 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
             advanced_button.configure(text="隐藏高级设置")
 
     advanced_button.configure(command=toggle_advanced)
-
-    bottom = tk.Frame(options)
-    bottom.pack(side="bottom", fill="x", padx=14, pady=(10, 12))
-    start_button = tk.Button(bottom, text="开始安装", width=12)
-    start_button.pack(side="left")
-    exit_button = tk.Button(bottom, text="退出", width=12, command=lambda: close())
-    exit_button.pack(side="left", padx=(8, 0))
 
     # ---------------------------- 进度页 ---------------------------- #
     tk.Label(
@@ -4621,13 +5156,36 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
             existing = root.is_dir() and any(root.iterdir())
         except OSError:
             existing = False
+        install_info = None
+        if existing:
+            try:
+                install_info = inspect_install_dir(root)
+            except Exception:  # noqa: BLE001
+                install_info = None
         if existing and not test_start:
-            if not messagebox.askyesno(
-                "目录非空",
-                f"{root} 已经存在且不是空的。\n"
-                "继续会在该目录里解包，不删除其它文件。是否继续？",
-                parent=app,
-            ):
+            if install_info is not None:
+                legacy_note = (
+                    "（旧版子目录布局，继续将迁移到根级）"
+                    if install_info.get("layout") == "legacy"
+                    else ""
+                )
+                proceed = messagebox.askyesno(
+                    "更新已有安装",
+                    f"检测到已安装的 toxlib {install_info.get('version') or '未知版本'}：\n"
+                    f"{root}\n"
+                    "继续将更新程序文件并复用已有 Python/R 依赖（保留数据目录，"
+                    f"不删除其它用户文件）。{legacy_note}\n"
+                    "是否继续？",
+                    parent=app,
+                )
+            else:
+                proceed = messagebox.askyesno(
+                    "目录非空",
+                    f"{root} 已经存在且不是空的。\n"
+                    "继续会在该目录里解包，不删除其它文件。是否继续？",
+                    parent=app,
+                )
+            if not proceed:
                 return
         source = source_var.get().strip()
         # b-1192：扫描未完成不阻塞主线程——登记待开始、禁用按钮、app.after 轮询。
@@ -4686,6 +5244,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         info_data.configure(text=f"数据目录：{ctx.data_dir}")
         info_source.configure(text=f"发布源：{ctx.source}")
         options.pack_forget()
+        _unbind_options_mousewheel()
         progress.pack(fill="both", expand=True)
         cancel_button.configure(state="normal")
         status.configure(text="安装中…")
@@ -4755,6 +5314,17 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         else:
             messagebox.showerror("安装失败", message, parent=app)
 
+    def auto_launch_note() -> str:
+        """done / partial：按勾选分离启动 toxlib；测试缝不实际启动（b-1205）。"""
+        if test_start or test_quiet:
+            return ""
+        if not launch_var.get():
+            return ""
+        ok, detail = launch_installed_app(ctx.root, append)
+        if ok:
+            return "已启动 toxlib。"
+        return f"提示：{detail}；可手动双击 {Path(ctx.root) / LAUNCHER_EXE_NAME} 启动。"
+
     def drain() -> None:
         try:
             while True:
@@ -4775,6 +5345,8 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                         render_dependencies(item[1])
                 elif kind == "projects":
                     render_projects(item[1])
+                elif kind == "existing":
+                    handle_existing_event(item[1])
                 elif kind == "done":
                     state["code"] = EXIT_OK
                     state["running"] = False
@@ -4786,10 +5358,14 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                     if test_quiet:
                         app.after(50, close)
                     elif not state.get("closing"):
-                        show_result_dialog(
-                            "done",
-                            f"toxlib {item[1]['version']} 已安装到：\n{item[1]['root']}\n\n请点「关闭」退出。",
+                        launch_note = auto_launch_note()
+                        dialog = (
+                            f"toxlib {item[1]['version']} 已安装到：\n{item[1]['root']}\n\n"
                         )
+                        if launch_note:
+                            dialog += launch_note + "\n"
+                        dialog += "请点「关闭」退出。"
+                        show_result_dialog("done", dialog)
                 elif kind == "partial":
                     state["code"] = EXIT_FAIL
                     state["running"] = False
@@ -4800,7 +5376,12 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                     if test_quiet:
                         app.after(50, close)
                     elif not state.get("closing"):
-                        show_result_dialog("partial", item[1] + "\n\n请点「关闭」退出。")
+                        launch_note = auto_launch_note()
+                        dialog = item[1] + "\n\n"
+                        if launch_note:
+                            dialog += launch_note + "\n"
+                        dialog += "请点「关闭」退出。"
+                        show_result_dialog("partial", dialog)
                 elif kind == "error":
                     state["code"] = EXIT_FAIL
                     state["running"] = False
@@ -4837,6 +5418,8 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     app.after(100, drain)
     rescan_dependencies()
     rescan_projects()
+    detect_existing_shortcut_async()
+    schedule_root_scan()
     # b-936：不再 app.after(..., start) —— 只有用户点「开始安装」才启动。
     if test_start:
         if test_root:
@@ -4960,6 +5543,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     task.add_argument("--yes", "-y", action="store_true", help="非交互模式（不弹窗，跑同一套步骤）")
     task.add_argument(
+        "--launch",
+        action="store_true",
+        help="配合 --yes：核心安装完成后启动 toxlib（默认不启动；硬失败不启动）",
+    )
+    task.add_argument(
         "--version", action="version", version=f"toxlib-installer {INSTALLER_VERSION}"
     )
     return task
@@ -5065,7 +5653,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.yes:
             open_log(log_path)
             log(f"日志文件：{log_path}")
-            return run_cli(ctx, log)
+            return run_cli(ctx, log, launch=args.launch)
         try:
             return run_gui(ctx, write_line, start_log)
         except InstallerError:

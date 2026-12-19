@@ -59,12 +59,16 @@ import {
   hasActionHandler,
   registerActivityBarItem,
   registerBuiltinActions,
+  registerHeaderItem,
   registerLayoutControl,
   registerMenu,
   registerMenuItem,
+  registerTabMenuItem,
   registeredActivityBarItems,
+  registeredHeaderItems,
   registeredLayoutControls,
   registeredMenus,
+  registeredTabMenuItems,
   menuItemsFor,
   reportActionError,
   resolveTreeContributions,
@@ -72,10 +76,28 @@ import {
 } from './workbench_registry.mjs';
 import {
   BUILTIN_ACTIVITY_BAR,
+  BUILTIN_HEADER_ITEMS,
   BUILTIN_LAYOUT_CONTROLS,
   BUILTIN_MENUS,
   BUILTIN_MENU_ITEMS,
+  BUILTIN_TAB_MENU_ITEMS,
 } from './shell_builtin.mjs';
+import {
+  canBack as canGoBack,
+  canForward as canGoForward,
+  canReopen as canReopenClosedTab,
+  createTabHistory,
+  clearForward as clearTabForward,
+  historyDepth,
+  recordClosed as recordClosedTab,
+  recordReplace as recordReplacedTab,
+  reopenClosed as popClosedTab,
+  resetHistory as resetTabHistoryState,
+  sameEntry as sameTabEntry,
+  snapshotTab as snapshotTabEntry,
+  stepBack as stepTabBack,
+  stepForward as stepTabForward,
+} from './tab_history.mjs';
 import { BASE_SCOPE, dispatchScopes, registeredCommands } from './command_registry.mjs';
 import {
   itemsFor as contextItemsFor,
@@ -113,6 +135,8 @@ function registerBuiltinShellChrome() {
   BUILTIN_MENU_ITEMS.forEach((desc) => registerMenuItem(desc, { builtin: true }));
   BUILTIN_ACTIVITY_BAR.forEach((desc) => registerActivityBarItem(desc, { builtin: true }));
   BUILTIN_LAYOUT_CONTROLS.forEach((desc) => registerLayoutControl(desc, { builtin: true }));
+  BUILTIN_HEADER_ITEMS.forEach((desc) => registerHeaderItem(desc, { builtin: true }));
+  BUILTIN_TAB_MENU_ITEMS.forEach((desc) => registerTabMenuItem(desc, { builtin: true }));
 }
 registerBuiltinShellChrome();
 
@@ -147,6 +171,8 @@ const shell = {
   tabs: [], // {id, view, title, closable, exp, plate}
   tabSeq: 0,
   activeTabId: null,
+  /* b-1203：标签页导航历史（back/forward/closed；仅内存、上限 50）。 */
+  tabHistory: createTabHistory(),
   projectData: null,
   /* b-817：项目表单脏值检测。基线与路径是「上一次按服务端数据重建后」的快照；
      组字态与提示开合态决定重建前要不要问用户。 */
@@ -295,6 +321,7 @@ function renderTabs() {
     count: shell.tabs.length,
     tabs: shell.tabs.map((tab) => ({ id: tab.id, view: tab.view, key: tab.key || null })),
   });
+  renderTabHeader();
 }
 
 function newTabId(view) {
@@ -310,8 +337,10 @@ function newTabId(view) {
 function openTab(view, title, options) {
   const opts = options || {};
   const key = opts.key || null;
+  const restoring = opts.history === 'restore';
   const decision = chooseTab(shell.tabs, shell.activeTabId, view, Boolean(opts.forceNew), key);
   if (decision.mode === 'switch') {
+    if (!restoring) clearTabForward(shell.tabHistory);
     const tab = shell.tabs[decision.index];
     if (title) tab.title = title;
     /* 标签携带的上下文（板视图的 exp/plate）按新参数刷新；其它视图不传即不变。 */
@@ -336,8 +365,11 @@ function openTab(view, title, options) {
     analysisId: opts.analysisId || null,
   };
   if (decision.mode === 'replace') {
+    /* b-1203：历史只记被覆盖——replace 时把被覆盖的旧标签压入 back 并清空 forward。 */
+    if (!restoring) recordReplacedTab(shell.tabHistory, shell.tabs[decision.index]);
     shell.tabs[decision.index] = tab;
   } else {
+    if (!restoring) clearTabForward(shell.tabHistory);
     const at = shell.tabs.findIndex((item) => item.id === shell.activeTabId);
     if (at >= 0) shell.tabs.splice(at + 1, 0, tab);
     else shell.tabs.push(tab);
@@ -354,9 +386,13 @@ async function restoreTabView(desc, tab) {
   onViewShown(tab.view, tab);
 }
 
-function activateTab(id) {
+function activateTab(id, options) {
+  const opts = options || {};
   const tab = shell.tabs.find((item) => item.id === id);
   if (!tab) return;
+  /* b-1203：点击标签 / 切到已开标签属于新导航——清空 forward，不入 back；
+   * 历史恢复（opts.history === 'restore'）不触碰历史栈。 */
+  if (opts.history !== 'restore') clearTabForward(shell.tabHistory);
   shell.navToken += 1;
   shell.activeTabId = tab.id;
   showView(tab.view);
@@ -380,6 +416,10 @@ export function activateView(view, options) {
 function closeTab(id) {
   const index = shell.tabs.findIndex((item) => item.id === id);
   if (index < 0) return;
+  const closing = shell.tabs[index];
+  /* b-1203：关闭可关闭标签进入独立 closed 栈（供「重新打开关闭的标签页」），
+   * 并清空 forward；关闭不参与 back/forward。 */
+  recordClosedTab(shell.tabHistory, closing);
   const wasActive = shell.activeTabId === id;
   shell.tabs.splice(index, 1);
   if (wasActive) {
@@ -395,6 +435,97 @@ function closeTab(id) {
   } else {
     renderTabs();
   }
+}
+
+/* ---------------- 标签页历史恢复（b-1203） ---------------- */
+
+function activeTabEntry() {
+  const tab = shell.tabs.find((item) => item.id === shell.activeTabId) || null;
+  return tab ? snapshotTabEntry(tab) : null;
+}
+
+function findRestorableTab(entry) {
+  return shell.tabs.find((tab) => sameTabEntry(tab, entry)) || null;
+}
+
+/**
+ * 按历史快照恢复标签：同 view+key（板另比 exp/plate）的现有标签存在则切过去；
+ * 否则重建：板先切实验 + 板（openBoard 语义，避免裸 activateView 显示错板），
+ * run 传 key=run_id，analysis-result 传 key + analysisId。
+ */
+async function restoreTabEntry(entry) {
+  if (!entry || !hasView(entry.view)) return false;
+  const existing = findRestorableTab(entry);
+  if (existing) {
+    activateTab(existing.id, { history: 'restore' });
+    return true;
+  }
+  if (entry.view === 'board' && entry.exp) {
+    /* 递增 navToken 使并发 / 过期的板恢复在 openBoard 的 token 检查处放弃。 */
+    shell.navToken += 1;
+    await openBoard(entry.exp, entry.plate || null, { forceNew: true, history: 'restore' });
+    return true;
+  }
+  activateView(entry.view, {
+    forceNew: true,
+    key: entry.key,
+    title: entry.title,
+    exp: entry.exp,
+    plate: entry.plate,
+    analysisId: entry.analysisId,
+    history: 'restore',
+  });
+  return true;
+}
+
+async function goBackTab() {
+  const entry = stepTabBack(shell.tabHistory, activeTabEntry(), {
+    canRestore: (item) => hasView(item.view),
+  });
+  if (!entry) {
+    renderTabHeader();
+    return;
+  }
+  await restoreTabEntry(entry);
+}
+
+async function goForwardTab() {
+  const entry = stepTabForward(shell.tabHistory, activeTabEntry(), {
+    canRestore: (item) => hasView(item.view),
+  });
+  if (!entry) {
+    renderTabHeader();
+    return;
+  }
+  await restoreTabEntry(entry);
+}
+
+async function reopenClosedTab() {
+  const entry = popClosedTab(shell.tabHistory, {
+    canRestore: (item) => hasView(item.view),
+  });
+  if (!entry) {
+    renderTabHeader();
+    return;
+  }
+  await restoreTabEntry(entry);
+}
+
+function closeOtherTabs() {
+  const activeId = shell.activeTabId;
+  shell.tabs
+    .filter((tab) => tab.id !== activeId && tab.view !== 'welcome')
+    .map((tab) => tab.id)
+    .forEach((id) => closeTab(id));
+}
+
+function closeRightTabs() {
+  const at = shell.tabs.findIndex((tab) => tab.id === shell.activeTabId);
+  if (at < 0) return;
+  shell.tabs
+    .slice(at + 1)
+    .map((tab) => tab.id)
+    .forEach((id) => closeTab(id));
 }
 
 /**
@@ -718,6 +849,8 @@ async function renderRecent() {
 }
 
 async function showWelcome() {
+  /* b-1203：欢迎页 / 关闭项目 = 项目上下文切换，清空标签历史（含 closed）。 */
+  resetTabHistoryState(shell.tabHistory);
   shell.tabs = shell.tabs.filter((tab) => tab.view === 'welcome');
   shell.treeNodes = [];
   shell.palette.runs = [];
@@ -837,6 +970,8 @@ async function openProjectFlowConfirmed(value) {
     } else {
       shell.tabs = shell.tabs.filter((tab) => tab.view !== 'welcome');
     }
+    /* b-1203：打开 / 切换项目后旧项目的历史快照不再有效，统一清空。 */
+    resetTabHistoryState(shell.tabHistory);
     await applyProject(body.data);
     app.resetProblems();
     app.showStatus(app.msg('shell.l561_0'));
@@ -918,6 +1053,7 @@ async function closeProject() {
   shell.selectedNode = null;
   shell.overviewDetail = null;
   shell.designDetail = null;
+  resetTabHistoryState(shell.tabHistory);
   renderRightAssets();
   setLocked(false);
   refreshRunsList();
@@ -1291,7 +1427,12 @@ async function openBoard(expId, plateId, options) {
   }
   await app.activateExperiment(expId, plateId);
   if (shell.navToken !== token) return;
-  activateView('board', { forceNew, exp: expId, plate: plateId });
+  activateView('board', {
+    forceNew,
+    exp: expId,
+    plate: plateId,
+    history: options && options.history,
+  });
   persist({ last_editor: 'board', last_board: { exp: expId, plate: plateId } });
   await refreshTree();
 }
@@ -5233,12 +5374,355 @@ function renderLayoutControls() {
   });
 }
 
+/* ---------------- 标签页头部与「其他选项」菜单（b-1203） ---------------- */
+
+function workbenchItemText(item) {
+  if (item.titleCode) {
+    const viaLabel = term(item.titleCode, '');
+    if (viaLabel) return viaLabel;
+  }
+  if (item.messageCode) {
+    const viaMessage = app.msg(item.messageCode, {});
+    if (viaMessage && viaMessage !== item.messageCode) return viaMessage;
+  }
+  return item.title || item.id || '';
+}
+
+function workbenchItemTooltip(item, label) {
+  if (item.tooltip) return item.tooltip;
+  const entry = item.titleCode && app.state.labels ? app.state.labels[item.titleCode] : null;
+  return (entry && entry.help) || label;
+}
+
+/** 标签页头部 / 标签菜单共用只读上下文（when / visible / disabled / onActivate 的入参）。 */
+function tabHeaderContext() {
+  const activeTab = shell.tabs.find((item) => item.id === shell.activeTabId) || null;
+  const depth = historyDepth(shell.tabHistory);
+  const ctx = {
+    activeTab: activeTab ? tabSnapshot(activeTab) : null,
+    activeTabId: shell.activeTabId || null,
+    tabs: shell.tabs.map(tabSnapshot),
+    view: shell.activeView,
+    project: app.state.project || null,
+    exp: app.state.exp || null,
+    plate: app.state.plate || null,
+    history: {
+      canBack: canGoBack(shell.tabHistory),
+      canForward: canGoForward(shell.tabHistory),
+      canReopen: canReopenClosedTab(shell.tabHistory),
+      backDepth: depth.back,
+      forwardDepth: depth.forward,
+      closedDepth: depth.closed,
+    },
+  };
+  ctx.actions = Object.freeze({
+    back: () => goBackTab(),
+    forward: () => goForwardTab(),
+    closeActive: () => closeActiveTab(),
+    closeOthers: () => closeOtherTabs(),
+    closeRight: () => closeRightTabs(),
+    reopenClosed: () => reopenClosedTab(),
+  });
+  return Object.freeze(ctx);
+}
+
+function headerItemState(item, ctx) {
+  if (item.separator) return { visible: true, disabled: false, reason: '' };
+  let visible = true;
+  if (typeof item.visible === 'function') {
+    try {
+      visible = Boolean(withFrontendSource(item.pluginId, () => item.visible(ctx)));
+    } catch (error) {
+      reportActionError(item.id, error);
+      visible = false;
+    }
+  }
+  if (!visible) return { visible: false, disabled: true, reason: '' };
+  let disabled = false;
+  let reason = '';
+  if (item.when && item.when !== 'always') {
+    const verdict = evaluateContext(item.when, buildContext());
+    if (!verdict.enabled) {
+      disabled = true;
+      reason = disabledReason(verdict.reason);
+    }
+  }
+  if (!disabled && item.disabled !== null && item.disabled !== undefined) {
+    if (typeof item.disabled === 'boolean') {
+      disabled = item.disabled;
+    } else if (typeof item.disabled === 'function') {
+      try {
+        const verdict = withFrontendSource(item.pluginId, () => item.disabled(ctx));
+        if (typeof verdict === 'string') {
+          disabled = true;
+          reason = verdict;
+        } else {
+          disabled = Boolean(verdict);
+        }
+      } catch (error) {
+        reportActionError(item.id, error);
+        disabled = true;
+      }
+    }
+  }
+  return { visible: true, disabled, reason };
+}
+
+/** 分发头部条目 / 标签菜单项：action（优先）→ command → onActivate；异常隔离不崩宿主。 */
+function dispatchHeaderOrMenuItem(item, event) {
+  if (!item) return undefined;
+  try {
+    if (item.action) return runAction(item.action, false);
+    if (item.command) return executeCommandById(item.command, event);
+    if (typeof item.onActivate === 'function') {
+      const result = withFrontendSource(item.pluginId, () => item.onActivate(event, tabHeaderContext()));
+      if (result && typeof result.then === 'function') {
+        return result.catch((error) => {
+          reportActionError(item.id, error);
+          return undefined;
+        });
+      }
+      return result;
+    }
+  } catch (error) {
+    reportActionError(item.id, error);
+  }
+  return undefined;
+}
+
+function createHeaderElement(item, ctx) {
+  const state = headerItemState(item, ctx);
+  if (!state.visible) return null;
+  if (item.separator) {
+    const sep = document.createElement('span');
+    sep.className = 'tab-header-separator';
+    sep.setAttribute('role', 'separator');
+    return sep;
+  }
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'tab-header-btn';
+  button.dataset.headerId = item.id;
+  if (item.action === 'tab-more-options') {
+    button.dataset.tabMoreTrigger = '1';
+    button.setAttribute('aria-haspopup', 'true');
+    button.setAttribute('aria-expanded', 'false');
+  }
+  const label = workbenchItemText(item);
+  const tooltip = workbenchItemTooltip(item, label);
+  const aria = item.ariaLabel || tooltip || label;
+  button.setAttribute('aria-label', aria);
+  button.title = state.disabled && state.reason ? state.reason : tooltip;
+  if (item.icon) {
+    const icon = document.createElement('span');
+    icon.className = 'tab-header-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = item.icon;
+    button.appendChild(icon);
+  }
+  if (label) {
+    const text = document.createElement('span');
+    text.className = 'tab-header-label';
+    text.textContent = label;
+    button.appendChild(text);
+  }
+  if (state.disabled) {
+    button.disabled = true;
+    button.setAttribute('aria-disabled', 'true');
+  }
+  button.addEventListener('click', (event) => {
+    if (button.disabled) return;
+    event.stopPropagation();
+    dispatchHeaderOrMenuItem(item, event);
+  });
+  return button;
+}
+
+function createTabMenuItemElement(item, ctx) {
+  const state = headerItemState(item, ctx);
+  if (!state.visible) return null;
+  if (item.separator) {
+    const sep = document.createElement('div');
+    sep.className = 'tab-menu-separator';
+    sep.setAttribute('role', 'separator');
+    return sep;
+  }
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.setAttribute('role', 'menuitem');
+  button.dataset.tabMenuId = item.id;
+  const label = workbenchItemText(item);
+  if (item.icon) {
+    const icon = document.createElement('span');
+    icon.className = 'tab-menu-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = `${item.icon} `;
+    button.appendChild(icon);
+    const text = document.createElement('span');
+    text.className = 'menu-item-title';
+    text.textContent = label;
+    button.appendChild(text);
+  } else {
+    button.textContent = label;
+  }
+  if (state.disabled) {
+    button.disabled = true;
+    button.setAttribute('aria-disabled', 'true');
+    if (state.reason) button.title = state.reason;
+  }
+  button.addEventListener('click', (event) => {
+    if (button.disabled) return;
+    event.stopPropagation();
+    closeTabMoreMenu();
+    dispatchHeaderOrMenuItem(item, event);
+  });
+  return button;
+}
+
+function renderTabMoreMenu(ctxArg) {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+  const menu = $('tab-more-menu');
+  if (!menu) return;
+  const ctx = ctxArg || tabHeaderContext();
+  menu.innerHTML = '';
+  registeredTabMenuItems().forEach((item) => {
+    const el = createTabMenuItemElement(item, ctx);
+    if (el) menu.appendChild(el);
+  });
+}
+
+function renderTabHeader() {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+  const start = $('tab-header-start');
+  const end = $('tab-header-end');
+  if (!start && !end) return;
+  const ctx = tabHeaderContext();
+  const items = registeredHeaderItems();
+  const fill = (box, area) => {
+    if (!box) return;
+    const region = Array.from(box.children || [])
+      .find((child) => child && child.classList && child.classList.contains('slot-region')) || null;
+    Array.from(box.children || []).forEach((child) => {
+      if (child === region) return;
+      box.removeChild(child);
+    });
+    items.forEach((item) => {
+      if ((item.area || 'end') !== area) return;
+      const el = createHeaderElement(item, ctx);
+      if (!el) return;
+      if (region && region.parentNode === box) box.insertBefore(el, region);
+      else box.appendChild(el);
+    });
+  };
+  fill(start, 'start');
+  fill(end, 'end');
+  const menu = $('tab-more-menu');
+  if (menu && menu.hidden === false) renderTabMoreMenu(ctx);
+}
+
+function positionTabMoreMenu() {
+  const menu = $('tab-more-menu');
+  if (!menu) return;
+  const trigger = typeof document.querySelector === 'function'
+    ? document.querySelector('[data-tab-more-trigger]')
+    : null;
+  if (!trigger || typeof trigger.getBoundingClientRect !== 'function') return;
+  const rect = trigger.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.bottom)) return;
+  const viewport = typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
+    ? window.innerWidth
+    : 0;
+  const estimatedWidth = 220;
+  const left = viewport > 0
+    ? Math.max(4, Math.min(rect.left, viewport - estimatedWidth - 4))
+    : Math.max(0, rect.left);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${rect.bottom + 2}px`;
+}
+
+function closeTabMoreMenu() {
+  const menu = $('tab-more-menu');
+  if (menu) {
+    menu.hidden = true;
+    menu.innerHTML = '';
+  }
+  document.querySelectorAll('[data-tab-more-trigger]').forEach((button) => {
+    button.setAttribute('aria-expanded', 'false');
+  });
+}
+
+function openTabMoreMenu() {
+  const menu = $('tab-more-menu');
+  if (!menu) return;
+  renderTabMoreMenu();
+  menu.hidden = false;
+  positionTabMoreMenu();
+  document.querySelectorAll('[data-tab-more-trigger]').forEach((button) => {
+    button.setAttribute('aria-expanded', 'true');
+  });
+}
+
+function toggleTabMoreMenu() {
+  const menu = $('tab-more-menu');
+  if (!menu) return;
+  if (menu.hidden) openTabMoreMenu();
+  else closeTabMoreMenu();
+}
+
+/** 剪贴板复制（b-1203）：优先 navigator.clipboard.writeText，失败降级 textarea + execCommand。 */
+async function copyTextToClipboard(text) {
+  const value = String(text == null ? '' : text);
+  try {
+    if (
+      typeof navigator !== 'undefined'
+      && navigator.clipboard
+      && typeof navigator.clipboard.writeText === 'function'
+    ) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (_) {
+    /* 权限 / 非安全上下文失败：走降级路径 */
+  }
+  try {
+    if (
+      typeof document === 'undefined'
+      || typeof document.execCommand !== 'function'
+      || !document.body
+      || typeof document.createElement !== 'function'
+    ) return false;
+    const area = document.createElement('textarea');
+    area.value = value;
+    area.setAttribute('readonly', 'readonly');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    if (typeof area.select === 'function') area.select();
+    const copied = document.execCommand('copy');
+    document.body.removeChild(area);
+    return Boolean(copied);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function copyProjectPath() {
+  const path = app.state.project || '';
+  if (!path) return false;
+  const copied = await copyTextToClipboard(path);
+  app.notify(copied
+    ? app.msg('shell.tab_menu.copied_path', { path })
+    : app.msg('shell.tab_menu.copy_failed'));
+  return copied;
+}
+
 /** 重渲染全部壳层容器（boot 首次调用；贡献 / 运行时注册变更时由监听器调用）。 */
 function renderShellChrome() {
   if (typeof document === 'undefined') return;
   renderMenus();
   renderActivityBar();
   renderLayoutControls();
+  renderTabHeader();
 }
 
 setWorkbenchListener(() => {
@@ -5434,6 +5918,16 @@ const NON_VIEW_ACTIONS = {
   },
   'palette-open': () => openCommandPalette(),
   'tab-close': () => closeActiveTab(),
+  /* b-1203：标签页头部 / 「其他选项」菜单动作（只走按钮与菜单，不新增 commands.json 条目）。 */
+  'tab-back': () => goBackTab(),
+  'tab-forward': () => goForwardTab(),
+  'tab-more-options': () => toggleTabMoreMenu(),
+  'tab-refresh-view': () => performViewRefresh(shell.activeView, { force: true }),
+  'tab-copy-project-path': () => copyProjectPath(),
+  'tab-reveal-project': () => app.revealInFileManager(''),
+  'tab-close-others': () => closeOtherTabs(),
+  'tab-close-right': () => closeRightTabs(),
+  'tab-reopen-closed': () => reopenClosedTab(),
   /* b-1057：Ctrl+T 新开一个欢迎标签页（复用 welcome 视图，不新增视图/教程）。 */
   'open-tab': () => activateView('welcome', { forceNew: true }),
   'document-save': () => {
@@ -5449,6 +5943,7 @@ const NON_VIEW_ACTIONS = {
   'overlay-dismiss': () => {
     closeMenus();
     closeContextMenu();
+    closeTabMoreMenu();
     /* b-817：确认面板也是浮层——Esc 等同点「取消」（保留未保存内容）。
        键盘事件在 document 捕获阶段已被命令分发接管，这里跟着全局 Esc 一起收。 */
     if ($('confirm-panel') && !$('confirm-panel').hidden) app.cancelConfirm();
@@ -6343,6 +6838,9 @@ function bindShellEvents() {
   document.addEventListener('click', (event) => {
     if (!event.target.closest('.menu')) closeMenus();
     if (!event.target.closest('#tree-menu')) closeContextMenu();
+    if (!event.target.closest('#tab-more-menu') && !event.target.closest('[data-tab-more-trigger]')) {
+      closeTabMoreMenu();
+    }
     /* b-490：点面板外面收起；点顶栏搜索按钮本身不算外面。 */
     if (
       shell.palette.open &&

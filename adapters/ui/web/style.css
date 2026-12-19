@@ -454,6 +454,45 @@ body.right-panel-resizing { user-select: none; cursor: col-resize; }
   overflow-x: auto;
   min-height: 34px;
 }
+/* b-1203：标签页头部行（位于 #editor-tabs 与 #editor-views 之间；不复用 .editor-header）。 */
+.tab-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 8px;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+  overflow: hidden;
+}
+.tab-header-group { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; min-width: 0; }
+#tab-header-end { margin-left: auto; }
+.tab-header-slot { display: flex; align-items: center; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.tab-header-slot:empty { display: none; }
+.tab-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  color: var(--fg);
+  border-color: transparent;
+  padding: 2px 6px;
+  min-height: 24px;
+  min-width: 24px;
+  white-space: nowrap;
+}
+.tab-header-btn:hover:not(:disabled) { background: #eaeef2; }
+.tab-header-btn:disabled { color: var(--muted); }
+.tab-header-icon { line-height: 1; }
+.tab-header-label { font-size: 13px; }
+.tab-header-separator { width: 1px; height: 16px; margin: 0 4px; background: var(--line); }
+#tab-more-menu { min-width: 200px; max-width: calc(100vw - 8px); }
+.tab-menu-separator { height: 1px; margin: 4px 6px; background: var(--line); }
+@media (max-width: 600px) {
+  .tab-header-label { display: none; }
+}
 .editor-tab {
   display: flex;
   align-items: center;

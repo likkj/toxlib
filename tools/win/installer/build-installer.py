@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import os
 import re
@@ -61,6 +62,91 @@ def _installer_version() -> str:
     text = ENTRY.read_text(encoding="utf-8")
     match = re.search(r'^INSTALLER_VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return match.group(1) if match else ""
+
+
+def _dependency_probe_hidden_imports(path: Path = DEPENDENCY_PROBE) -> list[str]:
+    """b-1199：``dependency_probe.py`` 是运行时经 importlib 动态加载的，PyInstaller 静态分析
+    看不到它的 import；解析其全部 import（含函数内）补 ``--hidden-import``。否则如 ``glob``
+    不会进 PYZ/内在解压目录，冻结态 ``exec_module`` 抛 ModuleNotFoundError 被吞成 module_missing。
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+    builtins = set(sys.builtin_module_names)
+    return sorted(
+        name for name in names if name and name != "__future__" and name not in builtins
+    )
+
+
+def _dependency_probe_pyinstaller_args(path: Path = DEPENDENCY_PROBE) -> list[str]:
+    """把 dependency_probe 的运行时 import 转成 PyInstaller ``--hidden-import`` 参数。"""
+    args: list[str] = []
+    for name in _dependency_probe_hidden_imports(path):
+        args += ["--hidden-import", name]
+    return args
+
+
+def _installer_pyinstaller_command(
+    python: str,
+    *,
+    dist: Path,
+    work: Path,
+    uv: Path,
+    uninstaller: Path,
+    launcher: Path,
+    icon: Path | None = None,
+    version_file: Path | None = None,
+    probe: Path = DEPENDENCY_PROBE,
+) -> list[str]:
+    """组装主安装器 PyInstaller 命令行（纯函数，供测试核对打包参数）。"""
+    command = [
+        python,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        # GUI 子系统：Windows 根本不分配控制台，双击不会出现黑框（b-929）。
+        # stdout 为 None 由 installer.py 的 _ensure_stdio() / --log-file 兜底。
+        "--windowed",
+        "--noupx",
+        "--bootloader-ignore-signals",
+        "--name",
+        "toxlib-installer",
+        "--distpath",
+        str(dist),
+        "--workpath",
+        str(work / "build"),
+        "--specpath",
+        str(work),
+        # 首装时目标机还没有 uv 与薄壳，二者都必须内嵌（onefile 解压到 _MEIPASS）。
+        # b-930：薄壳是 onedir 目录，按目录内嵌到 _MEIPASS/toxlib/（约 20.8MB）。
+        "--add-data",
+        f"{uv}{os.pathsep}.",
+        "--add-data",
+        f"{uninstaller}{os.pathsep}.",
+        "--add-data",
+        f"{launcher}{os.pathsep}toxlib",
+        # b-1086：依赖探测模块（纯标准库）随安装器内嵌，首装前即可扫描本机 Python/R。
+        "--add-data",
+        f"{probe}{os.pathsep}.",
+    ]
+    # b-1199：动态加载的 dependency_probe.py 的 import（如 glob）必须显式 hidden-import。
+    command += _dependency_probe_pyinstaller_args(probe)
+    if icon is not None and icon.is_file():
+        command += ["--icon", str(icon)]
+    if version_file is not None and version_file.is_file():
+        command += ["--version-file", str(version_file)]
+    command.append(str(ENTRY))
+    return command
 
 
 def _version_tuple(version: str) -> tuple[int, int, int, int]:
@@ -317,43 +403,16 @@ def main(argv: list[str] | None = None) -> int:
     version_file = work / "version_info.txt"
     has_version_file = _write_version_file(version_file, version)
 
-    command = [
+    command = _installer_pyinstaller_command(
         args.python,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--clean",
-        "--onefile",
-        # GUI 子系统：Windows 根本不分配控制台，双击不会出现黑框（b-929）。
-        # stdout 为 None 由 installer.py 的 _ensure_stdio() / --log-file 兜底。
-        "--windowed",
-        "--noupx",
-        "--bootloader-ignore-signals",
-        "--name",
-        "toxlib-installer",
-        "--distpath",
-        str(dist),
-        "--workpath",
-        str(work / "build"),
-        "--specpath",
-        str(work),
-        # 首装时目标机还没有 uv 与薄壳，二者都必须内嵌（onefile 解压到 _MEIPASS）。
-        # b-930：薄壳是 onedir 目录，按目录内嵌到 _MEIPASS/toxlib/（约 20.8MB）。
-        "--add-data",
-        f"{uv}{os.pathsep}.",
-        "--add-data",
-        f"{uninstaller}{os.pathsep}.",
-        "--add-data",
-        f"{launcher}{os.pathsep}toxlib",
-        # b-1086：依赖探测模块（纯标准库）随安装器内嵌，首装前即可扫描本机 Python/R。
-        "--add-data",
-        f"{DEPENDENCY_PROBE}{os.pathsep}.",
-    ]
-    if has_icon:
-        command += ["--icon", str(icon)]
-    if has_version_file:
-        command += ["--version-file", str(version_file)]
-    command.append(str(ENTRY))
+        dist=dist,
+        work=work,
+        uv=uv,
+        uninstaller=uninstaller,
+        launcher=launcher,
+        icon=icon if has_icon else None,
+        version_file=version_file if has_version_file else None,
+    )
 
     print("构建：", " ".join(command))
     result = subprocess.run(command)

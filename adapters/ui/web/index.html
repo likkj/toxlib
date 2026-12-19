@@ -83,6 +83,15 @@
 
       <div id="editor-tabs" class="editor-tabs" role="tablist" aria-label="打开的编辑器"></div>
 
+      <!-- b-1203：Obsidian 风格标签页头部行（空容器，条目由 shell.js 按 workbench 注册表渲染）。
+           路径 / 模式为静态 slot 占位，空时由 CSS :empty 隐藏，不放死 UI 文案。 -->
+      <div id="tab-header" class="tab-header" role="toolbar" aria-label="标签页工具栏">
+        <div id="tab-header-start" class="tab-header-group" data-header-area="start"></div>
+        <div id="tab-header-path" class="tab-header-slot"></div>
+        <div id="tab-header-mode" class="tab-header-slot"></div>
+        <div id="tab-header-end" class="tab-header-group" data-header-area="end"></div>
+      </div>
+
       <div id="editor-views" class="editor-views">
         <!-- 欢迎 -->
         <section id="view-welcome" class="editor-view" role="tabpanel" aria-label="欢迎">
@@ -1367,6 +1376,7 @@
 </div>
 
 <div id="tree-menu" class="context-menu" role="menu" hidden="hidden"></div>
+<div id="tab-more-menu" class="context-menu" role="menu" hidden="hidden"></div>
 
 <!-- 打开文件夹 -->
 <dialog id="open-dialog" class="dialog">

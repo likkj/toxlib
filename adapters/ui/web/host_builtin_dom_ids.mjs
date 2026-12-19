@@ -9,7 +9,7 @@
  *     的字符串实参（`designAcuteInput/Select`、`field`、`selectControl` 等）；
  *     另扫描 `core/rules/*.yaml|yml` 的显式 `anchor:` / `id:` 及其 slug 形式
  *     （`app.js` 以 `section.anchor` / `item.id` 动态设置 DOM id，属数据驱动来源）。
- *     当前共 1355 个 id（含下方模板字面量静态展开的 5 个）。
+ *     当前共 1487 个 id（含下方模板字面量静态展开的 5 个；b-1203 新增标签页头部 6 个容器 id）。
  *   - 模板字面量 id 来源（b-1102 attempt-3）：扫描器另行提取全部
  *     `id: \`...\`` / `*Id: \`...\`` / `.id = \`...\`` 与模板字符串内联 HTML
  *     `id="...${...}..."`；插值可静态解析的模板（常量数组 forEach 解构、同文件
@@ -394,21 +394,22 @@ export const HOST_BUILTIN_DOM_IDS = Object.freeze([
   'syrcle-8', 'syrcle-9', 'syrcle_1', 'syrcle_10',
   'syrcle_2', 'syrcle_3', 'syrcle_4', 'syrcle_5',
   'syrcle_6', 'syrcle_7', 'syrcle_8', 'syrcle_9',
-  'terms', 'title-badge', 'title-project', 'titlebar',
-  'tool-experiment-dialog', 'tool-experiment-empty', 'tool-experiment-list', 'tool-experiment-new',
-  'tour-catalog-search', 'tour-settings-replay', 'toxlib-general', 'toxlib_general',
-  'trash', 'trash-body', 'trash-empty', 'trash-purge',
-  'trash-restore', 'trash-table', 'trash-title', 'tree',
-  'tree-empty', 'tree-empty-new', 'tree-filter', 'tree-filter-field',
-  'tree-menu', 'unassign-group', 'view', 'view-acute',
-  'view-analysis', 'view-analysis-result', 'view-assets', 'view-board',
-  'view-design', 'view-empty', 'view-entities', 'view-experiment',
-  'view-exposure', 'view-exposure-convert', 'view-exposure-reference', 'view-exposure-register',
-  'view-project', 'view-qpcr', 'view-reagent', 'view-reagents',
-  'view-records', 'view-reference', 'view-rna', 'view-run',
-  'view-settings', 'view-solution', 'view-trash', 'view-welcome',
-  'welcome', 'welcome-new', 'welcome-open', 'wide',
-  'xy',
+  'tab-header', 'tab-header-end', 'tab-header-mode', 'tab-header-path',
+  'tab-header-start', 'tab-more-menu', 'terms', 'title-badge',
+  'title-project', 'titlebar', 'tool-experiment-dialog', 'tool-experiment-empty',
+  'tool-experiment-list', 'tool-experiment-new', 'tour-catalog-search', 'tour-settings-replay',
+  'toxlib-general', 'toxlib_general', 'trash', 'trash-body',
+  'trash-empty', 'trash-purge', 'trash-restore', 'trash-table',
+  'trash-title', 'tree', 'tree-empty', 'tree-empty-new',
+  'tree-filter', 'tree-filter-field', 'tree-menu', 'unassign-group',
+  'view', 'view-acute', 'view-analysis', 'view-analysis-result',
+  'view-assets', 'view-board', 'view-design', 'view-empty',
+  'view-entities', 'view-experiment', 'view-exposure', 'view-exposure-convert',
+  'view-exposure-reference', 'view-exposure-register', 'view-project', 'view-qpcr',
+  'view-reagent', 'view-reagents', 'view-records', 'view-reference',
+  'view-rna', 'view-run', 'view-settings', 'view-solution',
+  'view-trash', 'view-welcome', 'welcome', 'welcome-new',
+  'welcome-open', 'wide', 'xy',
 ]);
 
 const HOST_BUILTIN_DOM_ID_SET = new Set(HOST_BUILTIN_DOM_IDS);
