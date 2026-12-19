@@ -33,7 +33,7 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.4.2"
+let kInstallerVersion = "1.4.3"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -87,7 +87,13 @@ let kPythonTarballUrlName = kPythonTarballName.replacingOccurrences(of: "+", wit
 let kPythonTarballNJU = "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/\(kPythonPbsTag)/" + kPythonTarballUrlName
 let kPythonTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/\(kPythonPbsTag)/" + kPythonTarballUrlName
 let kPythonTarballOfficial = "https://github.com/astral-sh/python-build-standalone/releases/download/\(kPythonPbsTag)/" + kPythonTarballUrlName
-let kUvTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease/uv-aarch64-apple-darwin.tar.gz"
+// b-1177：uv 备用 tarball 同样 pin 版本化 tag（不再走会滚动的 LatestRelease）并校验官方
+// SHA256；USTC 对默认 UA 实测 403（浏览器 UA/urllib 200），加官方 GitHub Releases 回退。
+let kUvTag = "0.14.0"
+let kUvTarballName = "uv-aarch64-apple-darwin.tar.gz"
+let kUvTarballSHA256 = "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1"
+let kUvTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/\(kUvTag)/\(kUvTarballName)"
+let kUvTarballOfficial = "https://github.com/astral-sh/uv/releases/download/\(kUvTag)/\(kUvTarballName)"
 let kPywebviewVersion = "6.2.1"
 
 // MARK: - 小工具
@@ -1555,13 +1561,17 @@ final class Installer {
             failures.append("找不到系统 python3，无法 pip 安装 uv")
         }
 
-        // 备源：USTC 的 github-release 镜像（GitHub 直连实测约 53KB/s，不走）。
-        print("[WARN] pip 装 uv 失败，改试 USTC 镜像 tarball")
-        let tarball = cacheDir + "/uv-aarch64-apple-darwin.tar.gz"
+        // 备源：USTC 版本化镜像 → 官方 GitHub Releases（b-1177 pin 0.14.0 + sha256）。
+        print("[WARN] pip 装 uv 失败，改试 USTC / 官方版本化 tarball")
+        let tarball = cacheDir + "/" + kUvTarballName
         do {
             _ = try downloadWithMirrors(
-                [Mirror(label: "USTC", url: kUvTarballUSTC)],
+                [
+                    Mirror(label: "USTC", url: kUvTarballUSTC),
+                    Mirror(label: "官方 GitHub Releases", url: kUvTarballOfficial),
+                ],
                 dest: tarball,
+                expectedSha256: kUvTarballSHA256,
                 timeout: 60
             )
             let unpack = cacheDir + "/uv-unpack"

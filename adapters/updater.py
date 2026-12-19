@@ -2239,6 +2239,13 @@ def _record_check(state: dict[str, Any], result: dict[str, Any]) -> None:
     # b-1042：latest <= current（旧榜单 / 缓存）不落「有新版本」。
     if available and current and latest and not is_newer(latest, current):
         available = False
+    # b-1177：检查成功写新结论时，若旧 last_apply_error 的版本已不高于当前版本，
+    # 说明它已过期（例如重装/升级后残留），清掉避免关于页继续显示旧失败。
+    apply_err = state.get("last_apply_error")
+    if isinstance(apply_err, dict) and current:
+        err_version = apply_err.get("version")
+        if err_version and not is_newer(str(err_version), str(current)):
+            state.pop("last_apply_error", None)
     state["last_result"] = {
         "current_version": current,
         "latest_version": latest,
@@ -2845,6 +2852,54 @@ def inspect_staged_update(install_dir: Optional[str] = None) -> dict[str, Any]:
     }
 
 
+_INVALID_STAGED_CLEAR_REASONS = frozenset(
+    {"staged_missing", "staged_version_missing", "staged_version_mismatch", "stale"}
+)
+
+
+def clear_invalid_staged_state(info: Optional[dict[str, Any]]) -> bool:
+    """b-1177：启动发现无效 staged 时清掉 update-state 里的悬挂记录（只清状态，不删磁盘）。
+
+    仅对 :func:`inspect_staged_update` 的 ``staged_missing`` / ``staged_version_missing`` /
+    ``staged_version_mismatch`` / ``stale`` 生效；``install_missing`` 是环境问题而非记录失效，
+    不处理。``mutate_update_state`` 只 pop 与 ``info`` 版本 / 路径匹配的 ``staged`` 与
+    ``last_apply_error``；不删除任何磁盘目录（b-1042「不删用户文件」）。返回是否改动了状态。
+    """
+    if not isinstance(info, dict) or info.get("state") != "invalid":
+        return False
+    if str(info.get("reason") or "") not in _INVALID_STAGED_CLEAR_REASONS:
+        return False
+    staged_info = info.get("staged") if isinstance(info.get("staged"), dict) else {}
+    info_version = str(info.get("version") or staged_info.get("version") or "")
+    info_path = str(info.get("path") or staged_info.get("path") or "")
+    if not info_version and not info_path:
+        return False
+    changed = False
+
+    def _matches(record: dict[str, Any]) -> bool:
+        record_version = str(record.get("version") or "")
+        record_path = str(record.get("path") or "")
+        if info_path and record_path == info_path:
+            return not info_version or not record_version or record_version == info_version
+        if info_version and record_version == info_version:
+            return not info_path or not record_path or record_path == info_path
+        return False
+
+    def change(state: dict[str, Any]) -> None:
+        nonlocal changed
+        staged = state.get("staged")
+        if isinstance(staged, dict) and _matches(staged):
+            state.pop("staged", None)
+            changed = True
+        apply_err = state.get("last_apply_error")
+        if isinstance(apply_err, dict) and _matches(apply_err):
+            state.pop("last_apply_error", None)
+            changed = True
+
+    mutate_update_state(change)
+    return changed
+
+
 def _restore_file_bytes(path: Path, old: Optional[bytes]) -> None:
     try:
         if old is None:
@@ -3217,6 +3272,80 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
             "E_UPDATE_INSTALL", f"安装目录不存在：{install}", details={"install_dir": str(install)}
         )
     if not staged_path.is_dir():
+        # b-1177：1.3.0 旧 Windows helper 采用 swap 协议——先把 staged 目录换进安装根
+        # 再调用本函数；此时 staged_path 已不存在而安装根版本已是 latest。仅在安装根
+        # 版本确实等于 latest 时按「已换入」提交；否则仍是真缺失，保持原报错。
+        installed_now = read_version_at(install)
+        if latest and installed_now == latest:
+            append_update_log(
+                "finalize",
+                "legacy_swap_accepted",
+                version=latest,
+                details={
+                    "install_dir": str(install),
+                    "staged_path": str(staged_path),
+                    "installed_version": installed_now,
+                },
+            )
+            _relocate_venv(install / ".venv", staged_path, install)
+            resolved_ids = config.get("resolved_feedback_ids")
+            if not isinstance(resolved_ids, list):
+                staged_state = load_update_state().get("staged")
+                resolved_ids = (
+                    staged_state.get("resolved_feedback_ids")
+                    if isinstance(staged_state, dict)
+                    else None
+                )
+            marked = _commit_applied_version(
+                str(latest),
+                resolved_feedback_ids=resolved_ids,
+                log_phase="finalize",
+            )
+            try:
+                _save_rollback_zip(
+                    install,
+                    str(config.get("current_version") or "") or None,
+                    str(config.get("previous_archive") or ""),
+                    str(config.get("data_dir") or "") or None,
+                )
+            except Exception as exc:  # noqa: BLE001 - 回滚包失败不否定已完成更新
+                append_update_log(
+                    "finalize",
+                    "rollback_zip_failed",
+                    version=config.get("current_version"),
+                    error=exc,
+                )
+            removed_legacy = _cleanup_legacy_update_dirs(install)
+            if removed_legacy:
+                append_update_log(
+                    "finalize",
+                    "legacy_dirs_removed",
+                    version=latest,
+                    details={"paths": removed_legacy},
+                )
+            try:
+                r_packages = ensure_r_packages(
+                    install, str(config.get("data_dir") or "") or None
+                )
+            except Exception as exc:  # noqa: BLE001 - 补包失败不能拖垮已完成的更新
+                r_packages = {"checked": False, "warnings": [f"R 包补装异常：{exc}"]}
+            append_update_log("finalize", "applied", version=str(latest))
+            _launch_process(
+                config.get("launch_command"),
+                config.get("launch_cwd") or str(install),
+                phase="launch",
+                version=str(latest),
+            )
+            return {
+                "updated": True,
+                "version": str(latest),
+                "legacy_swap": True,
+                "backup_dir": None,
+                "pending_apply": False,
+                "resolved_feedback_ids": marked,
+                "deps_updated": False,
+                "r_packages": r_packages,
+            }
         raise UpdateError(
             "E_UPDATE_STAGED",
             "暂存更新目录不存在",
@@ -3270,6 +3399,7 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
     return {
         "updated": True,
         "version": str(installed),
+        "legacy_swap": False,
         "backup_dir": outcome.get("backup_dir"),
         "pending_apply": False,
         "resolved_feedback_ids": outcome.get("resolved_feedback_ids", []),

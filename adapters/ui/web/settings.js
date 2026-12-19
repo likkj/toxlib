@@ -1926,7 +1926,8 @@ function renderUpdate(body) {
       checkDisabled = true;
     } else if (
       state.last_apply_error
-      && (!staged || !state.last_apply_error.version
+      && staged
+      && (!state.last_apply_error.version
         || String(state.last_apply_error.version) === String(staged.version))
     ) {
       /* b-1081：上次切换/重启失败已回滚——保留 staged，但先明确显示失败原因与日志路径。 */

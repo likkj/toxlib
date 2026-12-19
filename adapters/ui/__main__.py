@@ -450,6 +450,12 @@ def _handle_staged_on_startup(argv_list: list[str]) -> bool:
             pass
         return False
     if info.get("state") == "invalid":
+        # b-1177：只清 update-state 里失效的悬挂记录（不删用户磁盘文件，b-1042）。
+        cleared = False
+        try:
+            cleared = updater.clear_invalid_staged_state(info)
+        except Exception:
+            cleared = False
         try:
             updater.append_update_log(
                 "startup",
@@ -461,6 +467,16 @@ def _handle_staged_on_startup(argv_list: list[str]) -> bool:
                     "staged_path": info.get("path"),
                 },
             )
+            if cleared:
+                updater.append_update_log(
+                    "startup",
+                    "staged_cleared",
+                    version=info.get("version"),
+                    details={
+                        "reason": info.get("reason"),
+                        "staged_path": info.get("path"),
+                    },
+                )
         except Exception:
             pass
         return False

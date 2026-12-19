@@ -617,6 +617,7 @@ def _install_moment() -> Optional[datetime]:
     ``FIXED_MTIME``，可重复构建的硬约束），按 mtime 推算只会得到假时间。
     Windows 端没有安装器，也就没有第二时间源，只显示版本号。
     """
+    moments: list[datetime] = []
     try:
         from adapters.updater import load_update_state
 
@@ -624,7 +625,7 @@ def _install_moment() -> Optional[datetime]:
         raw = applied.get("applied_at") if isinstance(applied, dict) else None
         moment = _parse_iso_moment(raw)
         if moment is not None:
-            return moment
+            moments.append(moment)
     except (OSError, ValueError, TypeError, ImportError):
         pass
     try:
@@ -632,10 +633,13 @@ def _install_moment() -> Optional[datetime]:
 
         moment = _parse_iso_moment(load_config().get("installed_at"))
         if moment is not None:
-            return moment
+            moments.append(moment)
     except (OSError, ValueError, TypeError, ImportError):
         pass
-    return None
+    if not moments:
+        return None
+    # b-1177：两个合法时间源取较新者（旧 last_applied 0.2.0 的陈年时间不应盖住真实安装时间）。
+    return max(moments)
 
 
 def _install_time_raw() -> str:
@@ -10949,6 +10953,18 @@ def update_state_endpoint() -> tuple[Any, list]:
             not staged_version or not is_newer(staged_version, current)
         ):
             staged = None
+    # b-1177：last_apply_error 仅当仍对应有效 staged 且版本一致时才对外暴露；
+    # staged 被过滤为 None 时旧失败记录不得盖住 update_available（b-1175 现场）。
+    apply_err = state.get("last_apply_error")
+    if not (
+        isinstance(staged, dict)
+        and isinstance(apply_err, dict)
+        and (
+            not apply_err.get("version")
+            or str(apply_err.get("version")) == str(staged.get("version") or "")
+        )
+    ):
+        apply_err = None
     badge_source = {"last_result": last}
     return (
         {
@@ -10961,7 +10977,7 @@ def update_state_endpoint() -> tuple[Any, list]:
             "release_notes": last.get("release_notes") or "",
             "predownload": state.get("predownload"),
             "staged": staged,
-            "last_apply_error": state.get("last_apply_error"),
+            "last_apply_error": apply_err,
             "update_log": str(update_log_path()),
             "prefetch": prefetch_enabled(),
         },
