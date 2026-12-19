@@ -52,7 +52,7 @@ const state = {
   dialogValues: {},
   //: b-1138：用户在对话框里改动过的控件 key（判别「默认勾选」与「显式选择」，旧请求不写新键）。
   dialogTouched: {},
-  //: b-1128：最近使用的方法 key（localStorage，最多 6 项）与折叠的分析库分组。
+  //: b-1128：最近使用的方法 key（localStorage，最多 3 项）与折叠的分析库分组。
   recentMethods: [],
   collapsedGroups: {},
   //: b-1128：对话框术语抽屉是否展开。
@@ -95,8 +95,8 @@ export const DEFAULT_TEST = { t_test: 'welch' };
 //: purpose 归组；注册表里有、但 purpose 不在本表里的方法（如插件方法）落到「其他」。
 //: 这样新增一个插件分析后端即可见可选，不需要改本文件的白名单。
 export const PURPOSE_GROUPS = [
-  { id: 'compare', get label() { return term('analysis.purpose.compare'); } },
   { id: 'inspect', get label() { return term('analysis.purpose.inspect'); } },
+  { id: 'compare', get label() { return term('analysis.purpose.compare'); } },
   { id: 'dose', get label() { return opt('analysis.purpose.dose', 'dose'); } },
   { id: 'curve', get label() { return term('analysis.purpose.curve'); } },
   // b-754：qPCR 三图也在分析注册表里（含 formula）；入口在 qPCR 分析视图，这里只保证
@@ -2053,34 +2053,38 @@ export function purposeGroupsHtml(methods, selectedKey, filter = '', options = {
     return items.filter((item) => item.key.toLowerCase().includes(needle)
       || String(item.description || '').toLowerCase().includes(needle));
   };
-  const itemsHtml = (items) => items.map((item) => {
+  const itemsHtml = (items, recent = false) => items.map((item) => {
     const key = item.key;
     const label = item.description || key;
     const checked = key === selectedKey ? ' checked' : '';
+    const idAttr = recent
+      ? ` id="analysis-method-recent-${escapeHtml(key)}"`
+      : ` id="analysis-method-${escapeHtml(key)}"`;
+    const radioName = recent ? 'analysis-method-recent' : 'analysis-method';
     return '<li><label class="analysis-method-option">'
-      + `<input type="radio" name="analysis-method" value="${escapeHtml(key)}"`
-      + ` id="analysis-method-${escapeHtml(key)}"${checked}>`
+      + `<input type="radio" name="${radioName}" value="${escapeHtml(key)}"`
+      + idAttr + `${checked}>`
       + ` <span>${escapeHtml(label)}</span></label></li>`;
   }).join('');
 
-  // 最近使用「置顶单列」：最近项只在顶部一组出现一次，不重复渲染（避免同 id 单选框）。
-  const recentSet = new Set(recentKeys.filter((key) => byKey.has(key)));
-  const withoutRecent = (items) => items.filter((item) => !recentSet.has(item.key));
+  // b-1172：最近使用是置顶的附加副本（上限 3 项，独立 DOM id），原 purpose 分组保留全部方法。
   const sections = [];
   if (recentKeys.length) {
-    const recentItems = filterItems(recentKeys.map((key) => byKey.get(key)).filter(Boolean));
+    const recentItems = filterItems(
+      recentKeys.slice(0, 3).map((key) => byKey.get(key)).filter(Boolean),
+    );
     if (recentItems.length) {
       sections.push(
         '<section class="analysis-purpose-group analysis-recent-group" data-purpose="recent">'
         + '<details class="analysis-group-details" data-group="recent" open>'
         + `<summary class="analysis-group-title">${escapeHtml(term('analysis.recent.title'))}</summary>`
-        + `<ul>${itemsHtml(recentItems)}</ul></details></section>`,
+        + `<ul>${itemsHtml(recentItems, true)}</ul></details></section>`,
       );
     }
   }
 
   PURPOSE_GROUPS.forEach((group) => {
-    const available = filterItems(withoutRecent(visible)
+    const available = filterItems(visible
       .filter((item) => (item.purpose || '') === group.id));
     const items = itemsHtml(available);
     if (needle && !available.length) return;
@@ -2096,7 +2100,7 @@ export function purposeGroupsHtml(methods, selectedKey, filter = '', options = {
   });
 
   // 注册表里有、但不属于任何已知目的的方法（插件方法默认落点）。
-  const extras = filterItems(withoutRecent(visible).filter((item) => !known.has(item.purpose || '')));
+  const extras = filterItems(visible.filter((item) => !known.has(item.purpose || '')));
   if (extras.length) {
     const openAttr = collapsed[OTHER_PURPOSE_ID] ? '' : ' open';
     sections.push(
@@ -2110,7 +2114,7 @@ export function purposeGroupsHtml(methods, selectedKey, filter = '', options = {
 }
 
 /** 最近使用：把方法 key 置顶，去重，最多 limit 项（localStorage 存这个数组）。 */
-export function pushRecentMethod(current, key, limit = 6) {
+export function pushRecentMethod(current, key, limit = 3) {
   const value = String(key || '').trim();
   const list = (Array.isArray(current) ? current : [])
     .map(String)
@@ -3103,7 +3107,7 @@ function storageWrite(key, value) {
 function loadRecentMethods() {
   const list = storageRead(RECENT_STORAGE_KEY, []);
   return Array.isArray(list)
-    ? list.filter((item) => typeof item === 'string' && item).slice(0, 6)
+    ? list.filter((item) => typeof item === 'string' && item).slice(0, 3)
     : [];
 }
 
@@ -3383,7 +3387,7 @@ function buildDialog(host) {
   if (list) {
     list.addEventListener('change', (event) => {
       const target = event.target;
-      if (!target || target.name !== 'analysis-method') return;
+      if (!target || (target.name !== 'analysis-method' && target.name !== 'analysis-method-recent')) return;
       state.method = target.value;
       resetMethodDefaults();
       rememberRecentMethod(state.method);

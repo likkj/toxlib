@@ -1063,7 +1063,18 @@ body.dialog-dragging { user-select: none; cursor: move; }
 body.dialog-resizing { user-select: none; cursor: nwse-resize; }
 
 /* ---------------- b-647：使用体验反馈对话框 ---------------- */
-.feedback-dialog { min-width: min(560px, 92vw); }
+/* b-1172：限定反馈对话框宽度上限（长历史 id / 描述不把对话框撑满宽屏）。 */
+.feedback-dialog {
+  min-width: min(560px, 92vw);
+  width: min(760px, 92vw);
+  max-width: min(760px, calc(100vw - 16px));
+}
+.feedback-dialog textarea { width: 100%; box-sizing: border-box; }
+.feedback-history-row { min-width: 0; }
+.feedback-history-row > input[type="checkbox"],
+.feedback-history-row > .feedback-history-status,
+.feedback-history-row > button { flex: 0 0 auto; white-space: nowrap; }
+.feedback-history-row > .feedback-history-info { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 /* b-794：图片应用内预览。b-834：弹窗默认宽度保持原来的上限（内容约 960），
    图片再按内容宽度封顶，缩窄弹窗时跟着缩、不拉伸。 */
 .image-preview-dialog {

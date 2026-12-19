@@ -208,7 +208,7 @@ class _GroupedBackend:
 class DescribeBackend(_GroupedBackend):
     key = "describe"
     description = "描述统计"
-    purpose = "compare"
+    purpose = "inspect"
     # 公式文案只给人看，不参与求值；照 statistics.describe 的实现写。
     formula = (
         "每组按 numpy 计算：均值 x̄=Σx/n，样本标准差 s=√(Σ(x−x̄)²/(n−1))，"

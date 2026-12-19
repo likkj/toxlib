@@ -242,7 +242,16 @@ function writeDraft() {
   if (stored) saveDraftShots(savedAt);
 }
 
+function cancelDraftTimer() {
+  if (draftTimer) {
+    window.clearTimeout(draftTimer);
+    draftTimer = 0;
+  }
+}
+
 function clearDraft() {
+  // b-1172：取消挂起的防抖写盘，避免保存 / 清除后 800ms 计时器把旧内容写回草稿。
+  cancelDraftTimer();
   try {
     window.localStorage.removeItem(DRAFT_KEY);
   } catch (_) {
@@ -500,6 +509,39 @@ function unresolvedCount() {
   return history.filter((item) => !item.resolved).length;
 }
 
+/** b-1172：当前历史里未解决的 id 列表（全选未解决只基于前端 history.resolved）。 */
+function unresolvedIds() {
+  return history.filter((item) => !item.resolved).map((item) => item.id);
+}
+
+function allUnresolvedSelected() {
+  const ids = unresolvedIds();
+  return ids.length > 0 && ids.every((id) => selected.has(id));
+}
+
+/** b-1172：全选 / 取消全选所有未解决反馈（保留已选中的已解决项）。 */
+function toggleSelectUnresolved() {
+  const ids = unresolvedIds();
+  if (!ids.length) return;
+  if (allUnresolvedSelected()) {
+    ids.forEach((id) => selected.delete(id));
+  } else {
+    ids.forEach((id) => selected.add(id));
+  }
+  renderHistory();
+}
+
+function updateSelectUnresolvedButton() {
+  const button = $('feedback-select-unresolved');
+  if (!button) return;
+  const count = unresolvedCount();
+  button.disabled = count === 0;
+  const label = allUnresolvedSelected()
+    ? text('feedback.history.clear_unresolved', '取消全选')
+    : text('feedback.history.select_unresolved', '全选未解决');
+  button.textContent = count ? `${label} (${count})` : label;
+}
+
 /** 标为已解决 / 取消已解决（b-712）；按 id 精确匹配，状态由服务端落盘。 */
 async function toggleResolved(item, button) {
   const next = !item.resolved;
@@ -538,6 +580,7 @@ function renderHistory() {
       ? text('feedback.history.show_all', '显示全部')
       : `${text('feedback.history.unresolved_only', '只看未解决')} (${unresolvedCount()})`;
   }
+  updateSelectUnresolvedButton();
   const items = showUnresolvedOnly ? history.filter((item) => !item.resolved) : history;
   if (!history.length) {
     const empty = document.createElement('p');
@@ -555,7 +598,8 @@ function renderHistory() {
       row.className = 'feedback-history-row';
       row.style.display = 'flex';
       row.style.gap = '0.5rem';
-      row.style.alignItems = 'baseline';
+      row.style.alignItems = 'flex-start';
+      row.style.minWidth = '0';
       const box = document.createElement('input');
       box.type = 'checkbox';
       box.setAttribute('aria-label', item.id);
@@ -566,7 +610,11 @@ function renderHistory() {
         updateExportSelected();
       });
       const info = document.createElement('span');
+      info.className = 'feedback-history-info';
       info.style.flex = '1';
+      info.style.minWidth = '0';
+      info.style.overflowWrap = 'anywhere';
+      info.style.wordBreak = 'break-word';
       const description = shorten(item.description, 60) || term('feedback.l570_0');
       /* b-706：id 原样给 UTC 串（不做本地化），方便对到 issue / 已解决状态。 */
       info.textContent = `${formatWhen(item.created_at)} · ${item.id} · ${description} · ${item.screenshot_count} ${text('feedback.shot', '截图')}`;
@@ -667,7 +715,6 @@ function buildBody() {
     </div>
     <div class="row" id="feedback-draft-row" hidden>
       <span class="hint" id="feedback-draft-hint"></span>
-      <button type="button" id="feedback-draft-clear" class="secondary mini-btn"></button>
     </div>
     <div class="field">
       <label for="feedback-shot-zone"></label>
@@ -679,6 +726,7 @@ function buildBody() {
     <div class="field">
       <label id="feedback-history-label"></label>
       <button type="button" id="feedback-history-filter" class="secondary mini-btn"></button>
+      <button type="button" id="feedback-select-unresolved" class="secondary mini-btn"></button>
       <div id="feedback-history" class="feedback-history"></div>
       <p class="hint" id="feedback-history-hint"></p>
     </div>
@@ -690,6 +738,7 @@ function buildBody() {
       <button type="button" id="feedback-export-selected" class="secondary" disabled></button>
       <button type="button" id="feedback-export-selected-save" class="secondary" disabled></button>
       <button type="button" id="feedback-reveal" class="secondary" disabled></button>
+      <button type="button" id="feedback-draft-clear" class="secondary mini-btn"></button>
     </div>
     `,
   );
@@ -709,6 +758,7 @@ function buildBody() {
     'feedback.save_as_selected', '另存所选',
   );
   $('feedback-reveal').textContent = text('feedback.reveal', '在文件夹中显示');
+  $('feedback-draft-clear').textContent = text('feedback.draft.clear', '清除草稿');
   $('feedback-history-label').textContent = text('feedback.history', '历史反馈');
   $('feedback-history-hint').textContent = labelsHelp(
     'feedback.history', '勾选后可一起打包',
@@ -716,6 +766,9 @@ function buildBody() {
   $('feedback-history-filter').addEventListener('click', () => {
     showUnresolvedOnly = !showUnresolvedOnly;
     renderHistory();
+  });
+  $('feedback-select-unresolved').addEventListener('click', () => {
+    toggleSelectUnresolved();
   });
   $('feedback-limits').textContent = [
     `${text('feedback.limit.place', '下载位置')}：${labelsHelp('feedback.limit.place', '位置由浏览器决定')}`,
@@ -729,13 +782,22 @@ function buildBody() {
     scheduleDraftSave();
   });
   $('feedback-draft-clear').addEventListener('click', () => {
+    // b-1172：始终可用的「清除草稿」——取消未触发写盘并清空输入 / 截图 /
+    // localStorage + IndexedDB 草稿 / 状态 / lastId 与上一反馈的 reveal / 导出态；
+    // 不动已保存的历史反馈。
     clearDraft();
+    draftPresentAtOpen = false;
     const area = $('feedback-text');
     if (area) area.value = '';
     shots = [];
     renderShots();
     dirty = false;
+    lastId = '';
+    draftShotWarningShown = false;
+    draftSaveFailed = false;
     setStatus('');
+    const revealBtn = $('feedback-reveal');
+    if (revealBtn) revealBtn.disabled = true;
   });
   $('feedback-shot-zone').addEventListener('click', () => $('feedback-shot-zone').focus());
   $('feedback-save').addEventListener('click', () => save());
@@ -755,10 +817,7 @@ function buildBody() {
    *   有文字时补写一次草稿刷新 savedAt。 */
   $('feedback-dialog').dialogBeforeClose = (info) => {
     if (info.discard) {
-      if (draftTimer) {
-        window.clearTimeout(draftTimer);
-        draftTimer = 0;
-      }
+      cancelDraftTimer();
       if (!draftPresentAtOpen) clearDraft();
       return;
     }

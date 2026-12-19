@@ -5307,8 +5307,8 @@
   {
     "code": "stats.welch",
     "zh": "韦尔奇 t 检验",
-    "definition": "不要求两组方差相等的两样本 t 检验，用 Welch–Satterthwaite 近似自由度；Prism 建议作为默认。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "不要求两组方差相等。",
+    "definition": "不要求两组方差相等的两样本 t 检验，用 Welch–Satterthwaite 近似自由度；Prism 建议作为默认。如何选：两组独立样本均值比较的默认选择，尤其方差不齐或两组样本量不等时；已确认方差相等且两组 n 接近时可用 Student t（略高效能）；数据明显非正态时改 Mann-Whitney。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "两组比较默认，方差不齐也可。",
     "unit": null,
     "en": "Welch's t-test",
     "aliases": [
@@ -5318,8 +5318,8 @@
   {
     "code": "stats.student_t",
     "zh": "学生 t 检验",
-    "definition": "假设两组方差相等的两样本 t 检验；方差明显不等时应改用 Welch。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "假设两组方差相等。",
+    "definition": "假设两组方差相等的两样本 t 检验；方差明显不等时应改用 Welch。如何选：仅在两组方差相近（如 Levene 不显著、样本量平衡）时选用；拿不准、方差不齐或两组样本量不等时优先 Welch（本工具默认）；数据明显非正态或有序时改用 Mann-Whitney。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "方差相等时用；否则改 Welch。",
     "unit": null,
     "en": "Student's t-test",
     "aliases": [
@@ -5329,8 +5329,8 @@
   {
     "code": "stats.paired_t",
     "zh": "配对 t 检验",
-    "definition": "对同一批对象的前后两次测量做差，再对差值做单样本 t 检验。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "同一批对象的前后测量。",
+    "definition": "对同一批对象的前后两次测量做差，再对差值做单样本 t 检验。如何选：同一对象配对的两次测量（处理前后 / 配对对照）且差值近似正态时用；差值偏态或有离群值时改用 Wilcoxon 符号秩；若比值（倍数变化）比差值更合理，用 ratio paired t。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "配对差值近似正态时用。",
     "unit": null,
     "en": "paired t-test",
     "aliases": [
@@ -5340,8 +5340,8 @@
   {
     "code": "stats.mann_whitney",
     "zh": "曼-惠特尼检验",
-    "definition": "两组比较的非参数检验，比较秩和而不是均值（Hodges-Lehmann 中位数差）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "秩和比较的非参数检验。",
+    "definition": "两组比较的非参数检验，比较秩和而不是均值（Hodges-Lehmann 中位数差）。如何选：两组独立样本不满足正态或方差齐性，或数据有序、有离群值时用；两组近似正态且方差齐时用 Student t / Welch 效能更高；配对设计不要用它（改 Wilcoxon）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "非正态或有序数据的组间比较。",
     "unit": null,
     "en": "Mann-Whitney U test",
     "aliases": [
@@ -5351,8 +5351,8 @@
   {
     "code": "stats.kruskal",
     "zh": "克鲁斯卡尔检验",
-    "definition": "三组及以上比较的非参数检验，是单因素方差分析的秩版本。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "三组以上非参数检验。",
+    "definition": "三组及以上比较的非参数检验，是单因素方差分析的秩版本。如何选：多组独立样本不满足正态 / 方差齐性、数据有序或有离群值时用；近似正态且方差齐时 ANOVA 效能在高；它只给整体差异，显著后做两两比较用 Dunn（常配 Holm 校正）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "多组非参数，替代 ANOVA。",
     "unit": null,
     "en": "Kruskal-Wallis test",
     "aliases": [
@@ -5362,8 +5362,8 @@
   {
     "code": "stats.levene",
     "zh": "莱文检验",
-    "definition": "检验各组方差是否相等；默认以中位数为中心，对偏态更稳健。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "检验各组方差是否相等。",
+    "definition": "检验各组方差是否相等；默认以中位数为中心，对偏态更稳健。如何选：方差齐性检查首选，尤其数据可能偏态或有离群值时；若数据明确近似正态且样本量小、想更灵敏可用 Bartlett；重度偏态或明显离群值改 Fligner。它是 Student t / 经典 ANOVA / Tukey 等假设的前提，但不必因检验显著就放弃 Welch / Games-Howell 等不依赖等方差的方法。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "方差齐性首选，偏态稳健。",
     "unit": null,
     "en": "Levene's test",
     "aliases": [
@@ -5373,8 +5373,8 @@
   {
     "code": "stats.bartlett",
     "zh": "巴特利特检验",
-    "definition": "检验各组方差是否相等，假设数据近似正态，敏感于非正态。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "方差齐性，要求近似正态。",
+    "definition": "检验各组方差是否相等，假设数据近似正态，敏感于非正态。如何选：仅在数据近似正态、无离群值时选用（效能较高，样本量较小时更灵敏）；正态性不满足或存在离群值时改用 Levene；担心离群值时用 Fligner。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "近似正态时用；非正态改 Levene。",
     "unit": null,
     "en": "Bartlett's test",
     "aliases": [
@@ -5384,8 +5384,8 @@
   {
     "code": "stats.fligner",
     "zh": "F-K 检验",
-    "definition": "基于秩的方差齐性检验，对非正态和离群值较稳健。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "基于秩的方差齐性检验。",
+    "definition": "基于秩的方差齐性检验，对非正态和离群值较稳健。如何选：数据明显偏态、有离群值，或 Bartlett / Levene 前提难满足时选它；正态数据用 Bartlett，一般偏态用 Levene（默认中位数）即可；Fligner 较保守，大样本下更容易得到显著。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "偏态或含离群值时用。",
     "unit": null,
     "en": "Fligner-Killeen test",
     "aliases": []
@@ -5393,8 +5393,8 @@
   {
     "code": "stats.shapiro",
     "zh": "夏皮罗检验",
-    "definition": "逐组检验数据是否近似正态，样本量 3–5000 时常用。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "逐组检验是否近似正态。",
+    "definition": "检验数据是否近似正态；小样本（每组约 3–50）正态性检验首选。如何选：样本量较小时优先用它；样本量很大时对微小偏离也显著，必须结合 Q-Q 图 / 直方图判断；每组 n≥8 且想同时看偏度峰度用 D'Agostino（normaltest），关注尾部或要临界值用 Anderson-Darling。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "小样本正态性首选。",
     "unit": null,
     "en": "Shapiro-Wilk test",
     "aliases": [
@@ -5404,8 +5404,8 @@
   {
     "code": "stats.normaltest",
     "zh": "达戈斯蒂诺检验",
-    "definition": "基于偏度与峰度的正态性检验，每组至少需要 8 个样本。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "基于偏度与峰度的检验。",
+    "definition": "基于偏度与峰度的正态性检验，每组至少需要 8 个样本。如何选：每组 n≥8、想同时检测偏度与峰度异常时选它；小样本（约 3–50）优先 Shapiro-Wilk；关注尾部或需按显著性水平看临界值用 Anderson-Darling；它只给 p 值，应结合实际图形判断。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "每组≥8 时看偏度与峰度。",
     "unit": null,
     "en": "D'Agostino's K-squared test",
     "aliases": []
@@ -5413,8 +5413,8 @@
   {
     "code": "stats.anderson",
     "zh": "安德森检验",
-    "definition": "与特定分布比较的拟合优度检验；本工具只做正态分布。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "与正态分布比较的拟合检验。",
+    "definition": "与特定分布比较的拟合优度检验；本工具只做正态分布。如何选：关注尾部偏离、样本量中等或需要按显著性水平看临界值时选它（只给 A² 与临界值、不输出 p）；小样本首选 Shapiro-Wilk，大样本快速筛查可用 D'Agostino（normaltest）；检验不替你做后续取舍，应结合图形与要用的参数检验。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "关注尾部；给临界值不给 p。",
     "unit": null,
     "en": "Anderson-Darling test",
     "aliases": [
@@ -5424,8 +5424,8 @@
   {
     "code": "stats.tukey",
     "zh": "Tukey 检验",
-    "definition": "所有组两两比较并控制族错误率，要求方差齐性。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "所有两两比较，控制族错误率。",
+    "definition": "所有组两两比较并控制族错误率，要求方差齐性。如何选：ANOVA 显著后、等方差且需要比较所有组对时首选；只与对照组比较用 Dunnett 更省检验次数；不等方差改用 Games-Howell（或 Dunnett T3 / Tamhane T2）；不满足正态的多组比较用 Dunn。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "等方差、所有两两比较首选。",
     "unit": null,
     "en": "Tukey's HSD",
     "aliases": [
@@ -5435,8 +5435,8 @@
   {
     "code": "stats.dunn",
     "zh": "Dunn 检验",
-    "definition": "Kruskal-Wallis 之后的两两秩比较，常配 Holm 校正。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
-    "help": "K-W 之后的两两秩比较。",
+    "definition": "Kruskal-Wallis 之后的两两秩比较，常配 Holm 校正。如何选：非参数多组检验（Kruskal-Wallis）显著后的两两比较用；等方差正态数据用 Tukey 等参数法；Dunn 对组样本量差异较敏感，应同时报告校正后的 p。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
+    "help": "K-W 之后的非参数两两比较。",
     "unit": null,
     "en": "Dunn's test",
     "aliases": [
@@ -5446,8 +5446,8 @@
   {
     "code": "stats.games_howell",
     "zh": "G-H 检验",
-    "definition": "不要求方差齐性的两两比较，适合方差不等的多组数据。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
-    "help": "不要求方差齐性的两两比较。",
+    "definition": "不要求方差齐性的两两比较，适合方差不等的多组数据。如何选：ANOVA 显示方差不齐或各组样本量不等、且需要所有两两比较时用；方差齐且样本量相近时 Tukey 更敏感；只与对照组比较用 Dunnett（不等方差用 Dunnett T3 / Tamhane T2 或 Games-Howell）。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
+    "help": "方差不齐时所有两两比较。",
     "unit": null,
     "en": "Games-Howell test",
     "aliases": []
@@ -5455,8 +5455,8 @@
   {
     "code": "stats.dunnett",
     "zh": "邓尼特检验",
-    "definition": "每组与同一个对照组比较，比所有两两比较更省检验次数。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "每组与同一对照组比较。",
+    "definition": "每组与同一个对照组比较，比所有两两比较更省检验次数。如何选：有多组但只关心各处理组与同一个对照组的差异、且方差齐时用；需要比较所有组对用 Tukey；不等方差时改用 Dunnett T3 / Tamhane T2；非参数多组比较用 Dunn 或不假设等方差的 Games-Howell。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "只与同一对照组比较时用。",
     "unit": null,
     "en": "Dunnett's test",
     "aliases": [
@@ -5500,7 +5500,7 @@
   {
     "code": "stats.normality",
     "zh": "正态性",
-    "definition": "数据是否近似钟形分布；许多参数检验以它为前提。",
+    "definition": "数据是否近似钟形分布；许多参数检验以它为前提。如何选检验：小样本（约 3–50）用 Shapiro-Wilk；每组 n≥8 且想同时看偏度峰度用 D'Agostino（normaltest）；关注尾部或需要临界值用 Anderson-Darling；KS 仅作残差辅助且未做 Lilliefors 校正。样本量很大时检验对微小偏离也显著，应结合 Q-Q 图 / 直方图判断；明显非正态时改用非参数检验或对数变换。",
     "help": "数据是否近似钟形分布。",
     "unit": null,
     "en": "normality",
@@ -5511,7 +5511,7 @@
   {
     "code": "stats.variance_homogeneity",
     "zh": "方差齐性",
-    "definition": "各组方差是否相等；Student t 与 Tukey 等检验以它为前提。",
+    "definition": "各组方差是否相等；Student t 与 Tukey 等检验以它为前提。如何选检验：数据近似正态且无离群值用 Bartlett（敏感）；可能偏态或一般数据用 Levene（默认中位数，较稳健）；明显偏态或有离群值用 Fligner（基于秩）。检验显著只说明不宜假设等方差，可改用 Welch / Games-Howell 等不依赖等方差的方法。",
     "help": "各组方差是否相等。",
     "unit": null,
     "en": "homogeneity of variance",
@@ -5522,7 +5522,7 @@
   {
     "code": "stats.multiple_comparison",
     "zh": "多重比较",
-    "definition": "三组及以上时逐对比较，并校正多次检验带来的假阳性。",
+    "definition": "三组及以上时逐对比较，并校正多次检验带来的假阳性。如何选具体方法：等方差且比较所有组对用 Tukey；不等方差用 Games-Howell；只与同一对照组比较用 Dunnett（不等方差用 Dunnett T3 / Tamhane T2）；Kruskal-Wallis 之后用 Dunn；仅做少量预设比较用 Bonferroni / Šidák，想更高效能且控制族错误率用 Holm-Šidák；大量探索性比较控制错误发现率用 FDR（BH / BY）。",
     "help": "三组以上逐对比较并校正。",
     "unit": null,
     "en": "multiple comparison",
@@ -5553,7 +5553,7 @@
   {
     "code": "stats.anova",
     "zh": "方差分析",
-    "definition": "比较三组及以上均值是否整体有差异的参数检验。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "definition": "比较三组及以上均值是否整体有差异的参数检验。如何选：各组正态、方差齐时用经典单因素 ANOVA；不满足正态时改用 Kruskal-Wallis（非参数）或对 lognormal 数据做 log 值 ANOVA；方差不齐时用 Welch ANOVA + Brown-Forsythe；只比较两组改用 t 检验（默认 Welch）。ANOVA 显著后按目的选两两比较：等方差所有两两用 Tukey，不等方差用 Games-Howell，只比对照组用 Dunnett，非参数用 Dunn。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
     "help": "比较三组以上均值差异。",
     "unit": null,
     "en": "analysis of variance",
@@ -5564,7 +5564,7 @@
   {
     "code": "stats.dose_response",
     "zh": "剂量-效应曲线",
-    "definition": "用浓度与响应的关系拟合 S 形曲线，估计 EC50 等参数。",
+    "definition": "用浓度与响应的关系拟合 S 形曲线，估计 EC50 等参数。如何选：需要连续剂量-效应曲线或估计 EC50 等参数用剂量-效应拟合（R drc）；只有各剂量组的死亡 / 反应计数、要算 LCx / probit 用急性 probit；仅比较单个剂量组间均值差异用 t 检验或 ANOVA，不要拟合曲线。",
     "help": "浓度与响应的 S 形曲线。",
     "unit": null,
     "en": "dose-response curve",
@@ -8972,15 +8972,15 @@
   {
     "code": "analysis.purpose.compare",
     "zh": "组间比较",
-    "definition": "比较组间差异",
-    "help": "t 检验/方差分析等",
+    "definition": "比较组间差异（含 t 检验、单样本/配对、秩检验、ANOVA）",
+    "help": "t 检验/ANOVA/秩检验等",
     "unit": null
   },
   {
     "code": "analysis.purpose.inspect",
-    "zh": "数据检查",
-    "definition": "检查分布与假设",
-    "help": "正态性/方差齐性等",
+    "zh": "描述与前提检查",
+    "definition": "描述统计与参数检验的前提检查（正态性、方差齐性）",
+    "help": "描述统计、正态性与方差齐性",
     "unit": null
   },
   {
@@ -11744,8 +11744,8 @@
   {
     "code": "analysis.recent.title",
     "zh": "最近使用",
-    "definition": "最近选过的分析方法。",
-    "help": "最多显示 6 项",
+    "definition": "最近选过的分析方法（置顶附加显示，原分组仍保留）。",
+    "help": "最多显示 3 项",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12095,7 +12095,7 @@
   {
     "code": "stats.distribution",
     "zh": "分布假设",
-    "definition": "正态 / 对数正态 / 非参数三选一。",
+    "definition": "正态 / 对数正态 / 非参数三选一。如何选：数据近似正态且方差齐用 normal；正偏、跨数量级且取对数后近似正态用 lognormal；明显偏态、有序或有离群值用 nonparametric（Kruskal-Wallis，之后用 Dunn 做两两比较）。",
     "help": "分布假设",
     "unit": null,
     "en": "",
@@ -12104,7 +12104,7 @@
   {
     "code": "stats.fdr",
     "zh": "FDR",
-    "definition": "FDR 控制多重比较的错误发现比例；对原始 p 做 BH / BY / TSBKY 校正得到 q 值。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "definition": "FDR 控制多重比较的错误发现比例；对原始 p 做 BH / BY / TSBKY 校正得到 q 值。如何选：大量比较、探索性筛选或想比控制族错误率（Bonferroni / Tukey / Holm-Šidák）更宽松时用；需要严格控制任一次假阳性用族错误率方法；BH 最常用、BY 更保守、TSBKY 用于相关检验。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
     "help": "错误发现率控制",
     "unit": null,
     "en": "",
@@ -12176,8 +12176,8 @@
   {
     "code": "stats.shapiro",
     "zh": "SW 检验",
-    "definition": "小样本正态性检验。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "Shapiro-Wilk 检验",
+    "definition": "检验数据是否近似正态；小样本（每组约 3–50）正态性检验首选。如何选：样本量较小时优先用它；样本量很大时对微小偏离也显著，必须结合 Q-Q 图 / 直方图判断；每组 n≥8 且想同时看偏度峰度用 D'Agostino（normaltest），关注尾部或要临界值用 Anderson-Darling。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "小样本正态性首选。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12185,8 +12185,8 @@
   {
     "code": "stats.kolmogorov_smirnov",
     "zh": "KS 检验",
-    "definition": "对标准化残差做 KS 检验；参数由样本估计、未做 Lilliefors 校正。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "Kolmogorov-Smirnov",
+    "definition": "对标准化残差做 KS 检验；参数由样本估计、未做 Lilliefors 校正。如何选：适合作为 t 检验 / ANOVA 残差正态性的辅助检查或大样本粗略判断；因未做 Lilliefors 校正，p 值只能谨慎参考；小样本或关注尾部偏离时用 Shapiro-Wilk / Anderson-Darling。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "残差正态辅助检查，p 需谨慎。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12194,8 +12194,8 @@
   {
     "code": "stats.bonferroni",
     "zh": "Bonf 法",
-    "definition": "两两比较并乘比较数 m 校正 p；可给 CI。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "Bonferroni 校正",
+    "definition": "两两比较并乘比较数 m 校正 p；可给 CI。如何选：需要简单、保守且适用于任意检验组合的校正，或只做少量预设比较时用；比较数较多、希望稍高效能用 Šidák 或 Holm-Šidák；大量探索性比较想控制错误发现率用 FDR（BH / BY）。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "保守通用，少量比较时用。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12203,8 +12203,8 @@
   {
     "code": "stats.sidak",
     "zh": "Sidak 法",
-    "definition": "用 1−(1−p)^m 校正 p（比 Bonferroni 略强）；可给 CI。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "Sidak 校正",
+    "definition": "用 1−(1−p)^m 校正 p（比 Bonferroni 略强）；可给 CI。如何选：与 Bonferroni 同为单步校正（近似假设检验独立），比较数不多时略优于 Bonferroni；希望逐步下降、更高效能用 Holm-Šidák；探索性大量比较用 FDR。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "Bonferroni 的略强单步替代。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12212,8 +12212,8 @@
   {
     "code": "stats.holm_sidak",
     "zh": "Holm-S 法",
-    "definition": "逐步下降 Holm-Sidak 校正；不提供 CI。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "Holm-Sidak 校正",
+    "definition": "逐步下降 Holm-Sidak 校正；不提供 CI。如何选：做所有两两比较、希望比 Bonferroni / Šidák 更容易发现差异（效能更高）但仍控制族错误率时用；它不提供置信区间，需要 CI 选 Bonferroni / Šidák；大量探索性比较用 FDR。 参考独立开源实现（不复制源码）：statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "更高效的族错误率校正。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12221,8 +12221,8 @@
   {
     "code": "stats.newman_keuls",
     "zh": "NK 法",
-    "definition": "逐步学生化极差检验（按均值名次跨度）；不提供 CI。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
-    "help": "Newman-Keuls 检验",
+    "definition": "逐步学生化极差检验（按均值名次跨度）；不提供 CI。如何选：教材常用、效能较高，但对族错误率控制较松；正式报告要求严格控制 I 类错误时优先 Tukey（等方差）或 Holm-Šidák；需要 CI 时选 Tukey。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
+    "help": "效能高但族错误控制较松。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12230,8 +12230,8 @@
   {
     "code": "stats.dunnett_t3",
     "zh": "DT3 法",
-    "definition": "不等方差的 Welch t + 单步 Dunn-Sidak 校正（df 取整）；可给 CI。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
-    "help": "Dunnett T3 检验",
+    "definition": "不等方差的 Welch t + 单步 Dunn-Sidak 校正（df 取整）；可给 CI。如何选：多组间需要所有两两比较、方差不齐或样本量不等时用；Games-Howell 更常用稳健，Tamhane T2 更保守；只与对照组比较可用 Tamhane T2 或 Dunnett。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）、statsmodels（BSD-3-Clause，https://github.com/statsmodels/statsmodels，参考日期 2026-12-18）。",
+    "help": "不等方差的两两比较（偏保守）。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12239,8 +12239,8 @@
   {
     "code": "stats.tamhane_t2",
     "zh": "T2 法",
-    "definition": "不等方差的 Welch t + Dunn-Sidak 校正（Welch df）；可给 CI。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
-    "help": "Tamhane T2 检验",
+    "definition": "不等方差的 Welch t + Dunn-Sidak 校正（Welch df）；可给 CI。如何选：多组方差不齐（尤其样本量不等）时做两两比较用；比 Games-Howell 稍保守，所有两两比较常用 Games-Howell；只与对照组比较可与 Dunnett T3 对照选择。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
+    "help": "不等方差、偏保守的两两比较。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12338,8 +12338,8 @@
   {
     "code": "stats.lognormal_welch_t",
     "zh": "对数 Welch",
-    "definition": "对数正态假设下的 Welch t 检验（对 log 值做不等方差 t 检验并反变换几何均值）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "对数正态 Welch t（推荐默认）",
+    "definition": "对数正态假设下的 Welch t 检验（对 log 值做不等方差 t 检验并反变换几何均值）。如何选：数据呈对数正态（正偏、跨数量级，如浓度 / 滴度）时的默认选择，log 后方差不齐或样本量不等也适用；log 后方差相等且样本量平衡可用 lognormal Student t；数据不呈对数正态时用普通 Welch 或 Mann-Whitney。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "对数正态首选，不要求等方差。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12347,8 +12347,8 @@
   {
     "code": "stats.lognormal_t",
     "zh": "对数正态 t",
-    "definition": "对数正态假设下的等方差 t 检验（对 log 值做 Student t 检验并反变换几何均值）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "对数正态等方差 t",
+    "definition": "对数正态假设下的等方差 t 检验（对 log 值做 Student t 检验并反变换几何均值）。如何选：数据正偏 / 近似对数正态，且 log 后两组方差相近、样本量平衡时用；log 后方差不齐或样本量不等时优先 lognormal Welch；数据含非正值无法取对数或并不呈对数正态时改普通检验或 Mann-Whitney。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "对数正态且 log 后方差相等。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12356,8 +12356,8 @@
   {
     "code": "stats.ratio_paired_t",
     "zh": "对数配对 t",
-    "definition": "配对数据的比值 t 检验：对 d_i=ln(y1_i/y2_i) 做单样本 t，比值为几何均值比。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "ratio paired t（log 比值）",
+    "definition": "配对数据的比值 t 检验：对 d_i=ln(y1_i/y2_i) 做单样本 t，比值为几何均值比。如何选：配对数据且关注比值 / 倍数变化（如处理前后浓度、滴度）时用；关注绝对差值用普通配对 t；数据含 0 或负值、或比值不近似对数正态时改用 Wilcoxon 符号秩。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "配对看比值或倍数变化时用。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12365,8 +12365,8 @@
   {
     "code": "stats.one_sample_t",
     "zh": "单样本 t 检验",
-    "definition": "单样本均值与假设值 μ₀ 比较（scipy.stats.ttest_1samp），df=n−1。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "单样本 t（与假设值比）",
+    "definition": "单样本均值与假设值 μ₀ 比较（scipy.stats.ttest_1samp），df=n−1。如何选：单组数据与已知参考值 / 理论值比较、数据近似正态时用；偏态或有离群值时改用 Wilcoxon 符号秩；两组比较不要用它（用两样本 t 检验）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "单组与参考值比，正态时用。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -12374,8 +12374,8 @@
   {
     "code": "stats.wilcoxon",
     "zh": "Wilcoxon",
-    "definition": "Wilcoxon 符号秩检验：单样本与假设值比较或配对差的中位数检验（scipy.stats.wilcoxon）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
-    "help": "Wilcoxon 符号秩检验",
+    "definition": "Wilcoxon 符号秩检验：单样本与假设值比较或配对差的中位数检验（scipy.stats.wilcoxon）。如何选：配对或单样本数据、差值明显偏态或有离群值时用；差值近似正态时配对 t / 单样本 t 效能在高；两组独立样本用 Mann-Whitney，不要用 Wilcoxon。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "help": "配对或单样本差值非正态时用。",
     "unit": null,
     "en": "",
     "aliases": []
@@ -14798,5 +14798,19 @@
     "unit": null,
     "en": "",
     "aliases": []
+  },
+  {
+    "code": "feedback.history.select_unresolved",
+    "zh": "全选未解决",
+    "definition": "勾选历史反馈里全部未解决的条目，与导出所选联动",
+    "help": "勾选全部未解决的反馈",
+    "unit": null
+  },
+  {
+    "code": "feedback.history.clear_unresolved",
+    "zh": "取消全选",
+    "definition": "取消勾选全部未解决的条目，保留已选中的已解决项",
+    "help": "取消勾选全部未解决的反馈",
+    "unit": null
   }
 ]

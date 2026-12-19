@@ -30,7 +30,7 @@
     "host_api_version": {
       "type": "string",
       "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
-      "description": "声明兼容的宿主接口版本；MAJOR 必须与宿主一致（当前宿主为 1.4.1，见 core/version.py 的 HOST_API_VERSION）。"
+      "description": "声明兼容的宿主接口版本；MAJOR 必须与宿主一致（当前宿主为 1.4.2，见 core/version.py 的 HOST_API_VERSION）。"
     },
     "description": { "type": "string" },
     "author": { "type": "string" },
