@@ -53,6 +53,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import pathlib
@@ -64,7 +65,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.4.0"
+INSTALLER_VERSION = "1.4.1"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -104,20 +105,42 @@ SCAN_SKIP_NAMES = frozenset(
 TUNA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 ALIYUN_PYPI = "https://mirrors.aliyun.com/pypi/simple"
 
-#: python-build-standalone 的 **Windows x64** 资产（实测 NJU/USTC 镜像存在）。
+#: python-build-standalone 的 **Windows x64** 资产（b-1168：pin tag 20261215）。
+#: 不要拼滚动别名目录——上游 tag 一滚动，镜像别名里只剩新资产，
+#: 固定名字的旧资产就 404；必须走版本化目录 ``/<tag>/<urlencoded asset>``。
+PYTHON_PBS_TAG = "20261215"
 PYTHON_TARBALL_NAME = (
-    "cpython-3.12.16+20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    f"cpython-3.12.16+{PYTHON_PBS_TAG}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 )
-PBS_PRIMARY = (
-    "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/"
-    "LatestRelease/" + PYTHON_TARBALL_NAME
+#: PBS 官方 20261215 `SHA256SUMS`（x86_64-pc-windows-msvc install_only_stripped）。
+PBS_SHA256 = "51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da"
+PYTHON_TARBALL_SIZE = 22404750
+#: 版本化多源：NJU → USTC → 官方 GitHub Releases（均在版本 tag 目录下）。
+PBS_MIRROR_BASES = (
+    "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone",
+    "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone",
+    "https://github.com/astral-sh/python-build-standalone/releases/download",
 )
-PBS_FALLBACK = (
-    "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/"
-    "LatestRelease/" + PYTHON_TARBALL_NAME
-)
-#: PBS 官方 release（astral-sh/python-build-standalone tag 20261211）的 SHA256SUMS。
-PBS_SHA256 = "7e10570ab4d0c7b21560f86ddf8b2214f4192a9ec4428c57b8250adab68755cd"
+
+
+def _pbs_asset_url(base: str, tag: str = PYTHON_PBS_TAG) -> str:
+    """版本化目录 URL；资产名里的 ``+`` 编码为 ``%2B``。"""
+    return f"{base}/{tag}/{urllib.parse.quote(PYTHON_TARBALL_NAME, safe='')}"
+
+
+PBS_PRIMARY = _pbs_asset_url(PBS_MIRROR_BASES[0])
+PBS_FALLBACK = _pbs_asset_url(PBS_MIRROR_BASES[1])
+PBS_OFFICIAL = _pbs_asset_url(PBS_MIRROR_BASES[2])
+
+
+def pbs_download_urls(override: str | None = None) -> list[str]:
+    """Python 运行时候选 URL：TOXLIB_PBS_URL 覆盖首位优先，其后 NJU → USTC → 官方。"""
+    raw = override if override is not None else os.environ.get("TOXLIB_PBS_URL")
+    urls: list[str] = []
+    if raw and str(raw).strip():
+        urls.append(str(raw).strip())
+    urls.extend(_pbs_asset_url(base) for base in PBS_MIRROR_BASES)
+    return list(dict.fromkeys(urls))
 
 #: R 用 CRAN 官方 Windows 安装器（Inno Setup），/CURRENTUSER 免管理员。
 R_INSTALLER_NAME = "R-4.6.2-win.exe"
@@ -426,17 +449,99 @@ class _SplitTimeoutHTTPSHandler(urllib.request.HTTPSHandler):
         )
 
 
+#: b-1168：本地回环主机一律直连，不走显式代理（也不继承环境代理）。
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_local_host(host: str | None) -> bool:
+    return (host or "").strip().lower() in _LOCAL_HOSTS
+
+
+def _normalize_proxy_url(raw) -> str | None:
+    """校验并归一代理地址：仅 http/https、需主机名与合法端口；空串返回 None。
+
+    允许 ``http://user:pass@host:port`` 形式；返回值供 urllib / 子进程 env 使用，
+    错误与日志不得回显原文（用 :func:`_redact_proxy` / :func:`_redact_text`）。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(text)
+        _ = parts.port
+    except ValueError:
+        raise InstallerError(
+            "代理地址无效：仅支持 http:// 或 https://，端口需在 1-65535"
+        ) from None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        raise InstallerError(
+            "代理地址无效：仅支持 http:// 或 https:// 且需包含主机名"
+            "（例如 http://127.0.0.1:端口）"
+        )
+    return text
+
+
+def _redact_proxy(proxy: str | None) -> str:
+    """代理地址去掉用户名密码后的安全形式（日志 / 错误文案用）。"""
+    if not proxy:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(str(proxy))
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}"
+    except ValueError:
+        return "<proxy>"
+
+
+def _redact_text(text: str, proxy: str | None) -> str:
+    """把文本里的代理原文与用户名/密码替换成脱敏形式。"""
+    value = str(text or "")
+    if not proxy or not value:
+        return value
+    value = value.replace(str(proxy), _redact_proxy(proxy))
+    try:
+        parts = urllib.parse.urlsplit(str(proxy))
+    except ValueError:
+        return value
+    for secret in (parts.password, parts.username):
+        if secret:
+            value = value.replace(secret, "***")
+            value = value.replace(urllib.parse.unquote(secret), "***")
+    return value
+
+
 def _open_url(
     url: str,
     timeout: float = READ_TIMEOUT,
     *,
     connect_timeout: float = CONNECT_TIMEOUT,
+    proxy: str | None = None,
 ):
-    """打开 URL：connect 阶段短超时、随后切到 ``timeout``（read 超时）。"""
+    """打开 URL：connect 阶段短超时、随后切到 ``timeout``（read 超时）。
+
+    b-1168：``proxy`` 为显式代理（http/https）时对外部地址走 ``ProxyHandler``；
+    localhost / 127.0.0.1 / ::1 永远直连；``proxy`` 为空时保持 urllib 默认
+    （环境变量 HTTP_PROXY/HTTPS_PROXY 与系统代理）。
+    """
     handlers = [
         _SplitTimeoutHTTPHandler(connect_timeout=connect_timeout),
         _SplitTimeoutHTTPSHandler(connect_timeout=connect_timeout),
     ]
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+    except ValueError:
+        scheme, host = "", None
+    if scheme in ("http", "https"):
+        if _is_local_host(host):
+            handlers.append(urllib.request.ProxyHandler({}))
+        elif proxy:
+            handlers.append(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
     opener = urllib.request.build_opener(*handlers)
     return opener.open(url, timeout=timeout)
 
@@ -587,12 +692,15 @@ def _download_chunked(
     connect_timeout: float = CONNECT_TIMEOUT,
     progress=None,
     cancel_event: threading.Event | None = None,
+    proxy: str | None = None,
 ) -> None:
     """把 URL 流式写入 ``temp``，逐块回报字节进度并响应取消。"""
     report = progress or (lambda done, total: None)
     if cancel_event is not None and cancel_event.is_set():
         raise InstallerError("已取消（用户请求停止）")
-    with _open_url(url, timeout, connect_timeout=connect_timeout) as response:
+    with _open_url(
+        url, timeout, connect_timeout=connect_timeout, proxy=proxy
+    ) as response:
         headers = getattr(response, "headers", None)
         raw_total = None
         if headers is not None:
@@ -632,6 +740,7 @@ def _download_with_retries(
     cancel_event: threading.Event | None,
     log,
     max_retries: int,
+    proxy: str | None = None,
 ) -> Path:
     """单 URL 下载：错误分类 + 指数退避 + Retry-After；返回已写完的临时文件。"""
     failures = 0
@@ -645,6 +754,7 @@ def _download_with_retries(
                 connect_timeout=connect_timeout,
                 progress=progress,
                 cancel_event=cancel_event,
+                proxy=proxy,
             )
             return temp
         except InstallerError:
@@ -668,20 +778,28 @@ def _download_with_retries(
             _sleep_or_cancel(delay, cancel_event)
 
 
-def fetch_manifest(source: str, *, timeout: float = 20, retries: int = 2) -> dict:
+def fetch_manifest(
+    source: str,
+    *,
+    timeout: float = 20,
+    retries: int = 2,
+    proxy: str | None = None,
+) -> dict:
     """取版本清单（复制自 updater.py:266-283）。"""
     url = join_url(source, MANIFEST_NAME)
     last = None
     for _attempt in range(max(1, retries + 1)):
         try:
-            with _open_url(url, timeout) as response:
+            with _open_url(url, timeout, proxy=proxy) as response:
                 data = response.read()
             return _parse_manifest(json.loads(data.decode("utf-8")))
         except InstallerError:
             raise
         except (urllib.error.URLError, OSError, ValueError) as exc:
             last = exc
-    raise InstallerError(f"取版本清单失败：{url}（{last}）")
+    raise InstallerError(
+        f"取版本清单失败：{url}（{_redact_text(str(last), proxy)}）"
+    )
 
 
 def _hash_file(path: Path, algorithm: str) -> str:
@@ -752,6 +870,7 @@ def _download_asset(
                 _retry_io(dest.unlink, cancel_event=cancel_event)
             except OSError:
                 pass
+    proxy = getattr(ctx, "proxy", None)
     try:
         temp = _download_with_retries(
             url,
@@ -762,13 +881,18 @@ def _download_asset(
             cancel_event=cancel_event,
             log=log,
             max_retries=max(0, int(retries)),
+            proxy=proxy,
         )
     except _RetryExhaustedError as exc:
-        raise InstallerError(f"下载安装包失败：{url}（{exc.cause}）") from exc.cause
+        raise InstallerError(
+            f"下载安装包失败：{url}（{_redact_text(str(exc.cause), proxy)}）"
+        ) from exc.cause
     except InstallerError:
         raise
     except Exception as exc:  # noqa: BLE001 - 不可重试错误也转中文提示
-        raise InstallerError(f"下载安装包失败：{url}（{exc}）") from exc
+        raise InstallerError(
+            f"下载安装包失败：{url}（{_redact_text(str(exc), proxy)}）"
+        ) from exc
 
     try:
         actual_size = temp.stat().st_size
@@ -798,11 +922,13 @@ def _download_url_impl(
     retries: int,
     expected_sha256: str | None,
     expected_md5: str | None,
+    expected_size: int | None = None,
 ) -> tuple[bool, BaseException | None]:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if ctx.cancel_event.is_set():
         raise InstallerError("已取消（用户请求停止）")
+    proxy = getattr(ctx, "proxy", None)
     try:
         temp = _download_with_retries(
             url,
@@ -813,23 +939,33 @@ def _download_url_impl(
             cancel_event=ctx.cancel_event,
             log=ctx.log,
             max_retries=max(0, int(retries)),
+            proxy=proxy,
         )
     except _RetryExhaustedError as exc:
-        ctx.log(f"  下载失败（已重试 {max(0, int(retries))} 次）：{exc.cause}")
+        ctx.log(
+            f"  下载失败（已重试 {max(0, int(retries))} 次）："
+            f"{_redact_text(str(exc.cause), proxy)}"
+        )
         return False, exc.cause
     except InstallerError:
         raise
     except Exception as exc:  # noqa: BLE001
         if ctx.cancel_event.is_set():
             raise InstallerError("已取消（用户请求停止）") from exc
+        message = _redact_text(str(exc), proxy)
         if _is_retryable_error(exc):
-            ctx.log(f"  下载失败：{exc}")
+            ctx.log(f"  下载失败：{message}")
         else:
-            ctx.log(f"  下载失败（不可重试）：{exc}")
+            ctx.log(f"  下载失败（不可重试）：{message}")
         return False, exc
     try:
-        if temp.stat().st_size <= 0:
+        actual_size = temp.stat().st_size
+        if actual_size <= 0:
             raise InstallerError("下载内容为空")
+        if expected_size and actual_size != expected_size:
+            raise InstallerError(
+                f"大小不符（期望 {expected_size} 字节，实际 {actual_size} 字节）：{url}"
+            )
         if expected_sha256:
             actual = _sha256_file(temp)
             if actual != expected_sha256.lower():
@@ -849,12 +985,36 @@ def _download_url_impl(
         return True, None
     except InstallerError as exc:
         _discard_file(temp)
-        ctx.log(f"  {exc}")
+        ctx.log(f"  {_redact_text(str(exc), proxy)}")
         return False, exc
     except OSError as exc:
         _discard_file(temp)
-        ctx.log(f"  写入失败：{exc}")
+        ctx.log(f"  写入失败：{_redact_text(str(exc), proxy)}")
         return False, exc
+
+
+def _all_mirrors_error(
+    candidates: list[str],
+    attempts: list[tuple[str, str]],
+    dest: Path,
+) -> str:
+    """逐 URL 列出失败原因 + 手动下载/本地包/改用本机 Python 的补救指引。"""
+    lines = [f"  - {url}：{reason}" for url, reason in attempts]
+    if not lines:
+        lines = [f"  - {url}：未知错误" for url in candidates]
+    hint = (
+        f"手动下载后放到缓存路径：{dest}\n"
+        "  或使用本地已下载的 Python 运行时包：CLI 加 --python-archive PATH"
+        "（或设环境变量 TOXLIB_PBS_FILE），校验大小与 sha256 后使用；\n"
+        "  或改用本机 Python 3.12：CLI 加 --python <python.exe>，"
+        "GUI 在「Python / R 依赖」区选择本机 Python 候选。"
+    )
+    return (
+        "下载失败（所有镜像均不可用）：\n"
+        + "\n".join(lines)
+        + "\n补救："
+        + hint
+    )
 
 
 def download_first(
@@ -864,10 +1024,11 @@ def download_first(
     *,
     expected_sha256: str | None = None,
     expected_md5: str | None = None,
+    expected_size: int | None = None,
 ) -> Path:
     """按顺序尝试多个镜像下载到 ``dest``。
 
-    只复用经过 sha 校验通过的缓存；校验失败删除后重下。每轮每个镜像只试一次
+    只复用经过 sha/size 校验通过的缓存；校验失败删除后重下。每轮每个镜像只试一次
     （失败尽快切下一个镜像），全部镜像失败后再按指数退避重试整轮。
     """
     dest = Path(dest)
@@ -875,9 +1036,13 @@ def download_first(
     candidates = [url for url in (urls or []) if url]
     if not candidates:
         raise InstallerError("下载失败：没有可用的下载地址")
+    proxy = getattr(ctx, "proxy", None)
     if dest.is_file() and dest.stat().st_size > 0:
         if expected_sha256 or expected_md5:
             valid = True
+            actual_size = dest.stat().st_size
+            if expected_size and actual_size != expected_size:
+                valid = False
             if expected_sha256 and _sha256_file(dest) != expected_sha256.lower():
                 valid = False
             if valid and expected_md5 and _md5_file(dest) != expected_md5.lower():
@@ -901,6 +1066,7 @@ def download_first(
     while True:
         retryable_error: BaseException | None = None
         last_error: BaseException | None = None
+        attempts: list[tuple[str, str]] = []
         for url in candidates:
             ctx.check()
             ctx.log(f"下载：{url}")
@@ -912,27 +1078,26 @@ def download_first(
                 retries=0,
                 expected_sha256=expected_sha256,
                 expected_md5=expected_md5,
+                expected_size=expected_size,
             )
             if ok:
                 return dest
             last_error = error
+            reason = _redact_text(str(error), proxy) if error is not None else "未知错误"
+            attempts.append((url, reason))
             if error is not None and _is_retryable_error(error):
                 retryable_error = error
         if ctx.cancel_event.is_set():
             raise InstallerError("已取消（用户请求停止）")
         if retryable_error is None:
-            detail = f"（{last_error}）" if last_error is not None else ""
-            raise InstallerError(
-                f"下载失败（所有镜像均不可用）：{candidates[-1]}{detail}"
-            )
+            raise InstallerError(_all_mirrors_error(candidates, attempts, dest))
         failures += 1
         if failures > RETRY_MAX_FAILURES:
-            raise InstallerError(
-                f"下载失败（所有镜像均不可用）：{candidates[-1]}（{retryable_error}）"
-            )
+            raise InstallerError(_all_mirrors_error(candidates, attempts, dest))
         delay = _retry_delay(failures, _retry_after_seconds(retryable_error))
         ctx.log(
-            f"  所有镜像均失败（{retryable_error}）；{delay:.1f}s 后重试"
+            f"  所有镜像均失败（{_redact_text(str(retryable_error), proxy)}）；"
+            f"{delay:.1f}s 后重试"
             f"（第 {failures}/{RETRY_MAX_FAILURES} 次重试）"
         )
         _sleep_or_cancel(delay, ctx.cancel_event)
@@ -947,6 +1112,7 @@ def download_url(
     retries: int = RETRY_MAX_FAILURES,
     expected_sha256: str | None = None,
     expected_md5: str | None = None,
+    expected_size: int | None = None,
 ) -> bool:
     """无清单校验的下载：原子写 ``.part`` → 校验 → 落位。失败返回 False。"""
     ok, _error = _download_url_impl(
@@ -957,6 +1123,7 @@ def download_url(
         retries=retries,
         expected_sha256=expected_sha256,
         expected_md5=expected_md5,
+        expected_size=expected_size,
     )
     return ok
 
@@ -1102,12 +1269,23 @@ def _terminate_process(proc) -> None:
         pass
 
 
+def _proxy_subprocess_env(proxy: str | None) -> dict[str, str] | None:
+    """子进程环境：显式代理时注入 HTTP(S)_PROXY（保留 NO_PROXY 等其它变量）。"""
+    if not proxy:
+        return None
+    env = dict(os.environ)
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        env[key] = proxy
+    return env
+
+
 def _run_cancellable(
     command: list[str],
     *,
     cwd: Path | None = None,
     timeout: float = 600,
     cancel_event: threading.Event | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Popen + 轮询：支持取消与超时，取消时终止子进程并清理。"""
     try:
@@ -1119,6 +1297,7 @@ def _run_cancellable(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
@@ -1144,10 +1323,11 @@ def _run(
     cwd: Path | None = None,
     timeout: float = 600,
     cancel_event: threading.Event | None = None,
+    env: dict[str, str] | None = None,
 ) -> int:
     if cancel_event is not None:
         rc, stdout, stderr = _run_cancellable(
-            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event
+            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event, env=env
         )
         if rc != 0:
             raise _command_failure_error(command, rc, stderr + stdout)
@@ -1161,6 +1341,7 @@ def _run(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
@@ -1180,10 +1361,11 @@ def _run_capture(
     cwd: Path | None = None,
     timeout: float = 600,
     cancel_event: threading.Event | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     if cancel_event is not None:
         rc, stdout, stderr = _run_cancellable(
-            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event
+            command, cwd=cwd, timeout=timeout, cancel_event=cancel_event, env=env
         )
         return rc, stdout + stderr
     try:
@@ -1195,6 +1377,7 @@ def _run_capture(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:
@@ -1235,6 +1418,9 @@ class Context:
         download_r: bool = False,
         scan_root: str = "~",
         dependency_plan: dict | None = None,
+        # b-1168：下载器网络代理（仅 http/https，不落盘）与本地 Python 运行时包。
+        proxy: str | None = None,
+        python_archive: str | None = None,
         log_fn=None,
         progress_fn=None,
         byte_progress_fn=None,
@@ -1257,6 +1443,14 @@ class Context:
         self.download_r = bool(download_r)
         self.scan_root = str(scan_root or "~")
         self.dependency_plan = dependency_plan
+        # b-1168：代理经 _normalize_proxy_url 校验（空/None → None）；不写入任何配置。
+        self.proxy = _normalize_proxy_url(proxy)
+        env_archive = os.environ.get("TOXLIB_PBS_FILE") or ""
+        self.python_archive = (
+            str(python_archive).strip()
+            if python_archive and str(python_archive).strip()
+            else (env_archive.strip() or None)
+        )
         self.dependency_result: dict = {"python": {}, "r": {}}
         self.cancel_event = threading.Event()
         self._log_fn = log_fn or (lambda message: print(message, flush=True))
@@ -1686,7 +1880,7 @@ def detect_existing_environment(ctx: Context) -> dict:
 def step_package(ctx: Context) -> dict:
     """1/6 安装包：取清单 → 选 windows/x64 → 下载 → 校验 size+sha256 → 安全解 zip。"""
     ctx.begin(1, "获取安装包")
-    manifest = fetch_manifest(ctx.source)
+    manifest = fetch_manifest(ctx.source, proxy=getattr(ctx, "proxy", None))
     version = manifest["version"]
     asset = select_asset(manifest["assets"], platform="windows", arch="x64")
     if asset is None:
@@ -1736,11 +1930,59 @@ def _ensure_uv(ctx: Context) -> Path:
     return target
 
 
+def _use_local_python_archive(local: Path, archive: Path, ctx: Context) -> None:
+    """校验并复用用户提供的本地 Python 运行时包（大小 + sha256），不触网。"""
+    local = Path(local)
+    if not local.is_file():
+        raise InstallerError(f"本地 Python 运行时包不存在：{local}")
+    actual_size = local.stat().st_size
+    if actual_size != PYTHON_TARBALL_SIZE:
+        raise InstallerError(
+            f"本地 Python 运行时包大小不符：{local}"
+            f"（期望 {PYTHON_TARBALL_SIZE} 字节，实际 {actual_size} 字节）"
+        )
+    actual_sha = _sha256_file(local)
+    if actual_sha != PBS_SHA256.lower():
+        raise InstallerError(
+            f"本地 Python 运行时包 sha256 校验失败：{local}"
+            f"（期望 {PBS_SHA256.lower()}，实际 {actual_sha}）"
+        )
+    ctx.log(f"使用本地 Python 运行时包：{local}（{actual_size} 字节，校验通过）")
+    if local.resolve() != archive.resolve():
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _retry_io(shutil.copy2, local, archive, cancel_event=ctx.cancel_event)
+        except OSError as exc:
+            raise InstallerError(
+                f"复制本地 Python 运行时包到缓存失败：{archive}（{exc}）"
+            ) from exc
+
+
 def _install_python_runtime(ctx: Context, python_dir: Path) -> None:
-    """下载 PBS tar.gz 并按 pin 的 sha256 校验后解包到 ``python_dir``。"""
+    """下载（或复用本地/缓存）PBS tar.gz，按 pin 的 size + sha256 校验后解包。"""
     archive = ctx.data_dir / "cache" / PYTHON_TARBALL_NAME
-    urls = [os.environ.get("TOXLIB_PBS_URL") or PBS_PRIMARY, PBS_FALLBACK]
-    download_first(urls, archive, ctx, expected_sha256=PBS_SHA256)
+    urls = pbs_download_urls(os.environ.get("TOXLIB_PBS_URL"))
+    local_path = (
+        getattr(ctx, "python_archive", None)
+        or os.environ.get("TOXLIB_PBS_FILE")
+        or ""
+    )
+    if local_path:
+        _use_local_python_archive(Path(os.path.expandvars(local_path)).expanduser(), archive, ctx)
+    else:
+        ctx.log("Python 运行时下载地址：")
+        for index, url in enumerate(urls, 1):
+            ctx.log(f"  {index}. {url}")
+        ctx.log(f"缓存路径：{archive}")
+        if getattr(ctx, "proxy", None):
+            ctx.log(f"网络代理：{_redact_proxy(ctx.proxy)}（凭据已隐藏）")
+        download_first(
+            urls,
+            archive,
+            ctx,
+            expected_sha256=PBS_SHA256,
+            expected_size=PYTHON_TARBALL_SIZE,
+        )
     ctx.check()
     ctx.log("解包 Python 运行时（python-build-standalone）…")
     try:
@@ -1780,6 +2022,9 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
 
     ctx.begin(2, "安装 Python 运行时与依赖")
     uv = _ensure_uv(ctx)
+    sub_env = _proxy_subprocess_env(getattr(ctx, "proxy", None))
+    if sub_env is not None:
+        ctx.log(f"子进程代理：{_redact_proxy(ctx.proxy)}（HTTP_PROXY/HTTPS_PROXY，凭据已隐藏）")
     reuse_external = plan.get("mode") == "reuse" and bool(plan.get("executable"))
     runtime_ready = (
         bool(existing.get("python_runtime_ok"))
@@ -1819,6 +2064,7 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
                     cwd=ctx.root,
                     timeout=600,
                     cancel_event=ctx.cancel_event,
+                    env=sub_env,
                 )
             except InstallerError as exc:
                 if reuse_external and plan.get("auto"):
@@ -1838,6 +2084,7 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
                         cwd=ctx.root,
                         timeout=600,
                         cancel_event=ctx.cancel_event,
+                        env=sub_env,
                     )
                 else:
                     raise
@@ -1867,6 +2114,7 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
                         cwd=ctx.root,
                         timeout=1800,
                         cancel_event=ctx.cancel_event,
+                        env=sub_env,
                     )
                     failures = []
                     break
@@ -1958,6 +2206,7 @@ def _install_drc_to_library(
             [str(rscript), "--vanilla", "-e", code],
             timeout=2400,
             cancel_event=ctx.cancel_event,
+            env=_proxy_subprocess_env(getattr(ctx, "proxy", None)),
         )
         still = [name for name in targets if not (library / name).is_dir()]
         if rc == 0 and not still:
@@ -3044,6 +3293,7 @@ def _validate_data_root(text: str) -> str | None:
 
 def run_gui(ctx: Context, write_line, start_log=None) -> int:
     import tkinter as tk
+    import webbrowser
     from tkinter import filedialog, messagebox, scrolledtext, ttk
 
     events: "queue.Queue[tuple]" = queue.Queue()
@@ -3378,6 +3628,103 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         fg="#666666",
     ).pack(fill="x", pady=(4, 0))
 
+    # b-1168：网络代理（可选，仅 http/https；留空跟随环境变量/系统代理）。
+    proxy_row = tk.Frame(advanced)
+    proxy_row.pack(fill="x", pady=(6, 0))
+    tk.Label(proxy_row, text="网络代理（可选）：", width=16, anchor="w").pack(side="left")
+    proxy_var = tk.StringVar(value=getattr(ctx, "proxy", "") or "")
+    tk.Entry(proxy_row, textvariable=proxy_var).pack(side="left", fill="x", expand=True)
+    tk.Label(
+        advanced,
+        text="例如 http://127.0.0.1:代理端口；留空跟随 HTTP_PROXY/HTTPS_PROXY/系统代理；"
+        "仅支持 http/https（可含用户名密码，日志与错误不显示凭据）；"
+        "localhost/127.0.0.1/::1 直连。",
+        anchor="w",
+        fg="#666666",
+        wraplength=820,
+        justify="left",
+    ).pack(fill="x", pady=(2, 0))
+
+    # b-1168：Python 运行时候选网址只读展示（复制 / 浏览器打开）+ 本地包选择。
+    runtime_box = tk.LabelFrame(
+        advanced, text="Python 运行时（python-build-standalone）", padx=6, pady=4
+    )
+    runtime_box.pack(fill="x", pady=(8, 0))
+    pbs_urls_now = pbs_download_urls(os.environ.get("TOXLIB_PBS_URL"))
+    urls_text = tk.Text(runtime_box, height=min(4, len(pbs_urls_now)), wrap="none")
+    urls_text.pack(fill="x")
+    urls_text.insert("end", "\n".join(pbs_urls_now))
+    urls_text.configure(state="disabled")
+    url_buttons = tk.Frame(runtime_box)
+    url_buttons.pack(fill="x", pady=(4, 0))
+
+    def copy_pbs_urls() -> None:
+        try:
+            app.clipboard_clear()
+            app.clipboard_append("\n".join(pbs_urls_now))
+        except Exception:  # noqa: BLE001 - 剪贴板不可用不影响使用
+            pass
+
+    def open_pbs_url() -> None:
+        if pbs_urls_now:
+            try:
+                webbrowser.open(pbs_urls_now[0])
+            except Exception:  # noqa: BLE001
+                pass
+
+    tk.Button(url_buttons, text="复制网址", width=10, command=copy_pbs_urls).pack(
+        side="left"
+    )
+    tk.Button(
+        url_buttons, text="浏览器打开首个网址", width=18, command=open_pbs_url
+    ).pack(side="left", padx=(6, 0))
+    cache_label = tk.Label(
+        runtime_box,
+        text=f"缓存路径：{Path(ctx.data_dir) / 'cache' / PYTHON_TARBALL_NAME}（随数据目录变化）",
+        anchor="w",
+        fg="#666666",
+    )
+    cache_label.pack(fill="x", pady=(2, 0))
+    archive_row = tk.Frame(runtime_box)
+    archive_row.pack(fill="x", pady=(4, 0))
+    tk.Label(archive_row, text="本地运行时包：", width=14, anchor="w").pack(side="left")
+    python_archive_var = tk.StringVar(value=getattr(ctx, "python_archive", "") or "")
+    tk.Entry(archive_row, textvariable=python_archive_var).pack(
+        side="left", fill="x", expand=True
+    )
+
+    def choose_python_archive() -> None:
+        chosen = filedialog.askopenfilename(
+            title="选择本地 Python 运行时包",
+            filetypes=[("Python 运行时压缩包", "*.tar.gz"), ("所有文件", "*.*")],
+        )
+        if chosen:
+            python_archive_var.set(chosen)
+
+    tk.Button(
+        archive_row,
+        text="选择本地 Python 运行时包…",
+        width=24,
+        command=choose_python_archive,
+    ).pack(side="left", padx=(6, 0))
+    tk.Label(
+        runtime_box,
+        text="本地包使用前会校验大小与 sha256，不匹配会拒绝；下载失败时可按上方网址手动下载后放到缓存路径，或改用本机 Python 3.12。",
+        anchor="w",
+        fg="#666666",
+        wraplength=820,
+        justify="left",
+    ).pack(fill="x", pady=(2, 0))
+
+    def refresh_runtime_cache_label(*_args: object) -> None:
+        raw = data_var.get().strip() or DEFAULT_DATA_DIR
+        data_path = Path(os.path.expandvars(raw)).expanduser()
+        cache_label.configure(
+            text=f"缓存路径：{data_path / 'cache' / PYTHON_TARBALL_NAME}（随数据目录变化）"
+        )
+
+    data_var.trace_add("write", refresh_runtime_cache_label)
+
     def toggle_advanced() -> None:
         if advanced.winfo_manager():
             advanced.pack_forget()
@@ -3483,6 +3830,16 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 return
             messagebox.showerror("数据目录不可用", data_problem)
             return
+        try:
+            proxy_value = _normalize_proxy_url(proxy_var.get())
+        except InstallerError as exc:
+            append(f"[FAIL] {exc}")
+            if test_start:
+                state["code"] = EXIT_FAIL
+                app.after(100, app.destroy)
+                return
+            messagebox.showerror("代理地址无效", str(exc))
+            return
         data_dir = Path(os.path.expandvars(raw_data)).expanduser()
         root = Path(os.path.expandvars(raw)).expanduser()
         try:
@@ -3517,6 +3874,10 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
             ctx.source = normalize_source(source)
         ctx.no_skill = not bool(skill_var.get())
         ctx.shortcuts = "desktop" if shortcut_var.get() else "none"
+        ctx.proxy = proxy_value
+        archive_choice = python_archive_var.get().strip()
+        if archive_choice:
+            ctx.python_archive = archive_choice
         # b-1086：依赖选择（候选复用 / 下载官方）与 skill 项目勾选。
         ctx.use_python = selection["use_python"]
         ctx.download_python = selection["download_python"]
@@ -3710,6 +4071,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="即使本机有适用 R 候选也下载官方 R 4.6.2",
     )
     task.add_argument(
+        "--proxy",
+        default=None,
+        help=(
+            "网络代理（可选，仅 http/https，如 http://127.0.0.1:端口）；"
+            "留空跟随 HTTP_PROXY/HTTPS_PROXY/系统代理；localhost 直连"
+        ),
+    )
+    task.add_argument(
+        "--python-archive",
+        default=None,
+        help=(
+            "本地 Python 运行时包（.tar.gz）；使用前校验大小与 sha256"
+            "（也可设环境变量 TOXLIB_PBS_FILE）"
+        ),
+    )
+    task.add_argument(
         "--launcher", default=None, help="指定预构建的 toxlib 薄壳目录或 toxlib.exe（开发用）"
     )
     task.add_argument(
@@ -3795,6 +4172,11 @@ def main(argv: list[str] | None = None) -> int:
         if skill_explicit
         else default_skill_source_dir(data_dir)
     )
+    try:
+        proxy = _normalize_proxy_url(args.proxy)
+    except InstallerError as exc:
+        log(str(exc), err=True)
+        return EXIT_FAIL
     ctx = Context(
         root=Path(args.install_root),
         data_dir=data_dir,
@@ -3811,6 +4193,8 @@ def main(argv: list[str] | None = None) -> int:
         download_python=args.download_python,
         download_r=args.download_r,
         scan_root=args.scan_root,
+        proxy=proxy,
+        python_archive=args.python_archive,
     )
 
     def start_log(root: Path) -> None:

@@ -33,7 +33,7 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.4.0"
+let kInstallerVersion = "1.4.1"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -79,9 +79,14 @@ let kUstcCranRoot = "https://mirrors.ustc.edu.cn/CRAN"
 let kRTargetPackages = ["drc", "lme4", "pbkrtest", "lmerTest", "emmeans"]
 let kRTargetPackagesR = kRTargetPackages.map { "\"\($0)\"" }.joined(separator: ",")
 let kRProbePackages = kRTargetPackages + ["estimability"]
-let kPythonTarballName = "cpython-3.12.16+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz"
-let kPythonTarballNJU = "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/LatestRelease/" + kPythonTarballName
-let kPythonTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/LatestRelease/" + kPythonTarballName
+// b-1168：pin 版本化 tag，避免 LatestRelease 随上游滚动后固定资产 404；官方 20261215 SHA256SUMS 校验。
+let kPythonPbsTag = "20261215"
+let kPythonTarballName = "cpython-3.12.16+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
+let kPythonTarballSHA256 = "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255"
+let kPythonTarballUrlName = kPythonTarballName.replacingOccurrences(of: "+", with: "%2B")
+let kPythonTarballNJU = "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/\(kPythonPbsTag)/" + kPythonTarballUrlName
+let kPythonTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/python-build-standalone/\(kPythonPbsTag)/" + kPythonTarballUrlName
+let kPythonTarballOfficial = "https://github.com/astral-sh/python-build-standalone/releases/download/\(kPythonPbsTag)/" + kPythonTarballUrlName
 let kUvTarballUSTC = "https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease/uv-aarch64-apple-darwin.tar.gz"
 let kPywebviewVersion = "6.2.1"
 
@@ -1432,7 +1437,7 @@ final class Installer {
         section("2/6 Python 3.12 / uv / .venv")
         if dryRun {
             plan("探测本机已有 Python 3.12.x 候选；适用则复用（不下载 PBS，用其创建隔离 .venv）")
-            plan("若无适用候选：GET \(kPythonTarballNJU)（失败切 USTC 同路径）→ 解压到 \(installDir)/.python")
+            plan("若无适用候选：GET \(kPythonTarballNJU)（失败切 USTC 同版本路径，再切官方 \(kPythonTarballOfficial)，校验 sha256）→ 解压到 \(installDir)/.python")
             plan("uv venv --python <选中解释器> \(installDir)/.venv")
             plan("uv pip install --python \(venvPython) --index-url \(kTunaPyPI) -e .[analysis] pywebview==\(kPywebviewVersion)（失败切 \(kAliyunPyPI)）")
             return
@@ -1597,10 +1602,15 @@ final class Installer {
     func installStandalonePython() throws {
         let dest = cacheDir + "/" + kPythonTarballName
         try FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
-        print("下载 python-build-standalone 3.12（NJU 主源，USTC 备源）")
+        print("下载 python-build-standalone 3.12（版本化 tag \(kPythonPbsTag)；NJU 主源，USTC 备源，官方 GitHub 回退）")
         _ = try downloadWithMirrors(
-            [Mirror(label: "NJU", url: kPythonTarballNJU), Mirror(label: "USTC", url: kPythonTarballUSTC)],
+            [
+                Mirror(label: "NJU", url: kPythonTarballNJU),
+                Mirror(label: "USTC", url: kPythonTarballUSTC),
+                Mirror(label: "官方", url: kPythonTarballOfficial),
+            ],
             dest: dest,
+            expectedSha256: kPythonTarballSHA256,
             timeout: 120,
             retries: 2
         )

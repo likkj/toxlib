@@ -17,7 +17,7 @@ P6a 之前 ``"toxlib 0.1.0"`` 在 ``adapters/cli/app.py`` / ``adapters/run_publi
 
 from __future__ import annotations
 
-TOOL_VERSION_NUMBER = "1.4.0"
+TOOL_VERSION_NUMBER = "1.4.1"
 TOOL_VERSION = f"toxlib {TOOL_VERSION_NUMBER}"
 
 #: 插件 manifest 的 ``host_api_version`` 与它比 MAJOR。
