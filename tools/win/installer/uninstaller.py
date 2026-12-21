@@ -39,6 +39,9 @@ DESKTOP_LINK_NAME = "toxlib.lnk"
 DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
 DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_SKILL_SOURCE_DIR = "~/.toxlib/skill-source/toxlib"
+#: b-1216：Windows CLI shim（安装器在 ~/.local/bin 创建）。
+CLI_SHIM_NAME = "toxlib.cmd"
+CLI_SHIM_MARKER = "rem toxlib cli shim"
 
 #: 安装器在安装根创建的程序目录（包内容 + 运行时）。根内用户自建的其它文件不删。
 #: ``.toxlib-update`` 是 b-1120 方案 A 的更新产物目录（staging/backup/rollback 与
@@ -299,6 +302,22 @@ def discover_desktop_shortcut(root: Path, config: dict | None = None) -> Path | 
     return None
 
 
+def _default_cli_shim_path() -> Path:
+    return Path(os.path.expanduser(f"~/.local/bin/{CLI_SHIM_NAME}"))
+
+
+def _is_own_cli_shim(path: Path, root: Path) -> bool:
+    """只认安装器生成的 toxlib.cmd（含标记或指向本安装根），不误删他物。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if CLI_SHIM_MARKER in text:
+        return True
+    root_norm = os.path.normcase(str(root))
+    return bool(root_norm) and root_norm in os.path.normcase(text)
+
+
 def _default_skill_links(config: dict | None) -> list[Path]:
     links = (config or {}).get("skill_links")
     if not isinstance(links, list):
@@ -315,6 +334,7 @@ def build_uninstall_plan(
     shortcut_path: Path | None = None,
     skill_links: list[Path] | None = None,
     skill_source_dir: Path | None = None,
+    cli_shim_path: Path | None = None,
 ) -> list[UninstallTarget]:
     """生成卸载目标清单（不执行删除）；所有路径先做存在性与越界校验。"""
     root = validate_root(root)
@@ -383,6 +403,23 @@ def build_uninstall_plan(
                 Path(os.path.abspath(str(candidate))),
                 "link",
                 "项目级 skill 链接（仅移除链接，保留共享源）",
+            )
+        )
+
+    # b-1216：只移除安装器自己生成的 CLI shim；同名但内容不符的文件不动。
+    shim_candidate = Path(cli_shim_path) if cli_shim_path is not None else _default_cli_shim_path()
+    if (
+        shim_candidate.is_file()
+        and not _is_link(shim_candidate)
+        and shim_candidate.name.lower() == CLI_SHIM_NAME
+        and _is_own_cli_shim(shim_candidate, root)
+        and not _is_protected(shim_candidate)
+    ):
+        plan.append(
+            UninstallTarget(
+                Path(os.path.abspath(str(shim_candidate))),
+                "file",
+                "CLI shim（toxlib.cmd）",
             )
         )
 

@@ -46,6 +46,18 @@ toxlib update --source URL --json   # 指定发布源（默认读 ~/.toxlib/inst
 
 - `update` 与 GUI 设置 → 关于的「检查更新 / 立即更新」共用同一套实现
   （`updater.rebuild_app()` 负责重建薄壳 app）。
+- **更新会自动刷新 skill**：更新提交后把 `<安装根>/tools/mac/skill/toxlib` 同步到共享源
+  （默认 `~/.toxlib/skill-source/toxlib`，按 `installer.json` 的 `skill_source_dir` /
+  `skill_source_explicit` / `data_dir` 解析），并把 `skill_version` / `skill_hash` 写回
+  `installer.json`；新版本启动时（UI 与 CLI 入口）再做一次幂等校验，一致则 no-op。
+  - 刷新前旧共享源备份到 `~/.toxlib/skill-source/.backup/toxlib-<时间戳>/`（不覆盖旧备份）；
+  - 共享源是软链 / junction，或存在但缺 `SKILL.md`：只 warning 跳过，不覆盖；
+  - 项目级 `.claude/skills/toxlib` 是 junction / 软链时跟随共享源无需处理；是复制回退副本时，
+    仅当内容指纹等于刷新前的共享源指纹才覆盖，用户手改过的副本只 warning 跳过；
+  - skill 同步失败只记 warning，不影响更新成功与回滚。
+  - 手工补刷（不下载、不写 `installer.json`）：Windows `toxlib-installer.exe --skill-only`
+    （可加 `--project` / `--create-claude`），Mac `toxlib-installer --skill-only install`
+    （同样可加 `--project`）；源取本地已装技能的 `tools/mac/skill/toxlib`。
 - **GUI 正在运行时 CLI 拒绝就地更新**（`E_UPDATE_APP_RUNNING`）：先退出 app，
   或在 app 里点「立即更新」。
 - 更新完成后要重启 toxlib / `Toxlib.app` 才生效；不保留旧版整目录、不重建 venv，失败

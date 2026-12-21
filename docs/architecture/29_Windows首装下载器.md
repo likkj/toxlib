@@ -1,5 +1,23 @@
 # 29 · Windows 首装下载器
 
+> **2026-12-21 · v1.22｜b-1218：发布号 1.5.2 同步。** 本批将 b-1213 的 Tcl/Tk 环境变量继承
+> 冲突修复与依赖 / 环境兜底、b-1216 的 skill 自动同步与 Windows CLI 环境注册随 `1.5.2` 发布；
+> 四处版本真源同步 `1.5.2`（`core/version.py` / `pyproject.toml` / Mac `kInstallerVersion` /
+> Windows `INSTALLER_VERSION`）；安装器由后续发布批重建并核验 PE FileVersion/ProductVersion
+> 与 `--version` 输出。1.5.2 升级矩阵：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4 / 1.5.0 / 1.5.1
+> 可在软件内更新到 1.5.2；1.3.0 沿用 1.4.3 起 legacy swap 兼容口径（旧 helper 一次软件内升级
+> 或运行 1.5.2 安装器）；1.2.x 及更早未验证，请用 1.5.2 安装器。
+
+> **2026-12-20 · v1.20｜b-1213：Tcl/Tk 环境变量继承冲突修复与同类依赖/环境硬失败兜底。**
+> 1.5.1 安装器（PyInstaller 内嵌 Tcl 8.6.13）拉起 `toxlib.exe` 时未传清洗后 env，
+> `TCL_LIBRARY` / `TK_LIBRARY` 等被 `toxlib.exe → ToxlibLauncher → adapters.ui` 整链继承，
+> 与 `.python`（PBS 3.12.16，Tcl 8.6.15）冲突导致文件选择器报版本冲突。本批在
+> `installer.launch_installed_app`、`ToxlibLauncher._child_environment`、
+> `_spawn_restart`、`updater._launch_process` / helper spawn 统一剥离 Tcl/Tk + `_PYI_*`
+> （launcher 与重启/更新链另清 `PYTHONHOME`/`PYTHONPATH`）；tkdialog 增加进程内清理重试；
+> 薄壳子进程非 0 可见化；step_python 自检含 tkinter 且 auto 复用失败回退 PBS；
+> webview.start 异常降级浏览器。版本号仍 1.5.1（升 1.5.2 留到发布批），未发布。
+>
 > **2026-12-20 · v1.19｜b-1210：发布号 1.5.1 同步。** 本批将 b-1205 首装下载器三项修复（选项页
 > 可滚动布局 / 旧版本检测 / 安装完成后运行）与 b-1199 冻结态 `dependency_probe` 缺 `glob` 修复
 > 随 `1.5.1` 发布；同版含 b-1203 标签页头部（GUI 壳，见 docs 13/16/17）与 b-1201 README 重写、
@@ -576,6 +594,10 @@ b-936（GUI 向导化：打开不再自动开装）补充验证（2026-12-13，�
 1.4.0 / 1.4.1 / 1.4.2 可在软件内更新到 1.4.3；1.3.0 用户可在 1.4.3 发布后由旧 helper 一次
 软件内升级或运行 1.4.3 安装器；1.2.x 及更早未验证请用 1.4.3 安装器。1.4.2 更新说明中
 「已装 1.4.0 及更早版本的机器也可通过软件内更新升级」的表述以本版口径为准。
+**1.5.2 升级矩阵**：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4 / 1.5.0 / 1.5.1 可在软件内更新到 1.5.2；1.3.0 沿用上述
+legacy swap 兼容口径（旧 helper 一次软件内升级或运行 1.5.2 安装器）；1.2.x 及更早未验证，
+请用 1.5.2 安装器安装或覆盖。发布资产（staging / 安装器重建 / 双跑 / Release）由后续发布批
+执行。
 **1.5.1 升级矩阵**：1.4.0 / 1.4.1 / 1.4.2 / 1.4.3 / 1.4.4 / 1.5.0 可在软件内更新到 1.5.1；1.3.0 沿用上述
 legacy swap 兼容口径（旧 helper 一次软件内升级或运行 1.5.1 安装器）；1.2.x 及更早未验证，
 请用 1.5.1 安装器安装或覆盖。发布资产（staging / 安装器重建 / 双跑 / Release）由后续发布批
@@ -990,8 +1012,90 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
 - **边界**：不升版本（四处真源仍 1.5.0，留 1.5.1 发布批统一 bump）、不发布、不重建/替换已
   发布 1.5.0 资产、不碰公开仓/实装/HOME/端口；不新增依赖；不改依赖选择/统计/插件/薄壳/CLI/skill。
 
+## 18. b-1213：Tcl/Tk 环境变量继承冲突修复与依赖/环境兜底
+
+### 18.1 环境变量清洗口径
+
+- **统一清洗集合**（Windows 环境键大小写不敏感，helper 按 `upper()` 过滤）：
+  `TCL_LIBRARY`、`TK_LIBRARY`、`TCLPATH`、`TK_PATH`、`TCL_DATA`、`TK_DATA`、
+  `_PYI_APPLICATION_HOME_DIR`、`_PYI_ARCHIVE_FILE`、`_PYI_PARENT_PROCESS_LEVEL`。
+- **`installer.launch_installed_app`**：Popen 传 `env=_sanitize_child_env(os.environ)`
+  （`os.environ` 副本，不改原进程）；`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`、
+  DEVNULL、`close_fds=True`、0.3s poll、失败返回 `(False, 原因)`、不改退出码、测试缝守卫
+  全部保持 b-1205 语义不变。
+- **`ToxlibLauncher._child_environment(base=None)`**（纯函数）：除上列键外再剥
+  `PYTHONHOME`、`PYTHONPATH`、`TOXLIB_INSTALLER_TEST_START`、
+  `TOXLIB_INSTALLER_TEST_AUTO_CLOSE`；保留 `TOXLIB_NO_DIALOG`、`TOXLIB_HOME`、
+  `TOXLIB_PYTHON` 等 `TOXLIB_*` 与 `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` 等 `SSL_*`；
+  仍注入 `TOXLIB_LAUNCHER`；解释器查找顺序 `.venv → 设置页 python → .python` 不变。
+- **重启 / 更新链**：`adapters/ui/__main__._spawn_restart` 与
+  `adapters/updater.py` 的 `_launch_process`、`spawn_windows_apply_helper` spawn 均传
+  清洗后 env（Tcl/Tk + `PYTHONHOME`/`PYTHONPATH` + `_PYI_*`），cwd / args / flags 不变。
+- **薄壳子进程非 0 可见化**：`child.wait()` 非 0 时写 `launcher.log`（含退出码与命令行）
+  并 MessageBox（含退出码与「关闭后从桌面快捷方式重新启动；仍失败请重跑安装器」），
+  仍原样返回子进程退出码（经 `_exit_status`）；Popen OSError 仍走 `_fail(..., 1)`。
+
+### 18.2 tkdialog 进程内重试（实测有效）
+
+- **实测**（PBS 3.12.16 + 8.6.13 `_tcl_data`，`TCL_LIBRARY` 指向 8.6.13 数据）：同一进程
+  首次 `Tk()` 抛 `version conflict for package "Tcl": have 8.6.15, need exactly 8.6.13`；
+  清除进程 `os.environ` 的 Tcl/Tk 键后再次 `Tk()` 恢复为 `8.6.15`。探针与完整输出见
+  b-1213 执行报告（临时探针文件位于数据根 `tmp/tox-workspace/b-1213/`）。
+- **实现**：`adapters/platform/tkdialog.py` 的 `open_folder` / `open_files` /
+  `save_file` 统一走 `_create_root(tkinter)`：首次 `Tk()` 失败且进程环境确有 Tcl/Tk 键时，
+  清理 `TCL_LIBRARY` / `TK_LIBRARY` / `TCLPATH` / `TK_PATH` / `TCL_DATA` / `TK_DATA`
+  后重试一次；仍失败按原 `DialogUnavailable` 文案抛出。`Tk()` 成功后的 filedialog 报错
+  不触发重试；环境里无 Tcl/Tk 键时不无谓重试。未改动 `E_DIALOG_UNAVAILABLE` 文案。
+
+### 18.3 安装器依赖自检与 webview 降级
+
+- **step_python**：依赖自检 import 改为 `import webview, numpy, matplotlib, tkinter`
+  （预检与最终自检同）；外部 Python 复用且 `plan.auto` 为真时，最终自检失败与 uv venv
+  失败分支同构：清 `.venv`、下载/解包 pin 的 PBS 3.12.16、重建 `.venv`、装依赖、再自检
+  一次；日志写「外部 Python 依赖自检失败（…），改用自动下载 Python」。显式 `reuse`
+  （`auto` 非真）或显式 `download` 均不回退、原行为不变。
+- **webview.start 异常降级**：`adapters/ui/__main__.py` 捕获 `webview.start()` 的
+  非 `KeyboardInterrupt` 异常，打印失败原因与 URL 并 `webbrowser.open(url)`，正常返回 0；
+  `finally` 中的 `server.shutdown()` / `server.server_close()` 逻辑不变。
+  `--open-browser` 正常分支不变。
+
+### 18.4 验证与边界
+
+- 新增 `tests/tools/test_win_env_fallback_b1213.py`（18 条）：env 清洗、薄壳非 0/OSError、
+  tkdialog 重试三入口与边界、重启/更新链 env、step_python auto 回退与显式模式不回退、
+  webview 异常降级。
+- 回归：`tests/tools` 全量、`tests/ui/test_dependencies_settings.py`、
+  `tests/ui/test_boot_modes.py`、`tests/core/test_platform_tkdialog.py` 通过。
+- 边界：不升版本（四处真源仍 1.5.1，1.5.2 留发布批）、不发布、不重建/替换 1.5.1 资产、
+  不碰公开仓/线上桥/实装/HOME/端口；不新增依赖；仅本地 commit。
+
 ## 变更日志
 
+- **2026-12-21 · v1.22（b-1218）**：发布号 1.5.1 → 1.5.2 同步（`INSTALLER_VERSION` 与四处
+  真源）；本批将 b-1213（Tcl/Tk 环境变量继承冲突修复与依赖 / 环境兜底）与 b-1216（skill
+  自动同步、Windows CLI 环境注册与 `--skill-only`）随 1.5.2 发布；新增 1.5.2 升级矩阵；
+  安装器随 1.5.2 重建并核验 PE FileVersion/ProductVersion 与 `--version` 输出由后续发布批
+  执行。影响面：docs 29 头部 / 升级矩阵 / 本条目；安装器逻辑未在本批改动。
+- **2026-12-20 · v1.21（b-1216）**：skill 与 Windows CLI 环境同步——新增 `--skill-only`
+  （对齐 Mac 语义：只刷新本地 `<安装根>\tools\mac\skill\toxlib` 到共享源并按
+  `--project` / `--create-claude` 建项目链接，不下载、不写 `installer.json`、不碰 venv；与
+  `--no-skill` 互斥）；`step_cli` 在 `%USERPROFILE%\.local\bin` 创建 `toxlib.cmd`
+  （`@"<安装根>\.venv\Scripts\toxlib.exe" %*`）并把该目录幂等追加到 HKCU Path（保留已
+  有值、失败只 warning）；卸载器只移除带标记 / 指向本安装根的 `toxlib.cmd`；
+  `write_installer_config` 增加 `skill_version` / `skill_hash`（取随包 manifest 与源目录
+  指纹）；新增 `tools/sync_skill_manifest.py` 与 `skill-manifest.json`；更新器与启动同步
+  详见 docs 23 v1.32。为什么：Windows 缺 CLI 到 PATH 的注册与手工补 skill 入口，且
+  install 配置无 skill 指纹无法判过期。影响面：`tools/win/installer/{installer,uninstaller}.py`、
+  新增测试、skill 文档；版本号仍 1.5.1（未发布）。
+
+- **2026-12-20 · v1.20（b-1213）**：Tcl/Tk 环境继承冲突修复与兜底——
+  `installer.launch_installed_app`、`ToxlibLauncher._child_environment`（纯函数）、
+  `_spawn_restart`、`updater._launch_process` / helper spawn 统一剥离 Tcl/Tk 键与
+  `_PYI_*`（launcher/重启链另清 `PYTHONHOME`/`PYTHONPATH`、launcher 清测试缝变量）；
+  薄壳 `child.wait()` 非 0 写 `launcher.log` + MessageBox 并返回原退出码；tkdialog
+  `Tk()` 失败后清 Tcl/Tk env 重试一次（PBS 3.12.16 实测有效）；step_python 自检加
+  `tkinter`、auto 复用自检失败自动回退下载 PBS；`webview.start()` 非中断异常降级打印
+  URL + 打开浏览器；新增 `tests/tools/test_win_env_fallback_b1213.py`；版本号仍 1.5.1。
 - **2026-12-20 · v1.19（b-1210）**：发布号 1.5.0 → 1.5.1 同步（`INSTALLER_VERSION` 与四处
   真源）；本批含 b-1205 下载器三项修复（选项页固定顶底 + 中间滚动 + 自适应几何 / 旧版本检测
   两途径 + 常驻提示与预填 / 安装完成后运行 GUI 默认勾选与 `--yes --launch`）、b-1199 冻结态

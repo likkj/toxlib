@@ -8,7 +8,7 @@
 | 层 | 载体 | 装什么 |
 |:--|:--|:--|
 | **规程层**（本目录） | `SKILL.md` + `references/` | 何时用、走哪条、怎么判、什么时候停 |
-| **机械层** | `toxlib` CLI（`$HOME/toxlib` 源码或安装后的 shim） | 全部实际读写：项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 运行 / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / 记录 / qPCR / 更新 |
+| **机械层** | `toxlib` CLI（已装环境的 CLI / shim；开发态源码） | 全部实际读写：项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 运行 / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / 记录 / qPCR / 更新 |
 | **契约层** | `toxlib <组> <动词> --help`、仓库 `README.md`、`docs/architecture/11_CLI契约.md` | 子命令参数、信封字段、错误码、退出码 |
 
 **三条边界**
@@ -48,22 +48,25 @@ CLI **一律要求显式 `--project`**；不给就只装共享源、不建任何
 
 ### Windows 安装步骤
 
-Windows **没有** `toxlib-installer` 的 Mac 安装器链路；用打包的 exe 安装器，
-显式指定项目根并让安装器顺手建 `.claude/skills/toxlib`：
+Windows 用打包的 exe 安装器（`toxlib-installer.exe`），显式指定项目根并让安装器顺手建 `.claude/skills/toxlib`：
 
 ```powershell
 # 1) 安装 app / CLI（安装器会弹项目选择；这里显式给参数跳过交互）
 toxlib-installer.exe --project "$env:USERPROFILE\projects\demo" --create-claude
 
-# 2) 只想补 skill（不写安装配置）
+# 2) 只想补 skill（只刷新共享源 + 项目链接；不下载、不写 installer.json）
 toxlib-installer.exe --skill-only --project "$env:USERPROFILE\projects\demo" --create-claude
 
-# 3) 开发态直接从源码跑 CLI，不装 app 也能用
-$env:PYTHONPATH = "$env:USERPROFILE\toxlib"
-python -m adapters.cli project info --project "$env:USERPROFILE\projects\demo" --json
+# 3) 已装环境直接跑 CLI（默认安装根 %LOCALAPPDATA%\toxlib，或你自定义的目录）
+"$env:LOCALAPPDATA\toxlib\.venv\Scripts\toxlib.exe" --version
 ```
 
+- `--skill-only`：只跑 skill 共享源刷新（加 `--project` / `--create-claude` 时一并建项目级链接），
+  不下载 release、不写 `installer.json`、不碰 venv / 依赖；源取本地已有的
+  `<安装根>\tools\mac\skill\toxlib`，不存在时报错退出非 0。与 `--no-skill` 互斥。
 - `--create-claude`：目标项目没有 `.claude` 时允许创建 `.claude/skills`（默认只列出，不主动塞目录）。
+- 安装器在 `%USERPROFILE%\.local\bin` 创建 `toxlib.cmd`（转调 `<安装根>\.venv\Scripts\toxlib.exe %*`）
+  并把该目录幂等追加到用户 PATH；卸载器只移除内容指向本安装 / 带 shim 标记的 `toxlib.cmd`。
 - 建链用目录联接（Junction），目标指向共享源副本：
 
   ```powershell
@@ -100,9 +103,18 @@ Personal 级会遮蔽项目级，用户会以为「明明装了却不生效」�
 
 ### CLI 入口（与 skill 位置无关）
 
-Mac 用 `tools/mac/toxlib` shim（安装器装到 `~/.local/bin/toxlib`）；
-开发态直接 `PYTHONPATH=<仓库> python3 -m adapters.cli`。Windows 可直接
-`python -m adapters.cli`（先 `pip install -e .`）。skill 装不装、装给谁，都不影响 CLI 本身。
+| 平台 | 已装用户入口 | 说明 |
+|:--|:--|:--|
+| Mac | `~/.local/bin/toxlib` | 安装器建的软链；**non-interactive Bash 不读 zshrc，直接用这个绝对路径** |
+| Windows | `<安装根>\.venv\Scripts\toxlib.exe` 或 `~/.local/bin/toxlib.cmd` | 安装器把 `%USERPROFILE%\.local\bin` 追加到用户 PATH 并建 `toxlib.cmd` shim，新开终端后可直接 `toxlib` |
+| 开发态 | `PYTHONPATH=<仓库根> python -m adapters.cli …` | 只用于开发调试；不是已装用户的首选入口（Windows 不再以 `pip install -e .` 作首选） |
+
+skill 装不装、装给谁，都不影响 CLI 本身。
+
+**更新会自动刷新 skill**：应用内更新 / `toxlib update` 成功后会同步共享源（刷新前旧目录备份到
+`~/.toxlib/skill-source/.backup/`），新版本启动时再做一次幂等校验；项目级复制回退副本仅在内容
+未被手改时刷新，冲突或软链 / junction 只 warning 不改。手工补刷见 `references/settings.md` 与
+`references/troubleshooting.md`。
 
 ## 文件
 
@@ -130,6 +142,8 @@ Mac 用 `tools/mac/toxlib` shim（安装器装到 `~/.local/bin/toxlib`）；
 - 改规程前先看 CLI `--help` 与 `11_CLI契约` 有没有更新；机械细节以那边为准。
 - 新增 UI 操作或 CLI 子命令后，同步改 `references/parity.md`，否则 A6 会红。
 - 本仓直接 `git commit`；**不钉版本号**（以 `toxlib --version` 为准）。
+- 改动 `SKILL.md` / `README.md` / `references/` 后运行 `python tools/sync_skill_manifest.py --write`
+  重写 `skill-manifest.json`（版本 + 逐文件 sha256）；`python tools/sync_skill_manifest.py` 默认校验。
 - **不搬进来**：全局铁律、子命令参数表、实现细节。
 
 ## 姊妹

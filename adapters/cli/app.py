@@ -6663,8 +6663,20 @@ def _ensure_utf8_output() -> None:
             pass
 
 
+def _maybe_sync_skill_on_startup() -> None:
+    """新版本启动时幂等同步 skill 共享源（b-1216）；失败吞掉，不阻断 CLI。"""
+    try:
+        from adapters import updater
+
+        updater.sync_skill_on_startup()
+    except Exception:
+        pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     _ensure_utf8_output()
+    # b-1216：无 staged 的启动路径也做一次轻量 skill 指纹校验（开发态 / 无配置跳过）。
+    _maybe_sync_skill_on_startup()
     # 插件必须在 build_parser 之前加载：--assay 的 metavar / type 校验都运行期读注册表。
     try:
         load_plugins()

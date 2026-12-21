@@ -65,7 +65,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.5.1"
+INSTALLER_VERSION = "1.5.2"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -74,6 +74,10 @@ DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
 #: 旧 ``~/.toxlocal`` 仍做兼容读取（不删除）。
 DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_SKILL_SOURCE_DIR = "~/.toxlib/skill-source/toxlib"
+#: b-1216：skill 指纹清单（随包 skill 目录内）与 Windows CLI shim。
+SKILL_MANIFEST_NAME = "skill-manifest.json"
+CLI_SHIM_NAME = "toxlib.cmd"
+CLI_SHIM_MARKER = "rem toxlib cli shim"
 DEFAULT_SCAN_ROOT = "~"
 PYWEBVIEW_VERSION = "6.2.1"
 #: b-1120 A1：薄壳摊平到安装根（toxlib.exe/_internal 与 uninstaller.exe 同级）；
@@ -2467,6 +2471,55 @@ def _install_python_runtime(ctx: Context, python_dir: Path) -> None:
         raise
 
 
+#: b-1213：依赖自检命令（含 tkinter：缺 Tk 的解释器会导致文件选择器不可用）。
+_DEPS_IMPORT_CHECK = "import webview, numpy, matplotlib, tkinter"
+_DEPS_SELF_CHECK = "import webview, numpy, matplotlib, tkinter; print('deps_ok')"
+
+
+def _install_project_deps(ctx: Context, uv: Path, venv_python: Path, sub_env) -> None:
+    """虚拟环境缺依赖时经 uv 装项目依赖（TUNA → Aliyun 两源）。"""
+    rc, _out = _run_capture(
+        [str(venv_python), "-c", _DEPS_IMPORT_CHECK],
+        cancel_event=ctx.cancel_event,
+    )
+    if rc == 0:
+        return
+    ctx.log("安装项目依赖（uv pip install -e .[analysis] pywebview）…")
+    indexes = [
+        os.environ.get("TOXLIB_PYPI_INDEX") or TUNA_PYPI,
+        ALIYUN_PYPI,
+    ]
+    failures = []
+    for index in indexes:
+        ctx.check()
+        try:
+            _run(
+                [
+                    str(uv), "pip", "install", "--python", str(venv_python),
+                    "--index-url", index, "-e", ".[analysis]",
+                    f"pywebview=={PYWEBVIEW_VERSION}",
+                ],
+                cwd=ctx.root,
+                timeout=1800,
+                cancel_event=ctx.cancel_event,
+                env=sub_env,
+            )
+            failures = []
+            break
+        except InstallerError as exc:
+            failures.append(f"{index}：{exc}")
+    if failures:
+        raise InstallerError("应用依赖安装失败（所有源）：\n" + "\n".join(failures))
+
+
+def _deps_self_check(ctx: Context, venv_python: Path) -> tuple[bool, str]:
+    rc, out = _run_capture(
+        [str(venv_python), "-c", _DEPS_SELF_CHECK],
+        cancel_event=ctx.cancel_event,
+    )
+    return (rc == 0 and "deps_ok" in out), out
+
+
 def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
     """2/6 Python + venv + 依赖：pbs → 解包 → uv venv → uv pip install → import 自检。
 
@@ -2562,49 +2615,36 @@ def step_python(ctx: Context, *, existing: dict | None = None) -> dict:
         if not venv_python.is_file():
             raise InstallerError(f"uv venv 没有生成解释器：{venv_python}")
 
-        rc, _out = _run_capture(
-            [str(venv_python), "-c", "import webview, numpy, matplotlib"],
-            cancel_event=ctx.cancel_event,
-        )
-        if rc != 0:
-            ctx.log("安装项目依赖（uv pip install -e .[analysis] pywebview）…")
-            indexes = [
-                os.environ.get("TOXLIB_PYPI_INDEX") or TUNA_PYPI,
-                ALIYUN_PYPI,
-            ]
-            failures = []
-            for index in indexes:
-                ctx.check()
-                try:
-                    _run(
-                        [
-                            str(uv), "pip", "install", "--python", str(venv_python),
-                            "--index-url", index, "-e", ".[analysis]",
-                            f"pywebview=={PYWEBVIEW_VERSION}",
-                        ],
-                        cwd=ctx.root,
-                        timeout=1800,
-                        cancel_event=ctx.cancel_event,
-                        env=sub_env,
-                    )
-                    failures = []
-                    break
-                except InstallerError as exc:
-                    failures.append(f"{index}：{exc}")
-            if failures:
-                raise InstallerError("应用依赖安装失败（所有源）：\n" + "\n".join(failures))
-
-        rc, out = _run_capture(
-            [
-                str(venv_python),
-                "-c",
-                "import webview, numpy, matplotlib; print('deps_ok')",
-            ],
-            cancel_event=ctx.cancel_event,
-        )
-        if rc != 0 or "deps_ok" not in out:
+        _install_project_deps(ctx, uv, venv_python, sub_env)
+        deps_ok, out = _deps_self_check(ctx, venv_python)
+        if not deps_ok and reuse_external and plan.get("auto"):
+            # b-1213：外部 Python 复用是自动选择时，自检失败（如缺 tkinter/Tk）
+            # 同 uv venv 失败分支一样自动回退下载 pin 的 PBS；显式 reuse 不回退。
+            ctx.log(
+                "提示：外部 Python 依赖自检失败"
+                f"（{_tail(out, 200)}），改用自动下载 Python"
+            )
+            shutil.rmtree(venv, ignore_errors=True)
+            _install_python_runtime(ctx, python_dir)
+            selected_python = python_exe
+            reuse_external = False
+            if not selected_python.is_file():
+                raise InstallerError(f"解包后没有找到解释器：{selected_python}")
+            _run(
+                [str(uv), "venv", "--python", str(selected_python), str(venv)],
+                cwd=ctx.root,
+                timeout=600,
+                cancel_event=ctx.cancel_event,
+                env=sub_env,
+            )
+            if not venv_python.is_file():
+                raise InstallerError(f"uv venv 没有生成解释器：{venv_python}")
+            _install_project_deps(ctx, uv, venv_python, sub_env)
+            deps_ok, out = _deps_self_check(ctx, venv_python)
+        if not deps_ok:
             raise InstallerError(
-                "依赖自检失败（import webview/numpy/matplotlib）：" + _tail(out, 800)
+                "依赖自检失败（import webview/numpy/matplotlib/tkinter）："
+                + _tail(out, 800)
             )
         ctx.log(f"依赖自检通过：{out.strip()}")
     else:
@@ -3383,8 +3423,185 @@ def discover_existing_install_via_shortcut() -> dict | None:
     return None
 
 
+def _skill_file_hashes(root: Path) -> dict[str, str]:
+    """b-1216：逐文件 sha256（相对 POSIX 路径 → hex）；与 updater.skill_file_hashes 同算法。"""
+    result: dict[str, str] = {}
+    if not root.is_dir():
+        return result
+    paths: list[Path] = []
+    for path in root.rglob("*"):
+        try:
+            if "__pycache__" in path.parts:
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+        except OSError:
+            continue
+        paths.append(path)
+    paths.sort(key=lambda p: p.relative_to(root).as_posix())
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        try:
+            result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return result
+
+
+def _skill_tree_digest(root: Path) -> str:
+    """b-1216：skill 目录整体指纹；与 updater.skill_tree_digest 必须逐字节一致。"""
+    hashes = _skill_file_hashes(root)
+    payload = "".join(
+        f"{rel}\0{digest}\n" for rel, digest in sorted(hashes.items())
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _skill_version_at(skill_dir: Path, fallback: str) -> str:
+    """读 skill-manifest.json 的 version；缺失时退回应用版本号。"""
+    try:
+        raw = json.loads((skill_dir / SKILL_MANIFEST_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fallback
+    if isinstance(raw, dict):
+        version = raw.get("version")
+        if isinstance(version, str) and version.strip():
+            return version.strip()
+    return fallback
+
+
+def user_local_bin_dir() -> Path:
+    """Windows 用户可执行目录：``%USERPROFILE%\\.local\\bin``。"""
+    home = os.environ.get("USERPROFILE") or str(Path.home())
+    return Path(home) / ".local" / "bin"
+
+
+def cli_shim_text(cli_exe: Path) -> str:
+    """``toxlib.cmd`` 内容（CRLF；首行 rem 标记供卸载器识别自有 shim）。"""
+    return f"@{CLI_SHIM_MARKER}\r\n@\"{cli_exe}\" %*\r\n"
+
+
+class _WinRegStore:
+    """HKCU\\Environment\\Path 读写（仅 Windows；失败由调用方降级 warning）。"""
+
+    def read_user_path(self) -> str:
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ
+            ) as key:
+                value, _kind = winreg.QueryValueEx(key, "Path")
+                return str(value)
+        except FileNotFoundError:
+            return ""
+
+    def write_user_path(self, value: str) -> None:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, value)
+
+
+def _path_entry_key(value: str) -> str:
+    raw = value.strip().strip('"')
+    expanded = os.path.expandvars(raw)
+    return os.path.normcase(os.path.normpath(expanded))
+
+
+def ensure_user_path_entry(
+    bin_dir: Path, *, registry=None, log=None
+) -> dict:
+    """把 ``bin_dir`` 幂等追加到 HKCU\\Environment\\Path（不覆盖已有值，失败只 warning）。"""
+    result = {
+        "changed": False,
+        "bin_dir": str(bin_dir),
+        "backup": None,
+        "warning": None,
+    }
+    store = registry if registry is not None else _WinRegStore()
+    try:
+        old = store.read_user_path()
+    except Exception as exc:  # noqa: BLE001 - 读不到用户 PATH 不阻塞安装
+        result["warning"] = f"读取用户 PATH 失败，未追加：{exc}"
+        if log is not None:
+            log(f"[WARN] {result['warning']}")
+        return result
+    result["backup"] = old
+    target = _path_entry_key(str(bin_dir))
+    entries = [part for part in str(old or "").split(";") if part.strip()]
+    if any(_path_entry_key(part) == target for part in entries):
+        return result
+    new_value = (
+        (str(old).rstrip(";") + ";" if old and str(old).strip() else "")
+        + str(bin_dir)
+    )
+    try:
+        store.write_user_path(new_value)
+    except Exception as exc:  # noqa: BLE001 - 写 PATH 失败不阻塞安装
+        result["warning"] = f"写入用户 PATH 失败（不阻塞安装）：{exc}"
+        if log is not None:
+            log(f"[WARN] {result['warning']}")
+        return result
+    result["changed"] = True
+    if log is not None:
+        log(f"已将 {bin_dir} 追加到用户 PATH（旧值：{old!r}）")
+    return result
+
+
+def install_cli_shim(ctx: Context, cli: Path | None = None) -> dict:
+    """在 ``~/.local/bin`` 创建/刷新 ``toxlib.cmd`` 并把该目录加到用户 PATH。"""
+    cli = cli or (ctx.root / ".venv" / "Scripts" / "toxlib.exe")
+    bin_dir = user_local_bin_dir()
+    shim = bin_dir / CLI_SHIM_NAME
+    info: dict = {
+        "shim": str(shim),
+        "created": False,
+        "unchanged": False,
+        "warnings": [],
+        "path": None,
+    }
+    try:
+        _retry_io(
+            bin_dir.mkdir, parents=True, exist_ok=True, cancel_event=ctx.cancel_event
+        )
+        text = cli_shim_text(cli)
+        old = None
+        if shim.is_file():
+            try:
+                old = shim.read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                old = None
+        if old == text:
+            info["unchanged"] = True
+        else:
+            temp = shim.with_name(shim.name + ".tmp")
+            _retry_io(
+                temp.write_text,
+                text,
+                encoding="utf-8",
+                newline="",
+                cancel_event=ctx.cancel_event,
+            )
+            _retry_io(os.replace, temp, shim, cancel_event=ctx.cancel_event)
+            info["created"] = True
+    except OSError as exc:
+        msg = f"创建 CLI shim 失败（{shim}）：{exc}"
+        info["warnings"].append(msg)
+        ctx.log(f"[WARN] {msg}")
+        return info
+    ctx.log(f"CLI shim：{shim}")
+    path_result = ensure_user_path_entry(bin_dir, log=ctx.log)
+    info["path"] = path_result
+    if path_result.get("warning"):
+        info["warnings"].append(path_result["warning"])
+    return info
+
+
 def step_cli(ctx: Context) -> dict:
-    """5/6 CLI：Windows 不需要 shell shim，直接用 .venv\\Scripts\\toxlib.exe。"""
+    """5/6 CLI：检查 .venv\\Scripts\\toxlib.exe，并建 ~/.local/bin/toxlib.cmd + 追加 PATH。"""
     ctx.begin(5, "检查 CLI 入口")
     cli = ctx.root / ".venv" / "Scripts" / "toxlib.exe"
     if not cli.is_file():
@@ -3400,8 +3617,15 @@ def step_cli(ctx: Context) -> dict:
     if rc != 0:
         raise InstallerError(f"CLI 自检失败（--version 退出码 {rc}）：{_tail(out, 600)}")
     ctx.log(f"CLI：{cli}（{out.strip()}）")
+    shim = install_cli_shim(ctx, cli)
     ctx.end(5)
-    return {"cli": str(cli)}
+    return {
+        "cli": str(cli),
+        "shim": shim.get("shim"),
+        "shim_created": bool(shim.get("created")),
+        "path_updated": bool((shim.get("path") or {}).get("changed")),
+        "warnings": shim.get("warnings") or [],
+    }
 
 
 def is_project_root(names) -> bool:
@@ -3789,6 +4013,7 @@ def write_installer_config(
             )
             for key in ("python", "r")
         }
+    skill_dir = ctx.root / "tools" / "mac" / "skill" / "toxlib"
     config = {
         "source": ctx.source,
         "install_dir": str(ctx.root),
@@ -3797,6 +4022,9 @@ def write_installer_config(
         "scan_root": str(Path(getattr(ctx, "scan_root", DEFAULT_SCAN_ROOT)).expanduser()),
         "version": version,
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        # b-1216：skill 指纹（源目录哈希 + 清单版本），供启动幂等同步判是否过期。
+        "skill_version": _skill_version_at(skill_dir, version),
+        "skill_hash": _skill_tree_digest(skill_dir) if skill_dir.is_dir() else "",
     }
     if dep_record:
         config["dependencies"] = dep_record
@@ -4038,11 +4266,35 @@ def _log_launch_failure(log, message: str, exe: Path) -> None:
         pass
 
 
+#: b-1213：拉起子程序时剥离的环境变量（Windows 环境键大小写不敏感，按 upper() 匹配）。
+_CHILD_ENV_STRIP_KEYS = frozenset(
+    {
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "TCLPATH",
+        "TK_PATH",
+        "TCL_DATA",
+        "TK_DATA",
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_ARCHIVE_FILE",
+        "_PYI_PARENT_PROCESS_LEVEL",
+    }
+)
+
+
+def _sanitize_child_env(env, extra_keys=()) -> dict[str, str]:
+    """去掉 Tcl/Tk 与 PyInstaller 残留键后的环境变量副本（b-1213）。"""
+    strip = _CHILD_ENV_STRIP_KEYS | {str(key).upper() for key in extra_keys}
+    return {key: value for key, value in env.items() if key.upper() not in strip}
+
+
 def launch_installed_app(root, log=None) -> tuple[bool, str]:
     """安装完成后分离启动 ``<root>\\toxlib.exe``（b-1205）。
 
     ``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`` + DEVNULL、不 wait（薄壳常驻等 UI
     子进程）；启动失败返回 ``(False, 原因)``，不抛异常、不改安装退出码。
+    b-1213：Popen 传清洗后的 env，避免安装器（PyInstaller 内嵌 Tcl/Tk）的
+    ``TCL_LIBRARY``/``TK_LIBRARY`` 等污染 toxlib 进程。
     """
     base = Path(os.path.expandvars(str(root))).expanduser()
     exe = base / LAUNCHER_EXE_NAME
@@ -4057,10 +4309,12 @@ def launch_installed_app(root, log=None) -> tuple[bool, str]:
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
+    env = _sanitize_child_env(os.environ)
     try:
         proc = subprocess.Popen(
             [str(exe)],
             cwd=str(base),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -4087,6 +4341,35 @@ def launch_installed_app(root, log=None) -> tuple[bool, str]:
         except Exception:  # noqa: BLE001
             pass
     return True, message
+
+
+def run_skill_only(ctx: Context, log) -> int:
+    """``--skill-only``：只跑 skill 共享源 + 可选项目链接，不下载、不写 installer.json。
+
+    对齐 Mac ``--skill-only install`` 语义；源取本地已有安装根
+    ``<install_root>/tools/mac/skill/toxlib``，不存在直接报错退 1。
+    """
+    ctx._log_fn = log  # type: ignore[attr-defined]
+    ctx._progress_fn = lambda done, total: None  # type: ignore[attr-defined]
+    source = ctx.root / "tools" / "mac" / "skill" / "toxlib"
+    if not (source / "SKILL.md").is_file():
+        log(
+            f"[FAIL] 找不到本地 skill 源：{source}"
+            "（请先完成安装或更新到带 skill 的版本）",
+            err=True,
+        )
+        return EXIT_FAIL
+    log("只跑 skill 步骤（--skill-only）")
+    try:
+        failures = step_skill(ctx)
+    except InstallerError as exc:
+        log(f"\n[FAIL] {exc}", err=True)
+        return EXIT_FAIL
+    except Exception as exc:  # noqa: BLE001 - 黑框里不甩 traceback
+        log(f"\n[FAIL] 意外错误：{exc}", err=True)
+        return EXIT_FAIL
+    log("\n（--skill-only：安装器配置未写入）")
+    return EXIT_FAIL if failures else EXIT_OK
 
 
 def run_cli(ctx: Context, log, *, launch: bool = False) -> int:
@@ -5479,6 +5762,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     task.add_argument("--no-skill", action="store_true", help="不安装 skill")
     task.add_argument(
+        "--skill-only",
+        action="store_true",
+        help=(
+            "只刷新 skill 共享源并按 --project / --create-claude 建项目链接；"
+            "不下载、不写 installer.json（源取本地 <安装根>\\tools\\mac\\skill\\toxlib）"
+        ),
+    )
+    task.add_argument(
         "--scan-root",
         default=DEFAULT_SCAN_ROOT,
         help=f"探测项目级 .claude 的扫描根（默认 {DEFAULT_SCAN_ROOT}，即用户主目录）",
@@ -5561,6 +5852,12 @@ def main(argv: list[str] | None = None) -> int:
         return _show_help_window(build_parser())
     task = build_parser()
     args = task.parse_args(raw)
+    if args.skill_only and args.no_skill:
+        print(
+            "[FAIL] --skill-only 与 --no-skill 互斥，不能同时指定",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     if args.scan_projects:
         scan_root = Path(os.path.expandvars(args.scan_root)).expanduser()
         projects = discover_project_claudes(scan_root, home=Path.home())
@@ -5650,6 +5947,12 @@ def main(argv: list[str] | None = None) -> int:
         log(f"日志文件：{path}")
 
     try:
+        if args.skill_only:
+            if args.log_file:
+                explicit_log = Path(args.log_file).expanduser()
+                open_log(explicit_log)
+                log(f"日志文件：{explicit_log}")
+            return run_skill_only(ctx, log)
         if args.yes:
             open_log(log_path)
             log(f"日志文件：{log_path}")

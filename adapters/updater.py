@@ -86,6 +86,11 @@ __all__ = [
     "run_update",
     "save_update_state",
     "select_asset",
+    "skill_file_hashes",
+    "skill_tree_digest",
+    "read_skill_manifest",
+    "sync_skill_source",
+    "sync_skill_on_startup",
     "should_check_for_update",
     "should_show_badge",
     "spawn_windows_apply_helper",
@@ -110,6 +115,10 @@ MANIFEST_SCHEMA = "toxlib.dist/1"
 DEFAULT_INSTALL_DIR = "~/toxlib"
 DEFAULT_DATA_DIR = "~/.toxlib"
 DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
+#: b-1216：随包 skill 在安装根内的相对路径；共享源默认在数据根下 skill-source/toxlib。
+SKILL_SOURCE_REL = Path("tools") / "mac" / "skill" / "toxlib"
+SKILL_MANIFEST_NAME = "skill-manifest.json"
+SKILL_BACKUP_DIR_NAME = ".backup"
 #: 判断一个目录是不是 toxlib 安装根（与 Windows 薄壳 ``ToxlibLauncher.py`` 同一判据）。
 INSTALL_ROOT_MARKER = Path("adapters") / "ui" / "server.py"
 PYWEBVIEW_VERSION = "6.2.1"
@@ -1868,6 +1877,462 @@ def _write_config_version(version: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# skill 共享源同步（b-1216）
+# --------------------------------------------------------------------------- #
+def _is_skill_link(path: Path) -> bool:
+    """目标是不是软链 / Windows 目录 junction（两者都不跟随覆盖）。"""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    return False
+
+
+def skill_file_hashes(root: Path | str) -> dict[str, str]:
+    """逐文件 sha256（键为相对 POSIX 路径，排序后返回）；不含目录与 ``__pycache__``。"""
+    base = Path(root)
+    result: dict[str, str] = {}
+    if not base.is_dir():
+        return result
+    paths: list[Path] = []
+    for path in base.rglob("*"):
+        try:
+            if "__pycache__" in path.parts:
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+        except OSError:
+            continue
+        paths.append(path)
+    paths.sort(key=lambda p: p.relative_to(base).as_posix())
+    for path in paths:
+        rel = path.relative_to(base).as_posix()
+        try:
+            result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return result
+
+
+def skill_tree_digest(root_or_hashes: Path | str | dict[str, str]) -> str:
+    """目录整体指纹：按相对路径排序的 ``rel\\0sha\\n`` 串的 sha256。
+
+    Windows 安装器里有一份同算法的副本（首装时 import 不到项目代码），两处必须一致。
+    """
+    hashes = (
+        root_or_hashes
+        if isinstance(root_or_hashes, dict)
+        else skill_file_hashes(root_or_hashes)
+    )
+    payload = "".join(
+        f"{rel}\0{digest}\n" for rel, digest in sorted(hashes.items())
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def read_skill_manifest(skill_dir: Path | str) -> dict[str, Any]:
+    """读 ``skill-manifest.json``；缺失 / 损坏返回空 dict。"""
+    path = Path(skill_dir) / SKILL_MANIFEST_NAME
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _skill_version_for(source: Path, install_dir: Path, fallback: Optional[str]) -> str:
+    manifest = read_skill_manifest(source)
+    version = manifest.get("version")
+    if isinstance(version, str) and version.strip():
+        return version.strip()
+    return (
+        (str(fallback).strip() if fallback else "")
+        or read_version_at(install_dir)
+        or ""
+    )
+
+
+def resolve_skill_target(
+    config: dict[str, Any],
+    *,
+    data_dir: Optional[str | Path] = None,
+    target: Optional[str | Path] = None,
+) -> Path:
+    """按 installer.json 的 ``skill_source_explicit`` / ``skill_source_dir`` / ``data_dir`` 解析目标。"""
+    if target:
+        return Path(_expand(str(target)))
+    explicit = config.get("skill_source_explicit")
+    recorded = config.get("skill_source_dir")
+    has_recorded = isinstance(recorded, str) and bool(recorded.strip())
+    if explicit is True and has_recorded:
+        return Path(_expand(recorded))
+    if explicit is not False and has_recorded:
+        return Path(_expand(recorded))
+    base = data_dir or config.get("data_dir") or DEFAULT_DATA_DIR
+    return Path(_expand(str(base))) / "skill-source" / "toxlib"
+
+
+def _backup_skill_dir(target: Path) -> Path:
+    """刷新前把旧目录复制到 ``<target.parent>/.backup/toxlib-<stamp>``（不覆盖已有备份）。"""
+    backup_root = target.parent / SKILL_BACKUP_DIR_NAME
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = backup_root / f"toxlib-{stamp}"
+    index = 1
+    while candidate.exists():
+        candidate = backup_root / f"toxlib-{stamp}-{index}"
+        index += 1
+    backup_root.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(target, candidate)
+    return candidate
+
+
+def _replace_dir_from_source(source: Path, target: Path) -> None:
+    """先复制到同目录临时树再换入；复制失败不动旧目录。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.parent / (
+        f".{target.name}.new-{os.getpid()}-{int(time.time() * 1000)}"
+    )
+    if temp.exists():
+        shutil.rmtree(temp, ignore_errors=True)
+    try:
+        shutil.copytree(source, temp)
+        if target.exists():
+            shutil.rmtree(target)
+        os.replace(temp, target)
+    except Exception:
+        shutil.rmtree(temp, ignore_errors=True)
+        raise
+
+
+def _update_skill_config_fields(
+    config_file: Path, skill_version: str, skill_hash: str
+) -> bool:
+    """把 skill_version / skill_hash 写回 installer.json（保留其它字段）；无变化不落盘。"""
+    try:
+        raw = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    if (
+        raw.get("skill_version") == skill_version
+        and raw.get("skill_hash") == skill_hash
+    ):
+        return False
+    raw["skill_version"] = skill_version
+    raw["skill_hash"] = skill_hash
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    temp = config_file.with_name(config_file.name + ".tmp")
+    temp.write_text(
+        json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    os.replace(temp, config_file)
+    return True
+
+
+def sync_skill_source(
+    *,
+    install_dir: Optional[str | Path] = None,
+    data_dir: Optional[str | Path] = None,
+    config: Optional[dict[str, Any]] = None,
+    config_file: Optional[str | Path] = None,
+    source: Optional[str | Path] = None,
+    target: Optional[str | Path] = None,
+    version: Optional[str] = None,
+) -> dict[str, Any]:
+    """把 ``<install_dir>/tools/mac/skill/toxlib`` 同步到 skill 共享源（b-1216）。
+
+    - 逐文件 sha256 比较，一致则 no-op（不写文件、不刷新 mtime）；
+    - 目标为软链 / junction，或存在但缺 ``SKILL.md``：只 warning 跳过；
+    - 刷新前把旧目录备份到 ``skill-source/.backup/toxlib-<stamp>/``；
+    - ``installer.json`` 的真实目录副本（``skill_links`` 非链接项）仅当内容指纹等于
+      刷新前共享源指纹时覆盖，否则 warning 跳过；
+    - 任何异常都收敛成 warning，绝不抛出到更新 / 启动流程。
+    """
+    result: dict[str, Any] = {
+        "changed": False,
+        "shared_changed": False,
+        "source": None,
+        "target": None,
+        "backup_path": None,
+        "skipped": None,
+        "warnings": [],
+        "project_copies": [],
+        "skill_version": "",
+        "skill_hash": "",
+    }
+    try:
+        if config is None:
+            cfg_path: Optional[Path] = (
+                Path(config_file) if config_file else config_path()
+            )
+            try:
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            config = raw if isinstance(raw, dict) else {}
+        else:
+            config = dict(config)
+            cfg_path = Path(config_file) if config_file else None
+
+        install = Path(
+            _expand(str(install_dir or config.get("install_dir") or DEFAULT_INSTALL_DIR))
+        )
+        src = Path(_expand(str(source))) if source else install / SKILL_SOURCE_REL
+        dst = resolve_skill_target(config, data_dir=data_dir, target=target)
+        result["source"] = str(src)
+        result["target"] = str(dst)
+        if not (src / "SKILL.md").is_file():
+            result["skipped"] = "source_missing"
+            return result
+
+        src_hashes = skill_file_hashes(src)
+        src_digest = skill_tree_digest(src_hashes)
+        skill_version = _skill_version_for(src, install, version)
+        result["skill_version"] = skill_version
+        result["skill_hash"] = src_digest
+
+        if _is_skill_link(dst):
+            msg = f"skill 共享源是软链 / junction，不覆盖：{dst}"
+            result["warnings"].append(msg)
+            result["skipped"] = "target_link"
+            return result
+        if dst.exists() and not dst.is_dir():
+            msg = f"skill 共享源已存在但不是目录，不覆盖：{dst}"
+            result["warnings"].append(msg)
+            result["skipped"] = "target_not_dir"
+            return result
+        if dst.exists() and not (dst / "SKILL.md").is_file():
+            msg = f"skill 共享源缺 SKILL.md，视为非 toxlib 目录，不覆盖：{dst}"
+            result["warnings"].append(msg)
+            result["skipped"] = "not_toxlib_dir"
+            return result
+
+        target_existed = dst.is_dir()
+        old_hashes = skill_file_hashes(dst) if target_existed else {}
+        old_digest = skill_tree_digest(old_hashes) if target_existed else None
+        needs_refresh = (not target_existed) or (old_hashes != src_hashes)
+
+        if needs_refresh:
+            backup_path: Optional[Path] = None
+            if target_existed:
+                try:
+                    backup_path = _backup_skill_dir(dst)
+                    result["backup_path"] = str(backup_path)
+                except OSError as exc:
+                    result["warnings"].append(f"备份旧 skill 共享源失败：{exc}")
+            try:
+                _replace_dir_from_source(src, dst)
+            except Exception as exc:  # noqa: BLE001 - 同步失败不能拖垮更新
+                result["warnings"].append(f"刷新 skill 共享源失败：{dst}（{exc}）")
+                if backup_path is not None and not dst.exists():
+                    try:
+                        shutil.copytree(backup_path, dst)
+                    except OSError:
+                        pass
+                result["skipped"] = "refresh_failed"
+                return result
+            result["changed"] = True
+            result["shared_changed"] = True
+
+        # 项目级复制回退副本：仅当内容指纹等于刷新前共享源指纹时覆盖。
+        links = config.get("skill_links")
+        if isinstance(links, list):
+            try:
+                dst_real = os.path.normcase(os.path.realpath(str(dst)))
+            except OSError:
+                dst_real = ""
+            for item in links:
+                if not item:
+                    continue
+                copy_path = Path(_expand(str(item)))
+                if _is_skill_link(copy_path):
+                    result["project_copies"].append(
+                        {"path": str(copy_path), "action": "skipped_link"}
+                    )
+                    continue
+                if not copy_path.is_dir():
+                    continue
+                try:
+                    if (
+                        dst_real
+                        and os.path.normcase(os.path.realpath(str(copy_path)))
+                        == dst_real
+                    ):
+                        continue
+                except OSError:
+                    pass
+                if not (copy_path / "SKILL.md").is_file():
+                    result["warnings"].append(
+                        f"项目级 skill 路径缺 SKILL.md，不覆盖：{copy_path}"
+                    )
+                    result["project_copies"].append(
+                        {"path": str(copy_path), "action": "skipped_not_toxlib"}
+                    )
+                    continue
+                copy_digest = skill_tree_digest(skill_file_hashes(copy_path))
+                if copy_digest == src_digest:
+                    result["project_copies"].append(
+                        {"path": str(copy_path), "action": "up_to_date"}
+                    )
+                    continue
+                if old_digest is not None and copy_digest == old_digest:
+                    try:
+                        _replace_dir_from_source(src, copy_path)
+                    except Exception as exc:  # noqa: BLE001
+                        result["warnings"].append(
+                            f"刷新项目级 skill 副本失败：{copy_path}（{exc}）"
+                        )
+                        result["project_copies"].append(
+                            {"path": str(copy_path), "action": "refresh_failed"}
+                        )
+                        continue
+                    result["changed"] = True
+                    result["project_copies"].append(
+                        {"path": str(copy_path), "action": "updated"}
+                    )
+                else:
+                    result["warnings"].append(
+                        f"项目级 skill 副本内容与刷新前共享源不一致，保留不覆盖：{copy_path}"
+                    )
+                    result["project_copies"].append(
+                        {"path": str(copy_path), "action": "skipped_conflict"}
+                    )
+
+        if cfg_path is not None:
+            try:
+                _update_skill_config_fields(cfg_path, skill_version, src_digest)
+            except OSError as exc:
+                result["warnings"].append(f"写入 skill 指纹字段失败：{exc}")
+        return result
+    except Exception as exc:  # noqa: BLE001 - skill 同步永远不阻断主流程
+        result["warnings"].append(f"skill 同步异常：{exc}")
+        result["skipped"] = "error"
+        return result
+
+
+def sync_skill_on_startup(
+    *,
+    config_file: Optional[str | Path] = None,
+    code_root: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """新版本启动时的轻量幂等同步（b-1216）；任何失败都只 warning、不抛出。
+
+    无 installer.json / 安装根不匹配当前运行代码（开发态）/ 源目录不存在时直接跳过；
+    目标与源一致且指纹字段已写入时不写任何文件（不刷新 mtime）。
+    """
+    result: dict[str, Any] = {
+        "changed": False,
+        "skipped": None,
+        "warnings": [],
+    }
+    try:
+        cfg_file = Path(config_file) if config_file else config_path()
+        if not cfg_file.is_file():
+            result["skipped"] = "no_config"
+            return result
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result["skipped"] = "invalid_config"
+            return result
+        if not isinstance(raw, dict):
+            result["skipped"] = "invalid_config"
+            return result
+        install_raw = raw.get("install_dir")
+        if not isinstance(install_raw, str) or not install_raw.strip():
+            result["skipped"] = "no_install_dir"
+            return result
+        install = Path(_expand(install_raw))
+        if not install.is_dir():
+            result["skipped"] = "install_missing"
+            return result
+        running_root = (
+            Path(code_root)
+            if code_root is not None
+            else Path(__file__).resolve().parents[1]
+        )
+        try:
+            same_root = os.path.normcase(
+                os.path.realpath(str(install))
+            ) == os.path.normcase(os.path.realpath(str(running_root)))
+        except OSError:
+            same_root = False
+        if not same_root:
+            # 开发态（仓库里跑 CLI/UI，但 installer.json 指向另一份已装实例）跳过。
+            result["skipped"] = "dev_mode"
+            return result
+        source = install / SKILL_SOURCE_REL
+        if not (source / "SKILL.md").is_file():
+            result["skipped"] = "source_missing"
+            return result
+        outcome = sync_skill_source(
+            install_dir=install, config=raw, config_file=cfg_file
+        )
+        result.update(outcome)
+        if outcome.get("changed") or outcome.get("warnings"):
+            try:
+                append_update_log(
+                    "startup",
+                    "skill_sync",
+                    details={
+                        "changed": bool(outcome.get("changed")),
+                        "target": outcome.get("target"),
+                        "backup_path": outcome.get("backup_path"),
+                        "skipped": outcome.get("skipped"),
+                        "warnings": outcome.get("warnings") or [],
+                    },
+                )
+            except Exception:
+                pass
+        return result
+    except Exception as exc:  # noqa: BLE001 - 启动同步失败不能阻断 CLI / UI
+        msg = f"启动时同步 skill 失败：{exc}"
+        result["warnings"] = list(result.get("warnings") or []) + [msg]
+        result["skipped"] = "error"
+        try:
+            append_update_log("startup", "skill_sync_failed", error=exc)
+        except Exception:
+            pass
+        return result
+
+
+def _sync_skill_after_update(
+    install: Path,
+    data_dir: Optional[str],
+    version: str,
+    *,
+    emit: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    """更新提交后同步 skill 共享源（失败只 warning，不拖垮更新）。"""
+    if emit is not None:
+        try:
+            emit("同步 skill 共享源")
+        except Exception:
+            pass
+    try:
+        return sync_skill_source(
+            install_dir=str(install),
+            data_dir=str(data_dir) if data_dir else None,
+            version=str(version),
+            config_file=config_path(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "changed": False,
+            "warnings": [f"skill 同步异常：{exc}"],
+            "skipped": "error",
+        }
+
+
+# --------------------------------------------------------------------------- #
 # 本机更新状态（b-670）
 # --------------------------------------------------------------------------- #
 _STATE_HOME_OVERRIDE: Optional[Path] = None
@@ -2207,6 +2672,84 @@ def should_check_for_update(
     return elapsed >= interval
 
 
+def _startup_install_context() -> tuple[Optional[str], Optional[str]]:
+    """启动检查的安装上下文：(磁盘上的实际当前版本, installer.json installed_at)。
+
+    b-1219：只有运行中的代码根与解析出的安装根一致（生产已安装态），或显式给了
+    ``TOXLIB_INSTALL_DIR`` / ``TOXLIB_HOME`` / ``TOXLIB_INSTALLER_CONFIG``（测试 /
+    自定义安装）时才启用；开发态与无关的 ``installer.json`` 返回 ``(None, None)``，
+    保持原 24h 节流行为。
+    """
+    explicit = any(
+        os.environ.get(key)
+        for key in ("TOXLIB_INSTALL_DIR", "TOXLIB_HOME", "TOXLIB_INSTALLER_CONFIG")
+    )
+    running_root = Path(__file__).resolve().parents[1]
+    try:
+        install = resolve_install_dir()
+    except Exception:  # noqa: BLE001 - 读不到安装上下文就按无上下文处理
+        return None, None
+    if install is None:
+        return None, None
+    try:
+        install_resolved = install.resolve()
+    except OSError:
+        install_resolved = install
+    if not explicit and install_resolved != running_root:
+        return None, None
+    version = read_version_at(install_resolved)
+    if not version:
+        return None, None
+    installed_at: Optional[str] = None
+    try:
+        raw = load_config().get("installed_at")
+        if isinstance(raw, str) and raw:
+            installed_at = raw
+    except Exception:  # noqa: BLE001 - installed_at 缺失不影响按版本判陈旧
+        installed_at = None
+    return version, installed_at
+
+
+def _stale_state_requires_check(
+    state: dict[str, Any],
+    *,
+    actual_version: Optional[str],
+    installed_at: Optional[str],
+) -> bool:
+    """b-1219：即使 ``last_check_at`` 在 24h 内，状态已明显过期就强制重查。
+
+    判据（``actual_version`` 存在时）：
+    (a) ``last_result.current_version`` 为空或 != 实际当前版本；
+    (b) ``release_notes`` 为空且 ``max(last_applied.applied_at, installed_at)``
+        晚于 ``last_check_at``（切版 / 覆盖安装后才有的新说明）；
+    (c) ``last_result.latest_version`` 比实际当前版本旧。
+    """
+    if not actual_version:
+        return False
+    last = state.get("last_result")
+    last_result: dict[str, Any] = last if isinstance(last, dict) else {}
+    last_current = str(last_result.get("current_version") or "")
+    if not last_current or last_current != str(actual_version):
+        return True
+    latest = str(last_result.get("latest_version") or "")
+    if not latest or is_newer(str(actual_version), latest):
+        return True
+    if not (last_result.get("release_notes") or ""):
+        applied = state.get("last_applied")
+        applied_at = (
+            applied.get("applied_at") if isinstance(applied, dict) else None
+        )
+        stamps = [
+            parsed
+            for parsed in (_parse_utc(applied_at), _parse_utc(installed_at))
+            if parsed is not None
+        ]
+        checked = _parse_utc(state.get("last_check_at"))
+        if checked is not None and stamps and max(stamps) > checked:
+            return True
+    return False
+
+
 def should_show_badge(
     state: dict[str, Any], current_version: Optional[str] = None
 ) -> bool:
@@ -2407,7 +2950,15 @@ def maybe_check_and_prefetch(*, stop_event: Optional[threading.Event] = None) ->
     """
     state = load_update_state()
     if not should_check_for_update(state):
-        return {"skipped": True, "reason": "fresh"}
+        # b-1219：切版 / 覆盖安装后 last_result 可能仍停在旧版本或说明被清空，
+        # 此时即使 24h 节流未过也强制重查一次（仅在拿到安装上下文时生效）。
+        actual_version, installed_at = _startup_install_context()
+        if not _stale_state_requires_check(
+            state,
+            actual_version=actual_version,
+            installed_at=installed_at,
+        ):
+            return {"skipped": True, "reason": "fresh"}
     try:
         result = check_update()
     except UpdateError as exc:
@@ -2421,13 +2972,24 @@ def maybe_check_and_prefetch(*, stop_event: Optional[threading.Event] = None) ->
 
 
 def _record_check_error(state: dict[str, Any], exc: UpdateError) -> None:
+    # b-1219 D1：检查失败覆盖 last_result 时保留上一次非空的更新说明，避免一次
+    # 网络失败让关于页从有说明变「无更新说明」。
+    prior = state.get("last_result")
+    prior_result: dict[str, Any] = prior if isinstance(prior, dict) else {}
+    notes = str(
+        prior_result.get("release_notes") or prior_result.get("notes") or ""
+    )
     state["last_check_at"] = _now_utc()
-    state["last_result"] = {
+    last_result: dict[str, Any] = {
         "update_available": False,
         "error": exc.code,
         "message": exc.message,
         "checked_at": state["last_check_at"],
     }
+    if notes:
+        last_result["notes"] = notes
+        last_result["release_notes"] = notes
+    state["last_result"] = last_result
 
 
 # --------------------------------------------------------------------------- #
@@ -2630,6 +3192,8 @@ def _prepare_update_impl(
             for item in (result.get("resolved_feedback_ids") or [])
             if isinstance(item, str) and item.strip()
         ],
+        # b-1218/b-1219：暂存记录同时带上本次发布说明，应用后写入 last_result。
+        "release_notes": str(result.get("release_notes") or ""),
     }
     result["pending_apply"] = True
     result["updated"] = False
@@ -2729,6 +3293,34 @@ def record_apply_failure(
     return entry
 
 
+#: b-1213：重启/更新拉起新进程前的环境清洗集合（Tcl/Tk + Python + PyInstaller 残留）。
+_CHILD_ENV_STRIP_KEYS = frozenset(
+    {
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "TCLPATH",
+        "TK_PATH",
+        "TCL_DATA",
+        "TK_DATA",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_ARCHIVE_FILE",
+        "_PYI_PARENT_PROCESS_LEVEL",
+    }
+)
+
+
+def _sanitize_child_env(base=None) -> dict[str, str]:
+    """去掉 Tcl/Tk、PYTHONHOME/PYTHONPATH 与 _PYI_* 后的环境变量副本（b-1213）。"""
+    source = os.environ if base is None else base
+    return {
+        key: value
+        for key, value in source.items()
+        if key.upper() not in _CHILD_ENV_STRIP_KEYS
+    }
+
+
 def _launch_process(
     command: Any,
     cwd: Any = None,
@@ -2744,6 +3336,7 @@ def _launch_process(
         return None
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
+        "env": _sanitize_child_env(),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -2916,6 +3509,7 @@ def _commit_applied_version(
     version: str,
     *,
     resolved_feedback_ids: Optional[list[Any]] = None,
+    release_notes: Optional[str] = None,
     log_phase: str = "apply",
 ) -> list[str]:
     """切换成功后落 ``installer.json`` 与 ``update-state.json``（失败则回滚配置）。
@@ -2935,15 +3529,24 @@ def _commit_applied_version(
         state.pop("staged", None)
         state.pop("predownload", None)
         state.pop("last_apply_error", None)
+        prior = state.get("last_result")
+        prior_result: dict[str, Any] = prior if isinstance(prior, dict) else {}
+        notes = str(release_notes or "")
+        if not notes and str(prior_result.get("latest_version") or "") == str(version):
+            notes = str(
+                prior_result.get("release_notes") or prior_result.get("notes") or ""
+            )
         state["last_applied"] = {"version": str(version), "applied_at": stamp}
         # b-672 F1：更新成功后清掉「有新版本」结论，否则角标常亮、关于页一直显示
         # 旧 current_version（重启后的 24h 节流还会挡住自动重查）。
+        # b-1219：保留本次应用版本的 release_notes，不再硬编码清空；兜底是旧
+        # last_result.latest_version 正指向本次版本时沿用其说明。
         state["last_result"] = {
             "current_version": str(version),
             "latest_version": str(version),
             "update_available": False,
-            "notes": "",
-            "release_notes": "",
+            "notes": notes,
+            "release_notes": notes,
             "checked_at": stamp,
         }
 
@@ -2980,6 +3583,7 @@ def _apply_update_in_place(
     previous_archive: Optional[str] = None,
     data_dir: Optional[str] = None,
     resolved_feedback_ids: Optional[list[Any]] = None,
+    release_notes: Optional[str] = None,
     shortcut_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """方案 A 事务应用：迁移旧薄壳布局 → 备份 → 覆写/删除源码集 → 增量依赖 → 提交。
@@ -3119,7 +3723,9 @@ def _apply_update_in_place(
         _write_json_atomic(applied_path, manifest)
         emit("写回版本记录")
         marked = _commit_applied_version(
-            str(version), resolved_feedback_ids=resolved_feedback_ids
+            str(version),
+            resolved_feedback_ids=resolved_feedback_ids,
+            release_notes=release_notes,
         )
     except Exception as exc:  # noqa: BLE001 - 统一回滚文件后按 UpdateError 抛
         emit("应用失败，按备份回滚")
@@ -3233,6 +3839,23 @@ def _apply_update_in_place(
                 "packages": r_packages.get("packages") or {},
             },
         )
+    # b-1216：更新提交后同步 skill 共享源（含项目级复制回退副本）；失败只 warning。
+    skill_sync = _sync_skill_after_update(
+        install, data_dir, str(version), emit=emit
+    )
+    append_update_log(
+        "apply",
+        "skill_sync",
+        version=version,
+        details={
+            "changed": bool(skill_sync.get("changed")),
+            "shared_changed": bool(skill_sync.get("shared_changed")),
+            "backup_path": skill_sync.get("backup_path"),
+            "skipped": skill_sync.get("skipped"),
+            "warnings": skill_sync.get("warnings") or [],
+            "project_copies": skill_sync.get("project_copies") or [],
+        },
+    )
     append_update_log(
         "apply",
         "applied",
@@ -3243,6 +3866,8 @@ def _apply_update_in_place(
             "deps_updated": bool(deps_updated),
             "r_packages_installed": r_packages.get("installed") or [],
             "r_package_warnings": r_packages.get("warnings") or [],
+            "skill_sync_changed": bool(skill_sync.get("changed")),
+            "skill_sync_warnings": skill_sync.get("warnings") or [],
             "manifest": str(manifest_path) if manifest_path else "",
         },
     )
@@ -3255,6 +3880,7 @@ def _apply_update_in_place(
         "deps_updated": deps_updated,
         "migrated_layout": bool(migration.get("migrated")),
         "r_packages": r_packages,
+        "skill_sync": skill_sync,
     }
 
 
@@ -3296,9 +3922,18 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
                     if isinstance(staged_state, dict)
                     else None
                 )
+            notes = config.get("release_notes")
+            if not isinstance(notes, str):
+                staged_state = load_update_state().get("staged")
+                notes = (
+                    str(staged_state.get("release_notes") or "")
+                    if isinstance(staged_state, dict)
+                    else ""
+                )
             marked = _commit_applied_version(
                 str(latest),
                 resolved_feedback_ids=resolved_ids,
+                release_notes=notes,
                 log_phase="finalize",
             )
             try:
@@ -3329,6 +3964,23 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
                 )
             except Exception as exc:  # noqa: BLE001 - 补包失败不能拖垮已完成的更新
                 r_packages = {"checked": False, "warnings": [f"R 包补装异常：{exc}"]}
+            # b-1216：legacy_swap 分支同样刷新 skill 共享源（失败只 warning）。
+            skill_sync = _sync_skill_after_update(
+                install, str(config.get("data_dir") or "") or None, str(latest)
+            )
+            append_update_log(
+                "finalize",
+                "skill_sync",
+                version=latest,
+                details={
+                    "changed": bool(skill_sync.get("changed")),
+                    "shared_changed": bool(skill_sync.get("shared_changed")),
+                    "backup_path": skill_sync.get("backup_path"),
+                    "skipped": skill_sync.get("skipped"),
+                    "warnings": skill_sync.get("warnings") or [],
+                    "project_copies": skill_sync.get("project_copies") or [],
+                },
+            )
             append_update_log("finalize", "applied", version=str(latest))
             _launch_process(
                 config.get("launch_command"),
@@ -3345,6 +3997,7 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
                 "resolved_feedback_ids": marked,
                 "deps_updated": False,
                 "r_packages": r_packages,
+                "skill_sync": skill_sync,
             }
         raise UpdateError(
             "E_UPDATE_STAGED",
@@ -3373,6 +4026,14 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
             if isinstance(staged_state, dict)
             else None
         )
+    release_notes = config.get("release_notes")
+    if not isinstance(release_notes, str):
+        staged_state = load_update_state().get("staged")
+        release_notes = (
+            str(staged_state.get("release_notes") or "")
+            if isinstance(staged_state, dict)
+            else ""
+        )
     outcome = _apply_update_in_place(
         install,
         staged_path,
@@ -3381,6 +4042,7 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
         previous_archive=str(config.get("previous_archive") or "") or None,
         data_dir=str(config.get("data_dir") or "") or None,
         resolved_feedback_ids=resolved_ids,
+        release_notes=release_notes,
     )
     installed = read_version_at(install)
     if not installed or (latest and installed != latest):
@@ -3405,6 +4067,7 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
         "resolved_feedback_ids": outcome.get("resolved_feedback_ids", []),
         "deps_updated": outcome.get("deps_updated", False),
         "r_packages": outcome.get("r_packages", {}),
+        "skill_sync": outcome.get("skill_sync", {}),
     }
 
 
@@ -4030,6 +4693,7 @@ def _write_helper_bundle(
         "launch_cwd": str(launch_cwd) if launch_cwd else str(install),
         "python_exe_override": str(python_exe) if python_exe else "",
         "resolved_feedback_ids": resolved_ids,
+        "release_notes": str(staged.get("release_notes") or ""),
     }
     try:
         ps1_path.write_text(_WINDOWS_HELPER_PS1, encoding="utf-8-sig")
@@ -4148,6 +4812,7 @@ def spawn_windows_apply_helper(
             proc = subprocess.Popen(
                 command,
                 cwd=str(Path(tempfile.gettempdir())),
+                env=_sanitize_child_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -4256,6 +4921,11 @@ def _apply_staged_inner(
             if isinstance(staged, dict)
             else None
         ),
+        release_notes=(
+            staged.get("release_notes")
+            if isinstance(staged, dict)
+            else None
+        ),
     )
     return {
         "updated": True,
@@ -4265,6 +4935,7 @@ def _apply_staged_inner(
         "resolved_feedback_ids": outcome.get("resolved_feedback_ids", []),
         "deps_updated": outcome.get("deps_updated", False),
         "r_packages": outcome.get("r_packages", {}),
+        "skill_sync": outcome.get("skill_sync", {}),
     }
 
 

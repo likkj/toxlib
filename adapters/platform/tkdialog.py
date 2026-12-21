@@ -6,10 +6,40 @@ tkinter 只能在有显示会话时用；导入或建窗口失败一律转成 ``
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Sequence
 
 from core.design.host import DialogUnavailable
+
+#: b-1213：可能把 Tk 指向错误 Tcl/Tk 数据目录的环境变量（大小写不敏感）。
+_TCL_ENV_KEYS = frozenset(
+    {"TCL_LIBRARY", "TK_LIBRARY", "TCLPATH", "TK_PATH", "TCL_DATA", "TK_DATA"}
+)
+
+
+def _clear_tcl_env() -> list[str]:
+    """从当前进程 ``os.environ`` 移除 Tcl/Tk 数据目录变量，返回被移除的键。"""
+    removed = []
+    for key in list(os.environ):
+        if key.upper() in _TCL_ENV_KEYS:
+            os.environ.pop(key, None)
+            removed.append(key)
+    return removed
+
+
+def _create_root(tkinter):
+    """创建 Tk 根；首次失败时清掉 Tcl/Tk 环境变量后重试一次（b-1213）。
+
+    PBS 3.12.16 实测：同一进程里首次 ``Tk()`` 因 ``TCL_LIBRARY`` 指向
+    8.6.13 数据而失败后，清理环境变量再 ``Tk()`` 可恢复为自带 8.6.15。
+    """
+    try:
+        return tkinter.Tk()
+    except Exception:
+        if not _clear_tcl_env():
+            raise
+        return tkinter.Tk()
 
 
 def _tk():
@@ -34,7 +64,7 @@ class TkFileDialog:
         tkinter, filedialog = _tk()
         root = None
         try:
-            root = tkinter.Tk()
+            root = _create_root(tkinter)
             root.withdraw()
             root.attributes("-topmost", True)
             selected = filedialog.askdirectory(
@@ -59,7 +89,7 @@ class TkFileDialog:
         tkinter, filedialog = _tk()
         root = None
         try:
-            root = tkinter.Tk()
+            root = _create_root(tkinter)
             root.withdraw()
             root.attributes("-topmost", True)
             selected = filedialog.askopenfilenames(
@@ -87,7 +117,7 @@ class TkFileDialog:
         tkinter, filedialog = _tk()
         root = None
         try:
-            root = tkinter.Tk()
+            root = _create_root(tkinter)
             root.withdraw()
             root.attributes("-topmost", True)
             selected = filedialog.asksaveasfilename(

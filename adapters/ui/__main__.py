@@ -212,6 +212,34 @@ def _restart_command(argv_list: list[str]) -> list[str]:
     return [sys.executable, "-m", "adapters.ui", *argv_list]
 
 
+#: b-1213：重启子进程前的环境清洗集合（Tcl/Tk + Python + PyInstaller 残留）。
+_CHILD_ENV_STRIP_KEYS = frozenset(
+    {
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "TCLPATH",
+        "TK_PATH",
+        "TCL_DATA",
+        "TK_DATA",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_ARCHIVE_FILE",
+        "_PYI_PARENT_PROCESS_LEVEL",
+    }
+)
+
+
+def _sanitize_child_env(base=None) -> dict[str, str]:
+    """去掉 Tcl/Tk、PYTHONHOME/PYTHONPATH 与 _PYI_* 后的环境变量副本（b-1213）。"""
+    source = os.environ if base is None else base
+    return {
+        key: value
+        for key, value in source.items()
+        if key.upper() not in _CHILD_ENV_STRIP_KEYS
+    }
+
+
 def _spawn_restart(argv_list: list[str]) -> None:
     """另起一个新实例（``POST /api/plugins/restart`` 用）。
 
@@ -220,7 +248,9 @@ def _spawn_restart(argv_list: list[str]) -> None:
     """
     command = _restart_command(argv_list)
     repo_root = bundle_root()
-    subprocess.Popen(command, cwd=str(repo_root), close_fds=True)
+    subprocess.Popen(
+        command, cwd=str(repo_root), close_fds=True, env=_sanitize_child_env()
+    )
 
 
 def _serve_in_background(server: object) -> threading.Thread:
@@ -425,6 +455,16 @@ def _record_staged_failure(info: dict, exc: Exception) -> None:
             error=exc,
         )
     except Exception:  # noqa: BLE001 - 记录失败不能反过来阻断启动
+        pass
+
+
+def _maybe_sync_skill_on_startup() -> None:
+    """新版本启动时幂等同步 skill 共享源（b-1216）；任何失败都吞掉，不阻断启动。"""
+    try:
+        from adapters import updater
+
+        updater.sync_skill_on_startup()
+    except Exception:
         pass
 
 
@@ -677,6 +717,9 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         return 0
+    # b-1216：覆盖「旧版进程做切换」场景（Mac 旧进程 apply_staged 不含新钩子）；
+    # 启动轻量校验，指纹一致则 no-op，失败不阻断启动。
+    _maybe_sync_skill_on_startup()
     if note:
         print(note)
 
@@ -722,7 +765,16 @@ def main(argv: list[str] | None = None) -> int:
                 lambda: _apply_windows_window_icon("toxlib", timeout=1.0)
             )
             _apply_windows_window_icon("toxlib")
-            webview.start()
+            try:
+                webview.start()
+            except KeyboardInterrupt:
+                pass
+            except Exception as exc:  # noqa: BLE001 - 窗口后端不可用时降级浏览器提示
+                print(f"窗口模式启动失败（{exc}），请用浏览器打开：{url}")
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
         except KeyboardInterrupt:
             pass
         finally:

@@ -39,6 +39,7 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 「跑 LC50 / probit」「查急性设计合不合 TG 202」 | `analysis crosscheck-probit` / `acute check` | `references/analysis.md` / `references/exposure-acute.md` |
 | 「登记一条环境暴露基准」「按基准换算浓度」 | `exposure …` | `references/exposure-acute.md` |
 | 「装插件」「启停插件」「卸载插件」「重启插件」「看注册表」「调插件动作」 | `plugin …` | `references/plugin.md` |
+| 「看界面状态」「截一张界面图」 | `ui state` / `ui screenshot` | `references/plugin.md` / `references/parity.md` |
 | 「改本机设置」「备份保留几天」「换端口」 | `settings set` | `references/settings.md` |
 | 「提交反馈」「看反馈列表」「标记已解决」「导出反馈 zip」 | `feedback submit` / `list` / `resolve` / `export` | `references/settings.md` |
 | 「检查更新」「更新到新版」「重建应用」 | `update` | `references/settings.md` |
@@ -80,15 +81,23 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 
 ## 四、调用方式
 
-Claude 的 Bash 是 **non-interactive shell**，不加载 shell 配置。两种入口任选：
+Claude 的 Bash 是 **non-interactive shell**，不加载 shell 配置；**不要假设 `toxlib` 已在 PATH 里**
+（Mac 的 `~/.local/bin` 往往只在交互 shell 的配置里才进 PATH）。按平台用实际入口：
 
 ```bash
-# 已装 CLI shim（Mac 安装器装到 ~/.local/bin/toxlib；Windows 可 pip install -e .）
-toxlib project info --project "$TOXLIB_PROJECT" --json
+# Mac：安装器软链到 ~/.local/bin/toxlib（非交互直接用这个路径）
+~/.local/bin/toxlib project info --project "$TOXLIB_PROJECT" --json
 
-# 源码直跑（仓库根在 $HOME/toxlib；PYTHONPATH 指仓库根）
-PYTHONPATH="$HOME/toxlib" python3 -m adapters.cli project info --project "$TOXLIB_PROJECT" --json
+# Windows：安装根 .venv 里的 CLI，或安装器建的 shim（~/.local/bin/toxlib.cmd）
+"<安装根>\.venv\Scripts\toxlib.exe" project info --project "$TOXLIB_PROJECT" --json
+"$USERPROFILE/.local/bin/toxlib.cmd" project info --project "$TOXLIB_PROJECT" --json
+
+# 开发态源码直跑（仓库根；仅开发用，不是已装用户入口）
+PYTHONPATH="<仓库根>" python3 -m adapters.cli project info --project "$TOXLIB_PROJECT" --json
 ```
+
+Windows 安装器会在 `%USERPROFILE%\.local\bin` 建 `toxlib.cmd` 并把该目录追加到用户 PATH
+（幂等，新开终端后可直接 `toxlib …`）；不要用 `pip install -e .` 作为已装用户的入口写法。
 
 `TOXLIB_PROJECT` 是**占位符不是 shell 变量**——用前先 `echo "$TOXLIB_PROJECT"` 或
 `Read` 一次环境，拿到字面值再拼命令。
@@ -99,6 +108,10 @@ PYTHONPATH="$HOME/toxlib" python3 -m adapters.cli project info --project "$TOXLI
 项目级 skill 只在从该项目根或其子目录启动时加载；`~/.claude/skills/toxlib` 是显式
 可选的全局项（Personal 会遮蔽 Project），不是默认值。Windows / Mac 安装命令见同目录
 `README.md` 的「安装与加载位置」。
+
+**更新自动刷新**：应用内更新与 `toxlib update` 成功后会同步共享源（刷新前旧目录备份到
+`skill-source/.backup/`），并在新版本启动时再做一次幂等校验；项目级复制回退副本仅在
+内容未被手改时一并刷新，junction / 软链跟随共享源无需重链。详见 `references/settings.md`。
 
 ---
 
@@ -114,9 +127,9 @@ PYTHONPATH="$HOME/toxlib" python3 -m adapters.cli project info --project "$TOXLI
 | 分析（统计 / **分组** / **参数** / **方法清单** / **数据表** / 剂量效应 / **probit** / 导出）与外部命令 | `references/analysis.md` |
 | qPCR：解析 / join / ΔΔCt / 三份 CSV / RNA / 引物 / Master Mix | `references/qpcr.md` |
 | 环境暴露基准与换算 / 急性 TG 202 判据 | `references/exposure-acute.md` |
-| 插件安装 / 启停 / **卸载** / **重启** / **注册表** / 调动作 | `references/plugin.md` |
+| 插件安装 / 启停 / **卸载** / **重启** / **注册表** / 调动作 / **UI 状态读取与截图** | `references/plugin.md` |
 | 本机设置（端口、路径迁移、备份保留）/ 本机反馈（提交 / 列表 / 解决 / 导出）/ **更新与重建应用** | `references/settings.md` |
-| **UI 操作 ↔ CLI 对等矩阵**（6 状态、豁免与 defer 理由） | `references/parity.md` |
+| **UI 操作 ↔ CLI 对等矩阵**（6 状态、豁免与 defer 理由；含 `ui state` / `ui screenshot`） | `references/parity.md` |
 | **报错、锁、R/drc、中文方框** | `references/troubleshooting.md` |
 
 > 本 skill 不抄子命令参数——参数以 `toxlib <组> <动词> --help` 为准，抄了就会过期。

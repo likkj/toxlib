@@ -259,6 +259,44 @@ def _exit_status(code: int) -> int:
     return unsigned - 0x100000000 if unsigned >= 0x80000000 else unsigned
 
 
+#: b-1213：传给 UI 子进程前剥离的环境变量（Windows 环境键大小写不敏感）。
+_CHILD_ENV_STRIP_KEYS = frozenset(
+    {
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "TCLPATH",
+        "TK_PATH",
+        "TCL_DATA",
+        "TK_DATA",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_ARCHIVE_FILE",
+        "_PYI_PARENT_PROCESS_LEVEL",
+        "TOXLIB_INSTALLER_TEST_START",
+        "TOXLIB_INSTALLER_TEST_AUTO_CLOSE",
+    }
+)
+
+
+def _child_environment(base: dict[str, str] | None = None) -> dict[str, str]:
+    """构造 UI 子进程环境：剥离 Tcl/Tk、Python 与 PyInstaller 污染键后
+    注入 ``TOXLIB_LAUNCHER``（b-1213）。不改 ``TOXLIB_NO_DIALOG`` / 其它
+    ``TOXLIB_*`` / ``SSL_*``。"""
+    source = os.environ if base is None else base
+    environment = {
+        key: value
+        for key, value in source.items()
+        if key.upper() not in _CHILD_ENV_STRIP_KEYS
+    }
+    environment["TOXLIB_LAUNCHER"] = (
+        str(Path(sys.executable).resolve())
+        if getattr(sys, "frozen", False)
+        else str(Path(sys.argv[0]).resolve())
+    )
+    return environment
+
+
 def main(argv: list[str] | None = None) -> int:
     global _ROOT
     args = list(sys.argv[1:] if argv is None else argv)
@@ -290,12 +328,8 @@ def main(argv: list[str] | None = None) -> int:
             EXIT_USAGE,
         )
 
-    environment = os.environ.copy()
-    environment["TOXLIB_LAUNCHER"] = (
-        str(Path(sys.executable).resolve())
-        if getattr(sys, "frozen", False)
-        else str(Path(sys.argv[0]).resolve())
-    )
+    environment = _child_environment()
+    command = [str(python), "-m", "adapters.ui", *args]
 
     # b-925：本壳是常驻父进程（下面 child.wait()）。它自己的 CWD 若停在安装根内，
     # 子进程做软件内更新（updater.apply_staged 改名安装根）会 WinError 32
@@ -308,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         child = subprocess.Popen(
-            [str(python), "-m", "adapters.ui", *args],
+            command,
             cwd=str(root),
             env=environment,
             # b-941：GUI 子系统下本壳没有控制台；python.exe 是 Console 子系统，
@@ -323,6 +357,13 @@ def main(argv: list[str] | None = None) -> int:
 
     code = child.wait()
     _debug(f"child exit {code}")
+    if code != 0:
+        # b-1213：子进程非 0 退出不再静默；写 launcher.log + 弹窗，仍返回原退出码。
+        message = (
+            f"toxlib 异常退出（退出码 {code}），命令行：{' '.join(command)}。"
+            "关闭后从桌面快捷方式重新启动；仍失败请重跑安装器。"
+        )
+        return _fail(message, root, _exit_status(code))
     return _exit_status(code)
 
 

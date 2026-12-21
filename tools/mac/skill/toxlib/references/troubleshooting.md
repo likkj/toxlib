@@ -119,6 +119,14 @@ SVG 里中文是方框。
 - **手动回到上一版**：把 `<install-dir>/.toxlib-update/rollback/` 里的上一版 zip 解包，
   将包内源码文件覆写回 `<install-dir>`（`.venv` / `.python` / `r_portable` 等运行时不动；
   更新成功后只向 `r_portable/library` 补装缺失的 R 目标包，失败不拖垮更新）。
+- **skill 自动刷新与冲突处理**：更新提交后会把新版 `tools/mac/skill/toxlib` 同步到共享源
+  （默认 `~/.toxlib/skill-source/toxlib`），刷新前旧目录备份到
+  `~/.toxlib/skill-source/.backup/toxlib-<时间戳>/`；新版本启动时（UI / CLI）再幂等校验一次。
+  共享源是软链 / junction 或缺 `SKILL.md` 时只 warning 不改；项目级复制回退副本只有在内容
+  仍等于刷新前共享源时才覆盖，手改过的副本保留并 warning。junction / 软链无需重链。
+  需要手工补刷时（不下载、不写 `installer.json`）：Windows 跑 `toxlib-installer.exe --skill-only`
+  （可加 `--project` / `--create-claude`），Mac 跑 `toxlib-installer --skill-only install`；
+  源取本地已装目录的 `tools/mac/skill/toxlib`，不存在会报错退出。
 
 - 安装器的 `update` 子命令已停用（只打印提示）；它仍负责首次安装 / doctor / uninstall。
 
@@ -127,7 +135,7 @@ SVG 里中文是方框。
 | code | 怎么办 |
 |:--|:--|
 | `E_UPDATE_MANIFEST` | 取不到 `versions.json`：检查网络与 `--source` |
-| `E_UPDATE_ASSET` | 清单没有 mac/arm64 包：联系发布者 |
+| `E_UPDATE_ASSET` | 清单没有本平台资产：联系发布者 |
 | `E_UPDATE_DOWNLOAD` | 下载失败：检查网络后重试 |
 | `E_UPDATE_CHECKSUM` | 包损坏：删除 `<状态根>/cache` 里同名文件后重试 |
 | `E_UPDATE_ARCHIVE` | 安装包不是合法 tar / 含不安全路径 |
