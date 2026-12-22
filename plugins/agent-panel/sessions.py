@@ -177,6 +177,9 @@ _LINKED_CONTEXT_HEADER = "以下是 toxlib 主界面上下文（结构化数据�
 _LINKED_CONTEXT_OPEN = '<toxlib_context schema="1">\n'
 _LINKED_CONTEXT_CLOSE = "\n</toxlib_context>\n\n"
 _LINKED_CONTEXT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+# b-1303：运行中插话 / pending FIFO 队列 / 仅中断当前轮
+SESSION_QUEUE_DRAIN_DELAY_SECONDS = 0.02
+INTERRUPT_FALLBACK_DELAY_SECONDS = 1.0
 
 
 class SessionError(Exception):
@@ -262,6 +265,7 @@ def reset_sessions_for_tests() -> None:
         _STATE_RECORDS = []
         _LOADED_ROOT = None
     for runtime in runtimes:
+        runtime.cancel_timers_silently()
         try:
             runtime.client.stop()
         except Exception:  # noqa: BLE001
@@ -631,6 +635,14 @@ class SessionRuntime:
         # b-1290 F4：send_message 调用客户端期间暂存回吐事件（保证 user_message 顺序 + 失败不污染）
         self._defer_depth = 0
         self._deferred_events: list[dict[str, Any]] = []
+        # b-1303：运行中 pending FIFO 队列 / 轮次状态 / 中断兜底
+        self.pending: deque[dict[str, Any]] = deque()
+        self._queue_seq = 0
+        self.turn_active = False
+        self._dispatch_lock = threading.RLock()
+        self._drain_timer: Optional[threading.Timer] = None
+        self._interrupt_timer: Optional[threading.Timer] = None
+        self._interrupt_wait = False
         if secrets is None:
             try:
                 secrets = agent_config.redaction_material()
@@ -678,6 +690,8 @@ class SessionRuntime:
         if not event_type:
             return
         ts = _now_ms()
+        turn_ended = False
+        turn_stopped = False
         native_session = event.get("sessionId")
         if isinstance(native_session, str) and native_session and native_session != self.id:
             event["nativeSessionId"] = native_session
@@ -698,6 +712,19 @@ class SessionRuntime:
                 if state:
                     self.record["status"] = state
                     persist = True
+                    if state == "running":
+                        self.turn_active = True
+                    elif state in ("starting", "ready"):
+                        self.turn_active = False
+                    elif state == "idle":
+                        self.turn_active = False
+                        turn_ended = True
+                    elif state == "stopped":
+                        self.turn_active = False
+                        turn_stopped = True
+                    elif state == "error":
+                        self.turn_active = False
+                        turn_ended = True
                 if isinstance(event.get("models"), list):
                     self.record["models"] = event["models"]
                     persist = True
@@ -720,9 +747,21 @@ class SessionRuntime:
                 if interaction_id:
                     self.pending_interactions[interaction_id] = event
             elif event_type == "turn_completed":
+                self.turn_active = False
+                self._interrupt_wait = False
+                turn_ended = True
                 if self.record.get("status") not in ("stopped", "error"):
                     self.record["status"] = "idle"
                     persist = True
+            elif event_type == "error":
+                # 队列单条投递失败的 error 带 queueId，不代表轮次结束
+                if not event.get("queueId"):
+                    self.turn_active = False
+                    self._interrupt_wait = False
+                    turn_ended = True
+                    if self.record.get("status") not in ("stopped", "error"):
+                        self.record["status"] = "idle"
+                        persist = True
             elif event_type == "context":
                 summary_ctx = {
                     key: event.get(key)
@@ -765,6 +804,230 @@ class SessionRuntime:
             )
         except Exception:  # noqa: BLE001 - 通知接入异常不得外泄
             pass
+        # b-1303：轮次结束后排空 pending FIFO；停止/错误清理队列与定时器。
+        if turn_stopped:
+            self.cancel_pending(reason="stopped")
+        elif turn_ended:
+            self.clear_interrupt_fallback()
+            self.schedule_drain()
+
+    # ------------------------------------------------------------------ #
+    # b-1303：运行中插话 / pending FIFO 队列 / 中断兜底
+    # ------------------------------------------------------------------ #
+    def is_turn_running(self) -> bool:
+        status = str(self.record.get("status") or "")
+        if status in ("stopped", "error"):
+            return False
+        return bool(self.turn_active) or status == "running"
+
+    def _queue_updated_event(
+        self,
+        state: str,
+        *,
+        queue_id: str = "",
+        queue_ids: Optional[list[str]] = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        with self._dispatch_lock:
+            pending_ids = [str(item.get("id") or "") for item in self.pending]
+        ids = list(queue_ids or [])
+        if queue_id and queue_id not in ids:
+            ids.append(queue_id)
+        event: dict[str, Any] = {
+            "type": "queue_updated",
+            "state": state,
+            "provider": self.record.get("provider"),
+            "queueId": queue_id or "",
+            "queueIds": ids,
+            "queueLength": len(pending_ids),
+            "pendingIds": pending_ids,
+        }
+        if reason:
+            event["reason"] = reason
+        return event
+
+    def enqueue_message(
+        self, text: str, mode: str, linked_context: Optional[dict[str, Any]] = None
+    ) -> dict[str, Any]:
+        with self._dispatch_lock:
+            self._queue_seq += 1
+            item: dict[str, Any] = {
+                "id": f"q-{self._queue_seq}",
+                "text": text,
+                "mode": mode,
+                "queuedAt": _now_ms(),
+            }
+            if linked_context is not None:
+                item["linkedContext"] = copy.deepcopy(linked_context)
+            self.pending.append(item)
+            return {
+                "id": item["id"],
+                "position": len(self.pending),
+                "length": len(self.pending),
+                "item": item,
+            }
+
+    def _cancel_drain_timer_locked(self) -> None:
+        timer = self._drain_timer
+        self._drain_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _cancel_interrupt_timer_locked(self) -> None:
+        timer = self._interrupt_timer
+        self._interrupt_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def clear_interrupt_fallback(self) -> None:
+        with self._dispatch_lock:
+            self._cancel_interrupt_timer_locked()
+            self._interrupt_wait = False
+
+    def note_interrupt_requested(self) -> None:
+        """interrupt 已被客户端受理：若客户端未回吐轮次结束事件，兜底结束当前轮。"""
+        with self._dispatch_lock:
+            if not self.is_turn_running():
+                self._interrupt_wait = False
+                return
+            self._interrupt_wait = True
+            self._cancel_interrupt_timer_locked()
+            timer = threading.Timer(
+                INTERRUPT_FALLBACK_DELAY_SECONDS, self._interrupt_fallback
+            )
+            timer.daemon = True
+            self._interrupt_timer = timer
+            timer.start()
+
+    def _interrupt_fallback(self) -> None:
+        with self._dispatch_lock:
+            self._interrupt_timer = None
+            if not self._interrupt_wait:
+                return
+            self._interrupt_wait = False
+            if str(self.record.get("status") or "") in ("stopped", "error"):
+                return
+            if not self.turn_active and str(self.record.get("status") or "") != "running":
+                return
+            self.turn_active = False
+            provider = self.record.get("provider")
+            self.emit(
+                {
+                    "type": "turn_completed",
+                    "provider": provider,
+                    "sessionId": self.id,
+                    "status": "interrupted",
+                    "interrupted": True,
+                    "isError": False,
+                }
+            )
+            self.emit({"type": "session_state", "state": "idle", "provider": provider})
+
+    def schedule_drain(self) -> None:
+        with self._dispatch_lock:
+            status = str(self.record.get("status") or "")
+            if status in ("stopped", "error"):
+                return
+            if not self.pending:
+                return
+            if self.turn_active or status == "running":
+                return
+            if self._drain_timer is not None:
+                return
+            timer = threading.Timer(
+                SESSION_QUEUE_DRAIN_DELAY_SECONDS, self._drain_pending_once
+            )
+            timer.daemon = True
+            self._drain_timer = timer
+            timer.start()
+
+    def _drain_pending_once(self) -> None:
+        with self._dispatch_lock:
+            self._drain_timer = None
+            status = str(self.record.get("status") or "")
+            if status in ("stopped", "error"):
+                return
+            if not self.client.is_alive():
+                removed_ids = [str(item.get("id") or "") for item in self.pending]
+                self.pending.clear()
+                if removed_ids:
+                    self.emit(
+                        {
+                            "type": "error",
+                            "code": "E_SESSION_NOT_RUNNING",
+                            "message": "会话子进程已退出，排队消息未发送",
+                            "provider": self.record.get("provider"),
+                            "queueIds": removed_ids,
+                        }
+                    )
+                    self.emit(
+                        self._queue_updated_event(
+                            "cleared", queue_ids=removed_ids, reason="session_not_alive"
+                        )
+                    )
+                return
+            if self.turn_active or status == "running":
+                return
+            while self.pending:
+                status = str(self.record.get("status") or "")
+                if status in ("stopped", "error"):
+                    break
+                if self.turn_active or status == "running":
+                    break
+                if not self.client.is_alive():
+                    break
+                item = self.pending.popleft()
+                queue_id = str(item.get("id") or "")
+                text = str(item.get("text") or "")
+                started_event = self._queue_updated_event("started", queue_id=queue_id)
+                self.begin_defer_events()
+                try:
+                    self.client.send_user_message(text, "queue")
+                except BaseException as exc:  # noqa: BLE001 - 单条失败不阻断后续队列
+                    self.end_defer_events(commit=False)
+                    code = str(getattr(exc, "code", "") or "E_SEND_FAILED")
+                    message = str(getattr(exc, "message", "") or exc)
+                    self.emit(
+                        {
+                            "type": "error",
+                            "code": code,
+                            "message": f"排队消息发送失败：{message}",
+                            "provider": self.record.get("provider"),
+                            "queueId": queue_id,
+                        }
+                    )
+                    self.emit(self._queue_updated_event("failed", queue_id=queue_id))
+                    continue
+                self.end_defer_events(commit=True, first_event=started_event)
+                self.record["updatedAt"] = _now_ms()
+                _persist_record(self.record)
+            self.record["updatedAt"] = _now_ms()
+            _persist_record(self.record)
+
+    def cancel_pending(self, reason: str = "stopped") -> list[dict[str, Any]]:
+        with self._dispatch_lock:
+            self._cancel_drain_timer_locked()
+            self._cancel_interrupt_timer_locked()
+            self._interrupt_wait = False
+            removed = list(self.pending)
+            self.pending.clear()
+        if removed:
+            ids = [str(item.get("id") or "") for item in removed]
+            self.emit(self._queue_updated_event("cleared", queue_ids=ids, reason=reason))
+        return removed
+
+    def cancel_timers_silently(self) -> None:
+        with self._dispatch_lock:
+            self._cancel_drain_timer_locked()
+            self._cancel_interrupt_timer_locked()
+            self._interrupt_wait = False
+            self.pending.clear()
 
     def subscribe(self) -> "queue.Queue[dict[str, Any]]":
         sub: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=EVENT_QUEUE_SIZE)
@@ -1505,33 +1768,23 @@ def _require_runtime(session_id: Any) -> SessionRuntime:
     return runtime
 
 
-def send_message(
-    session_id: Any, text: Any, mode: Any = "queue", linked_context: Any = None
-) -> dict[str, Any]:
-    runtime = _require_runtime(session_id)
-    if not isinstance(text, str) or not text.strip():
-        raise SessionError("E_USAGE", "消息内容不能为空")
-    if len(text) > 200000:
-        raise SessionError("E_USAGE", "消息过长（上限 200000 字符）")
-    mode_s = str(mode or "queue").strip() or "queue"
-    if mode_s not in ("queue", "steer"):
-        raise SessionError("E_USAGE", "mode 只允许 queue / steer")
-    status = str((runtime.record or {}).get("status") or "")
-    if status in ("stopped", "error", "stopped"):
-        raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
-    if not runtime.client.is_alive():
-        raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
-    record = runtime.record
-    normalized_new = normalize_linked_context(linked_context) if linked_context is not None else None
-    has_normal_user_message = any(
+def _has_normal_user_message(runtime: SessionRuntime) -> bool:
+    return any(
         isinstance(item, dict)
         and item.get("type") == "user_message"
         and not item.get("command")
         for item in runtime.history
     )
+
+
+def _validate_and_freeze_linked_context(
+    runtime: SessionRuntime, normalized_new: Optional[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    record = runtime.record
     existing_context = record.get("linkedContext")
+    has_normal = _has_normal_user_message(runtime)
     if normalized_new is not None:
-        if existing_context is not None or record.get("contextInjected") or has_normal_user_message:
+        if existing_context is not None or record.get("contextInjected") or has_normal:
             raise SessionError(
                 "E_USAGE",
                 "linkedContext 已在会话启动时冻结，不能在 session/message 中更改",
@@ -1539,11 +1792,62 @@ def send_message(
         record["linkedContext"] = normalized_new
         existing_context = normalized_new
         record["contextInjected"] = False
-    inject = (
-        existing_context is not None
-        and not bool(record.get("contextInjected"))
-        and not has_normal_user_message
-    )
+    return existing_context
+
+
+def _enqueue_message_locked(
+    runtime: SessionRuntime,
+    text: str,
+    mode_s: str,
+    *,
+    steer_failed: bool = False,
+    reason: str = "",
+) -> dict[str, Any]:
+    record = runtime.record
+    qinfo = runtime.enqueue_message(text, mode_s, None)
+    queue_id = str(qinfo["id"])
+    user_event: dict[str, Any] = {
+        "type": "user_message",
+        "text": text,
+        "mode": mode_s,
+        "provider": record.get("provider"),
+        "queued": True,
+        "queueId": queue_id,
+        "queuePosition": qinfo["position"],
+        "queueLength": qinfo["length"],
+    }
+    if steer_failed:
+        user_event["steerFailed"] = True
+    runtime.emit(user_event)
+    runtime.emit(runtime._queue_updated_event("enqueued", queue_id=queue_id))
+    record["updatedAt"] = _now_ms()
+    _persist_record(record)
+    response: dict[str, Any] = {
+        "accepted": True,
+        "sessionId": runtime.id,
+        "mode": mode_s,
+        "queued": True,
+        "queueId": queue_id,
+        "queuePosition": qinfo["position"],
+        "queueLength": qinfo["length"],
+        "contextInjected": bool(record.get("contextInjected")),
+    }
+    if steer_failed:
+        response["steerFailed"] = True
+    if reason:
+        response["queueReason"] = reason
+    return response
+
+
+def _send_direct_locked(
+    runtime: SessionRuntime,
+    text: str,
+    mode_s: str,
+    existing_context: Optional[dict[str, Any]],
+    *,
+    inject: bool,
+) -> dict[str, Any]:
+    record = runtime.record
     augmented = text
     user_event: dict[str, Any] = {
         "type": "user_message",
@@ -1551,7 +1855,7 @@ def send_message(
         "mode": mode_s,
         "provider": record.get("provider"),
     }
-    if inject:
+    if inject and existing_context is not None:
         block = build_linked_context_block(existing_context)
         augmented = block + text
         user_event["linkedContext"] = copy.deepcopy(existing_context)
@@ -1579,9 +1883,133 @@ def send_message(
         "accepted": True,
         "sessionId": runtime.id,
         "mode": mode_s,
+        "queued": False,
         "result": result,
         "contextInjected": bool(record.get("contextInjected")),
+        "queueLength": len(runtime.pending),
     }
+
+
+def send_message(
+    session_id: Any, text: Any, mode: Any = "queue", linked_context: Any = None
+) -> dict[str, Any]:
+    runtime = _require_runtime(session_id)
+    if not isinstance(text, str) or not text.strip():
+        raise SessionError("E_USAGE", "消息内容不能为空")
+    if len(text) > 200000:
+        raise SessionError("E_USAGE", "消息过长（上限 200000 字符）")
+    mode_s = str(mode or "queue").strip() or "queue"
+    if mode_s not in ("queue", "steer"):
+        raise SessionError("E_USAGE", "mode 只允许 queue / steer")
+    status = str((runtime.record or {}).get("status") or "")
+    if status in ("stopped", "error"):
+        raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
+    if not runtime.client.is_alive():
+        raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
+    normalized_new = normalize_linked_context(linked_context) if linked_context is not None else None
+    got_lock = runtime._dispatch_lock.acquire(blocking=False)
+    if not got_lock:
+        # b-1303：已有发送在途 → 不并发调用客户端，按 FIFO 入队（不丢消息）
+        status = str((runtime.record or {}).get("status") or "")
+        if status in ("stopped", "error"):
+            raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
+        if not runtime.client.is_alive():
+            raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
+        _validate_and_freeze_linked_context(runtime, normalized_new)
+        with runtime._dispatch_lock:
+            return _enqueue_message_locked(
+                runtime, text, mode_s, reason="send_in_flight"
+            )
+    try:
+        record = runtime.record
+        status = str(record.get("status") or "")
+        if status in ("stopped", "error"):
+            raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
+        if not runtime.client.is_alive():
+            raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
+        existing_context = _validate_and_freeze_linked_context(runtime, normalized_new)
+        has_normal = _has_normal_user_message(runtime)
+        busy = runtime.is_turn_running() or bool(runtime.pending)
+        if busy:
+            if mode_s == "steer" and runtime.is_turn_running():
+                # 先尝试插话；失败/不支持则入队（原文保留，不丢消息）
+                provider = record.get("provider")
+                user_event: dict[str, Any] = {
+                    "type": "user_message",
+                    "text": text,
+                    "mode": "steer",
+                    "provider": provider,
+                    "steered": True,
+                }
+                runtime.begin_defer_events()
+                try:
+                    result = runtime.client.send_user_message(text, "steer")
+                except BaseException:  # noqa: BLE001 - 任意插话失败降级入队
+                    runtime.end_defer_events(commit=False)
+                    return _enqueue_message_locked(
+                        runtime, text, mode_s, steer_failed=True, reason="steer_failed"
+                    )
+                runtime.end_defer_events(commit=True, first_event=user_event)
+                record["updatedAt"] = _now_ms()
+                _persist_record(record)
+                return {
+                    "accepted": True,
+                    "sessionId": runtime.id,
+                    "mode": "steer",
+                    "queued": False,
+                    "steered": True,
+                    "result": result,
+                    "contextInjected": bool(record.get("contextInjected")),
+                    "queueLength": len(runtime.pending),
+                }
+            return _enqueue_message_locked(runtime, text, mode_s)
+        inject = (
+            existing_context is not None
+            and not bool(record.get("contextInjected"))
+            and not has_normal
+        )
+        return _send_direct_locked(
+            runtime, text, mode_s, existing_context, inject=inject
+        )
+    finally:
+        runtime._dispatch_lock.release()
+
+
+def interrupt_session(session_id: Any) -> dict[str, Any]:
+    """POST session/interrupt：只中断当前轮（不弹出 runtime、不改 stopped、不清理历史）。"""
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise SessionError("E_USAGE", "缺少 sessionId")
+    runtime = _require_runtime(sid)
+    provider = str(runtime.record.get("provider") or "")
+    status = str(runtime.record.get("status") or "")
+    if status in ("stopped", "error") or not runtime.client.is_alive():
+        raise SessionError(
+            "E_SESSION_NOT_RUNNING",
+            f"会话状态为 {status or 'unknown'}，无法中断当前轮",
+        )
+    fn = getattr(runtime.client, "interrupt", None)
+    if not callable(fn):
+        raise SessionError("E_UNSUPPORTED", f"{provider} 当前不支持中断当前轮")
+    with runtime._dispatch_lock:
+        try:
+            accepted = bool(fn())
+        except ClientError as exc:
+            raise SessionError(
+                exc.code, exc.message, hint=exc.hint, details=exc.details
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            raise SessionError("E_INTERRUPT_FAILED", f"中断当前轮失败：{exc}") from None
+        if not accepted:
+            raise SessionError("E_INTERRUPT_FAILED", f"{provider} 未接受中断当前轮的请求")
+        runtime.note_interrupt_requested()
+        return {
+            "interrupted": True,
+            "sessionId": runtime.id,
+            "provider": provider,
+            "status": str(runtime.record.get("status") or ""),
+            "queueLength": len(runtime.pending),
+        }
 
 
 def stop_session(session_id: Any) -> dict[str, Any]:
@@ -1600,6 +2028,7 @@ def stop_session(session_id: Any) -> dict[str, Any]:
         record["updatedAt"] = _now_ms()
         _persist_record(record)
         return {"stopped": True, "sessionId": sid, "session": copy.deepcopy(record)}
+    runtime.cancel_pending(reason="stopped")
     try:
         runtime.client.stop()
     except Exception:  # noqa: BLE001 - 清理失败仍要落状态
@@ -2042,6 +2471,7 @@ def stop_all() -> None:
         runtimes = list(_RUNTIMES.items())
         _RUNTIMES.clear()
     for sid, runtime in runtimes:
+        runtime.cancel_timers_silently()
         try:
             runtime.client.stop()
         except Exception:  # noqa: BLE001
@@ -2066,6 +2496,7 @@ __all__ = [
     "get_history",
     "start_session",
     "send_message",
+    "interrupt_session",
     "stop_session",
     "reply_interaction",
     "get_session",

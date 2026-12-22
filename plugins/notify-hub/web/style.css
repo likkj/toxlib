@@ -183,3 +183,227 @@
   margin-top: 2px;
   overflow-wrap: anywhere;
 }
+
+/* 设置面板重做（b-1305）：顶部说明 + 分区卡片 + 合规自绘开关 + 粘底保存条。 */
+.notify-hub-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.notify-hub-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.notify-hub-head-title {
+  margin: 0;
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.notify-hub-desc {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-settings .notify-hub-card {
+  margin-bottom: 0;
+}
+
+.notify-hub-subhead {
+  margin: 8px 0 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.notify-hub-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 6px 0;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.notify-hub-toggle[hidden] {
+  display: none;
+}
+
+.notify-hub-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-toggle-title {
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-switch {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+}
+
+.notify-hub-switch > input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.notify-hub-switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  background: var(--line);
+  transition: background 0.15s ease;
+  pointer-events: none;
+}
+
+.notify-hub-switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg);
+  transition: transform 0.15s ease;
+}
+
+.notify-hub-switch > input:checked + .notify-hub-switch-track {
+  background: var(--accent);
+}
+
+.notify-hub-switch > input:checked + .notify-hub-switch-track::after {
+  transform: translateX(16px);
+}
+
+.notify-hub-switch > input:focus-visible + .notify-hub-switch-track {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.notify-hub-switch > input:disabled {
+  cursor: not-allowed;
+}
+
+.notify-hub-switch > input:disabled + .notify-hub-switch-track {
+  opacity: 0.55;
+}
+
+.notify-hub-topic-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 4px 10px;
+  margin: 6px 0;
+}
+
+.notify-hub-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.notify-hub-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 6px 0 2px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-field > input,
+.notify-hub-field > select {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.notify-hub-input:disabled {
+  color: var(--muted);
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.notify-hub-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+}
+
+.notify-hub-summary::-webkit-details-marker {
+  display: none;
+}
+
+.notify-hub-summary::before {
+  content: '▸';
+  color: var(--muted);
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.notify-hub-details[open] > .notify-hub-summary::before {
+  transform: rotate(90deg);
+}
+
+.notify-hub-savebar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 8px 0 4px;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.notify-hub-savebar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.notify-hub-savebar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.notify-hub-savebar .notify-hub-notice {
+  margin-top: 0;
+}
+
+.notify-hub-dirty {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}

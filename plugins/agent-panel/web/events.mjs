@@ -106,8 +106,15 @@ export function appendNotice(turn, text) {
   truncateItems(turn);
 }
 
-export function appendUserMessage(turn, text) {
-  turn.items.push({ key: nextKey(turn), kind: 'user', text: String(text == null ? '' : text) });
+export function appendUserMessage(turn, text, meta) {
+  const item = { key: nextKey(turn), kind: 'user', text: String(text == null ? '' : text) };
+  const extra = meta && typeof meta === 'object' ? meta : {};
+  if (extra.provider) item.provider = String(extra.provider);
+  if (extra.mode) item.mode = String(extra.mode);
+  if (extra.queued) item.queued = true;
+  if (extra.queueId) item.queueId = String(extra.queueId);
+  if (extra.steered) item.steered = true;
+  turn.items.push(item);
   truncateItems(turn);
 }
 
@@ -191,8 +198,21 @@ export function eventToView(event) {
         text: String(ev.text || ''),
         provider: String(ev.provider || ''),
         command: String(ev.command || ''),
+        mode: String(ev.mode || ''),
+        queued: Boolean(ev.queued),
+        queueId: String(ev.queueId || ''),
+        steered: Boolean(ev.steered),
         linkedContext: ev.linkedContext && typeof ev.linkedContext === 'object' ? ev.linkedContext : null,
         contextInjected: Boolean(ev.contextInjected),
+      };
+    case 'queue_updated':
+      return {
+        kind: 'queue_updated',
+        state: String(ev.state || ''),
+        queueId: String(ev.queueId || ''),
+        queueIds: Array.isArray(ev.queueIds) ? ev.queueIds.map(String) : [],
+        queueLength: Number.isFinite(ev.queueLength) ? ev.queueLength : 0,
+        reason: String(ev.reason || ''),
       };
     case 'plan_request':
       return {
@@ -298,11 +318,37 @@ export function applyNormalizedEvent(turn, event) {
       provider: String(ev.provider || ''),
       command: String(ev.command || ''),
       mode: String(ev.mode || ''),
+      queued: Boolean(ev.queued),
+      queueId: String(ev.queueId || ''),
+      steered: Boolean(ev.steered),
       linkedContext: ev.linkedContext && typeof ev.linkedContext === 'object' ? ev.linkedContext : null,
       contextInjected: Boolean(ev.contextInjected),
     };
     pushTurnItem(turn, item);
     return { kind: 'user_message', item };
+  }
+  if (type === 'queue_updated') {
+    const state = String(ev.state || '');
+    const ids = new Set(
+      (Array.isArray(ev.queueIds) ? ev.queueIds : []).map((id) => String(id || '')).filter(Boolean),
+    );
+    if (ev.queueId) ids.add(String(ev.queueId));
+    let updated = null;
+    turn.items.forEach((item) => {
+      if (!item || item.kind !== 'user' || !item.queueId || !ids.has(String(item.queueId))) return;
+      updated = item;
+      if (state === 'started') {
+        item.queued = false;
+        item.steered = false;
+      } else if (state === 'failed') {
+        item.queued = false;
+        item.queueFailed = true;
+      } else if (state === 'cleared') {
+        item.queued = false;
+        item.queueCancelled = true;
+      }
+    });
+    return { kind: 'queue_updated', item: updated };
   }
   if (type === 'text_delta') {
     const text = String(ev.text == null ? '' : ev.text);
@@ -770,23 +816,39 @@ function makeEl(doc, tag, className, text) {
 
 const STATUS_LABEL = { running: '运行中', done: '完成', error: '失败' };
 
+function toolIcon(name) {
+  const raw = String(name || '');
+  if (raw === 'Bash') return '$';
+  if (raw === 'Read') return '📄';
+  if (raw === 'Write' || raw === 'Edit' || raw === 'MultiEdit') return '✎';
+  if (raw === 'Grep' || raw === 'Glob') return '⌕';
+  return '🔧';
+}
+
+function toolBrief(item) {
+  const source = String(item.inputText || '').replace(/\s+/g, ' ').trim();
+  if (!source) return '';
+  return source.length > 60 ? `${source.slice(0, 60)}…` : source;
+}
+
 function renderToolCard(doc, item) {
-  const details = makeEl(doc, 'details', `agent-panel-tool agent-panel-tool-${item.status || 'running'}`);
-  details.dataset.apStatus = item.status || 'running';
-  if (item.status === 'running') details.setAttribute('open', '');
-  const summary = makeEl(
-    doc,
-    'summary',
-    'agent-panel-tool-head',
-    `工具 ${item.name || 'tool'} · ${STATUS_LABEL[item.status] || item.status || ''}`,
-  );
+  const status = item.status || 'running';
+  const details = makeEl(doc, 'details', `agent-panel-tool agent-panel-tool-${status}`);
+  details.dataset.apStatus = status;
+  if (status === 'running') details.setAttribute('open', '');
+  const summary = makeEl(doc, 'summary', 'agent-panel-tool-head');
+  summary.appendChild(makeEl(doc, 'span', 'agent-panel-tool-icon', toolIcon(item.name)));
+  summary.appendChild(makeEl(doc, 'span', 'agent-panel-tool-name', item.name || 'tool'));
+  summary.appendChild(makeEl(doc, 'span', 'agent-panel-tool-brief', toolBrief(item)));
+  const statusText = status === 'error' ? '✗' : (status === 'done' ? '✓' : '运行中…');
+  summary.appendChild(makeEl(doc, 'span', 'agent-panel-tool-status', statusText));
   details.appendChild(summary);
   if (item.inputText) {
     details.appendChild(makeEl(doc, 'div', 'agent-panel-meta', '输入 / 参数'));
     details.appendChild(makeEl(doc, 'pre', 'agent-panel-pre', item.inputText));
   }
   if (item.output) {
-    details.appendChild(makeEl(doc, 'div', 'agent-panel-meta', item.status === 'error' ? '错误输出' : '输出'));
+    details.appendChild(makeEl(doc, 'div', 'agent-panel-meta', status === 'error' ? '错误输出' : '输出'));
     details.appendChild(makeEl(doc, 'pre', 'agent-panel-pre', item.output));
   }
   return details;
@@ -800,7 +862,7 @@ function renderApprovalCard(doc, item) {
     doc,
     'div',
     'agent-panel-card-title',
-    `审批请求：${item.toolName || 'tool'}${item.provider ? `（${item.provider}）` : ''}`,
+    `需要审批 · ${item.toolName || 'tool'}${item.provider ? `（${item.provider}）` : ''}`,
   ));
   if (item.description) {
     card.appendChild(makeEl(doc, 'div', 'agent-panel-approval-desc', item.description));
@@ -848,7 +910,7 @@ function renderQuestionCard(doc, item, draft) {
     doc,
     'div',
     'agent-panel-card-title',
-    `需要回答${item.provider ? `（${item.provider}）` : ''}`,
+    `Agent 提问${item.provider ? `（${item.provider}）` : ''}`,
   ));
   const pending = item.state === 'pending';
   const questions = Array.isArray(item.questions) ? item.questions : [];
@@ -917,21 +979,51 @@ function clearChildren(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
+function isSafeLinkTarget(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v) return false;
+  if (v.startsWith('#')) return true;
+  if (v.startsWith('/')) return true;
+  if (v.startsWith('mailto:')) return true;
+  return v.startsWith('https:') || v.startsWith('http:');
+}
+
+function findInlineToken(source, from) {
+  let best = -1;
+  let kind = '';
+  const consider = (pos, k) => {
+    if (pos >= 0 && (best < 0 || pos < best)) {
+      best = pos;
+      kind = k;
+    }
+  };
+  consider(source.indexOf('`', from), 'code');
+  consider(source.indexOf('**', from), 'bold');
+  let cursor = from;
+  while (cursor < source.length) {
+    const open = source.indexOf('[', cursor);
+    if (open < 0) break;
+    const close = source.indexOf(']', open + 1);
+    if (close > open && source[close + 1] === '(') {
+      const end = source.indexOf(')', close + 2);
+      if (end > close) {
+        if (open > from && source[open - 1] === '!') consider(open - 1, 'image');
+        else consider(open, 'link');
+        break;
+      }
+    }
+    cursor = open + 1;
+  }
+  return { pos: best, kind };
+}
+
 function appendInline(doc, parent, text) {
   const source = String(text == null ? '' : text);
   let index = 0;
   while (index < source.length) {
-    const tick = source.indexOf('`', index);
-    const bold = source.indexOf('**', index);
-    let next = -1;
-    let kind = '';
-    if (tick >= 0 && (bold < 0 || tick < bold)) {
-      next = tick;
-      kind = 'code';
-    } else if (bold >= 0) {
-      next = bold;
-      kind = 'bold';
-    }
+    const token = findInlineToken(source, index);
+    const next = token.pos;
+    const kind = token.kind;
     if (next < 0) {
       const rest = source.slice(index);
       if (rest) parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-text', rest));
@@ -951,19 +1043,65 @@ function appendInline(doc, parent, text) {
       index = end + 1;
       continue;
     }
-    const end = source.indexOf('**', next + 2);
-    if (end < 0) {
-      parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-text', source.slice(next)));
-      break;
+    if (kind === 'bold') {
+      const end = source.indexOf('**', next + 2);
+      if (end < 0) {
+        parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-text', source.slice(next)));
+        break;
+      }
+      const strong = makeEl(doc, 'strong', 'agent-panel-md-strong');
+      appendInline(doc, strong, source.slice(next + 2, end));
+      parent.appendChild(strong);
+      index = end + 2;
+      continue;
     }
-    const strong = makeEl(doc, 'strong', 'agent-panel-md-strong');
-    appendInline(doc, strong, source.slice(next + 2, end));
-    parent.appendChild(strong);
-    index = end + 2;
+    if (kind === 'image' || kind === 'link') {
+      const labelStart = kind === 'image' ? next + 2 : next + 1;
+      const close = source.indexOf(']', labelStart);
+      const openParen = close >= 0 ? source.indexOf('(', close + 1) : -1;
+      const end = openParen >= 0 ? source.indexOf(')', openParen + 1) : -1;
+      if (close < 0 || openParen !== close + 1 || end < 0) {
+        parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-text', source.slice(next, next + 1)));
+        index = next + 1;
+        continue;
+      }
+      const label = source.slice(labelStart, close);
+      const target = source.slice(openParen + 1, end).trim();
+      if (kind === 'image') {
+        parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-img-alt', label ? `[图片: ${label}]` : '[图片]'));
+      } else if (isSafeLinkTarget(target)) {
+        const link = makeEl(doc, 'a', 'agent-panel-md-link', label || target);
+        link.setAttribute('href', target);
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        parent.appendChild(link);
+      } else {
+        parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-text', source.slice(next, end + 1)));
+      }
+      index = end + 1;
+      continue;
+    }
+    parent.appendChild(makeEl(doc, 'span', 'agent-panel-md-text', source.slice(next, next + 1)));
+    index = next + 1;
   }
 }
 
-/** 将文本以最小 markdown 规则渲染进容器（不解析 HTML；未知/恶意文本只作纯文本）。 */
+function splitTableRow(line) {
+  let text = String(line || '').trim();
+  if (text.startsWith('|')) text = text.slice(1);
+  if (text.endsWith('|')) text = text.slice(0, -1);
+  return text.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparator(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed.includes('|')) return false;
+  const cells = splitTableRow(trimmed);
+  if (!cells.length) return false;
+  return cells.every((cell) => /^:?-{1,}:?$/.test(cell));
+}
+
+/** 安全 markdown：标题 / 段落 / 链接 / 引用 / 表格 / 列表 / 分割线 / 代码块（含复制），全部 DOM API + textContent。 */
 export function renderMarkdown(doc, container, text) {
   if (!container || !doc || typeof doc.createElement !== 'function') return;
   clearChildren(container);
@@ -983,6 +1121,7 @@ export function renderMarkdown(doc, container, text) {
     const fence = line.match(/^\s*```(.*)$/);
     if (fence) {
       flushParagraph();
+      const lang = String(fence[1] || '').trim();
       index += 1;
       const codeLines = [];
       while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) {
@@ -990,9 +1129,75 @@ export function renderMarkdown(doc, container, text) {
         index += 1;
       }
       if (index < lines.length) index += 1;
+      const wrap = makeEl(doc, 'div', 'agent-panel-code-wrap');
       const pre = makeEl(doc, 'pre', 'agent-panel-pre agent-panel-code-block');
       pre.appendChild(makeEl(doc, 'code', 'agent-panel-code', codeLines.join('\n')));
-      container.appendChild(pre);
+      wrap.appendChild(pre);
+      const copyBtn = makeEl(doc, 'button', 'agent-panel-code-copy', lang || '复制');
+      copyBtn.type = 'button';
+      copyBtn.dataset.apCodeCopy = '';
+      copyBtn.title = '复制代码';
+      copyBtn.setAttribute('aria-label', '复制代码');
+      wrap.appendChild(copyBtn);
+      container.appendChild(wrap);
+      continue;
+    }
+    const heading = line.match(/^\s{0,3}(#{1,4})\s+(.*)$/);
+    if (heading) {
+      flushParagraph();
+      const level = heading[1].length;
+      const node = makeEl(doc, `h${level}`, `agent-panel-md-h agent-panel-md-h${level}`);
+      appendInline(doc, node, heading[2]);
+      container.appendChild(node);
+      index += 1;
+      continue;
+    }
+    if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushParagraph();
+      container.appendChild(makeEl(doc, 'hr', 'agent-panel-md-hr'));
+      index += 1;
+      continue;
+    }
+    if (/^\s{0,3}>\s?/.test(line)) {
+      flushParagraph();
+      const quoteLines = [];
+      while (index < lines.length && /^\s{0,3}>\s?/.test(lines[index])) {
+        quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ''));
+        index += 1;
+      }
+      const quote = makeEl(doc, 'blockquote', 'agent-panel-md-quote');
+      appendInline(doc, quote, quoteLines.join('\n'));
+      container.appendChild(quote);
+      continue;
+    }
+    if (line.includes('|') && index + 1 < lines.length && isTableSeparator(lines[index + 1])) {
+      flushParagraph();
+      const headers = splitTableRow(line);
+      const table = makeEl(doc, 'table', 'agent-panel-md-table');
+      const thead = makeEl(doc, 'thead', '');
+      const headRow = makeEl(doc, 'tr', '');
+      headers.forEach((cell) => {
+        const th = makeEl(doc, 'th', 'agent-panel-md-th');
+        appendInline(doc, th, cell);
+        headRow.appendChild(th);
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      const tbody = makeEl(doc, 'tbody', '');
+      index += 2;
+      while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+        const cells = splitTableRow(lines[index]);
+        const row = makeEl(doc, 'tr', '');
+        headers.forEach((_, cellIndex) => {
+          const td = makeEl(doc, 'td', 'agent-panel-md-td');
+          appendInline(doc, td, cells[cellIndex] || '');
+          row.appendChild(td);
+        });
+        tbody.appendChild(row);
+        index += 1;
+      }
+      table.appendChild(tbody);
+      container.appendChild(table);
       continue;
     }
     const listMatch = line.match(listPattern);
@@ -1024,19 +1229,21 @@ export function renderMarkdown(doc, container, text) {
 
 function renderUserNode(doc, item) {
   const node = makeEl(doc, 'div', 'agent-panel-msg agent-panel-msg-user');
-  const roleBits = ['你'];
-  if (item.command) roleBits.push(`命令 ${item.command}`);
-  if (item.mode === 'steer') roleBits.push('steer');
-  node.appendChild(makeEl(doc, 'div', 'agent-panel-msg-role', roleBits.join(' · ')));
+  const textEl = makeEl(doc, 'div', 'agent-panel-text', item.text || '');
+  node.appendChild(textEl);
   const metaBits = [];
+  if (item.command) metaBits.push(`命令 ${item.command}`);
+  if (item.steered) metaBits.push('插话');
+  else if (item.mode === 'steer' && !item.queued) metaBits.push('steer');
+  if (item.queued) metaBits.push('排队中');
+  else if (item.queueCancelled) metaBits.push('已取消排队');
+  else if (item.queueFailed) metaBits.push('排队发送失败');
   if (item.provider) metaBits.push(item.provider);
   if (item.contextInjected) metaBits.push('已注入界面上下文');
   else if (item.linkedContext) metaBits.push('附带界面上下文（未注入）');
   if (metaBits.length) {
     node.appendChild(makeEl(doc, 'div', 'agent-panel-meta agent-panel-msg-meta', metaBits.join(' · ')));
   }
-  const textEl = makeEl(doc, 'div', 'agent-panel-text', item.text || '');
-  node.appendChild(textEl);
   if (item.linkedContext && typeof item.linkedContext === 'object') {
     const details = makeEl(doc, 'details', 'agent-panel-linked-context');
     details.appendChild(makeEl(doc, 'summary', 'agent-panel-linked-context-head', '界面上下文（结构化）'));
@@ -1054,7 +1261,6 @@ function renderUserNode(doc, item) {
 
 function renderAssistantNode(doc, item) {
   const node = makeEl(doc, 'div', 'agent-panel-msg agent-panel-msg-assistant');
-  node.appendChild(makeEl(doc, 'div', 'agent-panel-msg-role', '助手'));
   const textEl = makeEl(doc, 'div', 'agent-panel-text');
   renderMarkdown(doc, textEl, item.text || '');
   node.appendChild(textEl);
@@ -1066,9 +1272,9 @@ function renderThinkingNode(doc, item) {
   const details = makeEl(doc, 'details', 'agent-panel-thinking');
   const summaryText = item.channel === 'plan' ? '计划过程（点击展开）' : '思考过程（点击展开）';
   details.appendChild(makeEl(doc, 'summary', 'agent-panel-thinking-head', summaryText));
-  const pre = makeEl(doc, 'pre', 'agent-panel-pre', item.text || '');
-  details.appendChild(pre);
-  details.__apPre = pre;
+  const body = makeEl(doc, 'div', 'agent-panel-thinking-body', item.text || '');
+  details.appendChild(body);
+  details.__apPre = body;
   return details;
 }
 
@@ -1082,7 +1288,7 @@ function renderPlanCard(doc, item) {
   card.dataset.apPlanCard = interactive ? (item.interactionId || '') : (item.itemId || '');
   card.dataset.apState = interactive ? (item.state || 'pending') : (item.final ? 'final' : 'streaming');
   const title = interactive
-    ? `计划审批：${item.toolName || 'ExitPlanMode'}${item.provider ? `（${item.provider}）` : ''}`
+    ? `计划待批准：${item.toolName || 'ExitPlanMode'}${item.provider ? `（${item.provider}）` : ''}`
     : `计划（只读）${item.provider ? `（${item.provider}）` : ''}`;
   card.appendChild(makeEl(doc, 'div', 'agent-panel-card-title', title));
   if (interactive && item.planFilePath) {
@@ -1093,7 +1299,9 @@ function renderPlanCard(doc, item) {
   }
   const bodyText = interactive ? (item.plan || '') : (item.text || '');
   if (bodyText) {
-    card.appendChild(makeEl(doc, 'pre', 'agent-panel-pre agent-panel-plan-body', bodyText));
+    const body = makeEl(doc, 'div', 'agent-panel-plan-body');
+    renderMarkdown(doc, body, bodyText);
+    card.appendChild(body);
   }
   if (interactive && item.inputText) {
     card.appendChild(makeEl(doc, 'div', 'agent-panel-meta', '输入 / 参数'));
@@ -1110,7 +1318,7 @@ function renderPlanCard(doc, item) {
     if (!pending) feedback.disabled = true;
     feedbackLabel.appendChild(feedback);
     card.appendChild(feedbackLabel);
-    const row = makeEl(doc, 'div', 'agent-panel-row');
+    const row = makeEl(doc, 'div', 'agent-panel-row agent-panel-plan-actions');
     planDecisionOptions(item.decisionOptions).forEach(({ decision, label }) => {
       const btn = makeEl(doc, 'button', 'agent-panel-btn', label);
       btn.type = 'button';
@@ -1208,6 +1416,8 @@ function itemSignature(item) {
     case 'user':
       return JSON.stringify([
         'user', item.text || '', item.provider || '', item.command || '', item.mode || '',
+        item.queued ? 1 : 0, item.queueId || '', item.steered ? 1 : 0,
+        item.queueCancelled ? 1 : 0, item.queueFailed ? 1 : 0,
         item.contextInjected ? 1 : 0,
         item.linkedContext && typeof item.linkedContext === 'object' ? item.linkedContext : null,
       ]);
@@ -1338,7 +1548,7 @@ export function renderEventItems(container, turn, doc, drafts) {
   if (!items.length) {
     container.__apRenderCache = [];
     clearChildren(container);
-    container.appendChild(makeEl(doc, 'div', 'agent-panel-empty', '暂无事件。选择 provider 后点击「开始会话」。'));
+    container.appendChild(makeEl(doc, 'div', 'agent-panel-empty', '还没有消息。点 ＋ 新建会话开始提问；之前聊过的会话可在 ☰ 历史会话里恢复。'));
     return;
   }
   const previous = Array.isArray(container.__apRenderCache) ? container.__apRenderCache : null;

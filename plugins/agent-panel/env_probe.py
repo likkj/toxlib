@@ -995,6 +995,174 @@ def probe_desktop_dsh(
     return {"found": False, "path": None, "version": None}
 
 
+def _winreg_query_value(winreg_mod: Any, root: Any, subkey: str, value_name: str) -> str:
+    try:
+        with winreg_mod.OpenKey(root, subkey) as key:
+            value, _kind = winreg_mod.QueryValueEx(key, value_name)
+        return str(value) if isinstance(value, (str, int)) and str(value).strip() else ""
+    except OSError:
+        return ""
+
+
+def _winreg_enum_subkeys(winreg_mod: Any, root: Any, subkey: str) -> list[str]:
+    names: list[str] = []
+    try:
+        with winreg_mod.OpenKey(root, subkey) as key:
+            index = 0
+            while True:
+                try:
+                    names.append(winreg_mod.EnumKey(key, index))
+                except OSError:
+                    break
+                index += 1
+    except OSError:
+        return []
+    return names
+
+
+def _read_cc_switch_registry_entries() -> list[dict[str, Any]]:
+    """只读读取 Windows 注册表：CC Switch 卸载项 + App Paths（不读配置/数据库）。"""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg  # type: ignore
+    except ImportError:
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        roots = [
+            ("HKCU", winreg.HKEY_CURRENT_USER),
+            ("HKLM", winreg.HKEY_LOCAL_MACHINE),
+        ]
+        uninstall_bases = (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        )
+        for root_name, root in roots:
+            for base in uninstall_bases:
+                for sub in _winreg_enum_subkeys(winreg, root, base):
+                    key_path = base + "\\" + sub
+                    display_name = _winreg_query_value(winreg, root, key_path, "DisplayName").strip()
+                    if not display_name:
+                        continue
+                    lowered = display_name.casefold()
+                    if not (lowered == "cc switch" or lowered.startswith("cc switch")):
+                        continue
+                    entries.append(
+                        {
+                            "source": "registry",
+                            "registry_root": root_name,
+                            "registry_key": key_path,
+                            "display_name": display_name,
+                            "display_version": _winreg_query_value(
+                                winreg, root, key_path, "DisplayVersion"
+                            ).strip(),
+                            "install_location": _winreg_query_value(
+                                winreg, root, key_path, "InstallLocation"
+                            ).strip(),
+                            "display_icon": _winreg_query_value(
+                                winreg, root, key_path, "DisplayIcon"
+                            ).strip(),
+                            "uninstall_string": _winreg_query_value(
+                                winreg, root, key_path, "UninstallString"
+                            ).strip(),
+                        }
+                    )
+        app_path_templates = (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\{exe}",
+        )
+        for root_name, root in roots:
+            for template in app_path_templates:
+                for exe_name in ("cc-switch.exe", "CC Switch.exe"):
+                    subkey = template.format(exe=exe_name)
+                    value = _winreg_query_value(winreg, root, subkey, "").strip()
+                    if not value:
+                        value = _winreg_query_value(winreg, root, subkey, "Path").strip()
+                    if value:
+                        entries.append(
+                            {
+                                "source": "app_paths",
+                                "registry_root": root_name,
+                                "registry_key": subkey,
+                                "path": value,
+                                "display_name": "CC Switch",
+                            }
+                        )
+    except Exception:  # noqa: BLE001 - 注册表读取失败不影响其它候选
+        return entries
+    return entries
+
+
+def _strip_registry_exe(raw: Any) -> Optional[Path]:
+    """解析注册表里的 DisplayIcon / UninstallString / App Paths 路径（去引号、参数与 ",0"）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end > 1:
+            text = text[1:end]
+    else:
+        match = re.match(r"([A-Za-z]:\\[^,]*?\.exe)(?:$|[\s,])", text, flags=re.I)
+        if match:
+            text = match.group(1)
+        else:
+            text = text.split(",", 1)[0].strip()
+    text = text.strip().strip('"')
+    if not text.lower().endswith(".exe"):
+        return None
+    return Path(text)
+
+
+def _cc_switch_registry_candidates(
+    entries: list[dict[str, Any]],
+) -> list[tuple[Path, str, Optional[str]]]:
+    """把注册表条目解析为 (exe 路径, source, 预取版本) 候选（不执行 GUI exe）。"""
+    out: list[tuple[Path, str, Optional[str]]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        source = "app_paths" if str(entry.get("source") or "") == "app_paths" else "registry"
+        display_name = str(entry.get("display_name") or "").strip().casefold()
+        if source == "registry" and display_name and not (
+            display_name == "cc switch" or display_name.startswith("cc switch")
+        ):
+            continue
+        version_raw = str(entry.get("display_version") or "").strip()
+        version = extract_version(version_raw) or (version_raw or None)
+        if source == "app_paths":
+            path = _strip_registry_exe(entry.get("path"))
+            if path and _is_file(path):
+                out.append((path, "app_paths", version))
+            continue
+        install_location = str(entry.get("install_location") or "").strip().strip('"')
+        found: Optional[Path] = None
+        if install_location:
+            base = Path(install_location)
+            for name in ("cc-switch.exe", "CC Switch.exe"):
+                cand = base / name
+                if _is_file(cand):
+                    found = cand
+                    break
+            if found is None and base.suffix.lower() == ".exe" and _is_file(base):
+                found = base
+        if found is None:
+            for field, allow_any in (("display_icon", True), ("uninstall_string", False)):
+                path = _strip_registry_exe(entry.get(field))
+                if not path or not _is_file(path):
+                    continue
+                lowered = path.name.casefold()
+                if "unins" in lowered:
+                    continue
+                if allow_any or "cc-switch" in lowered or "cc switch" in lowered:
+                    found = path
+                    break
+        if found is not None:
+            out.append((found, source, version))
+    return out
+
+
 def probe_cc_switch(
     platform: str,
     *,
@@ -1004,45 +1172,58 @@ def probe_cc_switch(
     localappdata: Optional[Path] = None,
     program_files: Optional[Path] = None,
     runner: Optional[Runner] = None,
+    registry_entries: Optional[list[dict[str, Any]]] = None,
+    read_registry: Optional[bool] = None,
 ) -> dict[str, Any]:
     """只读检测 CC Switch 本体是否安装（不启动、不改其数据，不读取 ~/.cc-switch）。
 
     候选：``CC_SWITCH_PATH`` 显式路径、PATH 中 ``cc-switch`` / ``CC Switch``、
-    Windows 常见安装目录、macOS Applications。版本号取 ``--version`` 输出或 app 的 plist；
-    读不到版本时保留 None，不伪造。
+    Windows 常见安装目录 + 只读注册表（Uninstall 的 DisplayName/InstallLocation/
+    DisplayIcon/UninstallString 与 App Paths）、macOS Applications。版本号优先取
+    注册表 ``DisplayVersion``（命中时不执行 GUI exe），否则取 ``--version`` 输出或
+    app 的 plist；读不到版本时保留 None，不伪造。
     """
     env_map = dict(os.environ if env is None else env)
     home_path = Path(home) if home is not None else Path(env_map.get("HOME") or env_map.get("USERPROFILE") or Path.home())
     local_path = Path(localappdata) if localappdata is not None else Path(env_map.get("LOCALAPPDATA") or (home_path / "AppData" / "Local"))
     program_path = Path(program_files) if program_files is not None else Path(env_map.get("ProgramFiles") or "C:/Program Files")
-    candidates: list[tuple[Path, str]] = []
+    candidates: list[tuple[Path, str, Optional[str]]] = []
     explicit = str(env_map.get("CC_SWITCH_PATH") or "").strip()
     if explicit:
-        candidates.append((Path(explicit).expanduser(), "configured"))
+        candidates.append((Path(explicit).expanduser(), "configured", None))
     path_var = env_map.get("PATH") or env_map.get("Path")
     for name in ("cc-switch", "cc-switch.exe", "CC Switch.exe", "cc-switch.cmd"):
         found = _which(name, path=path_var) if path_var else _which(name)
         if found:
-            candidates.append((Path(found), "path"))
+            candidates.append((Path(found), "path", None))
             break
     if platform == "win32":
         candidates.extend(
             [
-                (program_path / "CC Switch" / "CC Switch.exe", "install_dir"),
-                (program_path / "cc-switch" / "cc-switch.exe", "install_dir"),
-                (local_path / "Programs" / "CC Switch" / "CC Switch.exe", "install_dir"),
-                (local_path / "Programs" / "cc-switch" / "cc-switch.exe", "install_dir"),
+                (program_path / "CC Switch" / "CC Switch.exe", "install_dir", None),
+                (program_path / "cc-switch" / "cc-switch.exe", "install_dir", None),
+                (local_path / "Programs" / "CC Switch" / "CC Switch.exe", "install_dir", None),
+                (local_path / "Programs" / "cc-switch" / "cc-switch.exe", "install_dir", None),
             ]
         )
+        if registry_entries is not None:
+            entries = list(registry_entries)
+        else:
+            has_fs_overrides = any(
+                value is not None for value in (env, home, appdata, localappdata, program_files)
+            )
+            should_read = bool(read_registry) if read_registry is not None else (not has_fs_overrides)
+            entries = _read_cc_switch_registry_entries() if should_read else []
+        candidates.extend(_cc_switch_registry_candidates(entries))
     elif platform == "darwin":
         candidates.extend(
             [
-                (Path("/Applications/CC Switch.app"), "applications"),
-                (home_path / "Applications" / "CC Switch.app", "applications"),
+                (Path("/Applications/CC Switch.app"), "applications", None),
+                (home_path / "Applications" / "CC Switch.app", "applications", None),
             ]
         )
     seen: set[str] = set()
-    for path, source in candidates:
+    for path, source, pre_version in candidates:
         key = _norm(str(path))
         if key in seen:
             continue
@@ -1060,10 +1241,11 @@ def probe_cc_switch(
             }
         if not path.is_file():
             continue
-        version = None
-        code, out, err = _run(runner, _probe_argv(path, platform), timeout=5.0)
-        if code == 0:
-            version = extract_version(out) or extract_version(err) or None
+        version = pre_version
+        if not version:
+            code, out, err = _run(runner, _probe_argv(path, platform), timeout=5.0)
+            if code == 0:
+                version = extract_version(out) or extract_version(err) or None
         return {
             "found": True,
             "path": str(path),
@@ -1200,8 +1382,17 @@ def probe_environment(
     state_dir: Optional[Path] = None,
     runner: Optional[Runner] = None,
     configured_cli_paths: Optional[dict[str, str]] = None,
+    registry_entries: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """探测环境快照；默认 5s 内存缓存（传 ``fresh=True`` 或任意覆盖参数绕过缓存）。"""
+    """探测环境快照；默认 5s 内存缓存（传 ``fresh=True`` 或任意覆盖参数绕过缓存）。
+
+    传入文件系统/runner 覆盖参数时（测试/自定义环境）默认不读取本机 Windows 注册表；
+    真实探测（仅 configured_cli_paths / fresh 覆盖）才读取 CC Switch 注册表项。
+    """
+    explicit_fs_overrides = any(
+        value is not None
+        for value in (env, home, appdata, localappdata, program_files, state_dir, runner)
+    )
     is_default = all(
         value is None
         for value in (
@@ -1215,6 +1406,7 @@ def probe_environment(
             state_dir,
             runner,
             configured_cli_paths,
+            registry_entries,
         )
     )
     now = time.time()
@@ -1283,6 +1475,8 @@ def probe_environment(
         localappdata=local_path,
         program_files=program_path,
         runner=runner,
+        registry_entries=registry_entries,
+        read_registry=not explicit_fs_overrides,
     )
     snapshot = {
         "schemaVersion": 1,

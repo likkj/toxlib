@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import threading
 import time
 from pathlib import Path
@@ -28,7 +29,8 @@ from sessions import SessionError
 
 PLUGIN_ID = "agent-panel"
 CACHE_TTL_SECONDS = 300.0
-DISCOVERY_TIMEOUT_SECONDS = 20.0
+# 与 ClaudeClient.INIT_TIMEOUT_SECONDS（60s）对齐：wrapper/shim 多跳冷启动时留足握手时间
+DISCOVERY_TIMEOUT_SECONDS = 60.0
 
 _LOCK = threading.RLock()
 _CACHE: dict[str, dict[str, Any]] = {}
@@ -57,6 +59,35 @@ def _work_dir() -> Path:
     return root
 
 
+def _auto_cli_candidate_hint(
+    provider: str, snapshot: dict[str, Any], explicit_path: str = ""
+) -> str:
+    """给出与显式 cliPath 不同的自动检测候选提示（不擅自替换用户路径）。"""
+    cli = env_probe.cli_by_id(snapshot, provider) or {}
+    options = [
+        item
+        for item in (cli.get("candidates") or [])
+        if isinstance(item, dict) and item.get("path")
+    ]
+    if explicit_path:
+        explicit_norm = os.path.normcase(os.path.normpath(str(explicit_path)))
+        options = [
+            item
+            for item in options
+            if item.get("source") != "configured"
+            and os.path.normcase(os.path.normpath(str(item.get("path") or ""))) != explicit_norm
+        ]
+    if not options:
+        return ""
+    best = options[0]
+    version = f" v{best.get('version')}" if best.get("version") else ""
+    source = str(best.get("source") or "auto")
+    return (
+        f"自动检测到 {source}{version}（{best.get('path')}）；"
+        "可在设置页点击「清空并恢复自动检测」"
+    )
+
+
 def _resolve_cli(
     provider: str, cfg: dict[str, Any], snapshot: dict[str, Any]
 ) -> tuple[str, dict[str, Any]]:
@@ -64,10 +95,14 @@ def _resolve_cli(
     if explicit:
         path = Path(explicit).expanduser()
         if not path.is_file():
+            auto_hint = _auto_cli_candidate_hint(provider, snapshot, explicit)
+            hint = "在设置中改正 cliPath 或留空使用自动探测"
+            if auto_hint:
+                hint = f"{hint}；{auto_hint}"
             raise SessionError(
                 "E_CLI_NOT_FOUND",
                 f"配置的 {provider} cliPath 不存在：{explicit}",
-                hint="在设置中改正 cliPath 或留空使用自动探测",
+                hint=hint,
             )
         if provider == "dsh" and not str(explicit).lower().endswith((".js", ".mjs")):
             raise SessionError(
@@ -85,10 +120,14 @@ def _resolve_cli(
                 hint="在设置→安装中安装 @deepseek-ai/dsh@0.3.0-rc.4",
             )
         return str(cli["path"]), snapshot
+    auto_hint = _auto_cli_candidate_hint(provider, snapshot)
+    hint = "在设置页填写 cliPath，或到「安装与依赖」安装"
+    if auto_hint:
+        hint = f"{hint}；{auto_hint}"
     raise SessionError(
         "E_CLI_NOT_FOUND",
         f"未检测到 {provider} CLI，无法发现模型",
-        hint="在设置页填写 cliPath，或到「安装与依赖」安装",
+        hint=hint,
     )
 
 
@@ -251,7 +290,13 @@ def _discover_via_client(
             styles = list(getattr(client, "available_output_styles", []) or [])
         return models, styles
     except ClientError as exc:
-        raise SessionError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
+        hint = exc.hint
+        explicit = str(cfg.get("cliPath") or "").strip()
+        if explicit:
+            auto_hint = _auto_cli_candidate_hint(provider, snapshot, explicit)
+            if auto_hint:
+                hint = f"{hint}；{auto_hint}" if hint else auto_hint
+        raise SessionError(exc.code, exc.message, hint=hint, details=exc.details) from None
     finally:
         try:
             client.stop()

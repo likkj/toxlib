@@ -76,6 +76,7 @@ export const EVENT_TYPES = [
   'context',
   'compact_boundary',
   'compact_failed',
+  'queue_updated',
 ];
 
 let hostApi = null;
@@ -108,8 +109,10 @@ const ui = {
   startProject: '',
   startProvider: '',
   stopping: false,
+  interrupting: false,
   questionDrafts: {},
   sending: false,
+  sessionEventSeq: 0,
   abort: null,
   sse: null,
   sseSessionId: '',
@@ -132,12 +135,26 @@ const ui = {
   historyStatus: '',
   pendingEchoes: [],
   planFeedback: {},
+  tabs: [],
+  activeTabKey: '',
+  tabSeq: 0,
+  historyDrawerOpen: false,
+  modePopOpen: false,
+  modelPopOpen: false,
+  fitObserver: null,
+  inputResizeObserver: null,
 };
 
 function uiState() {
   if (!Array.isArray(ui.pendingEchoes)) ui.pendingEchoes = [];
   if (!ui.planFeedback || typeof ui.planFeedback !== 'object') ui.planFeedback = {};
   if (!(ui.seenTabIds instanceof Set)) ui.seenTabIds = new Set();
+  if (!Array.isArray(ui.tabs)) ui.tabs = [];
+  if (typeof ui.activeTabKey !== 'string') ui.activeTabKey = '';
+  if (!Number.isFinite(ui.tabSeq)) ui.tabSeq = 0;
+  if (typeof ui.historyDrawerOpen !== 'boolean') ui.historyDrawerOpen = false;
+  if (typeof ui.modePopOpen !== 'boolean') ui.modePopOpen = false;
+  if (typeof ui.modelPopOpen !== 'boolean') ui.modelPopOpen = false;
   return ui;
 }
 
@@ -289,6 +306,8 @@ function clearSessionScopedState(options = {}) {
   state.contextSeq += 1;
   state.contextDetail = 'summary';
   state.contextPanelOpen = false;
+  closeContextDialog();
+  state.interrupting = false;
   state.historyLoading = false;
   state.historyNextBefore = null;
   state.historyExhausted = false;
@@ -361,79 +380,88 @@ export function renderTab() {
   const providerOptions = PROVIDERS
     .map((provider) => `<option value="${escapeHtml(provider)}">${escapeHtml(PROVIDER_LABELS[provider])}</option>`)
     .join('');
-  return `<div class="agent-panel-root" data-ap-root>
-  <section class="agent-panel-card" aria-label="会话控制">
-    <div class="agent-panel-row agent-panel-row-between">
-      <h4 class="agent-panel-title">Agent</h4>
-      <button type="button" class="agent-panel-btn" data-ap-action="refresh-state">刷新状态</button>
+  return `<div class="agent-panel-root agent-panel-chat" data-ap-root>
+  <header class="agent-panel-chat-header">
+    <div class="agent-panel-chat-tabs" data-ap-tabs role="tablist" aria-label="会话标签"></div>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建会话" aria-label="新建会话">＋</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话">☰</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">↻</button>
+  </header>
+  <section class="agent-panel-sessions agent-panel-chat-drawer" data-ap-sessions hidden aria-label="历史会话">
+    <div class="agent-panel-chat-drawer-head">
+      <span class="agent-panel-card-title">历史会话（<span class="agent-panel-meta" data-ap-session-count>0</span>）</span>
+      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="关闭" aria-label="关闭历史会话">✕</button>
     </div>
-    <div class="agent-panel-meta" data-ap-project></div>
-    <div class="agent-panel-meta" data-ap-env></div>
+    <div class="agent-panel-sessions-list" data-ap-sessions-list></div>
+  </section>
+  <div class="agent-panel-chat-banner">
     <div class="agent-panel-warn" data-ap-unconfigured hidden></div>
     <div class="agent-panel-warn agent-panel-model-warning" data-ap-model-warning hidden></div>
-    <div class="agent-panel-row">
+    <div class="agent-panel-meta agent-panel-chat-project" data-ap-project></div>
+    <div class="agent-panel-meta agent-panel-chat-env" data-ap-env></div>
+  </div>
+  <main class="agent-panel-chat-main">
+    <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息"></section>
+    <div class="agent-panel-row agent-panel-history-bar">
+      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="history-earlier" disabled>加载更早历史</button>
+      <span class="agent-panel-meta" data-ap-history-status></span>
+    </div>
+  </main>
+  <footer class="agent-panel-chat-footer">
+    <div class="agent-panel-chip" data-ap-chip data-ap-mode="auto" hidden></div>
+    <div class="agent-panel-chat-popover" data-ap-mode-popover data-ap-popover hidden>
+      <div class="agent-panel-chat-pop-title">权限模式 · Shift+Tab 切换</div>
+      <div class="agent-panel-chat-mode-list" data-ap-permission-list></div>
+      <div class="agent-panel-meta">切换后对新会话生效；当前会话权限由启动时确定。</div>
+    </div>
+    <div class="agent-panel-chat-popover" data-ap-model-popover data-ap-popover hidden>
+      <div class="agent-panel-chat-pop-title">PROVIDER / 模型 / 推理强度</div>
       <label class="agent-panel-field">Provider
         <select class="agent-panel-input" data-ap-provider>${providerOptions}</select>
       </label>
       <label class="agent-panel-field">模型
         <select class="agent-panel-input" data-ap-model></select>
       </label>
-    </div>
-    <div class="agent-panel-row">
       <label class="agent-panel-field">推理强度
         <select class="agent-panel-input" data-ap-effort></select>
       </label>
-      <label class="agent-panel-field">权限模式
-        <select class="agent-panel-input" data-ap-permission></select>
-      </label>
+      <div class="agent-panel-meta">这些选择用于下一个新建标签；已有会话保持启动时的配置。</div>
     </div>
-    <div class="agent-panel-row">
-      <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-action="start">开始会话</button>
-      <button type="button" class="agent-panel-btn agent-panel-btn-danger" data-ap-action="stop" disabled>停止会话</button>
-      <span class="agent-panel-badge" data-ap-status data-state="idle">未开始</span>
+    <div class="agent-panel-chat-composer-bar">
+      <span class="agent-panel-dot" data-ap-dot data-state="idle" aria-hidden="true"></span>
+      <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
+      <span class="agent-panel-chat-spacer"></span>
+      <button type="button" class="agent-panel-chat-chip-btn agent-panel-context-trigger" data-ap-action="open-context" aria-haspopup="dialog" aria-label="上下文用量" title="上下文用量">
+        <svg class="agent-panel-context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" data-ap-context-ring data-state="empty">
+          <circle class="agent-panel-context-ring-bg" cx="8" cy="8" r="7"></circle>
+          <circle class="agent-panel-context-ring-fg" cx="8" cy="8" r="7" data-ap-context-ring-fg transform="rotate(-90 8 8)"></circle>
+        </svg>
+        <span class="agent-panel-meta" data-ap-context-metric>—</span>
+      </button>
+      <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="toggle-mode-pop" data-ap-mode-chip aria-expanded="false" title="权限模式（Shift+Tab 切换）">auto</button>
+      <button type="button" class="agent-panel-chat-chip-btn agent-panel-chat-model-btn" data-ap-action="toggle-model-pop" aria-expanded="false" title="模型与推理强度">
+        <span class="agent-panel-chat-star">✳</span>
+        <span class="agent-panel-chat-model-label" data-ap-model-label>默认模型</span>
+        <span class="agent-panel-chat-effort-chip" data-ap-effort-label hidden></span>
+      </button>
     </div>
-  </section>
-  <section class="agent-panel-card agent-panel-sessions" data-ap-sessions aria-label="历史会话">
-    <div class="agent-panel-row agent-panel-row-between">
-      <h4 class="agent-panel-title">历史会话（<span class="agent-panel-meta" data-ap-session-count>0</span>）</h4>
-    </div>
-    <div class="agent-panel-sessions-list" data-ap-sessions-list></div>
-  </section>
-  <details class="agent-panel-card agent-panel-context" data-ap-context-panel>
-    <summary class="agent-panel-context-head">
-      <span class="agent-panel-card-title">上下文用量</span>
-      <span class="agent-panel-meta" data-ap-context-metric>—</span>
-    </summary>
-    <div class="agent-panel-context-body">
-      <div class="agent-panel-row">
-        <button type="button" class="agent-panel-btn" data-ap-action="context-refresh" data-ap-context-detail="summary">刷新（summary）</button>
-        <button type="button" class="agent-panel-btn" data-ap-action="context-refresh" data-ap-context-detail="full">刷新（full）</button>
+    <div class="agent-panel-chat-composer-input">
+      <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送）" title="问点什么…（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）"></textarea>
+      <div class="agent-panel-chat-actions">
+        <button type="button" class="agent-panel-btn agent-panel-chat-stop-btn" data-ap-action="stop" hidden>停止</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-primary agent-panel-chat-send-btn" data-ap-action="send" disabled>发送</button>
       </div>
-      <div class="agent-panel-context-content" data-ap-context-content></div>
     </div>
-  </details>
-  <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="事件流"></section>
-  <div class="agent-panel-row agent-panel-history-bar">
-    <button type="button" class="agent-panel-btn" data-ap-action="history-earlier" disabled>加载更早历史</button>
-    <span class="agent-panel-meta" data-ap-history-status></span>
-  </div>
-  <section class="agent-panel-card" aria-label="消息输入">
-    <div class="agent-panel-chip" data-ap-chip data-ap-mode="auto" hidden></div>
-    <label class="agent-panel-field">消息
-      <textarea class="agent-panel-input agent-panel-textarea" data-ap-input rows="3" placeholder="输入消息：Ctrl/⌘+Enter 发送，Enter 换行"></textarea>
-    </label>
+    <div class="agent-panel-notice" data-ap-notice role="status" aria-live="polite" hidden></div>
+  </footer>
+  <dialog class="dialog agent-panel-context-dialog" data-ap-context-panel aria-label="上下文用量">
+    <h2 class="agent-panel-context-dialog-title">上下文用量</h2>
     <div class="agent-panel-row">
-      <label class="agent-panel-field">发送方式
-        <select class="agent-panel-input" data-ap-mode>
-          <option value="queue">queue（排队）</option>
-          <option value="steer">steer（插话 / 引导）</option>
-        </select>
-      </label>
-      <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-action="send" disabled>发送</button>
-      <button type="button" class="agent-panel-btn" data-ap-action="steer" disabled>Steer 插话</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="summary">刷新（summary）</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="full">刷新（full）</button>
     </div>
-    <div class="agent-panel-notice" data-ap-notice role="status" aria-live="polite"></div>
-  </section>
+    <div class="agent-panel-context-content" data-ap-context-content></div>
+  </dialog>
 </div>`;
 }
 
@@ -493,6 +521,486 @@ function unconfiguredHint(provider) {
     }
   }
   return hints.join(' ');
+}
+
+/* ---------------- 会话标签页（内存态：新建即会话 / 切换 / 关闭停止） ---------------- */
+
+const TAB_STATE_FIELDS = [
+  'sessionId',
+  'session',
+  'models',
+  'status',
+  'turn',
+  'questionDrafts',
+  'contextUsage',
+  'contextDetail',
+  'contextLoading',
+  'contextError',
+  'contextSeq',
+  'contextPanelOpen',
+  'interrupting',
+  'historyLoading',
+  'historyNextBefore',
+  'historyExhausted',
+  'historyStatus',
+  'pendingEchoes',
+  'planFeedback',
+  'linkedContextMode',
+  'linkedContext',
+  'lastActiveTabId',
+];
+
+function shortProviderLabel(provider) {
+  if (provider === 'claude') return 'Claude';
+  if (provider === 'codex') return 'Codex';
+  if (provider === 'dsh') return 'dsh';
+  return PROVIDER_LABELS[provider] || String(provider || '');
+}
+
+function permissionModeLabel(provider, value) {
+  const item = (PERMISSION_MODES[provider] || []).find((mode) => mode.value === value);
+  if (!item) return String(value || '');
+  return String(item.label || item.value).split('（')[0];
+}
+
+function permissionModeDesc(provider, value) {
+  const item = (PERMISSION_MODES[provider] || []).find((mode) => mode.value === value);
+  if (!item) return '';
+  const label = String(item.label || '');
+  const idx = label.indexOf('（');
+  if (idx < 0) return '';
+  return label.slice(idx).replace(/^（/, '').replace(/）$/, '');
+}
+
+function clearActiveForTab() {
+  const state = uiState();
+  state.sessionId = '';
+  state.session = null;
+  state.models = [];
+  state.status = '';
+  resetTurnState(state.turn);
+  clearQuestionDrafts();
+  state.contextUsage = null;
+  state.contextDetail = 'summary';
+  state.contextLoading = false;
+  state.contextError = '';
+  state.contextSeq += 1;
+  state.contextPanelOpen = false;
+  closeContextDialog();
+  state.interrupting = false;
+  state.historyLoading = false;
+  state.historyNextBefore = null;
+  state.historyExhausted = false;
+  state.historyStatus = '';
+  state.pendingEchoes = [];
+  state.planFeedback = {};
+  resetLinkedContextAuto();
+}
+
+function snapshotActiveState() {
+  const snap = {};
+  TAB_STATE_FIELDS.forEach((key) => { snap[key] = ui[key]; });
+  snap.questionDrafts = { ...(ui.questionDrafts || {}) };
+  snap.planFeedback = { ...(ui.planFeedback || {}) };
+  snap.pendingEchoes = Array.isArray(ui.pendingEchoes) ? ui.pendingEchoes.slice() : [];
+  // 迁移 turn 引用，避免随后清理/重置活跃状态时改写快照里的对话记录
+  ui.turn = createTurnState();
+  return snap;
+}
+
+function applyTabSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  TAB_STATE_FIELDS.forEach((key) => {
+    if (Object.prototype.hasOwnProperty.call(snap, key)) ui[key] = snap[key];
+  });
+  if (!ui.turn) ui.turn = createTurnState();
+  if (!ui.questionDrafts || typeof ui.questionDrafts !== 'object') ui.questionDrafts = {};
+  if (!ui.planFeedback || typeof ui.planFeedback !== 'object') ui.planFeedback = {};
+  if (!Array.isArray(ui.pendingEchoes)) ui.pendingEchoes = [];
+  if (!ui.contextDetail) ui.contextDetail = 'summary';
+}
+
+function createTabRecord(provider, title) {
+  const state = uiState();
+  state.tabSeq += 1;
+  return {
+    key: `ap-tab-${state.tabSeq}`,
+    title: String(title || '新会话'),
+    provider: PROVIDERS.includes(provider) ? provider : 'claude',
+    status: 'idle',
+    sessionId: '',
+    snapshot: null,
+  };
+}
+
+function syncActiveTabRecord() {
+  const state = uiState();
+  const tab = state.tabs.find((item) => item.key === state.activeTabKey);
+  if (!tab) return;
+  tab.sessionId = state.sessionId || '';
+  tab.provider = PROVIDERS.includes(state.provider) ? state.provider : tab.provider;
+  tab.status = state.starting ? 'starting' : (state.status || '');
+  if (state.session && state.session.title) tab.title = String(state.session.title);
+}
+
+function restoreTabRecord(tab) {
+  const state = uiState();
+  if (!tab) return;
+  state.provider = PROVIDERS.includes(tab.provider) ? tab.provider : state.provider;
+  if (tab.snapshot && typeof tab.snapshot === 'object') {
+    applyTabSnapshot(tab.snapshot);
+  } else {
+    clearActiveForTab();
+  }
+  if (!state.sessionId && tab.sessionId) state.sessionId = tab.sessionId;
+  state.starting = false;
+  state.stopping = false;
+  state.busy = false;
+  state.sending = false;
+  state.interrupting = false;
+}
+
+function ensureActiveStream() {
+  const state = uiState();
+  if (state.sessionId && !state.sse && state.status !== 'stopped' && state.status !== 'error') {
+    openEventStream(state.sessionId);
+  }
+  if (state.sessionId && capabilityEnabled('context') && !state.contextUsage && !state.contextLoading) {
+    loadContextForSession(state.contextDetail || 'summary');
+  }
+}
+
+function newSessionTab() {
+  const state = uiState();
+  if (state.starting || state.stopping || state.sending) {
+    setNotice('当前会话正在启动/停止/发送，请稍候再新建会话。', false);
+    paint();
+    return;
+  }
+  const project = currentProject();
+  if (!project) {
+    setNotice('请先打开项目（welcome / 未打开项目时无法开始会话）。', true);
+    paint();
+    return;
+  }
+  if (!PROVIDERS.includes(state.provider)) {
+    const def = currentSettings().ui && currentSettings().ui.defaultProvider;
+    state.provider = PROVIDERS.includes(def) ? def : 'claude';
+  }
+  if (providerSettingsOf(currentSettings(), state.provider).enabled === false) {
+    setNotice(`${PROVIDER_LABELS[state.provider] || state.provider} 已在设置中停用，请先在「Agent 面板设置」启用后再新建会话。`, true);
+    paint();
+    return;
+  }
+  const current = state.tabs.find((item) => item.key === state.activeTabKey);
+  if (current) {
+    current.sessionId = state.sessionId || '';
+    current.provider = state.provider || current.provider;
+    current.status = state.status || '';
+    if (state.session && state.session.title) current.title = String(state.session.title);
+    current.snapshot = snapshotActiveState();
+  }
+  closeEventStream();
+  const tab = createTabRecord(state.provider, '新会话');
+  state.tabs.push(tab);
+  state.activeTabKey = tab.key;
+  state.historyDrawerOpen = false;
+  state.modePopOpen = false;
+  state.modelPopOpen = false;
+  clearActiveForTab();
+  paint();
+  startSession({ provider: state.provider, skipLinkedContext: true });
+}
+
+function switchSessionTab(key) {
+  const state = uiState();
+  if (state.starting || state.stopping || state.sending) {
+    setNotice('当前会话正在启动/停止/发送，请稍候再切换标签。', false);
+    paint();
+    return;
+  }
+  const target = state.tabs.find((item) => item.key === key);
+  if (!target || key === state.activeTabKey) return;
+  const current = state.tabs.find((item) => item.key === state.activeTabKey);
+  if (current) {
+    current.sessionId = state.sessionId || '';
+    current.provider = state.provider || current.provider;
+    current.status = state.status || '';
+    if (state.session && state.session.title) current.title = String(state.session.title);
+    current.snapshot = snapshotActiveState();
+  }
+  closeEventStream();
+  state.activeTabKey = target.key;
+  state.modePopOpen = false;
+  state.modelPopOpen = false;
+  state.historyDrawerOpen = false;
+  restoreTabRecord(target);
+  paint();
+  autosizeComposer(findTabRoot());
+  ensureActiveStream();
+}
+
+async function closeSessionTab(key) {
+  const state = uiState();
+  if (state.starting || state.stopping || state.sending) {
+    setNotice('当前会话正在启动/停止/发送，请稍候再关闭标签。', false);
+    paint();
+    return;
+  }
+  const index = state.tabs.findIndex((item) => item.key === key);
+  if (index < 0) return;
+  const record = state.tabs[index];
+  if (key === state.activeTabKey) {
+    const sid = state.sessionId || record.sessionId || '';
+    closeEventStream();
+    if (sid) {
+      state.stopping = true;
+      paint();
+      await postSessionStop(sid);
+      state.stopping = false;
+      state.busy = false;
+    }
+    state.tabs.splice(index, 1);
+    const next = state.tabs[Math.min(index, state.tabs.length - 1)] || null;
+    if (next) {
+      state.activeTabKey = next.key;
+      restoreTabRecord(next);
+      paint();
+      autosizeComposer(findTabRoot());
+      ensureActiveStream();
+    } else {
+      state.activeTabKey = '';
+      stopCheckTimer();
+      clearActiveForTab();
+      state.notice = '';
+      state.noticeError = false;
+      paint();
+      autosizeComposer(findTabRoot());
+    }
+    return;
+  }
+  const sid = record.sessionId || (record.snapshot && record.snapshot.sessionId) || '';
+  state.tabs.splice(index, 1);
+  if (sid) await postSessionStop(sid);
+  paint();
+}
+
+function stopInactiveTabSessions() {
+  const state = uiState();
+  const ids = [];
+  state.tabs.forEach((tab) => {
+    if (tab.key === state.activeTabKey) return;
+    const sid = tab.sessionId || (tab.snapshot && tab.snapshot.sessionId) || '';
+    if (sid) ids.push(sid);
+    tab.sessionId = '';
+    tab.status = 'stopped';
+    if (tab.snapshot) {
+      tab.snapshot.sessionId = '';
+      tab.snapshot.status = 'stopped';
+    }
+  });
+  ids.forEach((sid) => { postSessionStop(sid); });
+}
+
+function paintTabs(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const box = root.querySelector('[data-ap-tabs]');
+  if (!box) return;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return;
+  const sig = JSON.stringify([
+    ui.activeTabKey,
+    ui.tabs.map((tab) => [tab.key, tab.title, tab.status, tab.sessionId ? 1 : 0, tab.provider]),
+  ]);
+  if (box.__apTabsSig === sig) return;
+  box.__apTabsSig = sig;
+  clearNode(box);
+  ui.tabs.forEach((tab) => {
+    const active = tab.key === ui.activeTabKey;
+    const running = tab.status === 'running' || tab.status === 'starting';
+    const wrap = makeNode(doc, 'div', `agent-panel-chat-tab${active ? ' on' : ''}${running ? ' running' : ''}`);
+    const mainBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-btn');
+    mainBtn.type = 'button';
+    mainBtn.dataset.apTab = tab.key;
+    mainBtn.setAttribute('role', 'tab');
+    mainBtn.setAttribute('aria-selected', active ? 'true' : 'false');
+    mainBtn.title = tab.title || '新会话';
+    mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-dot'));
+    mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-title', tab.title || '新会话'));
+    const closeBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-x', '×');
+    closeBtn.type = 'button';
+    closeBtn.dataset.apTabClose = tab.key;
+    closeBtn.title = '关闭标签（停止并清理该会话）';
+    closeBtn.setAttribute('aria-label', `关闭标签 ${tab.title || '新会话'}`);
+    wrap.appendChild(mainBtn);
+    wrap.appendChild(closeBtn);
+    box.appendChild(wrap);
+  });
+}
+
+function paintPermissionList(root, provider, selection) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const box = root.querySelector('[data-ap-permission-list]');
+  if (!box) return;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return;
+  const modes = PERMISSION_MODES[provider] || [];
+  const sig = JSON.stringify([provider, selection.permissionMode, modes]);
+  if (box.__apPermSig === sig) return;
+  box.__apPermSig = sig;
+  clearNode(box);
+  modes.forEach((mode) => {
+    const on = mode.value === selection.permissionMode;
+    const row = makeNode(doc, 'button', `agent-panel-chat-mode-row${on ? ' on' : ''}`);
+    row.type = 'button';
+    row.dataset.apPermissionOption = mode.value;
+    row.setAttribute('aria-pressed', on ? 'true' : 'false');
+    row.appendChild(makeNode(doc, 'span', 'agent-panel-chat-mode-name', permissionModeLabel(provider, mode.value)));
+    const desc = permissionModeDesc(provider, mode.value);
+    if (desc) row.appendChild(makeNode(doc, 'span', 'agent-panel-chat-mode-desc', desc));
+    const check = makeNode(doc, 'span', 'agent-panel-chat-mode-check', on ? '✓' : '');
+    row.appendChild(check);
+    box.appendChild(row);
+  });
+}
+
+function cyclePermissionMode() {
+  const provider = ui.provider;
+  const modes = PERMISSION_MODES[provider] || [];
+  if (!modes.length) return;
+  const selection = selectionFor(provider);
+  const idx = modes.findIndex((item) => item.value === selection.permissionMode);
+  const next = modes[(idx + 1) % modes.length];
+  if (!next) return;
+  ui.touched[provider] = true;
+  selection.permissionMode = next.value;
+  ui.modePopOpen = false;
+  paint();
+}
+
+function autosizeInput(input, options = {}) {
+  if (!input || !input.style) return;
+  const MIN_H = 44;
+  const MAX_H = 160;
+  try {
+    input.__apAutoSizing = true;
+    const value = String(input.value == null ? '' : input.value);
+    const reset = options.reset === true || !value.trim();
+    if (reset) input.__apManualHeight = 0;
+    const manual = Number(input.__apManualHeight) || 0;
+    input.style.height = 'auto';
+    const measured = Number(input.scrollHeight) || 0;
+    let target;
+    if (!value.trim()) {
+      target = MIN_H;
+    } else {
+      const natural = measured > 0 ? measured : MIN_H;
+      target = Math.max(MIN_H, Math.min(MAX_H, natural));
+      if (manual > 0) target = Math.max(target, Math.min(MAX_H, Math.max(MIN_H, manual)));
+    }
+    input.style.height = `${target}px`;
+    input.__apAutoHeight = target;
+  } catch (_) {
+    /* ignore */
+  } finally {
+    if (input) input.__apAutoSizing = false;
+  }
+}
+
+function observeComposerResize(root) {
+  if (ui.inputResizeObserver) {
+    try { ui.inputResizeObserver.disconnect(); } catch (_) { /* ignore */ }
+    ui.inputResizeObserver = null;
+  }
+  if (typeof ResizeObserver !== 'function' || !root || typeof root.querySelector !== 'function') return;
+  const input = root.querySelector('[data-ap-input]');
+  if (!input) return;
+  try {
+    ui.inputResizeObserver = new ResizeObserver(() => {
+      if (input.__apAutoSizing) return;
+      const current = Number(input.offsetHeight || input.clientHeight || 0);
+      const auto = Number(input.__apAutoHeight || 0);
+      if (current > 0 && auto > 0 && Math.abs(current - auto) >= 2) {
+        input.__apManualHeight = current;
+      }
+    });
+    ui.inputResizeObserver.observe(input);
+  } catch (_) {
+    ui.inputResizeObserver = null;
+  }
+}
+
+function autosizeComposer(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const input = root.querySelector('[data-ap-input]');
+  if (input) autosizeInput(input);
+}
+
+function copyCodeBlock(button) {
+  const wrap = button && typeof button.closest === 'function' ? button.closest('.agent-panel-code-wrap') : null;
+  const code = wrap && typeof wrap.querySelector === 'function' ? wrap.querySelector('code') : null;
+  const text = code ? String(code.textContent || '') : '';
+  if (!text) return;
+  const restore = () => {
+    setTimeout(() => {
+      button.textContent = button.dataset.apCopyLabel || '复制';
+    }, 1200);
+  };
+  if (!button.dataset.apCopyLabel) button.dataset.apCopyLabel = String(button.textContent || '复制');
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(() => {
+        button.textContent = '已复制';
+        restore();
+      }).catch(() => {});
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function fitRootHeight(root) {
+  if (!root || !root.style || typeof root.closest !== 'function') return;
+  let body = null;
+  try {
+    body = root.closest('.right-panel-body');
+  } catch (_) {
+    body = null;
+  }
+  if (!body) return;
+  const height = Number(body.clientHeight);
+  if (!Number.isFinite(height) || height <= 0) return;
+  // 抵消宿主 .right-panel-body 的 padding: 6px 10px；负 margin 让根节点铺满整个右栏且不撑出外层滚动条。
+  root.style.marginTop = '-6px';
+  root.style.marginLeft = '-10px';
+  root.style.marginRight = '-10px';
+  root.style.marginBottom = '-12px';
+  root.style.width = '';
+  root.style.height = `${height}px`;
+  root.dataset.apFit = 'measured';
+}
+
+function setupRootFit(root, signal) {
+  if (!root) return;
+  fitRootHeight(root);
+  if (typeof ResizeObserver === 'function') {
+    let body = null;
+    try {
+      body = typeof root.closest === 'function' ? root.closest('.right-panel-body') : null;
+    } catch (_) {
+      body = null;
+    }
+    if (body) {
+      if (ui.fitObserver) {
+        try { ui.fitObserver.disconnect(); } catch (_) { /* ignore */ }
+      }
+      ui.fitObserver = new ResizeObserver(() => fitRootHeight(root));
+      ui.fitObserver.observe(body);
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && signal) {
+    window.addEventListener('resize', () => fitRootHeight(root), { signal });
+  }
 }
 
 /* ---------------- 渲染：chip / 上下文面板 / 会话列表 / 历史 ---------------- */
@@ -568,6 +1076,7 @@ function paintLinkedContextChip(root) {
 function renderContextContent(doc, content, usage) {
   clearNode(content);
   if (!doc || !usage || typeof usage !== 'object') return;
+  const isNum = (value) => typeof value === 'number' && Number.isFinite(value);
   const appendKv = (label, value) => {
     if (value === undefined || value === null || value === '') return;
     const row = makeNode(doc, 'div', 'agent-panel-kv');
@@ -575,12 +1084,17 @@ function renderContextContent(doc, content, usage) {
     row.appendChild(makeNode(doc, 'span', 'agent-panel-kv-value', String(value)));
     content.appendChild(row);
   };
+  const appendSection = (title, render) => {
+    content.appendChild(makeNode(doc, 'div', 'agent-panel-section-title', title));
+    render();
+  };
   const appendList = (title, lines) => {
     if (!Array.isArray(lines) || !lines.length) return;
-    content.appendChild(makeNode(doc, 'div', 'agent-panel-section-title', title));
-    const box = makeNode(doc, 'div', 'agent-panel-context-list');
-    lines.forEach((line) => box.appendChild(makeNode(doc, 'div', 'agent-panel-context-item', line)));
-    content.appendChild(box);
+    appendSection(title, () => {
+      const box = makeNode(doc, 'div', 'agent-panel-context-list');
+      lines.forEach((line) => box.appendChild(makeNode(doc, 'div', 'agent-panel-context-item', line)));
+      content.appendChild(box);
+    });
   };
   const appendNotes = () => {
     if (!Array.isArray(usage.notes) || !usage.notes.length) return;
@@ -593,107 +1107,228 @@ function renderContextContent(doc, content, usage) {
       doc, 'div', 'agent-panel-warn agent-panel-context-unavailable',
       '当前拿不到可靠用量（不显示伪造的 0%）。',
     ));
-    appendKv('来源', usage.source);
-    appendKv('模型', usage.model);
+    appendKv('模型', String(usage.model || '—'));
     appendNotes();
     return;
   }
-  appendKv('模型', usage.model);
-  const tokensText = (typeof usage.usedTokens === 'number' || typeof usage.maxTokens === 'number')
-    ? `${typeof usage.usedTokens === 'number' ? usage.usedTokens : '?'} / ${typeof usage.maxTokens === 'number' ? usage.maxTokens : '?'} tokens`
-    : '';
-  appendKv('已用 / 上限', tokensText);
-  if (typeof usage.percentage === 'number') {
-    appendKv('百分比', `${usage.percentage}%${usage.exact === false ? '（估算/近似）' : '（精确）'}`);
-  } else {
-    appendKv('百分比', usage.exact === false ? '不可得（估算口径）' : '不可得');
+  appendKv('模型', String(usage.model || '—'));
+  const used = isNum(usage.usedTokens) ? usage.usedTokens : null;
+  const max = isNum(usage.maxTokens) ? usage.maxTokens : null;
+  appendKv('已用 / 上限', `${used == null ? '—' : used} / ${max == null ? '—' : max} tokens`);
+  let pct = null;
+  let approx = usage.exact === false;
+  if (isNum(usage.percentage)) {
+    pct = usage.percentage;
+  } else if (used != null && max != null && max > 0) {
+    pct = (used / max) * 100;
+    approx = true;
   }
-  if (typeof usage.freeTokens === 'number') appendKv('剩余', `${usage.freeTokens} tokens`);
-  appendKv('精确度', usage.exact === true ? 'exact=true（精确）' : 'exact=false（估算/近似）');
-  appendKv('来源', usage.source);
+  const hasFinitePercentage = isNum(usage.percentage);
+  if (pct == null) {
+    appendKv('百分比', '—');
+  } else {
+    const clamped = Math.max(0, Math.min(100, pct));
+    const rounded = Math.round(clamped);
+    appendKv('百分比', `${approx ? '≈' : ''}${rounded}%${approx ? '（估算）' : '（精确）'}`);
+    if (hasFinitePercentage) {
+      const bar = makeNode(doc, 'div', 'agent-panel-context-progress');
+      bar.dataset.apContextProgress = '';
+      bar.setAttribute('role', 'progressbar');
+      bar.setAttribute('aria-valuemin', '0');
+      bar.setAttribute('aria-valuemax', '100');
+      bar.setAttribute('aria-valuenow', String(rounded));
+      const fill = makeNode(doc, 'div', 'agent-panel-context-progress-fill');
+      fill.style.width = `${clamped}%`;
+      bar.appendChild(fill);
+      content.appendChild(bar);
+    }
+  }
   const categories = Array.isArray(usage.categories) ? usage.categories : [];
-  appendList('分类', categories.map((cat) => {
-    const c = cat && typeof cat === 'object' ? cat : {};
-    const bits = [String(c.name || '未命名'), `${c.tokens == null ? '?' : c.tokens} tokens`];
-    if (typeof c.percent === 'number') bits.push(`${c.percent}%`);
-    if (c.approx) bits.push('估算');
-    if (c.isDeferred) bits.push('deferred');
+  if (categories.length) {
+    appendSection('CATEGORY · TOKENS · %', () => {
+      const table = makeNode(doc, 'table', 'agent-panel-context-table');
+      const head = makeNode(doc, 'thead', 'agent-panel-context-table-head');
+      const headRow = makeNode(doc, 'tr', 'agent-panel-context-table-row');
+      ['CATEGORY', 'TOKENS', '%'].forEach((label) => {
+        headRow.appendChild(makeNode(doc, 'th', 'agent-panel-context-table-th', label));
+      });
+      head.appendChild(headRow);
+      table.appendChild(head);
+      const body = makeNode(doc, 'tbody', 'agent-panel-context-table-body');
+      categories.forEach((cat) => {
+        const c = cat && typeof cat === 'object' ? cat : {};
+        const row = makeNode(doc, 'tr', 'agent-panel-context-table-row');
+        let name = String(c.name || '未命名');
+        if (c.isDeferred) name += ' (deferred)';
+        row.appendChild(makeNode(doc, 'td', 'agent-panel-context-table-td', name));
+        row.appendChild(makeNode(doc, 'td', 'agent-panel-context-table-td', c.tokens == null ? '—' : String(c.tokens)));
+        const pctText = isNum(c.percent)
+          ? `${c.approx ? '≈' : ''}${c.percent}%`
+          : '—';
+        row.appendChild(makeNode(doc, 'td', 'agent-panel-context-table-td', pctText));
+        body.appendChild(row);
+      });
+      table.appendChild(body);
+      content.appendChild(table);
+    });
+  }
+  const memoryFiles = Array.isArray(usage.memoryFiles) ? usage.memoryFiles : [];
+  appendList('MEMORY FILES', memoryFiles.map((item) => {
+    const m = item && typeof item === 'object' ? item : {};
+    const bits = [String(m.path || '—')];
+    if (m.type) bits.push(String(m.type));
+    bits.push(`${m.tokens == null ? '—' : m.tokens} tokens`);
     return bits.join(' · ');
   }));
-  const memoryFiles = Array.isArray(usage.memoryFiles) ? usage.memoryFiles : [];
-  appendList('Memory files', memoryFiles.map((item) => {
-    const m = item && typeof item === 'object' ? item : {};
-    return `${String(m.path || '')} · ${String(m.type || '')} · ${m.tokens == null ? '?' : m.tokens} tokens`;
-  }));
   const agents = Array.isArray(usage.agents) ? usage.agents : [];
-  appendList('Agents', agents.map((item) => {
+  appendList('CUSTOM AGENTS', agents.map((item) => {
     const a = item && typeof item === 'object' ? item : {};
-    return `${String(a.agentType || '')} · ${String(a.source || '')} · ${a.tokens == null ? '?' : a.tokens} tokens`;
+    const bits = [String(a.agentType || '—')];
+    if (a.source) bits.push(String(a.source));
+    bits.push(`${a.tokens == null ? '—' : a.tokens} tokens`);
+    return bits.join(' · ');
   }));
   if (usage.truncated) content.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '列表已截断（truncated=true）'));
   appendNotes();
 }
 
-function bindContextPanelToggle(root) {
+function openContextDialogNode(panel) {
+  if (!panel || panel.open) return;
+  if (typeof panel.showModal === 'function') {
+    try {
+      panel.showModal();
+      return;
+    } catch (_) {
+      /* fallback to open attribute */
+    }
+  }
+  if (typeof panel.setAttribute === 'function') panel.setAttribute('open', '');
+  try {
+    panel.open = true;
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function closeContextDialogNode(panel) {
+  if (!panel || !panel.open) return;
+  if (typeof panel.close === 'function') {
+    try {
+      panel.close();
+      return;
+    } catch (_) {
+      /* fallback */
+    }
+  }
+  if (typeof panel.removeAttribute === 'function') panel.removeAttribute('open');
+  try {
+    panel.open = false;
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function closeContextDialog() {
+  if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return;
+  const root = findTabRoot();
+  const panel = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-context-panel]')
+    : null;
+  if (panel && panel.open) closeContextDialogNode(panel);
+}
+
+function bindContextPanelEvents(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const panel = root.querySelector('[data-ap-context-panel]');
   if (!panel || typeof panel.addEventListener !== 'function') return;
-  if (panel.__apContextToggleBound) return;
-  panel.__apContextToggleBound = true;
-  // b-1290 F3：跟随用户展开/收起 <details>，重绘不再把已收起的面板强制展开
-  panel.addEventListener('toggle', (event) => {
-    const target = (event && event.target) || panel;
-    ui.contextPanelOpen = Boolean(target && target.open);
-  });
+  if (panel.__apContextEventsBound) return;
+  panel.__apContextEventsBound = true;
+  const markClosed = () => {
+    if (!ui.contextPanelOpen) return;
+    ui.contextPanelOpen = false;
+    paint();
+  };
+  panel.addEventListener('close', markClosed);
+  panel.addEventListener('cancel', markClosed);
+}
+
+function contextMetricInfo() {
+  const hasSession = Boolean(ui.sessionId);
+  const contextCap = capabilityEnabled('context');
+  if (!hasSession) {
+    return { state: 'no-session', metricText: '—', ringPct: null, message: '未开始会话，暂无上下文用量。', dialogTitle: '上下文用量' };
+  }
+  if (!contextCap) {
+    return { state: 'unsupported', metricText: '—', ringPct: null, message: '当前 provider 未声明 context 能力，无法读取上下文用量。', dialogTitle: '上下文用量' };
+  }
+  if (ui.contextError) {
+    return { state: 'error', metricText: '—', ringPct: null, message: `上下文用量读取失败：${ui.contextError}`, dialogTitle: '上下文用量' };
+  }
+  if (ui.contextUsage && typeof ui.contextUsage === 'object') {
+    const usage = ui.contextUsage;
+    if (usage.available === false) {
+      return { state: 'usage', metricText: '—', ringPct: null, dialogTitle: '上下文用量不可用' };
+    }
+    const isNum = (value) => typeof value === 'number' && Number.isFinite(value);
+    let pct = null;
+    let approx = usage.exact === false;
+    if (isNum(usage.percentage)) pct = usage.percentage;
+    else if (isNum(usage.usedTokens) && isNum(usage.maxTokens) && usage.maxTokens > 0) {
+      pct = (usage.usedTokens / usage.maxTokens) * 100;
+      approx = true;
+    }
+    if (pct === null) {
+      return { state: 'usage', metricText: '—', ringPct: null, dialogTitle: '上下文用量不可得' };
+    }
+    const clamped = Math.max(0, Math.min(100, pct));
+    const rounded = Math.round(clamped);
+    const text = `${approx ? '≈' : ''}${rounded}%`;
+    return {
+      state: 'usage',
+      metricText: text,
+      ringPct: clamped,
+      dialogTitle: `上下文用量 ${text}（${approx ? '估算' : '精确'}）`,
+    };
+  }
+  if (ui.contextLoading) {
+    return { state: 'loading', metricText: '—', ringPct: null, message: '正在读取上下文用量…', dialogTitle: '上下文用量读取中' };
+  }
+  return { state: 'empty', metricText: '—', ringPct: null, message: '点击「刷新」读取上下文用量（summary / full）。', dialogTitle: '上下文用量' };
 }
 
 function paintContextPanel(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const panel = root.querySelector('[data-ap-context-panel]');
   if (!panel) return;
-  bindContextPanelToggle(root);
+  bindContextPanelEvents(root);
   const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
-  if (ui.contextPanelOpen && !panel.open) panel.open = true;
+  if (ui.contextPanelOpen && !panel.open) openContextDialogNode(panel);
+  else if (!ui.contextPanelOpen && panel.open) closeContextDialogNode(panel);
+  const info = contextMetricInfo();
   const metricEl = root.querySelector('[data-ap-context-metric]');
-  const content = root.querySelector('[data-ap-context-content]');
-  const hasSession = Boolean(ui.sessionId);
-  const contextCap = capabilityEnabled('context');
-  let metricText = '—';
-  let message = '';
-  let state = 'idle';
-  if (!hasSession) {
-    message = '未开始会话，暂无上下文用量。';
-    state = 'no-session';
-  } else if (!contextCap) {
-    metricText = '不支持';
-    message = '当前 provider 未声明 context 能力，无法读取上下文用量。';
-    state = 'unsupported';
-  } else if (ui.contextError) {
-    metricText = '读取失败';
-    message = `上下文用量读取失败：${ui.contextError}`;
-    state = 'error';
-  } else if (ui.contextUsage && typeof ui.contextUsage === 'object') {
-    const usage = ui.contextUsage;
-    state = 'usage';
-    if (usage.available === false) {
-      metricText = '不可用';
-    } else if (typeof usage.percentage === 'number') {
-      metricText = `${usage.percentage}%${usage.exact === false ? '（估算）' : ''}`;
-    } else if (typeof usage.usedTokens === 'number') {
-      metricText = '已用（无百分比）';
-    } else {
-      metricText = '可用';
-    }
-  } else if (ui.contextLoading) {
-    metricText = '读取中…';
-    message = '正在读取上下文用量…';
-    state = 'loading';
-  } else {
-    message = '点击「刷新」读取上下文用量（summary / full）。';
-    state = 'empty';
+  if (metricEl) metricEl.textContent = info.metricText;
+  const triggerBtn = root.querySelector('[data-ap-action="open-context"]');
+  if (triggerBtn && typeof triggerBtn.setAttribute === 'function') {
+    triggerBtn.setAttribute('title', info.dialogTitle || '上下文用量');
   }
-  if (metricEl) metricEl.textContent = metricText;
+  const ring = root.querySelector('[data-ap-context-ring]');
+  const ringFg = root.querySelector('[data-ap-context-ring-fg]');
+  const circumference = 2 * Math.PI * 7;
+  if (ring && ringFg) {
+    if (info.ringPct != null) {
+      ring.dataset.state = info.ringPct > 80 ? 'warn' : 'ok';
+      ringFg.setAttribute('stroke-dasharray', `${circumference.toFixed(2)} ${circumference.toFixed(2)}`);
+      ringFg.setAttribute('stroke-dashoffset', `${(circumference * (1 - info.ringPct / 100)).toFixed(2)}`);
+    } else {
+      ring.dataset.state = 'empty';
+      ringFg.setAttribute('stroke-dasharray', '0 0');
+      ringFg.setAttribute('stroke-dashoffset', circumference.toFixed(2));
+    }
+  }
+  const content = root.querySelector('[data-ap-context-content]');
   if (content && doc) {
+    const state = info.state;
+    const message = info.message || '';
     const sig = JSON.stringify([state, message, ui.contextDetail, ui.contextError, ui.contextLoading, ui.contextUsage]);
     if (content.__apContextSig !== sig) {
       content.__apContextSig = sig;
@@ -711,7 +1346,7 @@ function paintContextPanel(root) {
     }
   }
   if (typeof root.querySelectorAll === 'function') {
-    const disabled = !hasSession || !contextCap || ui.contextLoading;
+    const disabled = !ui.sessionId || !capabilityEnabled('context') || ui.contextLoading;
     const buttons = root.querySelectorAll('[data-ap-action="context-refresh"]');
     Array.from(buttons || []).forEach((btn) => { btn.disabled = disabled; });
   }
@@ -897,7 +1532,7 @@ function paintSessions(root) {
 async function resumeSession(sessionId) {
   const state = uiState();
   const sid = String(sessionId || '');
-  if (!sid || state.starting || state.stopping) return;
+  if (!sid || state.starting || state.stopping || state.sending) return;
   const sessions = state.stateData && Array.isArray(state.stateData.sessions)
     ? state.stateData.sessions : [];
   const record = sessions.find((item) => item && item.id === sid);
@@ -911,11 +1546,28 @@ async function resumeSession(sessionId) {
     paint();
     return;
   }
+  const existing = state.tabs.find((tab) => tab.key !== state.activeTabKey
+    && (tab.sessionId === sid || (tab.snapshot && tab.snapshot.sessionId === sid)));
+  if (existing) {
+    switchSessionTab(existing.key);
+    return;
+  }
   const oldSid = state.sessionId;
   closeEventStream();
   if (oldSid) await postSessionStop(oldSid);
   closeEventStream();
+  const current = state.tabs.find((item) => item.key === state.activeTabKey);
+  if (current) {
+    current.snapshot = snapshotActiveState();
+    current.sessionId = '';
+    current.status = 'stopped';
+    if (current.snapshot) {
+      current.snapshot.sessionId = '';
+      current.snapshot.status = 'stopped';
+    }
+  }
   clearSessionScopedState();
+  resetTurnState(state.turn);
   const provider = PROVIDERS.includes(record.provider) ? record.provider : state.provider;
   state.provider = provider;
   const selection = selectionFor(provider);
@@ -927,6 +1579,11 @@ async function resumeSession(sessionId) {
     ? clampLinkedContext(record.linkedContext)
     : null;
   const nativeSessionId = String(record.nativeSessionId || '').trim();
+  const tab = createTabRecord(provider, String(record.title || '恢复的会话'));
+  state.tabs.push(tab);
+  state.activeTabKey = tab.key;
+  state.historyDrawerOpen = false;
+  paint();
   await startSession({
     // b-1290 F1：resumeSessionId 只用旧记录的 nativeSessionId（Claude --resume）；
     // 旧面板会话 id 通过 resumeFromSessionId 交给后端继承历史，禁止把 sess-... 当 --resume。
@@ -948,7 +1605,7 @@ function paint() {
   if (projectEl) {
     projectEl.textContent = project
       ? `项目根：${project}`
-      : '未打开项目：请先打开 toxlib 项目（welcome 时无法开始会话）。';
+      : '未打开项目：请先打开 toxlib 项目（welcome 时无法新建会话）。';
   }
   const envEl = root.querySelector('[data-ap-env]');
   if (envEl) envEl.textContent = envSummaryText();
@@ -957,9 +1614,9 @@ function paint() {
     const def = settings && settings.ui && settings.ui.defaultProvider;
     ui.provider = PROVIDERS.includes(def) ? def : 'claude';
   }
+  const provider = ui.provider;
   const providerSelect = root.querySelector('[data-ap-provider]');
   if (providerSelect && providerSelect.value !== ui.provider) providerSelect.value = ui.provider;
-  const provider = ui.provider;
   const selection = selectionFor(provider);
 
   const models = modelOptionsFor(provider, settings, ui.models);
@@ -976,8 +1633,7 @@ function paint() {
     .concat(efforts.map((value) => ({ value, label: value })));
   fillSelect(root.querySelector('[data-ap-effort]'), effortChoices, selection.effort);
 
-  const permChoices = (PERMISSION_MODES[provider] || []).map((item) => ({ value: item.value, label: item.label }));
-  fillSelect(root.querySelector('[data-ap-permission]'), permChoices, selection.permissionMode);
+  paintPermissionList(root, provider, selection);
 
   const unconfiguredEl = root.querySelector('[data-ap-unconfigured]');
   if (unconfiguredEl) {
@@ -993,25 +1649,71 @@ function paint() {
   }
 
   const hasSession = Boolean(ui.sessionId);
-  const startBtn = root.querySelector('[data-ap-action="start"]');
+  const running = sessionRunning();
+  const newBtn = root.querySelector('[data-ap-action="new-session"]');
   const stopBtn = root.querySelector('[data-ap-action="stop"]');
   const sendBtn = root.querySelector('[data-ap-action="send"]');
-  const steerBtn = root.querySelector('[data-ap-action="steer"]');
-  if (startBtn) startBtn.disabled = !project || ui.busy || hasSession;
-  if (stopBtn) stopBtn.disabled = !(hasSession || ui.starting) || ui.stopping;
+  const providerDisabled = providerSettingsOf(settings, provider).enabled === false;
+  if (newBtn) newBtn.disabled = !project || providerDisabled || ui.busy || ui.starting || ui.stopping;
+  if (stopBtn) {
+    const showStop = ui.starting || running;
+    stopBtn.hidden = !showStop;
+    stopBtn.disabled = !showStop || ui.stopping || ui.interrupting;
+  }
   const canSend = hasSession && !ui.sending && !ui.busy;
   if (sendBtn) sendBtn.disabled = !canSend;
-  if (steerBtn) steerBtn.disabled = !canSend;
+
+  const modelLabelEl = root.querySelector('[data-ap-model-label]');
+  if (modelLabelEl) {
+    const selected = modelChoices.find((choice) => choice.value === selection.model);
+    const modelText = selected ? selected.label : (defaultModel ? `默认（${defaultModel}）` : '默认模型');
+    modelLabelEl.textContent = `${shortProviderLabel(provider)} · ${modelText}`;
+  }
+  const effortLabelEl = root.querySelector('[data-ap-effort-label]');
+  if (effortLabelEl) {
+    effortLabelEl.textContent = selection.effort || '';
+    effortLabelEl.hidden = !selection.effort;
+  }
+  const modeChip = root.querySelector('[data-ap-mode-chip]');
+  if (modeChip) modeChip.textContent = permissionModeLabel(provider, selection.permissionMode) || 'mode';
+
+  const modePop = root.querySelector('[data-ap-mode-popover]');
+  if (modePop) modePop.hidden = !ui.modePopOpen;
+  const modelPop = root.querySelector('[data-ap-model-popover]');
+  if (modelPop) modelPop.hidden = !ui.modelPopOpen;
+  const modeChipBtn = root.querySelector('[data-ap-action="toggle-mode-pop"]');
+  if (modeChipBtn) modeChipBtn.setAttribute('aria-expanded', ui.modePopOpen ? 'true' : 'false');
+  const modelChipBtn = root.querySelector('[data-ap-action="toggle-model-pop"]');
+  if (modelChipBtn) modelChipBtn.setAttribute('aria-expanded', ui.modelPopOpen ? 'true' : 'false');
 
   const statusEl = root.querySelector('[data-ap-status]');
   if (statusEl) {
-    const parts = [ui.status || '未开始'];
-    if (ui.sessionId) parts.push(ui.sessionId);
-    if (ui.turn.model) parts.push(ui.turn.model);
-    if (ui.turn.version) parts.push(`v${ui.turn.version}`);
+    const parts = [];
+    if (ui.starting) parts.push('启动中…');
+    else if (ui.stopping) parts.push('停止中…');
+    else if (ui.interrupting) parts.push('中断中…');
+    else if (ui.sending) parts.push('发送中…');
+    else if (ui.status === 'running') parts.push('运行中…');
+    else if (ui.status === 'error') parts.push('出错');
+    else if (hasSession) parts.push('就绪');
+    else if (ui.status === 'stopped') parts.push('已停止');
+    else parts.push(project ? '就绪' : '未打开项目');
+    if (ui.turn && ui.turn.model) parts.push(ui.turn.model);
+    if (ui.turn && ui.turn.version) parts.push(`v${ui.turn.version}`);
     statusEl.textContent = parts.join(' · ');
-    statusEl.dataset.state = ui.status || 'idle';
+    statusEl.dataset.state = ui.status === 'error' ? 'error'
+      : (ui.status === 'running' || ui.starting || ui.sending ? 'running' : 'idle');
   }
+  const dotEl = root.querySelector('[data-ap-dot]');
+  if (dotEl) {
+    dotEl.dataset.state = ui.status === 'error' ? 'error'
+      : (ui.status === 'running' || ui.starting || ui.sending ? 'running' : 'idle');
+  }
+
+  syncActiveTabRecord();
+  paintTabs(root);
+  const historyDrawer = root.querySelector('[data-ap-sessions]');
+  if (historyDrawer) historyDrawer.hidden = !ui.historyDrawerOpen;
 
   renderEventItems(root.querySelector('[data-ap-events]'), ui.turn, document, ui.questionDrafts);
 
@@ -1024,6 +1726,7 @@ function paint() {
   if (noticeEl) {
     noticeEl.textContent = ui.notice;
     noticeEl.dataset.kind = ui.noticeError ? 'error' : 'info';
+    noticeEl.hidden = !ui.notice;
   }
 }
 
@@ -1103,6 +1806,8 @@ function adoptSessionData(data, options = {}) {
   state.contextSeq += 1;
   state.contextDetail = 'summary';
   state.contextPanelOpen = false;
+  closeContextDialog();
+  state.interrupting = false;
   state.historyLoading = false;
   state.historyNextBefore = null;
   state.historyExhausted = false;
@@ -1130,7 +1835,15 @@ function adoptSessionData(data, options = {}) {
       state.turn.contextInjected = session.contextInjected;
     }
   }
-  if (session && Object.prototype.hasOwnProperty.call(session, 'linkedContext')) {
+  const freshSession = options.freshSession === true;
+  if (freshSession) {
+    if (session && session.linkedContext && typeof session.linkedContext === 'object') {
+      lockLinkedContext(session.linkedContext);
+    } else {
+      // b-1303：新建会话启动不锁定上下文；首条正常消息发送前随当前视图刷新
+      resetLinkedContextAuto();
+    }
+  } else if (session && Object.prototype.hasOwnProperty.call(session, 'linkedContext')) {
     lockLinkedContext(session.linkedContext);
   } else if (options.fallbackLinkedContext) {
     lockLinkedContext(options.fallbackLinkedContext);
@@ -1153,9 +1866,12 @@ async function startSession(options = {}) {
   const provider = PROVIDERS.includes(opts.provider) ? opts.provider : ui.provider;
   if (ui.provider !== provider) ui.provider = provider;
   const selection = selectionFor(provider);
-  const linkedForStart = Object.prototype.hasOwnProperty.call(opts, 'linkedContext')
-    ? (opts.linkedContext || null)
-    : (ui.linkedContextMode !== 'explicit' && ui.linkedContext ? ui.linkedContext : null);
+  const resuming = Boolean(opts.resumeSessionId || opts.resumeFromSessionId);
+  const linkedForStart = opts.skipLinkedContext
+    ? null
+    : (Object.prototype.hasOwnProperty.call(opts, 'linkedContext')
+      ? (opts.linkedContext || null)
+      : (ui.linkedContextMode !== 'explicit' && ui.linkedContext ? ui.linkedContext : null));
   let payload;
   try {
     payload = buildStartPayload({
@@ -1212,7 +1928,7 @@ async function startSession(options = {}) {
       );
       return;
     }
-    adoptSessionData(data, { fallbackLinkedContext: linkedForStart });
+    adoptSessionData(data, { fallbackLinkedContext: linkedForStart, freshSession: !resuming });
     appendNotice(
       ui.turn,
       `${(opts.resumeSessionId || opts.resumeFromSessionId) ? '会话已恢复' : '会话已启动'}：${PROVIDER_LABELS[provider] || provider} · ${ui.sessionId}`,
@@ -1260,7 +1976,11 @@ function removePendingEcho(echo) {
 
 async function handleSlashCommand(slash, input) {
   const state = uiState();
-  const clearInput = () => { if (input) input.value = ''; };
+  const clearInput = () => {
+    if (!input) return;
+    input.value = '';
+    autosizeInput(input, { reset: true });
+  };
   if (!slash || !slash.name) return;
   if (slash.name === 'context') {
     clearInput();
@@ -1336,7 +2056,7 @@ async function handleSlashCommand(slash, input) {
       closeEventStream();
       let stopError = '';
       if (oldSid) stopError = await postSessionStop(oldSid);
-      adoptSessionData(data, { fallbackLinkedContext: state.linkedContext });
+      adoptSessionData(data, { fallbackLinkedContext: state.linkedContext, freshSession: false });
       appendNotice(
         state.turn,
         `会话已分叉：${state.sessionId}${data.forkedFrom ? `（来自 ${data.forkedFrom}）` : ''}`,
@@ -1353,6 +2073,13 @@ async function handleSlashCommand(slash, input) {
       paint();
     }
   }
+}
+
+function sessionRunning() {
+  const state = uiState();
+  return state.status === 'running'
+    || Boolean(state.turn && state.turn.state === 'running')
+    || Boolean(state.session && typeof state.session === 'object' && state.session.status === 'running');
 }
 
 async function sendMessage(modeArg) {
@@ -1386,38 +2113,128 @@ async function sendMessage(modeArg) {
     return;
   }
   if (state.sending) return;
-  const modeSelect = root ? root.querySelector('[data-ap-mode]') : null;
-  const mode = modeArg || (modeSelect ? modeSelect.value : 'queue');
+  const running = sessionRunning();
+  const mode = (modeArg === 'steer' || modeArg === 'queue')
+    ? modeArg
+    : (running ? 'steer' : 'queue');
+  const firstUnfrozen = Boolean(
+    state.session
+    && !state.session.linkedContext
+    && !state.session.contextInjected
+    && !(state.turn && state.turn.contextInjected)
+    && !(state.turn && Array.isArray(state.turn.items)
+      && state.turn.items.some((item) => item && item.kind === 'user' && !item.command)),
+  );
+  const sendingLinkedContext = Boolean(
+    firstUnfrozen
+    && state.linkedContextMode === 'auto'
+    && state.linkedContext
+    && typeof state.linkedContext === 'object',
+  );
+  const linkedContext = sendingLinkedContext ? state.linkedContext : undefined;
   state.sending = true;
   const echo = { text, seen: false, localAppended: false, resolved: false };
   state.pendingEchoes.push(echo);
   paint();
   try {
-    let linkedContext;
-    if (state.linkedContext && state.linkedContextMode !== 'explicit'
-      && state.session && !state.session.linkedContext && !state.session.contextInjected
-      && !(state.turn && state.turn.contextInjected)) {
-      linkedContext = state.linkedContext;
-    }
     const payload = buildMessagePayload(state.sessionId, text, mode, linkedContext);
-    await hostApi(`${BASE}/session/message`, {
+    const body = await hostApi(`${BASE}/session/message`, {
       method: 'POST',
       headers: JSON_HEADERS,
       body: JSON.stringify(payload),
     });
+    const data = body && body.data && typeof body.data === 'object' ? body.data : {};
+    const queued = data.queued === true;
+    const responseMode = String(data.mode || mode);
+    echo.mode = responseMode;
+    echo.queued = queued;
+    echo.queueId = String(data.queueId || '');
+    echo.steered = data.steered === true;
+    if (sendingLinkedContext) {
+      const frozen = clampLinkedContext(linkedContext);
+      if (frozen) {
+        if (state.linkedContextMode !== 'explicit') lockLinkedContext(frozen);
+        if (state.turn) {
+          state.turn.linkedContext = frozen;
+          state.turn.contextInjected = data.contextInjected !== false;
+        }
+        if (state.session && typeof state.session === 'object') {
+          state.session.linkedContext = frozen;
+          state.session.contextInjected = data.contextInjected !== false;
+        }
+      }
+    } else if (firstUnfrozen && state.linkedContextMode === 'auto') {
+      // 首条正常消息未携带上下文：冻结为空，避免后续视图变化再带 linkedContext 触发 E_USAGE
+      lockLinkedContext(null);
+      if (state.session && typeof state.session === 'object') {
+        state.session.contextInjected = data.contextInjected === true;
+      }
+    }
     if (!echo.seen && !echo.resolved) {
-      appendUserMessage(state.turn, text);
+      appendUserMessage(state.turn, text, {
+        provider: state.session && state.session.provider,
+        mode: responseMode,
+        queued,
+        queueId: data.queueId,
+        steered: data.steered === true,
+      });
       echo.localAppended = true;
     }
     if (echo.seen) removePendingEcho(echo);
-    if (input) input.value = '';
-    setNotice('', false);
+    if (input) {
+      input.value = '';
+      autosizeInput(input, { reset: true });
+    }
+    if (queued) {
+      const pos = Number.isFinite(Number(data.queuePosition)) ? `（第 ${data.queuePosition} 位）` : '';
+      setNotice(`消息已排队${pos}，当前轮结束后按顺序自动发送。`, false);
+    } else if (data.steered === true) {
+      setNotice('已尝试插话发送，等待模型响应。', false);
+    } else {
+      setNotice('', false);
+    }
   } catch (error) {
     echo.resolved = true;
     removePendingEcho(echo);
     setNotice(`发送失败：${formatError(error)}`, true);
+    if (input) autosizeInput(input);
   } finally {
     state.sending = false;
+    paint();
+  }
+}
+
+async function interruptSession(reason) {
+  const state = uiState();
+  if (state.interrupting || state.stopping) return;
+  if (state.starting) {
+    state.startCancelReason = reason || '手动停止';
+    paint();
+    return;
+  }
+  const sid = state.sessionId;
+  if (!sid) return;
+  const seqBefore = Number(state.sessionEventSeq) || 0;
+  state.interrupting = true;
+  paint();
+  try {
+    const body = await hostApi(`${BASE}/session/interrupt`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sessionId: sid }),
+    });
+    const data = (body && body.data) || {};
+    if (state.sessionId === sid && data.interrupted !== false
+      && (Number(state.sessionEventSeq) || 0) === seqBefore) {
+      state.status = 'idle';
+      if (state.turn && state.turn.state === 'running') state.turn.state = 'idle';
+      if (state.session && typeof state.session === 'object') state.session.status = 'idle';
+    }
+    setNotice(reason ? `已中断当前轮（${reason}），会话保留可继续发送。` : '已中断当前轮，会话保留可继续发送。', false);
+  } catch (error) {
+    setNotice(`中断当前轮失败：${formatError(error)}`, true);
+  } finally {
+    state.interrupting = false;
     paint();
   }
 }
@@ -1496,6 +2313,22 @@ function closeEventStream() {
   }
 }
 
+function syncSessionLinkedContextFromEvent(event) {
+  if (!event || event.type !== 'user_message' || event.command) return;
+  if (!event.linkedContext || typeof event.linkedContext !== 'object' || !event.contextInjected) return;
+  const state = uiState();
+  const frozen = clampLinkedContext(event.linkedContext) || event.linkedContext;
+  if (state.session && typeof state.session === 'object') {
+    state.session.linkedContext = frozen;
+    state.session.contextInjected = true;
+  }
+  if (state.turn) {
+    state.turn.linkedContext = frozen;
+    state.turn.contextInjected = true;
+  }
+  if (state.linkedContextMode !== 'explicit') lockLinkedContext(frozen);
+}
+
 function handleStreamMessage(sessionId, message) {
   if (!message || typeof message !== 'object') return;
   const state = uiState();
@@ -1509,9 +2342,12 @@ function handleStreamMessage(sessionId, message) {
     const session = payload.session && typeof payload.session === 'object' ? payload.session : null;
     if (session) {
       state.session = session;
-      if (session.linkedContext && typeof session.linkedContext === 'object') {
+      const hasCtx = session.linkedContext && typeof session.linkedContext === 'object';
+      const hasUserItem = state.turn.items.some((item) => item && item.kind === 'user' && !item.command);
+      if (hasCtx) {
         lockLinkedContext(session.linkedContext);
-      } else if (Object.prototype.hasOwnProperty.call(session, 'linkedContext')) {
+      } else if (Object.prototype.hasOwnProperty.call(session, 'linkedContext')
+        && (session.contextInjected === true || hasUserItem)) {
         lockLinkedContext(session.linkedContext);
       }
       if (Array.isArray(session.commands)) state.turn.commands = session.commands.slice();
@@ -1541,7 +2377,9 @@ function handleStreamMessage(sessionId, message) {
           echo.resolved = true;
           removePendingEcho(echo);
         } else {
-          appendUserMessage(state.turn, echo.text);
+          appendUserMessage(state.turn, echo.text, {
+            mode: echo.mode || '', queued: Boolean(echo.queued), queueId: echo.queueId || '',
+          });
         }
       } else if (replayed) {
         echo.seen = true;
@@ -1569,6 +2407,9 @@ function handleStreamMessage(sessionId, message) {
         if (target) {
           target.provider = String(event.provider || target.provider || '');
           target.mode = String(event.mode || target.mode || '');
+          target.queued = Boolean(event.queued);
+          target.queueId = String(event.queueId || target.queueId || '');
+          target.steered = Boolean(event.steered);
           target.linkedContext = event.linkedContext && typeof event.linkedContext === 'object'
             ? event.linkedContext : null;
           target.contextInjected = Boolean(event.contextInjected);
@@ -1581,12 +2422,14 @@ function handleStreamMessage(sessionId, message) {
         removePendingEcho(echo);
         applyNormalizedEvent(state.turn, event);
       }
+      syncSessionLinkedContextFromEvent(event);
       echo.resolved = true;
       removePendingEcho(echo);
       paint();
       return;
     }
   }
+  syncSessionLinkedContextFromEvent(event);
   applyNormalizedEvent(state.turn, event);
   if (event.type === 'question_resolved') {
     delete state.questionDrafts[String(event.interactionId || '')];
@@ -1603,6 +2446,7 @@ function handleStreamMessage(sessionId, message) {
     };
   }
   if (event.type === 'session_state') {
+    state.sessionEventSeq = (Number(state.sessionEventSeq) || 0) + 1;
     if (event.state) state.status = String(event.state);
     if (Array.isArray(event.models) && event.models.length) state.models = event.models.slice();
     if (state.session && typeof state.session === 'object') {
@@ -1786,6 +2630,7 @@ function teardownSession(reason) {
     ui.status = 'stopped';
     paint();
   }
+  stopInactiveTabSessions();
 }
 
 function enforceLifecycle() {
@@ -1855,10 +2700,38 @@ export function onDocumentVisibility() {
 
 function bindTabControls(root, signal) {
   const opts = { signal };
-  bindContextPanelToggle(root);
+  bindContextPanelEvents(root);
   root.addEventListener('click', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const tabClose = target.closest('[data-ap-tab-close]');
+    if (tabClose) {
+      closeSessionTab(String(tabClose.dataset.apTabClose || ''));
+      return;
+    }
+    const tabSwitch = target.closest('[data-ap-tab]');
+    if (tabSwitch) {
+      switchSessionTab(String(tabSwitch.dataset.apTab || ''));
+      return;
+    }
+    const permOption = target.closest('[data-ap-permission-option]');
+    if (permOption && !permOption.disabled) {
+      const provider = ui.provider;
+      const value = String(permOption.dataset.apPermissionOption || '');
+      const legal = (PERMISSION_MODES[provider] || []).some((item) => item.value === value);
+      if (legal) {
+        ui.touched[provider] = true;
+        selectionFor(provider).permissionMode = value;
+      }
+      ui.modePopOpen = false;
+      paint();
+      return;
+    }
+    const codeCopy = target.closest('[data-ap-code-copy]');
+    if (codeCopy) {
+      copyCodeBlock(codeCopy);
+      return;
+    }
     const chipClear = target.closest('[data-ap-chip-clear]');
     if (chipClear) {
       clearLinkedContext();
@@ -1879,15 +2752,42 @@ function bindTabControls(root, signal) {
       );
       return;
     }
+    const insidePop = target.closest('[data-ap-popover]');
+    const toggleMode = target.closest('[data-ap-action="toggle-mode-pop"]');
+    const toggleModel = target.closest('[data-ap-action="toggle-model-pop"]');
+    if (!insidePop && !toggleMode && !toggleModel && (ui.modePopOpen || ui.modelPopOpen)) {
+      ui.modePopOpen = false;
+      ui.modelPopOpen = false;
+      paint();
+    }
     const actionBtn = target.closest('[data-ap-action]');
     if (!actionBtn || actionBtn.disabled) return;
     const action = String(actionBtn.dataset.apAction || '');
     if (action === 'refresh-state') refreshState(true);
-    else if (action === 'start') startSession();
-    else if (action === 'stop') stopSession('手动停止');
-    else if (action === 'send') sendMessage('queue');
-    else if (action === 'steer') sendMessage('steer');
-    else if (action === 'context-refresh') {
+    else if (action === 'new-session' || action === 'start') newSessionTab();
+    else if (action === 'toggle-history') {
+      ui.historyDrawerOpen = !ui.historyDrawerOpen;
+      paint();
+    } else if (action === 'toggle-mode-pop') {
+      ui.modePopOpen = !ui.modePopOpen;
+      ui.modelPopOpen = false;
+      paint();
+    } else if (action === 'toggle-model-pop') {
+      ui.modelPopOpen = !ui.modelPopOpen;
+      ui.modePopOpen = false;
+      paint();
+    } else if (action === 'stop') {
+      if (ui.starting) stopSession('手动停止');
+      else if (sessionRunning()) interruptSession('手动停止');
+      else stopSession('手动停止');
+    } else if (action === 'send') sendMessage();
+    else if (action === 'open-context') {
+      ui.contextPanelOpen = true;
+      paint();
+      if (ui.sessionId && capabilityEnabled('context') && !ui.contextUsage && !ui.contextLoading) {
+        refreshContext(ui.contextDetail || 'summary', { openPanel: true });
+      }
+    } else if (action === 'context-refresh') {
       refreshContext(
         String(actionBtn.dataset.apContextDetail || ui.contextDetail || 'summary'),
         { openPanel: true },
@@ -1898,6 +2798,7 @@ function bindTabControls(root, signal) {
   root.addEventListener('input', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    if (target.matches && target.matches('[data-ap-input]')) autosizeInput(target);
     const feedback = target.closest('[data-ap-plan-feedback]');
     if (!feedback) return;
     const card = target.closest('[data-ap-plan-card]');
@@ -1930,9 +2831,11 @@ function bindTabControls(root, signal) {
     } else if (target.matches('[data-ap-effort]')) {
       ui.touched[provider] = true;
       selection.effort = String(target.value || '');
+      paint();
     } else if (target.matches('[data-ap-permission]')) {
       ui.touched[provider] = true;
       selection.permissionMode = String(target.value || '');
+      paint();
     }
   }, opts);
 
@@ -1940,12 +2843,34 @@ function bindTabControls(root, signal) {
     const target = event.target;
     if (!target || !target.matches || !target.matches('[data-ap-input]')) return;
     if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Tab' && event.shiftKey) {
+      event.preventDefault();
+      cyclePermissionMode();
+      return;
+    }
+    if (event.key === 'Escape' && (ui.sessionId || ui.starting)) {
+      event.preventDefault();
+      if (sessionRunning() && !ui.starting) interruptSession('手动停止');
+      else stopSession('手动停止');
+      return;
+    }
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      const modeSelect = root.querySelector('[data-ap-mode]');
-      sendMessage((modeSelect && modeSelect.value) || 'queue');
+      sendMessage();
     }
   }, opts);
+
+  const trackManualResize = (event) => {
+    const target = event && event.target;
+    if (!target || !target.matches || !target.matches('[data-ap-input]')) return;
+    const current = Number(target.offsetHeight || target.clientHeight || 0);
+    const auto = Number(target.__apAutoHeight || 0);
+    if (current > 0 && auto > 0 && Math.abs(current - auto) >= 2) {
+      target.__apManualHeight = current;
+    }
+  };
+  root.addEventListener('pointerup', trackManualResize, opts);
+  root.addEventListener('mouseup', trackManualResize, opts);
 
   root.addEventListener('submit', (event) => {
     const target = event.target;
@@ -1970,17 +2895,17 @@ export function activateTab() {
   }
   ui.abort = new AbortController();
   const root = findTabRoot();
-  if (root) bindTabControls(root, ui.abort.signal);
+  if (root) {
+    setupRootFit(root, ui.abort.signal);
+    bindTabControls(root, ui.abort.signal);
+    observeComposerResize(root);
+  }
   refreshLinkedContextFromHost();
   if (!ui.stateData && !ui.loading) refreshState(false);
   paint();
+  autosizeComposer(root);
   startCheckTimer();
-  if (ui.sessionId && !ui.sse && ui.status !== 'stopped' && ui.status !== 'error') {
-    openEventStream(ui.sessionId);
-  }
-  if (ui.sessionId && capabilityEnabled('context') && !ui.contextUsage && !ui.contextLoading) {
-    loadContextForSession(ui.contextDetail || 'summary');
-  }
+  ensureActiveStream();
 }
 
 /* 供离线测试读取内部状态（不参与宿主契约） */

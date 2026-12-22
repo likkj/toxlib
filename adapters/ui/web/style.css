@@ -1893,6 +1893,7 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
 }
 .tour-dots {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   margin: 8px 0 10px;
@@ -1900,6 +1901,9 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
 .tour-dot {
   width: 6px;
   height: 6px;
+  min-width: 0;
+  min-height: 0;
+  flex: 0 0 auto;
   padding: 0;
   border: 0;
   border-radius: 999px;

@@ -34,6 +34,7 @@ import {
   SETTINGS_PANEL_ID,
   SETTINGS_PANEL_TITLE,
   buildGeneralSettingsPatch,
+  buildModelSettingsPatch,
   buildProviderSettingsPatch,
   buildSnippetPatch,
   defaultPermissionFor,
@@ -46,6 +47,8 @@ import {
   formatPresetPluginsYaml,
   makeSnippetId,
   mergeEnvText,
+  modelDefaultIdFor,
+  modelUnavailableFor,
   parseAliasesText,
   parseEnvText,
   parseModelsText,
@@ -62,9 +65,12 @@ import {
   describeSources,
   describeUpdates,
   errorGuidance,
+  formatPlanValidity,
   installRowGroups,
   isPlanExpired,
   isTerminalPhase,
+  planTtlSeconds,
+  sourceLabelText,
   targetLabel,
 } from './install.mjs';
 
@@ -86,6 +92,18 @@ const SCOPE_LABELS = {
   dsh: 'dsh',
 };
 
+function newDiscoveryState() {
+  return { status: 'idle', error: null, errorText: '', discoveredAt: 0, cached: false, count: 0, source: '' };
+}
+
+function newModelDraft() {
+  return { claude: null, codex: null, dsh: null };
+}
+
+function newDiscoveryMap() {
+  return { claude: newDiscoveryState(), codex: newDiscoveryState(), dsh: newDiscoveryState() };
+}
+
 const settingsUi = {
   state: null,
   stateError: '',
@@ -102,6 +120,7 @@ const settingsUi = {
   jobId: '',
   installSse: null,
   installPollTimer: null,
+  planTimer: null,
   jobWaiters: {},
   updates: null,
   updatesError: '',
@@ -109,11 +128,27 @@ const settingsUi = {
   updatesAutoChecked: false,
   batch: null,
   installBusy: false,
-  modelDraft: { claude: null, codex: null, dsh: null },
-  discoveryStatus: { claude: '', codex: '', dsh: '' },
+  confirmEl: null,
+  confirmError: '',
+  lastPlanRequest: null,
+  expiredPlan: null,
+  dragModel: null,
+  modelDraft: newModelDraft(),
+  discovery: newDiscoveryMap(),
   snippets: [],
   snippetEditing: null,
 };
+
+function stopPlanTimer() {
+  if (settingsUi.planTimer !== null) {
+    try {
+      clearInterval(settingsUi.planTimer);
+    } catch (_) {
+      /* ignore */
+    }
+    settingsUi.planTimer = null;
+  }
+}
 
 function closeInstallWatch() {
   if (settingsUi.installSse) {
@@ -130,7 +165,45 @@ function closeInstallWatch() {
   }
 }
 
+function closeConfirmDialogNode(node) {
+  if (!node) return;
+  const wasOpen = Boolean(node.open);
+  if (wasOpen && typeof node.close === 'function') {
+    try {
+      node.close();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  if (typeof node.removeAttribute === 'function') node.removeAttribute('open');
+  try {
+    node.open = false;
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function openConfirmDialogNode(node) {
+  if (!node) return;
+  if (node.open) return;
+  if (typeof node.showModal === 'function') {
+    try {
+      node.showModal();
+      return;
+    } catch (_) {
+      /* 回退到 open 属性（不支持模态的环境 / DOM 桩） */
+    }
+  }
+  if (typeof node.setAttribute === 'function') node.setAttribute('open', '');
+  try {
+    node.open = true;
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 export function releaseSettingsUi() {
+  stopPlanTimer();
   if (settingsUi.abort) {
     try {
       settingsUi.abort.abort();
@@ -145,6 +218,15 @@ export function releaseSettingsUi() {
   settingsUi.guidancePlan = null;
   settingsUi.batch = null;
   settingsUi.installBusy = false;
+  settingsUi.confirmError = '';
+  settingsUi.lastPlanRequest = null;
+  settingsUi.expiredPlan = null;
+  settingsUi.dragModel = null;
+  settingsUi.modelDraft = newModelDraft();
+  settingsUi.discovery = newDiscoveryMap();
+  const confirmEl = settingsUi.confirmEl;
+  settingsUi.confirmEl = null;
+  closeConfirmDialogNode(confirmEl);
   settingsUi.job = null;
   settingsUi.jobId = '';
   settingsUi.jobWaiters = {};
@@ -155,6 +237,16 @@ export function releaseSettingsUi() {
 
 /* ---------------- 静态 HTML（仅常量 / 转义拼接） ---------------- */
 
+function toggleRowHtml(field, checked, title, desc) {
+  return `<label class="agent-panel-toggle-row">
+    <input type="checkbox" class="agent-panel-toggle-input" data-ap-field="${escapeHtml(field)}"${checked ? ' checked' : ''}>
+    <span class="agent-panel-toggle-text">
+      <span class="agent-panel-toggle-title">${escapeHtml(title)}</span>
+      <span class="agent-panel-meta">${escapeHtml(desc)}</span>
+    </span>
+  </label>`;
+}
+
 function providerPaneHtml(provider) {
   const label = escapeHtml(PROVIDER_LABELS[provider]);
   const permOptions = (PERMISSION_MODES[provider] || [])
@@ -163,14 +255,21 @@ function providerPaneHtml(provider) {
   let extras = '';
   if (provider === 'claude') {
     extras = `
-      <h5 class="agent-panel-subtitle">Claude 专属</h5>
-      <label class="agent-panel-check"><input type="checkbox" data-ap-field="promptSuggestions"> promptSuggestions（启用提示建议；--settings promptSuggestionEnabled）</label>
-      <label class="agent-panel-field">outputStyle
-        <select class="agent-panel-input" data-ap-field="outputStyle"></select>
-      </label>
-      <div class="agent-panel-meta">discoveredOutputStyles：<span data-ap-output-styles></span></div>
-      <label class="agent-panel-check"><input type="checkbox" data-ap-field="loadUserSettings" checked> loadUserSettings（开启 → --setting-sources user,project,local；关闭 → project,local）</label>
-      <label class="agent-panel-check"><input type="checkbox" data-ap-field="enableChrome"> enableChrome（实验性：CLI --chrome）</label>`;
+      <div class="agent-panel-section">
+        <div class="agent-panel-section-title">响应与交互</div>
+        ${toggleRowHtml('promptSuggestions', false, '启用提示建议', '向 Claude CLI 传入 promptSuggestionEnabled（--settings）；字段 promptSuggestions。')}
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">输出风格</span>
+          <span class="agent-panel-field-desc">覆盖 Claude Code 的 outputStyle（--settings）；留空继承默认。</span>
+          <select class="agent-panel-input" data-ap-field="outputStyle"></select>
+        </label>
+        <div class="agent-panel-meta">已发现的输出风格（discoveredOutputStyles）：<span data-ap-output-styles></span></div>
+      </div>
+      <div class="agent-panel-section">
+        <div class="agent-panel-section-title">配置与实验性</div>
+        ${toggleRowHtml('loadUserSettings', true, '加载用户设置', '开启 → --setting-sources user,project,local；关闭 → project,local。字段 loadUserSettings。')}
+        ${toggleRowHtml('enableChrome', false, '启用 Chrome 集成（实验性）', '向 Claude CLI 传入 --chrome。字段 enableChrome。')}
+      </div>`;
   }
   if (provider === 'codex') {
     const safeOptions = CODEX_SAFE_MODES
@@ -186,29 +285,45 @@ function providerPaneHtml(provider) {
       .map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`)
       .join('');
     extras = `
-      <h5 class="agent-panel-subtitle">Codex 专属</h5>
-      <label class="agent-panel-field">safeMode（沙箱；按 Claudian 仅 workspace-write / read-only）
-        <select class="agent-panel-input" data-ap-field="safeMode">${safeOptions}</select>
-      </label>
-      <label class="agent-panel-check"><input type="checkbox" data-ap-field="enableUltraEffort"> enableUltraEffort（允许 ultra 推理强度）</label>
-      <label class="agent-panel-field">responseStyle
-        <select class="agent-panel-input" data-ap-field="responseStyle">${styleOptions}</select>
-      </label>
-      <label class="agent-panel-field">responseVerbosity
-        <select class="agent-panel-input" data-ap-field="responseVerbosity">${verbosityOptions}</select>
-      </label>
-      <label class="agent-panel-field">reasoningSummary
-        <select class="agent-panel-input" data-ap-field="reasoningSummary">${summaryOptions}</select>
-      </label>`;
+      <div class="agent-panel-section">
+        <div class="agent-panel-section-title">Codex 专属</div>
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">沙箱模式</span>
+          <span class="agent-panel-field-desc">按 Claudian 仅支持 workspace-write / read-only（safeMode）。</span>
+          <select class="agent-panel-input" data-ap-field="safeMode">${safeOptions}</select>
+        </label>
+        ${toggleRowHtml('enableUltraEffort', false, '允许 ultra 推理强度', '开启后 Codex 模型可选 ultra（enableUltraEffort）。')}
+        <div class="agent-panel-field-grid">
+          <label class="agent-panel-field">
+            <span class="agent-panel-field-title">回复风格</span>
+            <span class="agent-panel-field-desc">responseStyle（pragmatic / friendly / none）</span>
+            <select class="agent-panel-input" data-ap-field="responseStyle">${styleOptions}</select>
+          </label>
+          <label class="agent-panel-field">
+            <span class="agent-panel-field-title">回复详细程度</span>
+            <span class="agent-panel-field-desc">responseVerbosity（default / low / medium / high）</span>
+            <select class="agent-panel-input" data-ap-field="responseVerbosity">${verbosityOptions}</select>
+          </label>
+          <label class="agent-panel-field">
+            <span class="agent-panel-field-title">推理摘要</span>
+            <span class="agent-panel-field-desc">reasoningSummary（auto / concise / detailed / none）</span>
+            <select class="agent-panel-input" data-ap-field="reasoningSummary">${summaryOptions}</select>
+          </label>
+        </div>
+      </div>`;
   }
   if (provider === 'dsh') {
     extras = `
-      <h5 class="agent-panel-subtitle">dsh 专属</h5>
-      <label class="agent-panel-check"><input type="checkbox" data-ap-field="codeMode"> codeMode（布尔：true → both / false → native）</label>
-      <label class="agent-panel-field">presetPlugins（YAML 插件行列表：每行需 id 与 name；旧版 - 插件id 简写仍兼容；不能覆盖内置行/内置包）
-        <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="presetPlugins" rows="4" placeholder="- id: tool-todo&#10;  name: '@deepseek-ai/dsh-tool-todo'&#10;  config:&#10;    allowParallelInProgress: true"></textarea>
-      </label>
-      <div class="agent-panel-meta" data-ap-preset-preview></div>`;
+      <div class="agent-panel-section">
+        <div class="agent-panel-section-title">dsh 专属</div>
+        ${toggleRowHtml('codeMode', false, '代码模式', '开启 → both，关闭 → native（字段 codeMode）。')}
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">预设插件</span>
+          <span class="agent-panel-field-desc">YAML 插件行列表：每行需 id 与 name；旧版 - 插件id 简写仍兼容；不能覆盖内置行 / 内置包（presetPlugins）。</span>
+          <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="presetPlugins" rows="4" placeholder="- id: tool-todo&#10;  name: '@deepseek-ai/dsh-tool-todo'&#10;  config:&#10;    allowParallelInProgress: true"></textarea>
+        </label>
+        <div class="agent-panel-meta" data-ap-preset-preview></div>
+      </div>`;
   }
   return `<div class="agent-panel-settings-pane" data-ap-settings-pane="${escapeHtml(provider)}" data-ap-provider="${escapeHtml(provider)}" role="tabpanel" hidden>
     <section class="agent-panel-card agent-panel-cli-card">
@@ -217,44 +332,61 @@ function providerPaneHtml(provider) {
           <span class="agent-panel-cli-dot" data-ap-cli-dot data-state="checking" aria-hidden="true"></span>
           <span class="agent-panel-cli-name">${label}</span>
           <span class="agent-panel-cli-version" data-ap-cli-version></span>
-          <span class="agent-panel-badge" data-ap-cli-source-badge data-mode="auto">auto</span>
+          <span class="agent-panel-badge" data-ap-cli-source-badge data-mode="auto">自动</span>
           <span class="agent-panel-meta" data-ap-cli-status>检测中…</span>
         </summary>
         <div class="agent-panel-cli-body">
-          <div class="agent-panel-meta">路径：<span data-ap-cli-path>尚未探测</span></div>
-          <label class="agent-panel-field">CLI 路径（留空 = 自动检测）
+          <div class="agent-panel-meta">检测路径：<span data-ap-cli-path>尚未探测</span></div>
+          <label class="agent-panel-field">
+            <span class="agent-panel-field-title">CLI 路径（留空 = 自动检测）</span>
+            <span class="agent-panel-field-desc">本机自定义可执行文件绝对路径；留空时按 PATH、常见安装目录与 Windows 注册表自动检测。</span>
             <input class="agent-panel-input" type="text" data-ap-field="cliPath" autocomplete="off" placeholder="留空 = 自动检测；或填自定义可执行文件绝对路径">
           </label>
-          <div class="agent-panel-meta">Optional CLI path for this computer. Leave empty to detect automatically.（保存时校验绝对路径与非法字符）</div>
+          <div class="agent-panel-row">
+            <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="clear-cli-path" data-provider="${escapeHtml(provider)}">清空并恢复自动检测</button>
+            <span class="agent-panel-meta">保存时校验绝对路径与非法字符；自定义路径不会自动清空。</span>
+          </div>
+          <div class="agent-panel-warn agent-panel-cli-candidate-warning" data-ap-cli-candidate-warning hidden></div>
           <div class="agent-panel-error" data-ap-cli-error role="alert" hidden></div>
           ${provider === 'dsh' ? '<div class="agent-panel-meta" data-ap-cli-desktop></div>' : ''}
         </div>
       </details>
       <div class="agent-panel-row agent-panel-row-between">
-        <label class="agent-panel-check"><input type="checkbox" data-ap-field="enabled" checked> 启用该 provider</label>
-        <label class="agent-panel-field agent-panel-field-inline">Installation method
+        ${toggleRowHtml('enabled', true, '启用该 provider', '关闭后 Agent 页签不显示该 provider；安装页「显示」开关同步（enabled）。')}
+        <label class="agent-panel-field agent-panel-field-inline">
+          <span class="agent-panel-field-title">安装方式</span>
           <select class="agent-panel-input" data-ap-field="installationMethod">
             <option value="native-windows">Native Windows（暂不支持 WSL）</option>
           </select>
         </label>
       </div>
     </section>
-    <div class="agent-panel-warn" data-ap-model-warning hidden></div>
-    <section class="agent-panel-card">
-      <div class="agent-panel-row agent-panel-row-between">
-        <h4 class="agent-panel-title">模型（发现 / 启用 / 排序 / 别名 / 默认）</h4>
+    <div class="agent-panel-warn agent-panel-model-warning" data-ap-model-warning role="alert" hidden></div>
+    <section class="agent-panel-card agent-panel-models-card">
+      <div class="agent-panel-card-head">
+        <div>
+          <h4 class="agent-panel-title">可见模型</h4>
+          <div class="agent-panel-card-desc">选择出现在 Agent 页签模型选择器中的模型；拖动 ⋮⋮ 或聚焦把手后按 ↑ / ↓ 调整顺序。模型选择、排序、别名、移除与全部清除会立即保存。</div>
+        </div>
         <button type="button" class="agent-panel-btn" data-ap-action="discover-models" data-provider="${escapeHtml(provider)}">发现模型</button>
       </div>
-      <div class="agent-panel-meta" data-ap-model-discovery-status></div>
-      <div class="agent-panel-meta" data-ap-model-summary></div>
-      <div class="agent-panel-row agent-panel-row-between">
-        <span class="agent-panel-meta">已启用模型（顺序即右侧页签选择器顺序；上下按钮可键盘排序）</span>
-        <button type="button" class="agent-panel-btn" data-ap-model-clear-all>清除全部</button>
+      <div class="agent-panel-model-discovery" data-ap-model-discovery-status role="status" aria-live="polite"></div>
+      <div class="agent-panel-meta agent-panel-model-summary" data-ap-model-summary></div>
+      <div class="agent-panel-row agent-panel-row-between agent-panel-selected-head">
+        <span class="agent-panel-section-title" data-ap-selected-title>已选模型（0）</span>
+        <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-model-clear-all>全部清除</button>
       </div>
       <div class="agent-panel-model-list" data-ap-visible-models></div>
-      <details class="agent-panel-model-catalog">
-        <summary data-ap-model-catalog-summary>浏览可用模型</summary>
-        <input class="agent-panel-input" type="search" data-ap-model-search placeholder="搜索模型…" autocomplete="off">
+      <details class="agent-panel-model-catalog" data-ap-model-catalog-details>
+        <summary data-ap-model-catalog-summary>浏览模型</summary>
+        <div class="agent-panel-row agent-panel-catalog-tools">
+          <input class="agent-panel-input agent-panel-catalog-search" type="search" data-ap-model-search placeholder="按模型名、provider 或 ID 搜索…" autocomplete="off">
+          <select class="agent-panel-input agent-panel-input-small" data-ap-model-provider-filter aria-label="按 provider 筛选">
+            <option value="">全部 provider</option>
+          </select>
+          <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="discover-models" data-provider="${escapeHtml(provider)}" data-ap-discover-in-browse="1">刷新</button>
+        </div>
+        <div class="agent-panel-meta" data-ap-model-catalog-meta></div>
         <div class="agent-panel-model-list" data-ap-model-catalog-list></div>
       </details>
       <details class="agent-panel-model-legacy">
@@ -266,16 +398,21 @@ function providerPaneHtml(provider) {
           <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="aliases" rows="2" placeholder="模型id=别名"></textarea>
         </label>
       </details>
-      <label class="agent-panel-field">默认模型（显示「默认」徽标）
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">默认模型（优先）</span>
+        <span class="agent-panel-field-desc">留空时自动使用首个可用已选模型（Claudian 语义）；显式选择优先作为默认模型（defaultModel）。</span>
         <select class="agent-panel-input" data-ap-field="defaultModel"></select>
       </label>
-      <div class="agent-panel-field" data-ap-efforts-label>每模型推理强度
+      <div class="agent-panel-field" data-ap-efforts-label>
+        <span class="agent-panel-field-title">每模型推理强度</span>
         <div class="agent-panel-efforts" data-ap-efforts></div>
       </div>
     </section>
     <section class="agent-panel-card">
       <h4 class="agent-panel-title">权限模式 / 专属项</h4>
-      <label class="agent-panel-field">默认权限模式
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">默认权限模式</span>
+        <span class="agent-panel-field-desc">新会话启动时默认使用的权限模式（permissionMode）。</span>
         <select class="agent-panel-input" data-ap-field="permissionMode">${permOptions}</select>
       </label>
       ${extras}
@@ -285,9 +422,10 @@ function providerPaneHtml(provider) {
       <div class="agent-panel-meta">每行 KEY=VALUE；${escapeHtml(provider)} 只允许前缀：${escapeHtml((ENV_PREFIXES[provider] || []).join(' / '))}；键名含 ${escapeHtml(SENSITIVE_ENV_HINTS.join(' / '))} 等敏感字样一律拒绝。本插件不自管 API key / 凭据，凭据由外部凭据工具或原生 CLI 配置。</div>
       <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="env" rows="3" placeholder="${escapeHtml((ENV_PREFIXES[provider] || [''])[0])}EXAMPLE=..."></textarea>
     </section>
-    <div class="agent-panel-row">
+    <div class="agent-panel-row agent-panel-save-row">
       <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-save="${escapeHtml(provider)}">保存 ${label} 设置</button>
       <button type="button" class="agent-panel-btn" data-ap-action="reprobe">重新探测</button>
+      <span class="agent-panel-meta">保存按钮保存本页其余字段；模型选择 / 排序 / 别名 / 移除 / 全部清除会立即保存。</span>
     </div>
   </div>`;
 }
@@ -315,10 +453,15 @@ export function renderSettingsPanel() {
   <div class="agent-panel-settings-pane" data-ap-settings-pane="general" role="tabpanel"${activeTab === 'general' ? '' : ' hidden'}>
     <section class="agent-panel-card">
       <h4 class="agent-panel-title">通用</h4>
-      <label class="agent-panel-field">默认 provider（打开 Agent 页签时预选）
+      <div class="agent-panel-card-desc">默认 provider、下载来源与代理、管理员安装权限和全局系统提示。</div>
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">默认 provider</span>
+        <span class="agent-panel-field-desc">打开 Agent 页签时预选（defaultProvider）。</span>
         <select class="agent-panel-input" data-ap-general="defaultProvider">${generalOptions}</select>
       </label>
-      <label class="agent-panel-field">下载来源模式
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">下载来源模式</span>
+        <span class="agent-panel-field-desc">安装 / 更新时选择下载来源的策略（sourceMode）。</span>
         <select class="agent-panel-input" data-ap-general="sourceMode">
           <option value="auto">auto（自动排序 + 失败回退；默认）</option>
           <option value="official">official（官方优先）</option>
@@ -326,11 +469,21 @@ export function renderSettingsPanel() {
           <option value="custom">custom（按手选 / 顺序）</option>
         </select>
       </label>
-      <label class="agent-panel-field">代理 URL（proxyUrl；显式代理，不读系统代理）
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">代理 URL</span>
+        <span class="agent-panel-field-desc">显式代理地址（proxyUrl），不读取系统代理；留空 = 直连。</span>
         <input class="agent-panel-input" type="text" data-ap-general="proxyUrl" autocomplete="off" placeholder="例：方案://主机:端口（留空 = 直连；仅 http / https）">
       </label>
-      <label class="agent-panel-check"><input type="checkbox" data-ap-general="allowAdmin"> 允许需要管理员权限的安装（allowAdmin；仍会弹出 UAC / 确认框）</label>
-      <label class="agent-panel-field">全局 systemPrompt（对 Claude / Codex / dsh 三个 provider 均生效；追加为 CLI 系统提示，不污染用户消息正文）
+      <label class="agent-panel-toggle-row">
+        <input type="checkbox" class="agent-panel-toggle-input" data-ap-general="allowAdmin">
+        <span class="agent-panel-toggle-text">
+          <span class="agent-panel-toggle-title">允许需要管理员权限的安装</span>
+          <span class="agent-panel-meta">allowAdmin：仍会弹出系统 UAC 与确认框；关闭时直接阻止提权步骤。</span>
+        </span>
+      </label>
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">全局系统提示</span>
+        <span class="agent-panel-field-desc">对 Claude / Codex / dsh 三个 provider 均生效；追加为 CLI 系统提示，不污染用户消息正文（systemPrompt）。</span>
         <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="systemPrompt" rows="3" placeholder="可留空"></textarea>
       </label>
       <div class="agent-panel-row">
@@ -338,13 +491,16 @@ export function renderSettingsPanel() {
       </div>
     </section>
     <section class="agent-panel-card">
-      <h4 class="agent-panel-title">共享环境变量与环境片段（env 片段）</h4>
-      <div class="agent-panel-meta">共享变量每行 KEY=VALUE，对所有 provider 生效；敏感键（含 ${escapeHtml(SENSITIVE_ENV_HINTS.join(' / '))}）一律拒绝。片段可插入到共享变量或对应 provider 的环境变量文本框。</div>
-      <label class="agent-panel-field">共享环境变量（sharedEnvironmentVariables）
+      <h4 class="agent-panel-title">共享环境变量与环境片段</h4>
+      <div class="agent-panel-card-desc">共享变量每行 KEY=VALUE，对所有 provider 生效；敏感键（含 ${escapeHtml(SENSITIVE_ENV_HINTS.join(' / '))}）一律拒绝。片段可插入到共享变量或对应 provider 的环境变量文本框。</div>
+      <label class="agent-panel-field">
+        <span class="agent-panel-field-title">共享环境变量</span>
+        <span class="agent-panel-field-desc">写入 sharedEnvironmentVariables；不含凭据。</span>
         <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="sharedEnvironmentVariables" rows="3" placeholder="KEY=VALUE"></textarea>
       </label>
       <div class="agent-panel-row">
-        <label class="agent-panel-field agent-panel-field-inline">片段范围
+        <label class="agent-panel-field agent-panel-field-inline">
+          <span class="agent-panel-field-title">片段范围</span>
           <select class="agent-panel-input" data-ap-snippet-scope>${scopeOptions}</select>
         </label>
         <button type="button" class="agent-panel-btn" data-ap-snippet-save-current>保存当前 env 为片段</button>
@@ -380,6 +536,12 @@ export function renderSettingsPanel() {
 
   <div class="agent-panel-settings-pane" data-ap-settings-pane="install" role="tabpanel"${activeTab === 'install' ? '' : ' hidden'}>
     <section class="agent-panel-card">
+      <div class="agent-panel-card-head">
+        <div>
+          <h4 class="agent-panel-title">安装与依赖</h4>
+          <div class="agent-panel-card-desc">只读检测本机 Node / npm / 三个 CLI 与 CC Switch；安装与升级先生成只读计划，核对确认框后再执行。</div>
+        </div>
+      </div>
       <div class="agent-panel-row agent-panel-row-between agent-panel-updates-bar">
         <div class="agent-panel-meta" data-ap-updates-last>尚未检查更新</div>
         <div class="agent-panel-row">
@@ -390,10 +552,11 @@ export function renderSettingsPanel() {
       </div>
       <div class="agent-panel-meta" data-ap-updates-status></div>
       <div data-ap-install-groups></div>
-      <div class="agent-panel-meta">dsh 强制 npm @deepseek-ai/dsh@0.3.0-rc.4 且 Node ^24.22.3 || >=26.13.1；Claude / Codex 使用 npm 最新。本插件不自动安装：所有安装/升级都先生成只读计划、核对确认框后再开始；「显示」开关复用 providers.&lt;p&gt;.enabled（Node/npm/CC Switch 无开关）；CC Switch 仅只读检测/官网下载入口。</div>
+      <div class="agent-panel-meta">dsh 强制 npm @deepseek-ai/dsh@0.3.0-rc.4 且 Node ^24.22.3 || >=26.13.1；Claude / Codex 使用 npm 最新。本插件不自动安装：所有安装/升级都先生成只读计划、核对确认框后再开始；「显示」开关复用 providers.&lt;p&gt;.enabled（Node/npm/CC Switch 无开关）；CC Switch 仅只读检测 / 官网下载入口。</div>
     </section>
     <section class="agent-panel-card">
-      <h4 class="agent-panel-title">下载来源（Node 5 源 / npm 4 registry）</h4>
+      <h4 class="agent-panel-title">下载来源</h4>
+      <div class="agent-panel-card-desc">Node 5 源 / npm 4 registry；默认 auto 排序（官方优先，失败自动回退到其余源）；可手选一个来源，仍保留其余源做回退。Node 安装包校验同源 SHASUMS256.txt 并与内置 pin 交叉比对；npm 包校验 registry dist.integrity。</div>
       <div class="agent-panel-row">
         <button type="button" class="agent-panel-btn" data-ap-action="load-sources" data-target="node">加载 / 刷新 Node 来源</button>
         <button type="button" class="agent-panel-btn" data-ap-action="save-source" data-target="node">保存 Node 来源选择</button>
@@ -404,11 +567,10 @@ export function renderSettingsPanel() {
         <button type="button" class="agent-panel-btn" data-ap-action="save-source" data-target="npm">保存 npm 来源选择</button>
       </div>
       <div class="agent-panel-sources" data-ap-sources="npm"></div>
-      <div class="agent-panel-meta">默认 auto 排序（官方优先，失败自动回退到其余源）；可手选一个来源，仍保留其余源做回退。Node 安装包校验同源 SHASUMS256.txt 并与内置 pin 交叉比对；npm 包校验 registry dist.integrity。</div>
     </section>
-    <div class="agent-panel-confirm" data-ap-install-confirm role="dialog" aria-modal="true" aria-label="安装计划确认" hidden></div>
     <section class="agent-panel-card agent-panel-progress-card" data-ap-install-progress hidden></section>
   </div>
+  <dialog class="dialog agent-panel-confirm" data-ap-install-confirm aria-label="安装计划确认"></dialog>
 </div>`;
 }
 
@@ -484,6 +646,28 @@ export function bindSettingsPanel(el, ctx) {
     if (node) node.textContent = '';
   };
 
+  /* 取消 / 关闭确认弹窗：清空 plan/batch/过期态与错误，停倒计时并关闭原生 dialog。 */
+  const cancelConfirmState = (notify) => {
+    stopPlanTimer();
+    const host = find('[data-ap-install-confirm]');
+    const hadBatch = Boolean(settingsUi.batch);
+    const hadPlan = Boolean(settingsUi.plan || settingsUi.expiredPlan);
+    settingsUi.plan = null;
+    settingsUi.batch = null;
+    settingsUi.expiredPlan = null;
+    settingsUi.confirmError = '';
+    if (host) {
+      clearNode(host);
+      closeConfirmDialogNode(host);
+    }
+    if (notify && (hadBatch || hadPlan) && !settingsUi.installBusy) {
+      setNotice(
+        hadBatch ? '已取消批量升级计划（未执行任何命令）。' : '已取消安装计划（未执行任何命令）。',
+        false,
+      );
+    }
+  };
+
   const fillSelect = (select, options, value) => {
     if (!select) return;
     clearNode(select);
@@ -500,6 +684,9 @@ export function bindSettingsPanel(el, ctx) {
 
   const switchSettingsTab = (name) => {
     const active = TABS.includes(name) ? name : 'general';
+    if (settingsUi.activeTab !== active && (settingsUi.plan || settingsUi.batch || settingsUi.confirmError || settingsUi.expiredPlan)) {
+      cancelConfirmState(true);
+    }
     settingsUi.activeTab = active;
     all('[data-ap-settings-tab]').forEach((btn) => {
       const on = btn.dataset.apSettingsTab === active;
@@ -527,6 +714,7 @@ export function bindSettingsPanel(el, ctx) {
           ? cfg.preferredReasoningByModel : {}),
       },
       search: '',
+      providerFilter: '',
     };
     settingsUi.modelDraft[provider] = draft;
     return draft;
@@ -576,6 +764,171 @@ export function bindSettingsPanel(el, ctx) {
     return id;
   };
 
+  const modelTitleOf = (provider, id) => {
+    const draft = draftFor(provider);
+    const catalog = catalogFor(provider);
+    const item = catalog.find((entry) => entry.id === id);
+    const alias = draft.aliases[id];
+    if (alias) return alias;
+    if (item && item.label) return item.label;
+    return id;
+  };
+
+  const formatClock = (ms) => {
+    const n = Number(ms) || 0;
+    if (!(n > 0)) return '—';
+    try {
+      return new Date(n).toLocaleTimeString();
+    } catch (_) {
+      return '—';
+    }
+  };
+
+  const discoveryFor = (provider) => {
+    if (!settingsUi.discovery[provider]) settingsUi.discovery[provider] = newDiscoveryState();
+    return settingsUi.discovery[provider];
+  };
+
+  const syncLegacyAliases = (provider) => {
+    const pane = find(`[data-ap-provider="${provider}"]`);
+    if (!pane) return;
+    const draft = draftFor(provider);
+    const aliasesEl = pane.querySelector('[data-ap-field="aliases"]');
+    if (aliasesEl) aliasesEl.value = formatAliases(draft.aliases);
+  };
+
+  const persistModelSettings = async (provider, okMessage) => {
+    const draft = draftFor(provider);
+    const built = buildModelSettingsPatch(provider, {
+      modelsText: formatModelsText(draft.customModels),
+      visibleModels: draft.visibleModels,
+      modelAliases: draft.aliases,
+      defaultModel: draft.defaultModel,
+    });
+    if (built.error) {
+      setNotice(`保存 ${PROVIDER_LABELS[provider]} 模型设置失败：${built.error}`, true);
+      return false;
+    }
+    try {
+      const body = await call(`${BASE}/settings`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ providers: { [provider]: built.patch } }),
+      });
+      if (signal.aborted) return false;
+      const data = (body && body.data) || {};
+      if (data.settings) {
+        setStateSettings(data.settings);
+      } else {
+        const settings = deepCopy(currentSettings());
+        settings.providers = settings.providers || {};
+        settings.providers[provider] = { ...(settings.providers[provider] || {}), ...built.patch };
+        setStateSettings(settings);
+      }
+      renderModelPicker(provider);
+      renderInstallRows();
+      setNotice(okMessage || `已保存 ${PROVIDER_LABELS[provider]} 模型设置。`, false);
+      return true;
+    } catch (error) {
+      if (signal.aborted) return false;
+      const cfg = providerSettingsOf(currentSettings(), provider);
+      const keepSearch = draft.search;
+      const keepFilter = draft.providerFilter;
+      const fresh = ensureDraft(provider, cfg);
+      fresh.search = keepSearch;
+      fresh.providerFilter = keepFilter;
+      renderModelPicker(provider);
+      setNotice(`保存 ${PROVIDER_LABELS[provider]} 模型设置失败：${formatError(error)}`, true);
+      return false;
+    }
+  };
+
+  const moveVisibleModel = (provider, id, targetIndex) => {
+    const draft = draftFor(provider);
+    const index = draft.visibleModels.indexOf(id);
+    if (index < 0) return false;
+    const length = draft.visibleModels.length;
+    const clamped = Math.max(0, Math.min(length - 1, targetIndex));
+    if (clamped === index) return false;
+    const arr = draft.visibleModels.slice();
+    arr.splice(index, 1);
+    arr.splice(clamped, 0, id);
+    draft.visibleModels = arr;
+    return true;
+  };
+
+  const renderDiscoveryStatus = (provider) => {
+    const pane = find(`[data-ap-provider="${provider}"]`);
+    if (!pane) return;
+    const statusEl = pane.querySelector('[data-ap-model-discovery-status]');
+    if (!statusEl) return;
+    clearNode(statusEl);
+    const st = discoveryFor(provider);
+    const cfg = providerSettingsOf(currentSettings(), provider);
+    const discovered = Array.isArray(cfg.discoveredModels) ? cfg.discoveredModels.filter(Boolean) : [];
+    const stale = st.status === 'ready' && st.discoveredAt > 0 && (Date.now() - st.discoveredAt) > 300000;
+    if (st.status === 'loading') {
+      statusEl.dataset.state = 'loading';
+      statusEl.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '正在发现模型…（启动一次 CLI 初始化，可能数秒）'));
+      return;
+    }
+    if (st.status === 'failed') {
+      statusEl.dataset.state = 'failed';
+      const info = st.error || {};
+      const errBox = makeNode(doc, 'div', 'agent-panel-error agent-panel-model-discovery-error');
+      errBox.setAttribute('role', 'alert');
+      errBox.appendChild(makeNode(
+        doc,
+        'div',
+        'agent-panel-error-title',
+        `模型发现失败${info.code ? `（${info.code}）` : ''}`,
+      ));
+      const message = String(info.message || st.errorText || '未知错误');
+      errBox.appendChild(makeNode(doc, 'div', '', message));
+      if (info.hint) errBox.appendChild(makeNode(doc, 'div', 'agent-panel-meta', `提示：${info.hint}`));
+      errBox.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '可点击「发现模型」重试；若使用自定义 CLI 路径，请确认该程序兼容 Claude Code 初始化协议。'));
+      statusEl.appendChild(errBox);
+      return;
+    }
+    if (st.status === 'ready') {
+      statusEl.dataset.state = 'ready';
+      const source = st.source ? ` · 来源：${st.source}` : '';
+      const cached = st.cached ? ' · 缓存' : '';
+      const time = st.discoveredAt ? ` · 时间：${formatClock(st.discoveredAt)}` : '';
+      const text = st.count > 0
+        ? `已发现 ${st.count} 个模型${time}${source}${cached}${stale ? ' · 目录可能已过期，点击「刷新」重新发现。' : ''}`
+        : `发现完成，但未返回任何模型${time}${source}${cached}。`;
+      statusEl.appendChild(makeNode(doc, 'div', 'agent-panel-meta', text));
+      return;
+    }
+    if (discovered.length > 0) {
+      statusEl.dataset.state = 'stale';
+      statusEl.appendChild(makeNode(
+        doc,
+        'div',
+        'agent-panel-meta',
+        `已有 ${discovered.length} 个模型（上次发现，本会话尚未刷新；目录可能已过期，点击「刷新模型」重新发现）。`,
+      ));
+      return;
+    }
+    statusEl.dataset.state = 'idle';
+    statusEl.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '尚未发现模型：点击「发现模型」获取可用模型目录。'));
+  };
+
+  const renderDiscoverButtons = (provider) => {
+    const pane = find(`[data-ap-provider="${provider}"]`);
+    if (!pane) return;
+    const st = discoveryFor(provider);
+    const loading = st.status === 'loading';
+    const cfg = providerSettingsOf(currentSettings(), provider);
+    const hasCatalog = (Array.isArray(cfg.discoveredModels) && cfg.discoveredModels.length > 0) || st.count > 0;
+    allIn(pane, '[data-ap-action="discover-models"]').forEach((btn) => {
+      const inBrowse = Boolean(btn.dataset.apDiscoverInBrowse);
+      btn.disabled = loading;
+      btn.textContent = loading ? '发现中…' : (inBrowse ? (hasCatalog ? '刷新' : '发现') : (hasCatalog ? '刷新模型' : '发现模型'));
+    });
+  };
+
   const renderModelWarning = (provider) => {
     const pane = find(`[data-ap-provider="${provider}"]`);
     if (!pane) return;
@@ -585,7 +938,7 @@ export function bindSettingsPanel(el, ctx) {
     if (!warnEl) return;
     const show = cfg.enabled !== false && draft.visibleModels.length === 0;
     warnEl.textContent = show
-      ? `No ${PROVIDER_MODEL_NAMES[provider] || provider} models are enabled. Go to Models below and enable at least one model.`
+      ? `尚未启用任何 ${PROVIDER_MODEL_NAMES[provider] || provider} 模型。请在下方「可见模型」中至少启用一个模型。`
       : '';
     warnEl.hidden = !show;
   };
@@ -596,51 +949,75 @@ export function bindSettingsPanel(el, ctx) {
     const draft = draftFor(provider);
     const catalog = catalogFor(provider);
     const catalogMap = new Map(catalog.map((item) => [item.id, item]));
+    const effectiveDefault = modelDefaultIdFor(draft.visibleModels, catalog, draft.defaultModel);
+    const titleEl = pane.querySelector('[data-ap-selected-title]');
+    if (titleEl) titleEl.textContent = `已选模型（${draft.visibleModels.length}）`;
     const box = pane.querySelector('[data-ap-visible-models]');
     if (box) {
       clearNode(box);
       if (!draft.visibleModels.length) {
-        box.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '尚未启用任何模型（至少启用一个；否则右侧页签会显示未启用警告）。'));
+        box.appendChild(makeNode(
+          doc,
+          'div',
+          'agent-panel-model-empty',
+          '尚未启用任何模型。请从下方「浏览模型」勾选，或至少启用一个模型。',
+        ));
       }
       draft.visibleModels.forEach((id, index) => {
+        const item = catalogMap.get(id) || null;
+        const unavailable = modelUnavailableFor(catalog, id);
         const row = makeNode(doc, 'div', 'agent-panel-model-row');
         row.dataset.modelId = id;
-        const up = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '↑');
-        up.type = 'button';
-        up.dataset.apModelMove = 'up';
-        up.dataset.modelId = id;
-        up.setAttribute('aria-label', `上移 ${id}`);
-        up.disabled = index === 0;
-        const down = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '↓');
-        down.type = 'button';
-        down.dataset.apModelMove = 'down';
-        down.dataset.modelId = id;
-        down.setAttribute('aria-label', `下移 ${id}`);
-        down.disabled = index === draft.visibleModels.length - 1;
-        row.appendChild(up);
-        row.appendChild(down);
-        const nameWrap = makeNode(doc, 'span', 'agent-panel-model-name');
-        nameWrap.appendChild(makeNode(doc, 'span', '', modelLabelOf(provider, id)));
-        if (catalog.length && !catalogMap.has(id)) {
-          nameWrap.appendChild(makeNode(doc, 'span', 'agent-panel-badge', '不可用'));
+        const handle = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-model-drag', '⋮⋮');
+        handle.type = 'button';
+        handle.dataset.apModelDrag = '';
+        handle.dataset.modelId = id;
+        handle.setAttribute('draggable', 'true');
+        handle.draggable = true;
+        handle.setAttribute('aria-label', `拖动排序 ${id}（聚焦后按 ↑ / ↓ 键）`);
+        handle.setAttribute('title', '拖动排序；聚焦后按 ↑ / ↓ 键');
+        row.appendChild(handle);
+        const main = makeNode(doc, 'div', 'agent-panel-model-row-main');
+        const title = makeNode(doc, 'div', 'agent-panel-model-title');
+        title.appendChild(makeNode(doc, 'span', 'agent-panel-model-name', modelTitleOf(provider, id)));
+        if (item && item.providerLabel) {
+          title.appendChild(makeNode(doc, 'span', 'agent-panel-badge', item.providerLabel));
         }
-        if (draft.defaultModel === id) {
-          nameWrap.appendChild(makeNode(doc, 'span', 'agent-panel-badge agent-panel-badge-default', '默认'));
+        if (effectiveDefault === id) {
+          title.appendChild(makeNode(doc, 'span', 'agent-panel-badge agent-panel-badge-default', '默认'));
         }
-        row.appendChild(nameWrap);
+        if (unavailable) {
+          title.appendChild(makeNode(doc, 'span', 'agent-panel-badge agent-panel-badge-unavailable', '不可用'));
+        }
+        main.appendChild(title);
+        main.appendChild(makeNode(doc, 'div', 'agent-panel-meta agent-panel-model-id', id));
+        if (unavailable) {
+          main.appendChild(makeNode(
+            doc,
+            'div',
+            'agent-panel-meta',
+            `当前目录未报告该模型（${PROVIDER_MODEL_NAMES[provider] || provider} 可能已不可用）。`,
+          ));
+        }
+        const aliasField = makeNode(doc, 'label', 'agent-panel-model-alias-field');
+        aliasField.appendChild(makeNode(doc, 'span', 'agent-panel-meta', '别名（可选）'));
         const aliasInput = makeNode(doc, 'input', 'agent-panel-input agent-panel-input-small');
         aliasInput.type = 'text';
         aliasInput.dataset.apModelAlias = '';
         aliasInput.dataset.modelId = id;
         aliasInput.value = String(draft.aliases[id] || '');
-        aliasInput.placeholder = '别名';
-        aliasInput.setAttribute('aria-label', `${id} 别名`);
+        aliasInput.placeholder = (item && item.label) ? String(item.label) : id;
+        aliasInput.setAttribute('aria-label', `${id} 别名（可选）`);
         aliasInput.autocomplete = 'off';
-        row.appendChild(aliasInput);
-        const removeBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '停用');
+        aliasField.appendChild(aliasInput);
+        main.appendChild(aliasField);
+        row.appendChild(main);
+        const removeBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-model-remove', '×');
         removeBtn.type = 'button';
         removeBtn.dataset.apModelRemove = '';
         removeBtn.dataset.modelId = id;
+        removeBtn.setAttribute('aria-label', `移除 ${id}`);
+        removeBtn.setAttribute('title', '移除');
         row.appendChild(removeBtn);
         box.appendChild(row);
       });
@@ -651,9 +1028,12 @@ export function bindSettingsPanel(el, ctx) {
       draft.visibleModels.forEach((id) => { if (!ids.includes(id)) ids.push(id); });
       catalog.forEach((item) => { if (!ids.includes(item.id)) ids.push(item.id); });
       if (draft.defaultModel && !ids.includes(draft.defaultModel)) ids.push(draft.defaultModel);
+      const autoLabel = effectiveDefault && !draft.defaultModel
+        ? `（自动：首个可用已选模型 → ${modelLabelOf(provider, effectiveDefault)}）`
+        : '（自动：首个可用已选模型）';
       fillSelect(
         defaultSel,
-        [{ value: '', label: '（默认：首个可用模型）' }].concat(ids.map((id) => ({ value: id, label: modelLabelOf(provider, id) }))),
+        [{ value: '', label: autoLabel }].concat(ids.map((id) => ({ value: id, label: modelLabelOf(provider, id) }))),
         draft.defaultModel,
       );
     }
@@ -666,42 +1046,98 @@ export function bindSettingsPanel(el, ctx) {
     if (!pane) return;
     const draft = draftFor(provider);
     const catalog = catalogFor(provider);
-    const box = pane.querySelector('[data-ap-model-catalog-list]');
+    const st = discoveryFor(provider);
+    const visibleCatalog = catalog.filter((item) => !item.hidden);
+    const details = pane.querySelector('[data-ap-model-catalog-details]');
+    if (details && draft.visibleModels.length === 0) details.open = true;
     const summary = pane.querySelector('[data-ap-model-catalog-summary]');
-    if (summary) summary.textContent = `浏览可用模型（${catalog.length}）`;
+    if (summary) summary.textContent = `浏览模型（${visibleCatalog.length}）`;
+    const providerSel = pane.querySelector('[data-ap-model-provider-filter]');
+    if (providerSel) {
+      const labels = [];
+      visibleCatalog.forEach((item) => {
+        if (item.providerLabel && !labels.includes(item.providerLabel)) labels.push(item.providerLabel);
+      });
+      fillSelect(
+        providerSel,
+        [{ value: '', label: '全部 provider' }].concat(labels.map((value) => ({ value, label: value }))),
+        draft.providerFilter || '',
+      );
+    }
+    const metaEl = pane.querySelector('[data-ap-model-catalog-meta]');
+    if (metaEl) {
+      const parts = [];
+      parts.push(`可见 ${draft.visibleModels.length} / 已发现 ${visibleCatalog.length}`);
+      const providerCount = new Set(visibleCatalog.map((item) => item.providerLabel).filter(Boolean)).size;
+      if (providerCount) parts.push(`${providerCount} 个 provider`);
+      if (st.status === 'loading') parts.push('正在发现…');
+      if (st.status === 'failed') parts.push('模型发现失败（见上方错误）');
+      const stale = (st.status === 'ready' && st.discoveredAt > 0 && (Date.now() - st.discoveredAt) > 300000)
+        || (st.status === 'idle' && visibleCatalog.length > 0);
+      if (stale) parts.push('目录可能已过期，点击「刷新」重新发现');
+      metaEl.textContent = parts.join(' · ');
+    }
+    const box = pane.querySelector('[data-ap-model-catalog-list]');
     if (!box) return;
     clearNode(box);
+    if (st.status === 'loading' && !catalog.length) {
+      box.appendChild(makeNode(doc, 'div', 'agent-panel-model-empty', '正在加载模型目录…'));
+      return;
+    }
     if (!catalog.length) {
-      box.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '暂无模型目录：点击「发现模型」，或在「自定义模型」中填写模型 id。'));
+      if (st.status === 'failed') {
+        box.appendChild(makeNode(doc, 'div', 'agent-panel-model-empty', '模型发现失败，无法显示模型目录；请查看上方错误后重试。'));
+      } else if (st.status === 'ready') {
+        box.appendChild(makeNode(
+          doc,
+          'div',
+          'agent-panel-model-empty',
+          'CLI 已响应但未返回任何模型。可稍后重试「发现模型」，或在下方「自定义模型」中手动填写模型 id。',
+        ));
+      } else {
+        box.appendChild(makeNode(
+          doc,
+          'div',
+          'agent-panel-model-empty',
+          '暂无模型目录：点击「发现模型」获取，或在「自定义模型」中填写模型 id。',
+        ));
+      }
       return;
     }
     const query = String(draft.search || '').trim().toLowerCase();
-    const rows = catalog.filter((item) => {
-      if (item.hidden) return false;
+    const providerFilter = String(draft.providerFilter || '').trim();
+    const rows = visibleCatalog.filter((item) => {
+      if (providerFilter && item.providerLabel !== providerFilter) return false;
       if (!query) return true;
       return `${item.id} ${item.label} ${item.description} ${item.providerLabel}`.toLowerCase().includes(query);
     });
     if (!rows.length) {
-      box.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '没有匹配的模型。'));
+      box.appendChild(makeNode(doc, 'div', 'agent-panel-model-empty', '没有匹配的模型。可调整搜索词或 provider 筛选。'));
       return;
     }
     rows.forEach((item) => {
-      const row = makeNode(doc, 'label', 'agent-panel-check agent-panel-model-row');
+      const row = makeNode(doc, 'label', 'agent-panel-check agent-panel-model-row agent-panel-catalog-row');
       const cb = makeNode(doc, 'input', '');
       cb.type = 'checkbox';
       cb.dataset.apCatalogToggle = '';
       cb.dataset.modelId = item.id;
       cb.checked = draft.visibleModels.includes(item.id);
       row.appendChild(cb);
-      const textParts = [modelLabelOf(provider, item.id)];
-      if (item.available === false) textParts.push('不可用');
-      if (item.providerLabel) textParts.push(item.providerLabel);
-      if (item.efforts.length) textParts.push(`推理强度：${item.efforts.join(' / ')}`);
-      if (item.isDefault) textParts.push('服务端默认');
-      row.appendChild(makeNode(doc, 'span', 'agent-panel-source-text', textParts.join(' · ')));
-      if (item.description) {
-        row.appendChild(makeNode(doc, 'span', 'agent-panel-meta', item.description));
+      const main = makeNode(doc, 'div', 'agent-panel-catalog-main');
+      const title = makeNode(doc, 'div', 'agent-panel-catalog-title');
+      title.appendChild(makeNode(doc, 'span', 'agent-panel-model-name', item.label || item.id));
+      if (item.providerLabel) title.appendChild(makeNode(doc, 'span', 'agent-panel-badge', item.providerLabel));
+      if (item.available === false) {
+        title.appendChild(makeNode(doc, 'span', 'agent-panel-badge agent-panel-badge-unavailable', '不可用'));
       }
+      main.appendChild(title);
+      main.appendChild(makeNode(doc, 'div', 'agent-panel-meta agent-panel-model-id', item.id));
+      if (item.description) main.appendChild(makeNode(doc, 'div', 'agent-panel-meta', item.description));
+      const extras = [];
+      if (item.efforts.length) extras.push(`推理强度：${item.efforts.join(' / ')}`);
+      if (item.isDefault) extras.push('服务端默认');
+      if (extras.length) main.appendChild(makeNode(doc, 'div', 'agent-panel-meta', extras.join(' · ')));
+      row.appendChild(main);
       box.appendChild(row);
     });
   };
@@ -713,9 +1149,12 @@ export function bindSettingsPanel(el, ctx) {
     const box = pane.querySelector('[data-ap-efforts]');
     const labelEl = pane.querySelector('[data-ap-efforts-label]');
     if (labelEl) {
-      labelEl.textContent = provider === 'dsh'
-        ? 'preferredReasoningByModel（每模型首选推理强度）'
-        : 'effortByModel（每模型推理强度）';
+      const titleEl = labelEl.querySelector ? labelEl.querySelector('.agent-panel-field-title') : null;
+      const text = provider === 'dsh'
+        ? '每模型首选推理强度（preferredReasoningByModel）'
+        : '每模型推理强度（effortByModel）';
+      if (titleEl) titleEl.textContent = text;
+      else labelEl.textContent = text;
     }
     if (!box) return;
     clearNode(box);
@@ -754,12 +1193,14 @@ export function bindSettingsPanel(el, ctx) {
     if (!pane) return;
     const draft = draftFor(provider);
     const catalog = catalogFor(provider);
+    const visibleCatalog = catalog.filter((item) => !item.hidden);
+    const effectiveDefault = modelDefaultIdFor(draft.visibleModels, visibleCatalog, draft.defaultModel);
     const summaryEl = pane.querySelector('[data-ap-model-summary]');
     if (summaryEl) {
-      summaryEl.textContent = `已启用 ${draft.visibleModels.length} 个 / 可用目录 ${catalog.length} 个（visibleModels 为空 = 未启用任何模型）`;
+      summaryEl.textContent = `可见 ${draft.visibleModels.length} / 已发现 ${visibleCatalog.length}${effectiveDefault ? ` · 默认模型：${modelLabelOf(provider, effectiveDefault)}` : ''}`;
     }
-    const statusEl = pane.querySelector('[data-ap-model-discovery-status]');
-    if (statusEl) statusEl.textContent = settingsUi.discoveryStatus[provider] || '';
+    renderDiscoveryStatus(provider);
+    renderDiscoverButtons(provider);
     renderModelWarning(provider);
     renderSelectedModels(provider);
     renderModelCatalog(provider);
@@ -806,16 +1247,25 @@ export function bindSettingsPanel(el, ctx) {
     const pathEl = pane.querySelector('[data-ap-cli-path]');
     if (pathEl) pathEl.textContent = item && item.found ? String(item.path || '') : '未检测到';
     const badge = pane.querySelector('[data-ap-cli-source-badge]');
-    const custom = Boolean(String(cfg.cliPath || '').trim());
+    const source = item && item.found ? String(item.source || '') : '';
+    const custom = source === 'configured';
     if (badge) {
-      badge.textContent = custom ? 'custom' : 'auto';
-      badge.dataset.mode = custom ? 'custom' : 'auto';
+      if (!settingsUi.state) {
+        badge.textContent = '检测中';
+        badge.dataset.mode = 'checking';
+      } else if (item && item.found) {
+        badge.textContent = sourceLabelText(source) || '自动检测';
+        badge.dataset.mode = custom ? 'custom' : 'auto';
+      } else {
+        badge.textContent = '未检测到';
+        badge.dataset.mode = 'missing';
+      }
     }
     const statusEl = pane.querySelector('[data-ap-cli-status]');
     if (statusEl) {
       if (!settingsUi.state) statusEl.textContent = '检测中…';
       else if (item && item.found) {
-        const parts = [`已检测 · ${custom ? 'custom（自定义路径）' : 'auto（自动检测）'}`];
+        const parts = [`已检测 · ${custom ? '自定义路径' : '自动检测（' + (sourceLabelText(source) || 'auto') + '）'}`];
         if (provider === 'dsh') {
           parts.push(item.pinned_ok
             ? 'pin 0.3.0-rc.4 ✓'
@@ -831,6 +1281,25 @@ export function bindSettingsPanel(el, ctx) {
       errorEl.textContent = '';
       errorEl.hidden = true;
     }
+    const warnEl = pane.querySelector('[data-ap-cli-candidate-warning]');
+    if (warnEl) {
+      const customText = String(cfg.cliPath || '').trim();
+      const candidates = Array.isArray(item && item.candidates) ? item.candidates : [];
+      const autoCandidates = candidates.filter((cand) => cand && cand.path && String(cand.source || '') !== 'configured');
+      let text = '';
+      if (customText && autoCandidates.length) {
+        const listed = autoCandidates.map((cand) => {
+          const ver = cand.version ? ` v${cand.version}` : '';
+          return `${sourceLabelText(cand.source) || cand.source}${ver}（${cand.path}）`;
+        }).join('；');
+        const currentVer = item && item.found && item.version ? ` v${item.version}` : '';
+        text = `当前使用自定义 CLI 路径${currentVer}（${sourceLabelText(source) || source || '自定义'}）。自动检测到其他候选：${listed}。如非有意使用该包装器 / 自定义 CLI，请点击「清空并恢复自动检测」。`;
+      } else if (customText && !item?.found) {
+        text = '已保存的自定义 CLI 路径当前不可用（探测未命中）；请修正路径，或点击「清空并恢复自动检测」。';
+      }
+      warnEl.textContent = text;
+      warnEl.hidden = !text;
+    }
     if (provider === 'dsh') {
       const desktopEl = pane.querySelector('[data-ap-cli-desktop]');
       if (desktopEl) {
@@ -839,6 +1308,40 @@ export function bindSettingsPanel(el, ctx) {
           ? `Desktop（只读共存，不作为运行形态）：${desktop.path || ''}${desktop.version ? ` v${desktop.version}` : ''}`
           : 'Desktop（只读共存）：未检测到（Desktop / DSH NEXT 不作为运行形态）';
       }
+    }
+  };
+
+  const clearCliPath = async (provider) => {
+    if (!PROVIDERS.includes(provider)) return;
+    const pane = find(`[data-ap-provider="${provider}"]`);
+    const input = pane ? pane.querySelector('[data-ap-field="cliPath"]') : null;
+    if (input) input.value = '';
+    try {
+      const body = await call(`${BASE}/settings`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ providers: { [provider]: { cliPath: '' } } }),
+      });
+      if (signal.aborted) return;
+      const data = (body && body.data) || {};
+      if (data.settings) {
+        setStateSettings(data.settings);
+      } else {
+        const settings = deepCopy(currentSettings());
+        settings.providers = settings.providers || {};
+        settings.providers[provider] = { ...(settings.providers[provider] || {}), cliPath: '' };
+        setStateSettings(settings);
+      }
+      const errEl = pane ? pane.querySelector('[data-ap-cli-error]') : null;
+      if (errEl) {
+        errEl.textContent = '';
+        errEl.hidden = true;
+      }
+      setNotice(`已清空 ${PROVIDER_LABELS[provider]} 自定义 CLI 路径并恢复自动检测，正在重新探测…`, false);
+      loadSettingsState(true);
+    } catch (error) {
+      if (signal.aborted) return;
+      setNotice(`清空 CLI 路径失败：${formatError(error)}`, true);
     }
   };
 
@@ -1222,9 +1725,33 @@ export function bindSettingsPanel(el, ctx) {
 
   /* ---------------- 确认框（单个 / 批量合并） ---------------- */
 
+  const appendValidityLine = (host, plans) => {
+    const validity = formatPlanValidity(plans);
+    const line = makeNode(doc, 'div', 'agent-panel-meta agent-panel-plan-validity', validity.text);
+    line.dataset.apPlanValidity = '';
+    line.dataset.state = validity.expired ? 'expired' : 'active';
+    line.setAttribute('role', 'status');
+    host.appendChild(line);
+    return validity;
+  };
+
+  const appendRegenerateAction = (row) => {
+    const regenBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-primary', '重新生成计划');
+    regenBtn.type = 'button';
+    regenBtn.dataset.apConfirmRegenerate = '';
+    row.appendChild(regenBtn);
+  };
+
   const renderConfirmSingle = (host, plan) => {
     const desc = describePlan(plan);
-    host.appendChild(makeNode(doc, 'h4', 'agent-panel-title', `确认安装计划：${desc.targetLabel}（${desc.actionLabel}）`));
+    const validity = formatPlanValidity(plan);
+    host.appendChild(makeNode(doc, 'h2', 'agent-panel-title agent-panel-confirm-title', `确认安装计划：${desc.targetLabel}（${desc.actionLabel}）`));
+    appendValidityLine(host, plan);
+    if (settingsUi.confirmError) {
+      const errBox = makeNode(doc, 'div', 'agent-panel-error agent-panel-confirm-error', settingsUi.confirmError);
+      errBox.setAttribute('role', 'alert');
+      host.appendChild(errBox);
+    }
     if (desc.blocked) {
       host.appendChild(makeNode(
         doc,
@@ -1232,6 +1759,11 @@ export function bindSettingsPanel(el, ctx) {
         'agent-panel-error',
         `无法执行：${desc.blockedCode || ''} ${desc.blockedMessage || ''}`.trim(),
       ));
+    }
+    if (validity.expired) {
+      const expBox = makeNode(doc, 'div', 'agent-panel-error agent-panel-plan-expired', `安装计划已过期（TTL ${validity.ttlSeconds}s），确认已禁用；请点击「重新生成计划」。`);
+      expBox.setAttribute('role', 'alert');
+      host.appendChild(expBox);
     }
     const info = makeNode(doc, 'div', 'agent-panel-card');
     appendKv(doc, info, '目标', `${desc.targetLabel}（${desc.target}）`);
@@ -1309,16 +1841,17 @@ export function bindSettingsPanel(el, ctx) {
       host.appendChild(manualSec);
     }
 
-    const row = makeNode(doc, 'div', 'agent-panel-row');
+    const row = makeNode(doc, 'div', 'agent-panel-row agent-panel-confirm-actions');
     const cancelBtn = makeNode(doc, 'button', 'agent-panel-btn', '取消');
     cancelBtn.type = 'button';
     cancelBtn.dataset.apInstallConfirmCancel = '';
     cancelBtn.setAttribute('autofocus', '');
+    row.appendChild(cancelBtn);
+    if (validity.expired) appendRegenerateAction(row);
     const confirmBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-primary', '确认并开始安装');
     confirmBtn.type = 'button';
     confirmBtn.dataset.apInstallConfirmConfirm = '';
-    confirmBtn.disabled = desc.blocked || settingsUi.installBusy;
-    row.appendChild(cancelBtn);
+    confirmBtn.disabled = desc.blocked || settingsUi.installBusy || validity.expired;
     row.appendChild(confirmBtn);
     host.appendChild(row);
     if (typeof cancelBtn.focus === 'function') cancelBtn.focus();
@@ -1326,12 +1859,20 @@ export function bindSettingsPanel(el, ctx) {
 
   const renderConfirmBatch = (host, batch) => {
     const summary = describeBatch(batch.plans);
+    const plans = batch.plans.map((entry) => (entry && entry.plan ? entry.plan : entry));
+    const validity = formatPlanValidity(plans);
     host.appendChild(makeNode(
       doc,
-      'h4',
-      'agent-panel-title',
+      'h2',
+      'agent-panel-title agent-panel-confirm-title',
       `确认批量升级计划（${summary.count} 个目标，按 node → npm → dsh → claude → codex 串行）`,
     ));
+    appendValidityLine(host, plans);
+    if (settingsUi.confirmError) {
+      const errBox = makeNode(doc, 'div', 'agent-panel-error agent-panel-confirm-error', settingsUi.confirmError);
+      errBox.setAttribute('role', 'alert');
+      host.appendChild(errBox);
+    }
     if (summary.blocked.length) {
       summary.blocked.forEach((item) => {
         host.appendChild(makeNode(
@@ -1343,12 +1884,14 @@ export function bindSettingsPanel(el, ctx) {
       });
     }
     if (summary.expired.length) {
-      host.appendChild(makeNode(
+      const expBox = makeNode(
         doc,
         'div',
-        'agent-panel-error',
-        `以下计划已过期（TTL 900s），请取消并重新检查更新后重试：${summary.expired.map((item) => item.targetLabel).join('、')}`,
-      ));
+        'agent-panel-error agent-panel-plan-expired',
+        `以下计划已过期（TTL ${validity.ttlSeconds}s），请点击「重新生成计划」：${summary.expired.map((item) => item.targetLabel).join('、')}`,
+      );
+      expBox.setAttribute('role', 'alert');
+      host.appendChild(expBox);
     }
     summary.items.forEach((item) => {
       const desc = item.desc;
@@ -1360,7 +1903,7 @@ export function bindSettingsPanel(el, ctx) {
       if (desc.blocked) {
         sec.appendChild(makeNode(doc, 'div', 'agent-panel-error', `blocked：${desc.blockedCode || ''} ${desc.blockedMessage || ''}`.trim()));
       }
-      if (item.expired) sec.appendChild(makeNode(doc, 'div', 'agent-panel-error', '计划已过期（TTL 900s）'));
+      if (item.expired) sec.appendChild(makeNode(doc, 'div', 'agent-panel-error', `计划已过期（TTL ${desc.ttlSeconds || validity.ttlSeconds}s）`));
       desc.steps.forEach((step, index) => {
         sec.appendChild(makeNode(doc, 'div', 'agent-panel-step-title', `${index + 1}. ${step.title}`));
         sec.appendChild(makeNode(doc, 'pre', 'agent-panel-pre', step.cmd || '（内置步骤，无外部命令）'));
@@ -1368,37 +1911,115 @@ export function bindSettingsPanel(el, ctx) {
       sec.appendChild(makeNode(doc, 'div', 'agent-panel-meta', `副作用：${desc.sideEffects.join('；')}`));
       host.appendChild(sec);
     });
-    const row = makeNode(doc, 'div', 'agent-panel-row');
+    const row = makeNode(doc, 'div', 'agent-panel-row agent-panel-confirm-actions');
     const cancelBtn = makeNode(doc, 'button', 'agent-panel-btn', '取消');
     cancelBtn.type = 'button';
     cancelBtn.dataset.apInstallConfirmCancel = '';
     cancelBtn.setAttribute('autofocus', '');
+    row.appendChild(cancelBtn);
+    if (summary.expired.length || validity.expired) appendRegenerateAction(row);
     const confirmBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-primary', '确认并开始全部升级');
     confirmBtn.type = 'button';
     confirmBtn.dataset.apInstallConfirmConfirm = '';
-    confirmBtn.disabled = !summary.canConfirm || settingsUi.installBusy;
-    row.appendChild(cancelBtn);
+    confirmBtn.disabled = !summary.canConfirm || settingsUi.installBusy || validity.expired;
     row.appendChild(confirmBtn);
     host.appendChild(row);
     if (typeof cancelBtn.focus === 'function') cancelBtn.focus();
   };
 
+  const renderExpiredConfirm = (host) => {
+    const expired = settingsUi.expiredPlan || {};
+    const title = expired.batch ? '批量升级计划已过期' : '安装计划已过期';
+    host.appendChild(makeNode(doc, 'h2', 'agent-panel-title agent-panel-confirm-title', title));
+    const msg = settingsUi.confirmError || '安装计划已过期或已失效，旧计划已清理；请重新生成计划后再确认。';
+    const errBox = makeNode(doc, 'div', 'agent-panel-error agent-panel-confirm-error agent-panel-plan-expired', msg);
+    errBox.setAttribute('role', 'alert');
+    host.appendChild(errBox);
+    host.appendChild(makeNode(
+      doc,
+      'div',
+      'agent-panel-meta',
+      '旧计划已清理，不会重复提交过期令牌；点击「重新生成计划」会按原目标与动作重新执行只读预检并生成新的确认计划。',
+    ));
+    const row = makeNode(doc, 'div', 'agent-panel-row agent-panel-confirm-actions');
+    const cancelBtn = makeNode(doc, 'button', 'agent-panel-btn', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.dataset.apInstallConfirmCancel = '';
+    cancelBtn.setAttribute('autofocus', '');
+    row.appendChild(cancelBtn);
+    appendRegenerateAction(row);
+    host.appendChild(row);
+    if (typeof cancelBtn.focus === 'function') cancelBtn.focus();
+  };
+
+  const startPlanTimer = () => {
+    stopPlanTimer();
+    if (typeof setInterval !== 'function') return;
+    settingsUi.planTimer = setInterval(() => {
+      if (!settingsUi.plan && !settingsUi.batch) {
+        stopPlanTimer();
+        return;
+      }
+      if (settingsUi.installBusy) return;
+      const now = Date.now();
+      const plans = settingsUi.batch
+        ? settingsUi.batch.plans.map((entry) => (entry && entry.plan ? entry.plan : entry))
+        : (settingsUi.plan ? [settingsUi.plan] : []);
+      if (!plans.length) {
+        stopPlanTimer();
+        return;
+      }
+      if (plans.some((plan) => isPlanExpired(plan, now))) {
+        stopPlanTimer();
+        renderConfirm();
+        return;
+      }
+      const validityEl = settingsUi.confirmEl && typeof settingsUi.confirmEl.querySelector === 'function'
+        ? settingsUi.confirmEl.querySelector('[data-ap-plan-validity]')
+        : null;
+      if (validityEl) {
+        const validity = formatPlanValidity(plans, now);
+        validityEl.textContent = validity.text;
+        validityEl.dataset.state = 'active';
+      }
+    }, 1000);
+  };
+
   const renderConfirm = () => {
     const host = find('[data-ap-install-confirm]');
     if (!host) return;
+    settingsUi.confirmEl = host;
     clearNode(host);
+    if (settingsUi.batch && settingsUi.installBusy) {
+      /* 批量升级执行中：弹窗已关闭，进度回到设置页 progress card；保留 batch 给循环使用 */
+      stopPlanTimer();
+      closeConfirmDialogNode(host);
+      return;
+    }
     if (settingsUi.batch) {
-      host.hidden = false;
+      openConfirmDialogNode(host);
       renderConfirmBatch(host, settingsUi.batch);
+      const plans = settingsUi.batch.plans.map((entry) => (entry && entry.plan ? entry.plan : entry));
+      if (plans.some((plan) => isPlanExpired(plan))) stopPlanTimer();
+      else startPlanTimer();
       return;
     }
     const plan = settingsUi.plan;
-    if (!plan) {
-      host.hidden = true;
+    if (plan) {
+      openConfirmDialogNode(host);
+      renderConfirmSingle(host, plan);
+      if (isPlanExpired(plan)) stopPlanTimer();
+      else startPlanTimer();
       return;
     }
-    host.hidden = false;
-    renderConfirmSingle(host, plan);
+    if (settingsUi.expiredPlan) {
+      openConfirmDialogNode(host);
+      renderExpiredConfirm(host);
+      stopPlanTimer();
+      return;
+    }
+    stopPlanTimer();
+    closeConfirmDialogNode(host);
   };
 
   /* ---------------- 进度 ---------------- */
@@ -1487,7 +2108,12 @@ export function bindSettingsPanel(el, ctx) {
 
   const discoverModels = async (provider) => {
     if (!PROVIDERS.includes(provider)) return;
-    settingsUi.discoveryStatus[provider] = '正在发现模型（会启动一次 CLI 初始化，可能数秒）…';
+    const st = discoveryFor(provider);
+    if (st.status === 'loading') return;
+    settingsUi.discovery[provider] = {
+      ...newDiscoveryState(),
+      status: 'loading',
+    };
     renderModelPicker(provider);
     try {
       const body = await call(`${BASE}/models?provider=${encodeURIComponent(provider)}&refresh=1`);
@@ -1495,13 +2121,35 @@ export function bindSettingsPanel(el, ctx) {
       const data = (body && body.data) || {};
       applyDiscovery(provider, data);
       const models = Array.isArray(data.models) ? data.models : [];
-      settingsUi.discoveryStatus[provider] = `已发现 ${models.length} 个模型${data.cached ? '（缓存）' : ''}。`;
+      settingsUi.discovery[provider] = {
+        status: 'ready',
+        error: null,
+        errorText: '',
+        discoveredAt: Number(data.discoveredAt) || Date.now(),
+        cached: Boolean(data.cached),
+        count: models.length,
+        source: String(data.discoverySource || ''),
+      };
       if (provider === 'claude') renderOutputStyles(provider, providerSettingsOf(currentSettings(), provider));
       renderModelPicker(provider);
-      setNotice(`已发现 ${PROVIDER_LABELS[provider]} 模型：${models.length} 个（可在目录勾选启用）。`, false);
+      setNotice(
+        models.length
+          ? `已发现 ${PROVIDER_LABELS[provider]} 模型：${models.length} 个（可在「浏览模型」勾选启用）。`
+          : `${PROVIDER_LABELS[provider]} 发现完成，但未返回任何模型；请检查 CLI 配置或查看设置页错误提示。`,
+        models.length === 0,
+      );
     } catch (error) {
       if (signal.aborted) return;
-      settingsUi.discoveryStatus[provider] = `模型发现失败：${formatError(error)}`;
+      const info = errorInfo(error);
+      settingsUi.discovery[provider] = {
+        status: 'failed',
+        error: info,
+        errorText: formatError(error),
+        discoveredAt: 0,
+        cached: false,
+        count: 0,
+        source: '',
+      };
       renderModelPicker(provider);
       setNotice(`模型发现失败：${formatError(error)}`, true);
     }
@@ -1714,6 +2362,9 @@ export function bindSettingsPanel(el, ctx) {
       settingsUi.batch = null;
       settingsUi.plan = (body && body.data) || null;
       settingsUi.guidancePlan = settingsUi.plan ? describePlan(settingsUi.plan) : null;
+      settingsUi.confirmError = '';
+      settingsUi.expiredPlan = null;
+      settingsUi.lastPlanRequest = { batch: false, target, action };
       renderConfirm();
       setNotice('安装计划已生成：请核对命令、落点、副作用与回滚后再确认（默认焦点在取消）。', false);
     } catch (error) {
@@ -1729,13 +2380,26 @@ export function bindSettingsPanel(el, ctx) {
     const planId = String(plan.planId || '');
     const confirmToken = String(plan.confirmToken || '');
     if (!planId || !confirmToken) {
-      setNotice('安装计划缺少 planId / confirmToken，请重新生成计划。', true);
+      const msg = '安装计划缺少 planId / confirmToken，请重新生成计划。';
+      settingsUi.confirmError = msg;
+      setNotice(msg, true);
+      renderConfirm();
       return;
     }
     if (isPlanExpired(plan)) {
-      setNotice('安装计划已过期（TTL 900s），请重新生成计划。', true);
+      const validity = formatPlanValidity(plan);
+      const msg = `安装计划已过期（TTL ${validity.ttlSeconds}s），请点击「重新生成计划」。`;
+      settingsUi.confirmError = msg;
+      settingsUi.lastPlanRequest = settingsUi.lastPlanRequest || {
+        batch: false,
+        target: String(plan.target || ''),
+        action: String(plan.action || 'install'),
+      };
+      setNotice(msg, true);
+      renderConfirm();
       return;
     }
+    settingsUi.confirmError = '';
     setNotice('正在启动安装任务…', false);
     try {
       const body = await call(`${BASE}/install/start`, {
@@ -1748,6 +2412,8 @@ export function bindSettingsPanel(el, ctx) {
       settingsUi.jobId = String(data.jobId || '');
       settingsUi.job = data.job || null;
       settingsUi.plan = null;
+      settingsUi.confirmError = '';
+      settingsUi.expiredPlan = null;
       settingsUi.installBusy = true;
       renderConfirm();
       renderJob();
@@ -1758,9 +2424,52 @@ export function bindSettingsPanel(el, ctx) {
       if (signal.aborted) return;
       settingsUi.installBusy = false;
       const info = errorInfo(error);
+      if (info.code === 'E_PLAN_EXPIRED') {
+        enterExpiredState(false, `启动安装失败：安装计划已过期或已失效（${info.code}），旧计划已清理，请重新生成计划。`, {
+          target: String(plan.target || ''),
+          action: String(plan.action || 'install'),
+        });
+        return;
+      }
       const guid = errorGuidance(info.code, { plan: settingsUi.guidancePlan });
-      setNotice(`启动安装失败：${formatError(error)}${guid.lines.length ? `；${guid.title}：${guid.lines.join(' ')}` : ''}`, true);
+      const errText = `启动安装失败：${formatError(error)}${guid.lines.length ? `；${guid.title}：${guid.lines.join(' ')}` : ''}`;
+      settingsUi.confirmError = errText;
+      setNotice(errText, true);
+      renderConfirm();
     }
+  };
+
+  const enterExpiredState = (isBatch, message, fallbackRequest) => {
+    const base = settingsUi.lastPlanRequest || fallbackRequest || {};
+    settingsUi.plan = null;
+    settingsUi.batch = null;
+    settingsUi.installBusy = false;
+    settingsUi.confirmError = message;
+    settingsUi.expiredPlan = {
+      batch: Boolean(isBatch),
+      target: String(base.target || (isBatch ? '' : (settingsUi.lastPlanRequest || {}).target || '')),
+      action: String(base.action || 'install'),
+    };
+    if (isBatch) settingsUi.lastPlanRequest = { ...(base || {}), batch: true };
+    setNotice(message, true);
+    renderConfirm();
+    renderInstallRows();
+  };
+
+  const regeneratePlan = () => {
+    const req = settingsUi.expiredPlan || settingsUi.lastPlanRequest || {};
+    settingsUi.expiredPlan = null;
+    settingsUi.confirmError = '';
+    if (req.batch) {
+      startBatchUpgrade();
+      return;
+    }
+    if (req.target) {
+      requestPlan(String(req.target), String(req.action || 'install'));
+      return;
+    }
+    setNotice('缺少上次计划的目标信息，请在「安装与依赖」中重新点击安装 / 更新。', true);
+    renderConfirm();
   };
 
   const cancelInstall = async () => {
@@ -1818,6 +2527,9 @@ export function bindSettingsPanel(el, ctx) {
     }
     settingsUi.plan = null;
     settingsUi.guidancePlan = null;
+    settingsUi.confirmError = '';
+    settingsUi.expiredPlan = null;
+    settingsUi.lastPlanRequest = { batch: true, target: '', action: 'update' };
     settingsUi.batch = { plans };
     renderConfirm();
     setNotice('批量升级计划已生成：请在合并确认框核对各目标计划后一次性确认（默认焦点在取消）。', false);
@@ -1829,6 +2541,7 @@ export function bindSettingsPanel(el, ctx) {
     const plans = batch.plans.slice();
     const total = plans.length;
     let completed = 0;
+    settingsUi.confirmError = '';
     settingsUi.installBusy = true;
     renderConfirm();
     renderInstallRows();
@@ -1856,7 +2569,11 @@ export function bindSettingsPanel(el, ctx) {
         return;
       }
       if (isPlanExpired(plan)) {
-        await stopBatch('计划已过期（TTL 900s），请重新检查更新后重试', target, i);
+        const validity = formatPlanValidity(plan);
+        settingsUi.installBusy = false;
+        await stopBatch(`计划已过期（TTL ${validity.ttlSeconds}s），请重新生成计划`, target, i);
+        settingsUi.expiredPlan = { batch: true };
+        renderConfirm();
         return;
       }
       let data;
@@ -1871,6 +2588,21 @@ export function bindSettingsPanel(el, ctx) {
       } catch (error) {
         if (signal.aborted) return;
         const info = errorInfo(error);
+        if (info.code === 'E_PLAN_EXPIRED') {
+          const remaining = plans.slice(i + 1).map((item) => item.target);
+          settingsUi.batch = null;
+          settingsUi.installBusy = false;
+          renderInstallRows();
+          setNotice(describeBatchOutcome({
+            total,
+            completed,
+            stoppedTarget: target,
+            remaining,
+            reason: `安装计划已过期（${info.code}），旧计划已清理`,
+          }), true);
+          enterExpiredState(true, `启动 ${targetLabel(target)} 失败：安装计划已过期或已失效（${info.code}），旧计划已清理，请重新生成计划。`);
+          return;
+        }
         const guid = errorGuidance(info.code, { plan });
         const extra = guid.lines.length ? `；${guid.title}：${guid.lines.join(' ')}` : '';
         await stopBatch(`启动 ${targetLabel(target)} 失败：${formatError(error)}${extra}`, target, i);
@@ -2204,51 +2936,53 @@ export function bindSettingsPanel(el, ctx) {
 
   /* ---------------- 模型点击 ---------------- */
 
-  const handleModelClick = (target) => {
-    const moveBtn = target.closest('[data-ap-model-move]');
-    if (moveBtn && !moveBtn.disabled) {
-      const pane = moveBtn.closest('[data-ap-provider]');
-      if (!pane) return true;
-      const provider = pane.dataset.apProvider;
-      const draft = draftFor(provider);
-      const id = String(moveBtn.dataset.modelId || '');
-      const index = draft.visibleModels.indexOf(id);
-      if (index >= 0) {
-        const direction = moveBtn.dataset.apModelMove === 'down' ? 1 : -1;
-        const next = index + direction;
-        if (next >= 0 && next < draft.visibleModels.length) {
-          const arr = draft.visibleModels.slice();
-          const tmp = arr[index];
-          arr[index] = arr[next];
-          arr[next] = tmp;
-          draft.visibleModels = arr;
-          renderModelPicker(provider);
-          markDirty();
-        }
-      }
-      return true;
+  const commitModelAlias = (provider, id, rawValue) => {
+    if (!id) return;
+    const draft = draftFor(provider);
+    const value = String(rawValue == null ? '' : rawValue).trim();
+    const prev = String(draft.aliases[id] || '').trim();
+    if (value === prev) {
+      syncLegacyAliases(provider);
+      return;
     }
+    if (value) draft.aliases[id] = value;
+    else delete draft.aliases[id];
+    syncLegacyAliases(provider);
+    persistModelSettings(provider, value ? `已保存 ${id} 的别名。` : `已清除 ${id} 的别名。`);
+  };
+
+  const handleModelClick = (target) => {
+    const pane = target.closest('[data-ap-provider]');
+    const provider = pane ? String(pane.dataset.apProvider || '') : '';
     const removeBtn = target.closest('[data-ap-model-remove]');
-    if (removeBtn) {
-      const pane = removeBtn.closest('[data-ap-provider]');
-      if (!pane) return true;
-      const provider = pane.dataset.apProvider;
+    if (removeBtn && provider && !removeBtn.disabled) {
       const draft = draftFor(provider);
       const id = String(removeBtn.dataset.modelId || '');
       draft.visibleModels = draft.visibleModels.filter((item) => item !== id);
+      if (draft.defaultModel === id) draft.defaultModel = '';
       renderModelPicker(provider);
-      markDirty();
+      persistModelSettings(provider, `已移除模型 ${id}。`);
       return true;
     }
     const clearBtn = target.closest('[data-ap-model-clear-all]');
-    if (clearBtn) {
-      const pane = clearBtn.closest('[data-ap-provider]');
-      if (!pane) return true;
-      const provider = pane.dataset.apProvider;
+    if (clearBtn && provider) {
       const draft = draftFor(provider);
       draft.visibleModels = [];
+      draft.defaultModel = '';
       renderModelPicker(provider);
-      markDirty();
+      persistModelSettings(provider, '已清除全部已选模型。');
+      return true;
+    }
+    const moveBtn = target.closest('[data-ap-model-move]');
+    if (moveBtn && provider && !moveBtn.disabled) {
+      const draft = draftFor(provider);
+      const id = String(moveBtn.dataset.modelId || '');
+      const index = draft.visibleModels.indexOf(id);
+      const offset = moveBtn.dataset.apModelMove === 'down' ? 1 : -1;
+      if (index >= 0 && moveVisibleModel(provider, id, index + offset)) {
+        renderModelPicker(provider);
+        persistModelSettings(provider, `已调整 ${id} 的显示顺序。`);
+      }
       return true;
     }
     return false;
@@ -2257,6 +2991,28 @@ export function bindSettingsPanel(el, ctx) {
   /* ---------------- 事件绑定（el 内委托；AbortController 统一清理） ---------------- */
 
   const opts = { signal };
+  const confirmEl = find('[data-ap-install-confirm]');
+  if (confirmEl) {
+    settingsUi.confirmEl = confirmEl;
+    if (typeof confirmEl.addEventListener === 'function') {
+      confirmEl.addEventListener('close', () => {
+        if (signal.aborted) return;
+        if (settingsUi.installBusy) return;
+        stopPlanTimer();
+        if (!settingsUi.plan && !settingsUi.batch && !settingsUi.expiredPlan) return;
+        const hadBatch = Boolean(settingsUi.batch || (settingsUi.expiredPlan && settingsUi.expiredPlan.batch));
+        settingsUi.plan = null;
+        settingsUi.batch = null;
+        settingsUi.expiredPlan = null;
+        settingsUi.confirmError = '';
+        clearNode(confirmEl);
+        setNotice(
+          hadBatch ? '已取消批量升级计划（未执行任何命令）。' : '已取消安装计划（未执行任何命令）。',
+          false,
+        );
+      }, opts);
+    }
+  }
   el.addEventListener('click', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
@@ -2294,7 +3050,10 @@ export function bindSettingsPanel(el, ctx) {
       } else if (action === 'upgrade-all') {
         startBatchUpgrade();
       } else if (action === 'discover-models') {
-        discoverModels(String(actionBtn.dataset.apProvider || ''));
+        const pane = typeof actionBtn.closest === 'function' ? actionBtn.closest('[data-ap-provider]') : null;
+        discoverModels(String(actionBtn.dataset.provider || (pane && pane.dataset.apProvider) || ''));
+      } else if (action === 'clear-cli-path') {
+        clearCliPath(String(actionBtn.dataset.provider || ''));
       }
       return;
     }
@@ -2307,15 +3066,11 @@ export function bindSettingsPanel(el, ctx) {
       return;
     }
     if (target.closest('[data-ap-install-confirm-cancel]')) {
-      if (settingsUi.batch) {
-        settingsUi.batch = null;
-        renderConfirm();
-        setNotice('已取消批量升级计划（未执行任何命令）。', false);
-        return;
-      }
-      settingsUi.plan = null;
-      renderConfirm();
-      setNotice('已取消安装计划（未执行任何命令）。', false);
+      cancelConfirmState(true);
+      return;
+    }
+    if (target.closest('[data-ap-confirm-regenerate]')) {
+      regeneratePlan();
       return;
     }
     if (target.closest('[data-ap-install-confirm-confirm]')) {
@@ -2325,6 +3080,99 @@ export function bindSettingsPanel(el, ctx) {
     }
     if (target.closest('[data-ap-install-cancel]')) {
       cancelInstall();
+    }
+  }, opts);
+
+  el.addEventListener('dragstart', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const handle = target.closest('[data-ap-model-drag]');
+    if (!handle) return;
+    const pane = handle.closest('[data-ap-provider]');
+    if (!pane) return;
+    settingsUi.dragModel = {
+      provider: String(pane.dataset.apProvider || ''),
+      id: String(handle.dataset.modelId || ''),
+    };
+    if (event.dataTransfer && typeof event.dataTransfer.setData === 'function') {
+      try {
+        event.dataTransfer.setData('text/plain', settingsUi.dragModel.id);
+        event.dataTransfer.effectAllowed = 'move';
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }, opts);
+
+  el.addEventListener('dragover', (event) => {
+    if (!settingsUi.dragModel) return;
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('.agent-panel-model-row') && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
+  }, opts);
+
+  el.addEventListener('drop', (event) => {
+    const drag = settingsUi.dragModel;
+    settingsUi.dragModel = null;
+    if (!drag || !drag.id) return;
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const row = target.closest('.agent-panel-model-row');
+    if (!row || typeof event.preventDefault !== 'function') return;
+    event.preventDefault();
+    const dragId = String(row.dataset.modelId || '');
+    if (!dragId || dragId === drag.id) return;
+    const draft = draftFor(drag.provider);
+    const targetIndex = draft.visibleModels.indexOf(dragId);
+    if (targetIndex < 0) return;
+    if (moveVisibleModel(drag.provider, drag.id, targetIndex)) {
+      renderModelPicker(drag.provider);
+      persistModelSettings(drag.provider, `已调整 ${drag.id} 的显示顺序。`);
+    }
+  }, opts);
+
+  el.addEventListener('dragend', () => {
+    settingsUi.dragModel = null;
+  }, opts);
+
+  el.addEventListener('keydown', (event) => {
+    const target = event.target;
+    if (!target || typeof target.matches !== 'function') return;
+    if (target.matches('[data-ap-model-drag]')) {
+      const key = String(event.key || '');
+      if (key !== 'ArrowUp' && key !== 'ArrowDown') return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      const pane = target.closest('[data-ap-provider]');
+      if (!pane) return;
+      const provider = String(pane.dataset.apProvider || '');
+      const id = String(target.dataset.modelId || '');
+      const draft = draftFor(provider);
+      const index = draft.visibleModels.indexOf(id);
+      if (index < 0) return;
+      const offset = key === 'ArrowDown' ? 1 : -1;
+      if (moveVisibleModel(provider, id, index + offset)) {
+        renderModelPicker(provider);
+        persistModelSettings(provider, `已调整 ${id} 的显示顺序。`);
+      }
+      return;
+    }
+    if (target.matches('[data-ap-model-alias]')) {
+      const pane = target.closest('[data-ap-provider]');
+      if (!pane) return;
+      const provider = String(pane.dataset.apProvider || '');
+      const id = String(target.dataset.modelId || '');
+      if (event.key === 'Enter') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        commitModelAlias(provider, id, target.value);
+        if (typeof target.blur === 'function') target.blur();
+      } else if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        const draft = draftFor(provider);
+        target.value = String(draft.aliases[id] || '');
+        if (typeof target.blur === 'function') target.blur();
+      }
     }
   }, opts);
 
@@ -2340,19 +3188,24 @@ export function bindSettingsPanel(el, ctx) {
       }
       return;
     }
-    markDirty();
     if (target.matches('[data-ap-model-alias]')) {
+      /* 别名按 Claudian 语义在 blur / Enter 提交并即时保存，输入过程中不持久化。 */
+      return;
+    }
+    if (target.matches('[data-ap-field="cliPath"]')) {
+      markDirty();
       const pane = target.closest('[data-ap-provider]');
       if (pane) {
-        const provider = pane.dataset.apProvider;
-        const draft = draftFor(provider);
-        const id = String(target.dataset.modelId || '');
-        if (id) draft.aliases[id] = String(target.value || '');
-        const aliasesEl = pane.querySelector('[data-ap-field="aliases"]');
-        if (aliasesEl) aliasesEl.value = formatAliases(draft.aliases);
+        const errEl = pane.querySelector('[data-ap-cli-error]');
+        if (errEl) {
+          const msg = validateCliPathText(target.value);
+          errEl.textContent = msg;
+          errEl.hidden = !msg;
+        }
       }
       return;
     }
+    markDirty();
     if (target.matches('[data-ap-field="models"]')) {
       const pane = target.closest('[data-ap-provider]');
       if (pane) {
@@ -2364,9 +3217,12 @@ export function bindSettingsPanel(el, ctx) {
         renderSelectedModels(provider);
         renderEfforts(provider);
         renderModelWarning(provider);
+        renderDiscoverButtons(provider);
         const summaryEl = pane.querySelector('[data-ap-model-summary]');
         if (summaryEl) {
-          summaryEl.textContent = `已启用 ${draft.visibleModels.length} 个 / 可用目录 ${catalogFor(provider).length} 个（visibleModels 为空 = 未启用任何模型）`;
+          const visibleCatalog = catalogFor(provider).filter((item) => !item.hidden);
+          const effectiveDefault = modelDefaultIdFor(draft.visibleModels, visibleCatalog, draft.defaultModel);
+          summaryEl.textContent = `可见 ${draft.visibleModels.length} / 已发现 ${visibleCatalog.length}${effectiveDefault ? ` · 默认模型：${modelLabelOf(provider, effectiveDefault)}` : ''}`;
         }
       }
       return;
@@ -2407,9 +3263,20 @@ export function bindSettingsPanel(el, ctx) {
           if (id && !draft.visibleModels.includes(id)) draft.visibleModels.push(id);
         } else {
           draft.visibleModels = draft.visibleModels.filter((item) => item !== id);
+          if (draft.defaultModel === id) draft.defaultModel = '';
         }
         renderModelPicker(provider);
-        markDirty();
+        persistModelSettings(provider, target.checked ? `已启用模型 ${id}。` : `已停用模型 ${id}。`);
+      }
+      return;
+    }
+    if (target.matches('[data-ap-model-provider-filter]')) {
+      const pane = target.closest('[data-ap-provider]');
+      if (pane) {
+        const provider = pane.dataset.apProvider;
+        const draft = draftFor(provider);
+        draft.providerFilter = String(target.value || '');
+        renderModelCatalog(provider);
       }
       return;
     }
@@ -2419,8 +3286,17 @@ export function bindSettingsPanel(el, ctx) {
         const provider = pane.dataset.apProvider;
         const draft = draftFor(provider);
         draft.defaultModel = String(target.value || '');
-        renderSelectedModels(provider);
-        markDirty();
+        renderModelPicker(provider);
+        persistModelSettings(provider, '已保存默认模型设置。');
+      }
+      return;
+    }
+    if (target.matches('[data-ap-model-alias]')) {
+      const pane = target.closest('[data-ap-provider]');
+      if (pane) {
+        const provider = pane.dataset.apProvider;
+        const id = String(target.dataset.modelId || '');
+        commitModelAlias(provider, id, target.value);
       }
       return;
     }
@@ -2447,19 +3323,6 @@ export function bindSettingsPanel(el, ctx) {
           if (target.value) draft.preferredReasoningByModel[id] = target.value;
           else delete draft.preferredReasoningByModel[id];
         }
-        markDirty();
-      }
-      return;
-    }
-    if (target.matches('[data-ap-model-alias]')) {
-      const pane = target.closest('[data-ap-provider]');
-      if (pane) {
-        const provider = pane.dataset.apProvider;
-        const draft = draftFor(provider);
-        const id = String(target.dataset.modelId || '');
-        if (id) draft.aliases[id] = String(target.value || '');
-        const aliasesEl = pane.querySelector('[data-ap-field="aliases"]');
-        if (aliasesEl) aliasesEl.value = formatAliases(draft.aliases);
         markDirty();
       }
       return;

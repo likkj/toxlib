@@ -13,7 +13,8 @@ GET 继承 no-store；SSE 仅 GET；不占 enable/disable/uninstall 尾段）：
 - ``GET  install/job?jobId=``       任务状态轮询/重连
 - ``POST session/start``            启动会话（cwd 必须是含 study.toxproj 的项目根；b-1280 可带 linkedContext 冻结）
 - ``POST session/message``          发送用户消息（queue/steer；b-1280 首条正常消息注入冻结上下文，事件保留原文）
-- ``POST session/stop``             停止会话并清理进程树
+- ``POST session/stop``             停止会话并清理进程树（同时清空 pending 队列）
+- ``POST session/interrupt``        只中断当前轮（保留会话/历史；b-1303）
 - ``POST interaction/reply``        审批 / 问答 / 计划回复
 - ``GET  history?sessionId=&limit=&before=``  磁盘会话历史分页（seq 正序、limit 1..200）
 - ``GET  context?sessionId=&detail=summary|full``  归一上下文用量（b-1269）
@@ -332,6 +333,11 @@ def _session_stop(ctx: Any) -> dict[str, Any]:
     return _call(sessions.stop_session, payload.get("sessionId"))
 
 
+def _session_interrupt(ctx: Any) -> dict[str, Any]:
+    payload = _json_body(ctx, MAX_START_BYTES)
+    return _call(sessions.interrupt_session, payload.get("sessionId"))
+
+
 def _interaction_reply(ctx: Any) -> dict[str, Any]:
     payload = _json_body(ctx, MAX_REPLY_BYTES)
     reply_payload = {
@@ -486,6 +492,7 @@ register_plugin_route("GET", "install/job", _install_job)
 register_plugin_route("GET", "install/events", _install_events, stream=True)
 register_plugin_route("POST", "session/start", _session_start)
 register_plugin_route("POST", "session/message", _session_message)
+register_plugin_route("POST", "session/interrupt", _session_interrupt)
 register_plugin_route("POST", "session/stop", _session_stop)
 register_plugin_route("POST", "interaction/reply", _interaction_reply)
 register_plugin_route("GET", "history", _history)

@@ -99,6 +99,9 @@ function ensureStyle() {
   document.head.appendChild(link);
 }
 
+/* 设置面板与右栏页签共用插件样式：模块加载即注入（幂等），不依赖先访问右栏「通知」页签。 */
+ensureStyle();
+
 /* ---------------- 右栏「通知」页签：只读最近 5 条历史 ---------------- */
 function renderTab() {
   return `<div class="notify-hub-panel" data-notify-hub-root>
@@ -241,91 +244,155 @@ function activateTab() {
 
 /* ---------------- 设置左栏「核心插件」→ 通知中心（notify-hub）设置面板 ---------------- */
 function renderSettingsPanel() {
+  ensureStyle();
   const topicRows = TOPICS.map(
     ([topic, label]) => `
       <label class="notify-hub-check">
         <input type="checkbox" data-notify-hub-topic="${escapeHtml(topic)}" disabled>
-        ${escapeHtml(label)} <span class="notify-hub-muted">${escapeHtml(topic)}</span>
+        <span class="notify-hub-topic-label">${escapeHtml(label)} <span class="notify-hub-muted">${escapeHtml(topic)}</span></span>
       </label>`,
   ).join('');
   return `<div class="notify-hub-settings" data-notify-hub-settings>
-  <section class="notify-hub-card">
+  <div class="notify-hub-head">
+    <h3 class="notify-hub-head-title">通知设置</h3>
+    <div class="notify-hub-desc">按分区调整通知来源、通知方式、事件自动通知与高级连接配置；修改后点击底部「保存」生效。</div>
+  </div>
+  <section class="notify-hub-card" aria-label="通知来源">
     <h4 class="notify-hub-title">通知来源</h4>
     <div class="notify-hub-meta">关闭方式：取消勾选对应来源并保存即可关闭；通知正文也会附关闭指引（设置 → 左侧栏「核心插件」→ 通知中心（notify-hub））。agent-panel 的提问与任务完成默认开启；未知第三方插件来源默认开启（仅本机 info 通知），在本区下方「其他来源」中可见并可关闭。</div>
-    <label class="notify-hub-check">
-      <input type="checkbox" data-notify-hub-source data-notify-hub-caller="agent-panel" data-notify-hub-kind="ask">
-      agent-panel · 提问（ask；延迟 62 秒，回答后自动撤销）
-    </label>
-    <label class="notify-hub-check">
-      <input type="checkbox" data-notify-hub-source data-notify-hub-caller="agent-panel" data-notify-hub-kind="task_done">
-      agent-panel · 任务完成（task_done）
-    </label>
+    <div class="notify-hub-source-list">
+      <label class="notify-hub-toggle">
+        <span class="notify-hub-switch">
+          <input type="checkbox" data-notify-hub-source data-notify-hub-caller="agent-panel" data-notify-hub-kind="ask">
+          <span class="notify-hub-switch-track" aria-hidden="true"></span>
+        </span>
+        <span class="notify-hub-toggle-text">
+          <span class="notify-hub-toggle-title">agent-panel · 提问（ask）</span>
+          <span class="notify-hub-meta">延迟 62 秒，回答后自动撤销</span>
+        </span>
+      </label>
+      <label class="notify-hub-toggle">
+        <span class="notify-hub-switch">
+          <input type="checkbox" data-notify-hub-source data-notify-hub-caller="agent-panel" data-notify-hub-kind="task_done">
+          <span class="notify-hub-switch-track" aria-hidden="true"></span>
+        </span>
+        <span class="notify-hub-toggle-text">
+          <span class="notify-hub-toggle-title">agent-panel · 任务完成（task_done）</span>
+        </span>
+      </label>
+    </div>
+    <div class="notify-hub-subhead">其他来源</div>
     <div class="notify-hub-source-list" data-notify-hub-dynamic-sources></div>
   </section>
-  <section class="notify-hub-card">
+  <section class="notify-hub-card" aria-label="通知方式">
     <h4 class="notify-hub-title">通知方式</h4>
-    <label class="notify-hub-check">
-      <input type="checkbox" data-notify-hub-set="router_semantics">
-      使用 router 语义（ask → ask_user、task_done → task_done；会走外部 Apprise 渠道；默认关闭，仅本机 info 通知）
+    <label class="notify-hub-toggle">
+      <span class="notify-hub-switch">
+        <input type="checkbox" data-notify-hub-set="router_semantics">
+        <span class="notify-hub-switch-track" aria-hidden="true"></span>
+      </span>
+      <span class="notify-hub-toggle-text">
+        <span class="notify-hub-toggle-title">使用 router 语义</span>
+        <span class="notify-hub-meta">ask → ask_user、task_done → task_done；会走外部 Apprise 渠道；默认关闭，仅本机 info 通知</span>
+      </span>
     </label>
   </section>
   <details class="notify-hub-details">
     <summary class="notify-hub-summary">事件自动通知（默认关闭，6 个主题）</summary>
     <div class="notify-hub-meta">仅覆盖 toxlib UI 进程内发生的操作，CLI 操作不触发；无历史回放。事件固定为 info（不走外部渠道）。开启后默认不勾选任何主题。</div>
-    <label class="notify-hub-check">
-      <input type="checkbox" data-notify-hub-set="events.enabled">
-      开启事件自动通知
+    <label class="notify-hub-toggle">
+      <span class="notify-hub-switch">
+        <input type="checkbox" data-notify-hub-set="events.enabled">
+        <span class="notify-hub-switch-track" aria-hidden="true"></span>
+      </span>
+      <span class="notify-hub-toggle-text">
+        <span class="notify-hub-toggle-title">开启事件自动通知</span>
+      </span>
     </label>
-    <div class="notify-hub-topics">${topicRows}</div>
-    <div class="notify-hub-row">
-      <label class="notify-hub-label">最小间隔（秒）
+    <div class="notify-hub-topic-grid">${topicRows}</div>
+    <div class="notify-hub-field-row">
+      <label class="notify-hub-field">最小间隔（秒）
         <input class="notify-hub-input notify-hub-input-num" type="number" min="0" max="3600" step="1" data-notify-hub-set="events.min_interval_sec" disabled>
       </label>
-      <label class="notify-hub-label">每日上限
+      <label class="notify-hub-field">每日上限
         <input class="notify-hub-input notify-hub-input-num" type="number" min="0" max="200" step="1" data-notify-hub-set="events.daily_max" disabled>
       </label>
     </div>
   </details>
   <details class="notify-hub-details">
     <summary class="notify-hub-summary">连接配置（高级）</summary>
-    <label class="notify-hub-label">hub_url
+    <label class="notify-hub-field">hub_url
       <input class="notify-hub-input" type="text" autocomplete="off" placeholder="留空 = 自动（Windows 默认本机 hub）" data-notify-hub-set="hub_url">
     </label>
-    <label class="notify-hub-label">传输方式
+    <label class="notify-hub-field">传输方式
       <select class="notify-hub-input" data-notify-hub-set="transport_pref">
         <option value="auto">auto（先走 HTTP hub，不可达时按 local_reuse 回退）</option>
         <option value="http">http（只走 HTTP hub）</option>
         <option value="local_cli">local_cli（仅 Windows 本机 CLI）</option>
       </select>
     </label>
-    <label class="notify-hub-check" data-notify-hub-local-row>
-      <input type="checkbox" data-notify-hub-set="local_reuse">
-      允许本地复用本机 notify-hub CLI（仅 Windows；hub 不可达时回退）
+    <label class="notify-hub-toggle" data-notify-hub-local-row>
+      <span class="notify-hub-switch">
+        <input type="checkbox" data-notify-hub-set="local_reuse">
+        <span class="notify-hub-switch-track" aria-hidden="true"></span>
+      </span>
+      <span class="notify-hub-toggle-text">
+        <span class="notify-hub-toggle-title">允许本地复用本机 notify-hub CLI</span>
+        <span class="notify-hub-meta">仅 Windows；hub 不可达时回退</span>
+      </span>
     </label>
-    <label class="notify-hub-check">
-      <input type="checkbox" data-notify-hub-set="read_mac_client_config">
-      在 macOS 上读取 notify-client.json 的 hub_url（默认关；只取 hub_url）
+    <label class="notify-hub-toggle">
+      <span class="notify-hub-switch">
+        <input type="checkbox" data-notify-hub-set="read_mac_client_config">
+        <span class="notify-hub-switch-track" aria-hidden="true"></span>
+      </span>
+      <span class="notify-hub-toggle-text">
+        <span class="notify-hub-toggle-title">在 macOS 上读取 notify-client.json 的 hub_url</span>
+        <span class="notify-hub-meta">默认关；只取 hub_url</span>
+      </span>
     </label>
   </details>
-  <div class="notify-hub-row">
-    <button type="button" class="notify-hub-btn notify-hub-btn-primary" data-notify-hub-action="save" disabled>保存</button>
+  <div class="notify-hub-savebar">
+    <div class="notify-hub-savebar-info">
+      <span class="notify-hub-dirty" data-notify-hub-dirty></span>
+      <div class="notify-hub-notice" data-notify-hub-set-notice role="status" aria-live="polite"></div>
+    </div>
+    <div class="notify-hub-savebar-actions">
+      <button type="button" class="notify-hub-btn" data-notify-hub-action="retry" hidden>重试读取</button>
+      <button type="button" class="notify-hub-btn notify-hub-btn-primary" data-notify-hub-action="save" disabled>保存</button>
+    </div>
   </div>
-  <div class="notify-hub-notice" data-notify-hub-set-notice role="status" aria-live="polite"></div>
 </div>`;
 }
 
 function bindSettingsPanel(el, ctx) {
+  ensureStyle();
   const controller = new AbortController();
   const opts = { signal: controller.signal };
   const find = (selector) => (el && typeof el.querySelector === 'function' ? el.querySelector(selector) : null);
   const all = (selector) => (el && typeof el.querySelectorAll === 'function' ? Array.from(el.querySelectorAll(selector)) : []);
   const doc = (el && el.ownerDocument) || document;
+  let loading = false;
+  let saving = false;
+  let loaded = false;
 
   const notice = (text, isError) => {
     const node = find('[data-notify-hub-set-notice]');
     if (!node) return;
     node.textContent = String(text || '');
     node.dataset.kind = isError ? 'error' : 'info';
+  };
+
+  const setDirty = (value) => {
+    const node = find('[data-notify-hub-dirty]');
+    if (node) node.textContent = value ? '有未保存修改' : '';
+  };
+
+  const syncButtons = () => {
+    const saveBtn = find('[data-notify-hub-action="save"]');
+    if (saveBtn) saveBtn.disabled = loading || saving || !loaded;
+    const retryBtn = find('[data-notify-hub-action="retry"]');
+    if (retryBtn) retryBtn.hidden = loading || saving || loaded;
   };
 
   const syncEventControls = () => {
@@ -344,6 +411,15 @@ function bindSettingsPanel(el, ctx) {
     syncEventControls();
   }
 
+  if (el && typeof el.addEventListener === 'function') {
+    const markDirty = () => {
+      if (loading || saving || controller.signal.aborted) return;
+      setDirty(true);
+    };
+    el.addEventListener('change', markDirty, opts);
+    el.addEventListener('input', markDirty, opts);
+  }
+
   const sourceBox = (caller, kind) =>
     find(`[data-notify-hub-source][data-notify-hub-caller="${caller}"][data-notify-hub-kind="${kind}"]`);
 
@@ -358,7 +434,9 @@ function bindSettingsPanel(el, ctx) {
       const kinds = (src && src.kinds) || {};
       Object.keys(kinds).forEach((kind) => {
         const label = doc.createElement('label');
-        label.className = 'notify-hub-check';
+        label.className = 'notify-hub-toggle';
+        const sw = doc.createElement('span');
+        sw.className = 'notify-hub-switch';
         const box = doc.createElement('input');
         box.type = 'checkbox';
         box.setAttribute('data-notify-hub-source', '');
@@ -366,18 +444,36 @@ function bindSettingsPanel(el, ctx) {
         box.setAttribute('data-notify-hub-kind', kind);
         const cfg = kinds[kind] || {};
         box.checked = cfg.enabled !== false;
-        label.appendChild(box);
-        label.appendChild(
-          doc.createTextNode(` 其他来源：${caller} · ${KIND_LABELS[kind] || kind}（${(src && src.source) || ''}）`),
-        );
+        const track = doc.createElement('span');
+        track.className = 'notify-hub-switch-track';
+        track.setAttribute('aria-hidden', 'true');
+        sw.appendChild(box);
+        sw.appendChild(track);
+        const text = doc.createElement('span');
+        text.className = 'notify-hub-toggle-text';
+        const title = doc.createElement('span');
+        title.className = 'notify-hub-toggle-title';
+        title.textContent = `其他来源：${caller} · ${KIND_LABELS[kind] || kind}`;
+        const meta = doc.createElement('span');
+        meta.className = 'notify-hub-meta';
+        meta.textContent = String((src && src.source) || '');
+        text.appendChild(title);
+        text.appendChild(meta);
+        label.appendChild(sw);
+        label.appendChild(text);
         host.appendChild(label);
       });
     });
   };
 
-  const load = async () => {
+  const load = async (silent) => {
+    if (controller.signal.aborted) return;
+    loading = true;
+    syncButtons();
+    if (!silent) notice('正在读取配置…', false);
     try {
       const body = await ctx.api(`${BASE}/state`);
+      if (controller.signal.aborted) return;
       const data = (body && body.data) || {};
       const cfg = data.config || {};
       const events = cfg.events || {};
@@ -430,10 +526,21 @@ function bindSettingsPanel(el, ctx) {
       const localRow = find('[data-notify-hub-local-row]');
       if (localRow) localRow.hidden = data.platform !== 'windows';
       syncEventControls();
-      const saveBtn = find('[data-notify-hub-action="save"]');
-      if (saveBtn) saveBtn.disabled = false;
+      loaded = true;
+      setDirty(false);
+      if (!silent) {
+        const noticeNode = find('[data-notify-hub-set-notice]');
+        if (noticeNode && noticeNode.textContent === '正在读取配置…') notice('', false);
+      }
     } catch (error) {
+      if (controller.signal.aborted) return;
+      loaded = false;
       notice(`配置读取失败：${error && error.message ? error.message : error}`, true);
+    } finally {
+      if (!controller.signal.aborted) {
+        loading = false;
+        syncButtons();
+      }
     }
   };
 
@@ -449,9 +556,17 @@ function bindSettingsPanel(el, ctx) {
     return patch;
   };
 
+  const retryBtn = find('[data-notify-hub-action="retry"]');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', () => {
+      load(false);
+    }, opts);
+  }
+
   const saveBtn = find('[data-notify-hub-action="save"]');
   if (saveBtn) {
     saveBtn.addEventListener('click', async () => {
+      if (saving || loading || controller.signal.aborted) return;
       const topicPatch = {};
       all('[data-notify-hub-topic]').forEach((box) => {
         topicPatch[box.getAttribute('data-notify-hub-topic')] = Boolean(box.checked);
@@ -484,25 +599,40 @@ function bindSettingsPanel(el, ctx) {
         },
         sources: collectSources(),
       };
-      saveBtn.disabled = true;
+      saving = true;
+      saveBtn.textContent = '保存中…';
+      saveBtn.setAttribute('aria-busy', 'true');
+      syncButtons();
       try {
         await ctx.api(`${BASE}/config`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
+        if (controller.signal.aborted) return;
         notice('已保存通知设置', false);
+        setDirty(false);
+        saving = false;
+        saveBtn.textContent = '保存';
+        saveBtn.removeAttribute('aria-busy');
+        await load(true);
       } catch (error) {
+        if (controller.signal.aborted) return;
         const code = error && error.body && error.body.error && error.body.error.code;
         notice(`保存失败${code ? `（${code}）` : ''}：${error && error.message ? error.message : error}`, true);
-      } finally {
-        saveBtn.disabled = false;
+        saving = false;
+        saveBtn.textContent = '保存';
+        saveBtn.removeAttribute('aria-busy');
+        syncButtons();
       }
     }, opts);
   }
 
-  load();
-  return () => controller.abort();
+  syncButtons();
+  load(false);
+  return () => {
+    controller.abort();
+  };
 }
 
 /* ---------------- 注册（入口顶层，带插件来源上下文） ---------------- */

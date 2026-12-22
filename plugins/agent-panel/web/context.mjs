@@ -18,6 +18,57 @@ export const LINKED_CONTEXT_MAX_ANALYSIS_ITEM_LEN = 128;
 
 const TAB_KEYS = ['id', 'title', 'view', 'key', 'exp', 'plate', 'recordKind', 'analysisId'];
 const TOP_KEYS = ['project', 'view', 'tab', 'exp', 'plate', 'selection', 'analysis', 'records'];
+const BASE_TAB_KEYS = ['id', 'title', 'view', 'key'];
+
+/** b-1303：严格按当前视图白名单派生 linkedContext（禁止全局 snapshot.exp/plate 回退泄漏）。 */
+export const VIEW_LINKED_CONTEXT_POLICY = (() => {
+  const base = { exp: false, plate: false, selection: false, analysis: false, records: false, tabKeys: BASE_TAB_KEYS };
+  const experimental = {
+    exp: true, plate: false, selection: false, analysis: false, records: false,
+    tabKeys: [...BASE_TAB_KEYS, 'exp'],
+  };
+  return {
+    default: base,
+    overview: base,
+    design: base,
+    board: {
+      exp: true, plate: true, selection: true, analysis: false, records: false,
+      tabKeys: [...BASE_TAB_KEYS, 'exp', 'plate'],
+    },
+    analysis: {
+      exp: true, plate: false, selection: false, analysis: true, records: false,
+      tabKeys: [...BASE_TAB_KEYS, 'exp', 'analysisId'],
+    },
+    'analysis-result': {
+      exp: true, plate: false, selection: false, analysis: true, records: false,
+      tabKeys: [...BASE_TAB_KEYS, 'exp', 'analysisId'],
+    },
+    records: {
+      exp: true, plate: false, selection: false, analysis: false, records: true,
+      tabKeys: [...BASE_TAB_KEYS, 'exp', 'recordKind'],
+    },
+    run: experimental,
+    qpcr: experimental,
+    rna: experimental,
+    acute: experimental,
+    exposure: experimental,
+    'exposure-convert': experimental,
+    'exposure-reference': experimental,
+    'exposure-register': experimental,
+    solution: experimental,
+    reagent: experimental,
+    reagents: experimental,
+  };
+})();
+
+/** 取视图策略；未知视图回落到 default（不带 exp/plate/selection/analysis/records）。 */
+export function linkedContextPolicyFor(viewId) {
+  const key = typeof viewId === 'string' ? viewId.trim() : '';
+  if (key && Object.prototype.hasOwnProperty.call(VIEW_LINKED_CONTEXT_POLICY, key)) {
+    return VIEW_LINKED_CONTEXT_POLICY[key];
+  }
+  return VIEW_LINKED_CONTEXT_POLICY.default;
+}
 
 function cleanText(value, limit = LINKED_CONTEXT_MAX_STRING) {
   if (typeof value !== 'string') return '';
@@ -214,14 +265,13 @@ export function clampLinkedContext(raw) {
   return trimToByteLimit(ordered);
 }
 
-/** 从宿主 getUiState() 快照派生 linkedContext（白名单字段；welcome/empty 返回 null）。 */
+/** 从宿主 getUiState() 快照派生 linkedContext（按视图白名单；welcome/empty 返回 null）。 */
 export function deriveLinkedContext(snapshot) {
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
   const project = cleanText(snapshot.project);
   if (!project) return null;
   const view = snapshot.view && typeof snapshot.view === 'object' ? snapshot.view : {};
-  const viewId = cleanText(view.id || snapshot.activeView || '');
-  if (viewId === 'welcome' || viewId === 'empty') return null;
+  const snapshotViewId = cleanText(view.id || snapshot.activeView || '');
   const activeTabId = cleanText(snapshot.activeTabId || '');
   let tabSource = snapshot.activeTab && typeof snapshot.activeTab === 'object'
     ? snapshot.activeTab
@@ -232,8 +282,14 @@ export function deriveLinkedContext(snapshot) {
     if (found) tabSource = found;
   }
   if (!tabSource) return null;
+  const effectiveView = snapshotViewId || cleanText(tabSource.view);
+  if (effectiveView === 'welcome' || effectiveView === 'empty') return null;
+  const policy = linkedContextPolicyFor(effectiveView);
   const tab = {};
-  TAB_KEYS.forEach((key) => {
+  const allowedTabKeys = Array.isArray(policy.tabKeys) && policy.tabKeys.length
+    ? policy.tabKeys
+    : BASE_TAB_KEYS;
+  allowedTabKeys.forEach((key) => {
     const text = cleanText(tabSource[key]);
     if (text) tab[key] = text;
   });
@@ -242,14 +298,17 @@ export function deriveLinkedContext(snapshot) {
     schemaVersion: LINKED_CONTEXT_SCHEMA_VERSION,
     project,
   };
-  const resolvedView = viewId || cleanText(tabSource.view);
-  if (resolvedView) raw.view = resolvedView;
+  if (effectiveView) raw.view = effectiveView;
   raw.tab = tab;
-  const exp = cleanText(snapshot.exp || tabSource.exp);
-  if (exp) raw.exp = exp;
-  const plate = cleanText(snapshot.plate || tabSource.plate);
-  if (plate) raw.plate = plate;
-  const selection = snapshot.selection;
+  if (policy.exp) {
+    const exp = cleanText(snapshot.exp || tabSource.exp);
+    if (exp) raw.exp = exp;
+  }
+  if (policy.plate) {
+    const plate = cleanText(snapshot.plate || tabSource.plate);
+    if (plate) raw.plate = plate;
+  }
+  const selection = policy.selection ? snapshot.selection : null;
   if (selection && typeof selection === 'object' && !Array.isArray(selection)) {
     raw.selection = {};
     const plateId = cleanText(selection.plateId);
@@ -263,7 +322,7 @@ export function deriveLinkedContext(snapshot) {
     if (anchor) raw.selection.anchor = anchor;
     if (selection.truncated === true) raw.selection.truncated = true;
   }
-  const analysis = snapshot.analysis;
+  const analysis = policy.analysis ? snapshot.analysis : null;
   if (analysis && typeof analysis === 'object' && !Array.isArray(analysis)) {
     raw.analysis = {};
     ['analysisId', 'activeTableId', 'activeTableShape'].forEach((key) => {
@@ -278,7 +337,7 @@ export function deriveLinkedContext(snapshot) {
     }
     if (analysis.truncated === true) raw.analysis.truncated = true;
   }
-  const records = snapshot.records;
+  const records = policy.records ? snapshot.records : null;
   if (records && typeof records === 'object' && !Array.isArray(records)) {
     const detailId = cleanText(records.detailId);
     if (detailId) raw.records = { detailId };

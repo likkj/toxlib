@@ -1149,13 +1149,45 @@ export function hasEnabledModels(provider, settings, sessionModels) {
   return modelOptionsFor(provider, settings, sessionModels).length > 0;
 }
 
-/** provider 启用但没有可用模型时返回警告文案（Claudian 同款语义），否则空串。 */
+/**
+ * 默认模型 id：显式 defaultModel 优先；未设置时按 Claudian 语义取 visibleModels 中
+ * 第一个「已知且 isAvailable !== false」的模型（目录为空时退回首个已选模型）。
+ */
+export function modelDefaultIdFor(visibleModels, catalog, explicitDefault) {
+  const explicit = String(explicitDefault == null ? '' : explicitDefault).trim();
+  if (explicit) return explicit;
+  const list = (Array.isArray(visibleModels) ? visibleModels : [])
+    .map((raw) => String(raw == null ? '' : raw).trim())
+    .filter(Boolean);
+  if (!list.length) return '';
+  const items = Array.isArray(catalog) ? catalog : [];
+  if (!items.length) return list[0];
+  const known = new Map(items.map((item) => [String(item && item.id != null ? item.id : ''), item]));
+  const hit = list.find((id) => {
+    const item = known.get(id);
+    if (!item) return false;
+    return item.available !== false && item.isAvailable !== false;
+  });
+  return hit || '';
+}
+
+/** 已选模型是否不可用：目录存在但未报告该 id，或目录项标记 isAvailable/available 为 false。 */
+export function modelUnavailableFor(catalog, id) {
+  const items = Array.isArray(catalog) ? catalog : [];
+  if (!items.length) return false;
+  const key = String(id == null ? '' : id);
+  const item = items.find((entry) => String(entry && entry.id != null ? entry.id : '') === key);
+  if (!item) return true;
+  return item.available === false || item.isAvailable === false;
+}
+
+/** provider 启用但没有可用模型时返回警告文案（Claudian 同款语义，中文化），否则空串。 */
 export function modelEnablementWarning(provider, settings, sessionModels) {
   const cfg = providerSettingsOf(settings, provider);
   if (cfg.enabled === false) return '';
   if (hasEnabledModels(provider, settings, sessionModels)) return '';
   const name = PROVIDER_MODEL_NAMES[provider] || provider;
-  return `No ${name} models are enabled. Go to Models below and enable at least one model.`;
+  return `尚未启用任何 ${name} 模型。请在下方「可见模型」中至少启用一个模型。`;
 }
 
 /** 某模型可选推理强度：会话/发现/设置里的模型条目优先，否则退回 provider 常用列表。 */
@@ -1397,6 +1429,30 @@ function cleanVisibleModels(list) {
     if (id && !out.includes(id)) out.push(id);
   });
   return out;
+}
+
+/** 模型管理即时保存补丁：仅包含 visibleModels / modelAliases / defaultModel / models（旧自定义列表）。 */
+export function buildModelSettingsPatch(provider, raw) {
+  if (!PROVIDERS.includes(provider)) return { error: `未知 provider：${provider}` };
+  const input = raw && typeof raw === 'object' ? raw : {};
+  const modelsParsed = parseModelsText(input.modelsText || '');
+  if (modelsParsed.errors.length) return { error: modelsParsed.errors.join('；') };
+  let aliases;
+  if (input.modelAliases && typeof input.modelAliases === 'object') {
+    aliases = cleanStrMap(input.modelAliases);
+  } else {
+    const aliasesParsed = parseAliasesText(input.aliasesText || '');
+    if (aliasesParsed.errors.length) return { error: aliasesParsed.errors.join('；') };
+    aliases = cleanStrMap(aliasesParsed.aliases);
+  }
+  return {
+    patch: {
+      models: modelsParsed.models,
+      visibleModels: cleanVisibleModels(input.visibleModels),
+      modelAliases: aliases,
+      defaultModel: String(input.defaultModel == null ? '' : input.defaultModel).trim(),
+    },
+  };
 }
 
 export function buildProviderSettingsPatch(provider, raw) {

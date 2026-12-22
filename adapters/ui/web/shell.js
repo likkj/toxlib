@@ -7598,6 +7598,12 @@ async function boot() {
       }
     },
     cleanupStep: () => restoreTourReveal(),
+    /* b-1297：第 8 步按当前激活视图选变体——欢迎页按钮可见时走 welcome 文案与锚点，
+     * 其余（有项目主工作台 / 板编辑器等）走 workspace 文案，只聚光文件菜单。 */
+    stepVariant: (step) => {
+      if (!step || !step.variants) return '';
+      return shell.activeView === 'welcome' ? 'welcome' : 'workspace';
+    },
     onMarkSeen: () => {
       shell.uiState.tutorial_seen = true;
       const seen = tutorialSeenVersions().slice();

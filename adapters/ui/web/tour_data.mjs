@@ -102,13 +102,39 @@ export const TOURS = {
       {
         title: '新手第一步：初始化项目',
         body: [
-          '入口有四处：欢迎页「新建项目…」；文件 → 新建项目…；板编辑器空态的「初始化为项目」（未打开项目时）；或在命令面板搜索并执行 new-project。',
+          '有项目时从「文件 → 新建项目…」新建另一个项目；也可在命令面板搜索并执行 new-project，或在板编辑器空态点「初始化为项目」。',
           '「新建项目」对话框里：①「项目根」填一个要新建项目的目录（可点「浏览…」选目录；空目录或新建目录，不要选已有 study.toxproj 的目录）；②「项目编号（可选）」留空则按目录名生成；③点「初始化为项目」。',
           '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目；受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
           '如果目录里已有 study.toxproj，会报 E_PROJECT_EXISTS——已有项目请改用「打开文件夹…」或欢迎页最近项目。',
         ],
-        targets: ['tour-menu-file', 'tour-welcome-new'],
-        missingCallout: '文件菜单与欢迎页入口都不可用？请确认在 toxlib 主界面；从文件 → 新建项目… 也可打开。',
+        targets: ['tour-menu-file'],
+        missingCallout: '文件菜单暂时不可见？请确认在 toxlib 主界面；从文件 → 新建项目… 也可打开。',
+        /* b-1297：第 8 步按当前激活视图选变体，仍是 1 个逻辑步骤（总步数 11 / 进度点 11 不变）。
+         * workspace：有项目主工作台，聚光文件菜单；welcome：欢迎页，聚光「打开文件夹…」与「新建项目…」。 */
+        variants: {
+          workspace: {
+            title: '新手第一步：初始化项目',
+            body: [
+              '有项目时从「文件 → 新建项目…」新建另一个项目；也可在命令面板搜索并执行 new-project，或在板编辑器空态点「初始化为项目」。',
+              '「新建项目」对话框里：①「项目根」填一个要新建项目的目录（可点「浏览…」选目录；空目录或新建目录，不要选已有 study.toxproj 的目录）；②「项目编号（可选）」留空则按目录名生成；③点「初始化为项目」。',
+              '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目；受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
+              '如果目录里已有 study.toxproj，会报 E_PROJECT_EXISTS——已有项目请改用「打开文件夹…」或欢迎页最近项目。',
+            ],
+            targets: ['tour-menu-file'],
+            missingCallout: '文件菜单暂时不可见？请确认在 toxlib 主界面；从文件 → 新建项目… 也可打开。',
+          },
+          welcome: {
+            title: '新手第一步：初始化项目',
+            body: [
+              '欢迎页有两种入口：已有项目点「打开文件夹…」选含 study.toxproj 的目录（最近项目列表也能一键打开）；要从头新建点「新建项目…」。',
+              '「新建项目」对话框里：①「项目根」填一个要新建项目的目录（可点「浏览…」选目录；空目录或新建目录，不要选已有 study.toxproj 的目录）；②「项目编号（可选）」留空则按目录名生成；③点「初始化为项目」。',
+              '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目；受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
+              '如果目录里已有 study.toxproj，会报 E_PROJECT_EXISTS——已有项目请改用「打开文件夹…」或最近项目。',
+            ],
+            targets: ['tour-welcome-open', 'tour-welcome-new'],
+            missingCallout: '欢迎页入口当前不可见？可切到欢迎标签（Ctrl+T），或从文件 → 新建项目… 打开。',
+          },
+        },
       },
       {
         title: '补全项目信息',

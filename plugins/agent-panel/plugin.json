@@ -21,6 +21,7 @@
     {"registry": "http_route", "key": "agent-panel.install.events", "replace": false},
     {"registry": "http_route", "key": "agent-panel.session.start", "replace": false},
     {"registry": "http_route", "key": "agent-panel.session.message", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.session.interrupt", "replace": false},
     {"registry": "http_route", "key": "agent-panel.session.stop", "replace": false},
     {"registry": "http_route", "key": "agent-panel.interaction.reply", "replace": false},
     {"registry": "http_route", "key": "agent-panel.history", "replace": false},

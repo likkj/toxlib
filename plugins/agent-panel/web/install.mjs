@@ -42,6 +42,89 @@ export function targetLabel(target) {
   return TARGET_LABELS[target] || String(target || '');
 }
 
+/** 秒级时间戳（< 1e12）归一化为毫秒；后端 installers.py 的 createdAt/expiresAt 为 Unix 秒。 */
+export function normalizeTimestampMs(value) {
+  const n = Number(value) || 0;
+  if (!(n > 0)) return 0;
+  return n < 1e12 ? Math.round(n * 1000) : n;
+}
+
+/** 计划 expiresAt 归一化为毫秒（兼容秒 / 毫秒两种后端形状）。 */
+export function normalizeExpiresAtMs(plan) {
+  if (plan && typeof plan === 'object') return normalizeTimestampMs(plan.expiresAt);
+  return normalizeTimestampMs(plan);
+}
+
+/** 计划 TTL 秒数：优先后端可选 ttlSeconds，其次由 createdAt/expiresAt 推导，缺省 900。 */
+export function planTtlSeconds(plan) {
+  const p = plan && typeof plan === 'object' ? plan : {};
+  const explicit = Number(p.ttlSeconds);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit);
+  const exp = normalizeExpiresAtMs(p);
+  const created = normalizeTimestampMs(p.createdAt);
+  if (exp > 0 && created > 0 && exp > created) return Math.max(1, Math.round((exp - created) / 1000));
+  return 900;
+}
+
+/** 剩余毫秒（已过期或未提供有效期返回 0）。 */
+export function planRemainingMs(plan, nowMs) {
+  const exp = normalizeExpiresAtMs(plan);
+  if (!(exp > 0)) return 0;
+  const now = nowMs == null ? Date.now() : Number(nowMs);
+  return Math.max(0, exp - now);
+}
+
+/** 剩余时间格式化为 mm:ss。 */
+export function formatDurationShort(ms) {
+  const total = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * 计划（或批量计划列表）有效期文案：{expired, remainingMs, expiresAt, ttlSeconds, text, label}。
+ * 文案只在秒/毫秒归一化后计算，供确认弹窗倒计时与过期态共用。
+ */
+export function formatPlanValidity(plans, nowMs) {
+  const list = (Array.isArray(plans) ? plans : [plans])
+    .map((entry) => (entry && typeof entry === 'object' && entry.plan ? entry.plan : entry))
+    .filter(Boolean);
+  const now = nowMs == null ? Date.now() : Number(nowMs);
+  if (!list.length) {
+    return { expired: false, remainingMs: 0, expiresAt: 0, ttlSeconds: 0, expiredAt: now, text: '', label: '' };
+  }
+  const exps = list.map((plan) => normalizeExpiresAtMs(plan)).filter((n) => n > 0);
+  const expiresAt = exps.length ? Math.min(...exps) : 0;
+  const ttlSeconds = Math.max(...list.map((plan) => planTtlSeconds(plan)), 0);
+  const expired = list.some((plan) => isPlanExpired(plan, now));
+  const remainingMs = expired || !expiresAt ? 0 : Math.max(0, expiresAt - now);
+  if (!expiresAt) {
+    return {
+      expired,
+      remainingMs: 0,
+      expiresAt: 0,
+      ttlSeconds,
+      expiredAt: now,
+      text: '安装计划未提供有效期。',
+      label: '无有效期',
+    };
+  }
+  const until = new Date(expiresAt).toLocaleTimeString();
+  const text = expired
+    ? `安装计划已过期（TTL ${ttlSeconds}s）：原有效期至 ${until}，请重新生成计划。`
+    : `计划有效期至 ${until}（剩余 ${formatDurationShort(remainingMs)}；TTL ${ttlSeconds}s），过期后需重新生成。`;
+  return {
+    expired,
+    remainingMs,
+    expiresAt,
+    ttlSeconds,
+    expiredAt: expiresAt,
+    text,
+    label: expired ? `已过期（TTL ${ttlSeconds}s）` : `剩余 ${formatDurationShort(remainingMs)}`,
+  };
+}
+
 export function isTerminalPhase(phase) {
   return TERMINAL_PHASES.includes(String(phase || ''));
 }
@@ -133,7 +216,9 @@ export function describePlan(plan) {
     blockedMessage: String(p.blockedMessage || ''),
     manual,
     checksumNote: CHECKSUM_NOTE,
-    expiresAt: Number(p.expiresAt) || 0,
+    expiresAt: normalizeExpiresAtMs(p),
+    createdAt: normalizeTimestampMs(p.createdAt),
+    ttlSeconds: planTtlSeconds(p),
   };
 }
 
@@ -391,6 +476,31 @@ export function describeSources(target, data) {
 
 /* ---------------- CC Switch 风格安装列表 / 检查更新 / 批量升级（b-1278） ---------------- */
 
+export const SOURCE_LABELS = {
+  configured: '自定义路径',
+  path: 'PATH',
+  install_dir: '安装目录',
+  registry: '注册表',
+  app_paths: 'App Paths',
+  applications: 'Applications',
+  npm: 'npm',
+  npm_wrapper: 'npm 入口',
+  local_bin: '~/.local/bin',
+  local_claude: '~/.claude/local',
+  vscode_extension: 'VSCode 扩展',
+  system: '系统',
+  cli: 'CLI',
+  app: '应用',
+  native: '系统',
+};
+
+/** 来源 token → 展示标签；not_found / 空返回空串（不把原始 token 当徽标显示）。 */
+export function sourceLabelText(source) {
+  const key = String(source == null ? '' : source).trim();
+  if (!key || key === 'not_found') return '';
+  return SOURCE_LABELS[key] || key;
+}
+
 const ROW_BY_ID = {};
 INSTALL_ROW_TARGETS.forEach((item) => { ROW_BY_ID[item.id] = item; });
 
@@ -405,18 +515,19 @@ function _sourceLabel(target, env) {
   const e = env && typeof env === 'object' ? env : {};
   if (target === 'node') {
     const node = e.node || {};
-    return String(node.install_kind || node.package_manager || (node.found ? 'system' : ''));
+    return sourceLabelText(node.install_kind || node.package_manager || (node.found ? 'system' : ''));
   }
   if (target === 'npm') {
     const npm = e.npm || {};
-    return String(npm.source || (npm.found ? 'system' : ''));
+    return sourceLabelText(npm.source || (npm.found ? 'system' : ''));
   }
   if (target === 'ccSwitch') {
     const cc = e.ccSwitch || {};
-    return String(cc.source || (cc.found ? 'app' : ''));
+    if (!cc.found) return '';
+    return sourceLabelText(cc.source || 'app');
   }
   const cli = _cliOf(e, target);
-  return String(cli.source || (cli.found ? 'cli' : ''));
+  return sourceLabelText(cli.source || (cli.found ? 'cli' : ''));
 }
 
 function _versionText(found, version, missingLabel) {
@@ -563,9 +674,9 @@ export function batchPlanTargets(targets) {
   return UPGRADE_ORDER.filter((id) => wanted.has(id));
 }
 
-/** 计划是否已过期（900s TTL；expiresAt 为毫秒时间戳）。 */
+/** 计划是否已过期（TTL 900s；expiresAt 兼容秒 / 毫秒时间戳，nowMs 为毫秒）。 */
 export function isPlanExpired(plan, nowMs) {
-  const expiresAt = Number(plan && plan.expiresAt) || 0;
+  const expiresAt = normalizeExpiresAtMs(plan);
   const now = nowMs == null ? Date.now() : Number(nowMs);
   return Boolean(expiresAt > 0 && now >= expiresAt);
 }

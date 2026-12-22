@@ -38,17 +38,22 @@ const engine = {
   index: 0,
   markSeen: false,
   preparedStep: null,
+  step: null,
   lastFocus: null,
   layer: null,
   svg: null,
   maskId: '',
+  mask: null,
   whiteRect: null,
+  dimRect: null,
   holeGroup: null,
   blocker: null,
   card: null,
   spots: [],
   catalog: null,
   raf: 0,
+  resizeObserver: null,
+  vpTarget: null,
   cache: {
     vw: 0,
     vh: 0,
@@ -209,6 +214,7 @@ function buildLayer() {
     width: vp.width,
     height: vp.height,
     viewBox: `0 0 ${vp.width} ${vp.height}`,
+    preserveAspectRatio: 'none',
     'aria-hidden': 'true',
   });
 
@@ -260,7 +266,9 @@ function buildLayer() {
 
   engine.layer = layer;
   engine.svg = svg;
+  engine.mask = mask;
   engine.whiteRect = white;
+  engine.dimRect = dim;
   engine.holeGroup = holes;
   engine.blocker = blocker;
   engine.spots = [];
@@ -273,10 +281,20 @@ function paintRects(rects, force) {
     engine.svg.setAttribute('width', vp.width);
     engine.svg.setAttribute('height', vp.height);
     engine.svg.setAttribute('viewBox', `0 0 ${vp.width} ${vp.height}`);
+    if (engine.mask) {
+      engine.mask.setAttribute('x', 0);
+      engine.mask.setAttribute('y', 0);
+      engine.mask.setAttribute('width', vp.width);
+      engine.mask.setAttribute('height', vp.height);
+    }
     engine.whiteRect.setAttribute('width', vp.width);
     engine.whiteRect.setAttribute('height', vp.height);
-    engine.svg.querySelector('rect[mask]').setAttribute('width', vp.width);
-    engine.svg.querySelector('rect[mask]').setAttribute('height', vp.height);
+    if (engine.dimRect) {
+      engine.dimRect.setAttribute('x', 0);
+      engine.dimRect.setAttribute('y', 0);
+      engine.dimRect.setAttribute('width', vp.width);
+      engine.dimRect.setAttribute('height', vp.height);
+    }
     engine.cache.vw = vp.width;
     engine.cache.vh = vp.height;
   }
@@ -432,6 +450,22 @@ function buildCard(step) {
 
 /* ---------------- 单步渲染 / 每帧测量 ---------------- */
 
+/** b-1297：步骤变体。第 8 步在欢迎页与有项目主工作台呈现不同文案与锚点；
+ *  宿主通过 configureTour 注入 stepVariant(step)，返回 variants 的键（welcome / workspace）。 */
+function resolveStep(step) {
+  if (!step || !step.variants || typeof step.variants !== 'object') return step;
+  let key = '';
+  if (engine.host && typeof engine.host.stepVariant === 'function') {
+    try {
+      key = engine.host.stepVariant(step) || '';
+    } catch (err) {
+      key = '';
+    }
+  }
+  const variant = key ? step.variants[key] : null;
+  return variant ? { ...step, ...variant } : step;
+}
+
 /** b-1272：步骤级准备 / 清理钩子。宿主可临时展开右栏 / 底部面板等高亮默认收起的
  *  区域；切步与关闭导览时由引擎回调 cleanupStep，宿主负责恢复原布局。 */
 function releasePreparedStep() {
@@ -449,7 +483,8 @@ function releasePreparedStep() {
 
 function renderStep() {
   releasePreparedStep();
-  const step = engine.tour.steps[engine.index];
+  const step = resolveStep(engine.tour.steps[engine.index]);
+  engine.step = step;
   if (engine.host && typeof engine.host.prepareStep === 'function') {
     engine.preparedStep = step;
     try {
@@ -477,7 +512,7 @@ function renderStep() {
 
 function measure(force) {
   if (!engine.active || !engine.card) return;
-  const step = engine.tour.steps[engine.index];
+  const step = engine.step || resolveStep(engine.tour.steps[engine.index]);
   const rects = findTargets(step);
 
   paintRects(rects, force);
@@ -541,13 +576,18 @@ function prevStep() {
 
 function teardown() {
   releasePreparedStep();
+  detachResizeWatchers();
   engine.active = false;
   stopLoop();
   if (engine.layer) engine.layer.remove();
   engine.layer = null;
   engine.svg = null;
+  engine.mask = null;
+  engine.whiteRect = null;
+  engine.dimRect = null;
   engine.card = null;
   engine.blocker = null;
+  engine.step = null;
   engine.spots = [];
   engine.cache = { vw: 0, vh: 0, rects: [], left: null, top: null };
 }
@@ -592,6 +632,7 @@ export function openTour(tourId, options = {}) {
   }
 
   buildLayer();
+  attachResizeWatchers();
   engine.active = true;
   renderStep();
   startLoop();
@@ -730,7 +771,49 @@ export function openTourCatalog() {
   return dialog;
 }
 
-/* ---------------- 全局键盘 / 可见性 ---------------- */
+/* ---------------- 全局键盘 / 可见性 / 视口变化 ---------------- */
+
+function onViewportResize() {
+  if (engine.active) measure(true);
+}
+
+function attachResizeWatchers() {
+  detachResizeWatchers();
+  if (typeof ResizeObserver !== 'undefined' && document.documentElement) {
+    try {
+      engine.resizeObserver = new ResizeObserver(() => {
+        if (engine.active) measure(true);
+      });
+      engine.resizeObserver.observe(document.documentElement);
+    } catch (err) {
+      engine.resizeObserver = null;
+    }
+  }
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  if (vv && typeof vv.addEventListener === 'function') {
+    vv.addEventListener('resize', onViewportResize);
+    engine.vpTarget = vv;
+  }
+}
+
+function detachResizeWatchers() {
+  if (engine.resizeObserver) {
+    try {
+      engine.resizeObserver.disconnect();
+    } catch (err) {
+      /* 已断开 */
+    }
+    engine.resizeObserver = null;
+  }
+  if (engine.vpTarget) {
+    try {
+      engine.vpTarget.removeEventListener('resize', onViewportResize);
+    } catch (err) {
+      /* 已移除 */
+    }
+    engine.vpTarget = null;
+  }
+}
 
 function trapTab(event) {
   if (!engine.card) return;
@@ -793,8 +876,6 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     if (engine.active && document.visibilityState === 'visible') measure(true);
   });
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('resize', () => {
-      if (engine.active) measure(true);
-    });
+    window.addEventListener('resize', onViewportResize);
   }
 }
