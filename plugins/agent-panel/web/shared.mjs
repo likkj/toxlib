@@ -9,6 +9,42 @@ export const TAB_ID = 'agent-panel';
 export const SETTINGS_PANEL_ID = 'agent-panel.settings';
 export const SETTINGS_PANEL_TITLE = 'Agent 面板设置';
 export const BASE = '/api/plugins/agent-panel';
+/* b-1320：Agent 引导 tour id（数据真源在 adapters/ui/web/tour_data.mjs）与宿主事件名。
+ * 插件不直接 import 宿主 tour 引擎，只经 document 自定义事件请求宿主打开。 */
+export const AGENT_CHAT_TOUR_ID = 'agent-panel-chat';
+export const AGENT_SETTINGS_TOUR_ID = 'agent-panel-settings';
+export const HOST_EVENT_OPEN_TOUR = 'toxlib:open-tour';
+export const HOST_EVENT_OPEN_SETTINGS_PANEL = 'toxlib:open-settings-panel';
+
+export function requestHostTour(tourId) {
+  if (typeof document === 'undefined' || typeof document.dispatchEvent !== 'function') return false;
+  const detail = { tour: String(tourId || '') };
+  let event = null;
+  try {
+    event = typeof CustomEvent === 'function'
+      ? new CustomEvent(HOST_EVENT_OPEN_TOUR, { detail })
+      : { type: HOST_EVENT_OPEN_TOUR, detail };
+    document.dispatchEvent(event);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+export function requestHostSettingsPanel(panelId) {
+  if (typeof document === 'undefined' || typeof document.dispatchEvent !== 'function') return false;
+  const detail = { panel: String(panelId || '') };
+  let event = null;
+  try {
+    event = typeof CustomEvent === 'function'
+      ? new CustomEvent(HOST_EVENT_OPEN_SETTINGS_PANEL, { detail })
+      : { type: HOST_EVENT_OPEN_SETTINGS_PANEL, detail };
+    document.dispatchEvent(event);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
 
 export const PROVIDERS = ['claude', 'codex', 'dsh'];
 export const PROVIDER_LABELS = {
@@ -23,31 +59,33 @@ export const PROVIDER_MODEL_NAMES = {
   dsh: 'DeepSeek Harness',
 };
 
-/* 与 docs/agent-panel-1.6.0-api.md / agent_config.py 保持一致 */
+/* 与 docs/agent-panel-1.6.0-api.md / agent_config.py 保持一致（b-1318：dashboard 风格
+ * short/icon/desc 仅用于会话权限菜单展示；value 仍是各 provider 合法枚举）。 */
 export const PERMISSION_MODES = {
   claude: [
-    { value: 'auto', label: 'auto（自动；CLI --enable-auto-mode）' },
-    { value: 'manual', label: 'manual（默认权限 / 逐次询问）' },
-    { value: 'acceptEdits', label: 'acceptEdits（自动接受文件编辑）' },
-    { value: 'yolo', label: 'yolo（bypassPermissions，跳过全部审批，危险）' },
+    { value: 'auto', label: 'auto（自动；CLI --enable-auto-mode）', short: 'Auto', icon: '⚡', desc: 'Claude 自动判断并在需要时询问' },
+    { value: 'manual', label: 'manual（默认权限 / 逐次询问）', short: 'Manual', icon: '✋', desc: 'Claude 每次编辑 / 执行前询问' },
+    { value: 'acceptEdits', label: 'acceptEdits（自动接受文件编辑）', short: 'Edit automatically', icon: '✎', desc: '自动接受文件编辑' },
+    { value: 'yolo', label: 'yolo（bypassPermissions，跳过全部审批，危险）', short: 'Bypass permissions', icon: '⚠', desc: '跳过全部审批（bypassPermissions，危险）' },
   ],
   codex: [
-    { value: 'auto-review', label: 'auto-review（自动审查审批）' },
-    { value: 'normal', label: 'normal（常规审批）' },
-    { value: 'yolo', label: 'yolo（跳过审批，危险）' },
+    { value: 'auto-review', label: 'auto-review（自动审查审批）', short: 'Auto review', icon: '⚡', desc: '自动审查审批' },
+    { value: 'normal', label: 'normal（常规审批）', short: 'Normal', icon: '✋', desc: '常规审批（workspace-write / read-only）' },
+    { value: 'yolo', label: 'yolo（跳过审批，危险）', short: 'Bypass permissions', icon: '⚠', desc: '跳过审批（never + danger-full-access，危险）' },
   ],
   dsh: [
-    { value: 'normal', label: 'normal（workspace-write）' },
-    { value: 'yolo', label: 'yolo（danger-full-access，危险）' },
-    { value: 'read-only', label: 'read-only（只读）' },
+    { value: 'normal', label: 'normal（workspace-write）', short: 'Normal', icon: '✋', desc: 'workspace-write' },
+    { value: 'yolo', label: 'yolo（danger-full-access，危险）', short: 'Bypass permissions', icon: '⚠', desc: 'danger-full-access（危险）' },
+    { value: 'read-only', label: 'read-only（只读）', short: 'Read only', icon: '⊘', desc: '只读' },
   ],
 };
 
-/* claudian 默认权限：claude auto / codex auto-review / dsh normal */
+/* b-1309 全局 Agent 默认权限全部放开：三者默认 yolo（Claude bypassPermissions /
+ * Codex never+danger-full-access / dsh danger-full-access）；旧 settings 由后端一次性迁移。 */
 export const DEFAULT_PERMISSION = {
-  claude: 'auto',
-  codex: 'auto-review',
-  dsh: 'normal',
+  claude: 'yolo',
+  codex: 'yolo',
+  dsh: 'yolo',
 };
 
 /* 仅 Native Windows（WSL 暂不支持，b-1278 口径） */
@@ -76,6 +114,21 @@ export const EFFORT_OPTIONS = {
   codex: ['minimal', 'low', 'medium', 'high', 'xhigh'],
   dsh: ['low', 'medium', 'high', 'max'],
 };
+
+/* b-1318：dashboard EFFORT_NAMES 风格标签（空值 = 默认）。 */
+export const EFFORT_NAMES = {
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+export function effortLabel(value) {
+  return EFFORT_NAMES[String(value == null ? '' : value)] || '默认';
+}
 
 export const ENV_PREFIXES = {
   claude: ['ANTHROPIC_', 'CLAUDE_'],
@@ -1222,6 +1275,56 @@ export function defaultPermissionFor(provider) {
   return DEFAULT_PERMISSION[provider] || '';
 }
 
+/** b-1318：查模型原始条目（session 模型 → discovered → configured），用于能力判定。 */
+export function modelEntryFor(provider, modelId, settings, sessionModels) {
+  const cfg = providerSettingsOf(settings, provider);
+  const pools = [sessionModels, cfg.discoveredModels, cfg.models];
+  for (const pool of pools) {
+    if (!Array.isArray(pool)) continue;
+    for (const entry of pool) {
+      const id = String(
+        typeof entry === 'string'
+          ? entry
+          : (entry && (entry.id || entry.value || entry.model)) || '',
+      ).trim();
+      if (id && id === String(modelId || '').trim()) return entry;
+    }
+  }
+  return null;
+}
+
+/** 当前模型是否支持 Effort 档位（模型条目显式 supportsEffort=false → 不支持）。 */
+export function modelSupportsEffort(provider, modelId, settings, sessionModels) {
+  const entry = modelEntryFor(provider, modelId, settings, sessionModels);
+  if (entry && typeof entry === 'object' && entry.supportsEffort === false) return false;
+  return effectiveEfforts(provider, modelId, settings, sessionModels).length > 0;
+}
+
+/** dashboard 滑块定位：选中值对应下标；空/未命中回落 min(2, len-1)。 */
+export function effortSliderIndex(levels, effort) {
+  const list = Array.isArray(levels) ? levels : [];
+  if (!list.length) return -1;
+  const idx = list.indexOf(String(effort == null ? '' : effort));
+  return idx >= 0 ? idx : Math.min(2, list.length - 1);
+}
+
+/** b-1318：运行中会话更新请求体（空 model/effort → null=回默认）。 */
+export function buildSessionUpdatePayload(patch) {
+  const input = patch && typeof patch === 'object' ? patch : {};
+  const payload = {};
+  if (Object.prototype.hasOwnProperty.call(input, 'model')) {
+    payload.model = String(input.model == null ? '' : input.model).trim() || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'effort')) {
+    payload.effort = String(input.effort == null ? '' : input.effort).trim() || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(input, 'permissionMode')) {
+    const mode = String(input.permissionMode == null ? '' : input.permissionMode).trim();
+    if (mode) payload.permissionMode = mode;
+  }
+  return payload;
+}
+
 /* ---------------- 会话请求体构造 ---------------- */
 
 export function buildStartPayload({
@@ -1229,7 +1332,10 @@ export function buildStartPayload({
 }) {
   if (!PROVIDERS.includes(provider)) throw new Error(`未知 provider：${provider}`);
   const cfg = providerSettingsOf(settings, provider);
-  const payload = { provider, cwd: String(cwd || '') };
+  // b-1309：cwd 可选；缺省不传，由后端解析软件安装根（仅旧会话恢复等显式场景传 cwd）
+  const payload = { provider };
+  const cwdText = String(cwd || '').trim();
+  if (cwdText) payload.cwd = cwdText;
   const chosenModel = String(model != null && model !== '' ? model : (cfg.defaultModel || '')).trim();
   const effortMap = provider === 'dsh'
     ? (cfg.preferredReasoningByModel && typeof cfg.preferredReasoningByModel === 'object' && cfg.preferredReasoningByModel)
@@ -1388,10 +1494,9 @@ export function buildQuestionAnswers(questions, values) {
 
 /* ---------------- 生命周期判定（纯函数，供离线测试） ---------------- */
 
-export function lifecycleAction({ panelActive, project, lastProject, hasSession }) {
+export function lifecycleAction({ panelActive, hasSession }) {
   if (!hasSession) return 'none';
   if (!panelActive) return 'stop:left-tab';
-  if (lastProject && project !== lastProject) return 'stop:project-changed';
   return 'none';
 }
 

@@ -235,7 +235,7 @@ def build_argv(
     cwd: str = "",
     model: str = "",
     effort: str = "",
-    permission_mode: str = "auto",
+    permission_mode: str = "yolo",
     resume_session_id: str = "",
     include_print: bool = False,
     fork_session: bool = False,
@@ -252,7 +252,7 @@ def build_argv(
     ``promptSuggestions`` 经 ``--settings`` JSON 覆盖；``enableChrome`` 传 ``--chrome``；
     全局 ``systemPrompt`` 以 ``--append-system-prompt`` 追加（不替换内置系统提示）。
     """
-    mode = PERMISSION_MAP.get(str(permission_mode or "auto"), "auto")
+    mode = PERMISSION_MAP.get(str(permission_mode or "yolo"), "yolo")
     setting_sources = "user,project,local" if load_user_settings else "project,local"
     argv = [
         str(cli_path),
@@ -312,7 +312,7 @@ class ClaudeClient:
         cwd: str,
         model: str = "",
         effort: str = "",
-        permission_mode: str = "auto",
+        permission_mode: str = "yolo",
         env_extra: Optional[dict[str, str]] = None,
         resume_session_id: str = "",
         fork_session: bool = False,
@@ -330,7 +330,7 @@ class ClaudeClient:
         self.cwd = str(cwd)
         self.model = str(model or "")
         self.effort = str(effort or "")
-        self.permission_mode = str(permission_mode or "auto")
+        self.permission_mode = str(permission_mode or "yolo")
         self.env_extra = dict(env_extra or {})
         self.resume_session_id = str(resume_session_id or "")
         self.fork_session = bool(fork_session)
@@ -1190,6 +1190,77 @@ class ClaudeClient:
                 details={"subtype": subtype},
             )
         return waiter.get("result")
+
+    def update_session(self, updates: dict[str, str]) -> dict[str, str]:
+        """b-1318：把 model / effort / permissionMode 实时应用到当前运行会话。
+
+        协议（Claude CLI stream-json control_request）：
+          - ``set_model``：``{model: <id|"default">}``（空串回默认）；
+          - ``set_permission_mode``：``{mode: <CLI 权限模式>}``；
+          - ``apply_flag_settings``：``{settings: {effortLevel: <level|null>}}``。
+        每个控制请求都等待 control_response；失败抛 ClientError（前端回滚，不伪造成功）。
+        """
+        if not self.is_alive():
+            raise ClientError("E_CLIENT_NOT_RUNNING", "Claude CLI 未运行")
+        old = {
+            "model": self.model,
+            "permissionMode": self.permission_mode,
+            "effort": self.effort,
+        }
+        applied: dict[str, str] = {}
+        try:
+            if "model" in updates:
+                model = str(updates.get("model") or "").strip()
+                self.request_control("set_model", model=model or "default")
+                self.model = model
+                applied["model"] = model
+            if "permissionMode" in updates:
+                mode = str(updates.get("permissionMode") or "").strip()
+                cli_mode = PERMISSION_MAP.get(mode)
+                if not cli_mode:
+                    raise ClientError("E_USAGE", f"Claude 不支持 permissionMode={mode!r}")
+                self.request_control("set_permission_mode", mode=cli_mode)
+                self.permission_mode = mode
+                self.cli_permission_mode = cli_mode
+                applied["permissionMode"] = mode
+            if "effort" in updates:
+                effort = str(updates.get("effort") or "").strip()
+                if effort and effort not in VALID_EFFORTS:
+                    raise ClientError("E_USAGE", f"Claude 不支持 effort={effort!r}")
+                self.request_control(
+                    "apply_flag_settings", settings={"effortLevel": effort or None}
+                )
+                self.effort = effort
+                applied["effort"] = effort
+        except ClientError:
+            # 已生效字段 best-effort 回退，避免客户端与路由记录不一致
+            if "effort" in applied:
+                try:
+                    self.request_control(
+                        "apply_flag_settings",
+                        settings={"effortLevel": old["effort"] or None},
+                    )
+                except ClientError:
+                    pass
+                self.effort = old["effort"]
+            if "permissionMode" in applied:
+                try:
+                    self.request_control(
+                        "set_permission_mode",
+                        mode=PERMISSION_MAP.get(old["permissionMode"], "default"),
+                    )
+                except ClientError:
+                    pass
+                self.permission_mode = old["permissionMode"]
+                self.cli_permission_mode = PERMISSION_MAP.get(old["permissionMode"], "default")
+            if "model" in applied:
+                try:
+                    self.request_control("set_model", model=old["model"] or "default")
+                except ClientError:
+                    pass
+                self.model = old["model"]
+            raise
+        return applied
 
     def get_context_usage(self, detail: str = "summary") -> dict[str, Any]:
         """control_request ``get_context_usage``；detail=summary|full。"""

@@ -25,6 +25,7 @@ export function createTurnState() {
     version: '',
     provider: '',
     permissionMode: '',
+    effort: '',
     capabilities: {},
     commands: [],
     linkedContext: null,
@@ -44,6 +45,7 @@ export function resetTurnState(turn) {
   turn.models = [];
   turn.version = '';
   turn.permissionMode = '';
+  turn.effort = '';
   turn.capabilities = {};
   turn.commands = [];
   turn.linkedContext = null;
@@ -179,6 +181,14 @@ export function eventToView(event) {
         code: String(ev.code || ''),
         message: String(ev.message || ''),
       };
+    case 'session_updated':
+      return {
+        kind: 'session_updated',
+        model: String(ev.model || ''),
+        effort: String(ev.effort || ''),
+        permissionMode: String(ev.permissionMode || ''),
+        provider: String(ev.provider || ''),
+      };
     case 'session_state':
       return {
         kind: 'session_state',
@@ -297,6 +307,15 @@ export function applyNormalizedEvent(turn, event) {
   const type = String(ev.type || '');
   if (!type) return { kind: 'ignored', item: null };
   recordEventSeq(turn, ev);
+  if (type === 'session_updated') {
+    if (typeof ev.model === 'string' && ev.model) turn.model = ev.model;
+    if (typeof ev.effort === 'string') turn.effort = ev.effort;
+    if (typeof ev.permissionMode === 'string' && ev.permissionMode) {
+      turn.permissionMode = ev.permissionMode;
+    }
+    if (typeof ev.provider === 'string' && ev.provider) turn.provider = ev.provider;
+    return { kind: 'session_updated', item: null };
+  }
   if (type === 'session_state') {
     if (ev.state) turn.state = String(ev.state);
     if (ev.model) turn.model = String(ev.model);

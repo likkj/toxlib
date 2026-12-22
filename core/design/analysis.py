@@ -115,6 +115,8 @@ def validate_request(request: AnalysisRequest) -> None:
 
 
 _ANALYSES: dict[str, AnalysisBackend] = {}
+# key -> 注册时来源（b-1328：``registry_sources.reset()`` 清簿记后据此恢复追踪）
+_ANALYSIS_SOURCES: dict[str, registry_sources.RegistrationSource] = {}
 
 
 def register_analysis(backend: AnalysisBackend, *, replace: bool = False) -> None:
@@ -131,6 +133,26 @@ def register_analysis(backend: AnalysisBackend, *, replace: bool = False) -> Non
         raise ValueError(f"分析后端 {key!r} 已注册，不能重复注册")
     if verdict == registry_sources.APPLY:
         _ANALYSES[key] = backend
+        _ANALYSIS_SOURCES[key] = registry_sources.current_source()
+
+
+def _resync_sources() -> None:
+    """按已注册后端重建 analysis 来源追踪（``registry_sources.reset()`` 钩子）。
+
+    ``reset()`` 只清簿记、不动 ``_ANALYSES``；这里把仍在字典里的每个后端按注册时
+    记录的来源重新登记，保证任何调用顺序下 ``active_source("analysis", key)`` 非空。
+    """
+    for key in sorted(_ANALYSES):
+        if registry_sources.active_source("analysis", key) is not None:
+            continue
+        source = _ANALYSIS_SOURCES.get(key) or registry_sources.RegistrationSource()
+        with registry_sources.registration_source(
+            source=source.source, plugin_id=source.plugin_id, version=source.version
+        ):
+            registry_sources.adjudicate("analysis", key, _ANALYSES[key], replace=True)
+
+
+registry_sources.register_resync("analysis", _resync_sources)
 
 
 def registered_analyses() -> list[str]:

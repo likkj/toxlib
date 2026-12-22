@@ -350,7 +350,15 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 | 3/6 R+目标包 | CRAN 官方 `R-4.6.2-win.exe`（R_INSTALLER_MD5 校验）静默 `/VERYSILENT /CURRENTUSER /DIR="<root>\r_portable" /COMPONENTS="main,x64" /NORESTART`；b-1192：`_install_drc_to_library` 先以显式私有库探针判定缺失/不可加载包（删损坏目录与 `00LOCK*`），`install.packages(c(...missing), lib="<root>/r_portable/library", repos=…)`；按 CRAN 镜像捕获超时切备用镜像（杀进程树 + 心跳），`rc==0` 后仍须探针可加载才算成功 | `<root>\r_portable`，目标包进 R **自带 library**；复用外部 R 时进 `<数据根>\r_portable\library` + `R_LIBS` shim | 退 1 |
 | 4/6 薄壳 | 把预构建的 onedir 产物**摊平**到安装根：`<root>\toxlib.exe` + `<root>\_internal\` + 根级 `<root>\installdir.txt`（b-1120 A1，与 `<root>\uninstaller.exe` 同级）；清旧布局 `<root>\toxlib\` 子目录，旧单文件残留由新产物原地覆盖（不先删） | `<root>\toxlib.exe`、`<root>\_internal\`、`<root>\installdir.txt` | 退 1 |
 | 5/6 CLI | Windows 不需要 shell shim，直接用 `<root>\.venv\Scripts\toxlib.exe` | 同上 | 退 1 |
-| 6/6 skill | 复制 `<root>\tools\mac\skill\toxlib` → 共享源 `%USERPROFILE%\.toxlib\skill-source\toxlib`；项目级用 **junction（`mklink /J`，30s 超时可取消）或复制** | 共享源 + `<项目>\.claude\skills\toxlib` | 记失败，核心安装已完成并报 `InstallerNonFatalError`（整体退 1，文案区分非核心失败） |
+| 6/6 skill | 复制 `<root>\tools\mac\skill\toxlib` → 共享源 `%USERPROFILE%\.toxlib\skill-source\toxlib`；安装根 ensure Agent 主目录（b-1310）；项目级用 **junction（`mklink /J`，30s 超时可取消）或复制** | 共享源 + `<root>\CLAUDE.md`、`<root>\AGENTS.md`、`<root>\.claude\settings.json`、`<root>\.claude\skills\toxlib`、`<root>\.agents\skills\toxlib` + `<项目>\.claude\skills\toxlib` | 记失败，核心安装已完成并报 `InstallerNonFatalError`（整体退 1，文案区分非核心失败） |
+
+**安装根 Agent 主目录（b-1310）**：步骤 6/6 在安装根幂等 ensure `CLAUDE.md` /
+`AGENTS.md`、`.claude/settings.json`（`permissions` 全放开 + `env` 的 `TOXLIB_HOME` /
+`TOXLIB_INSTALL_DIR`，不写 `TOXLIB_PROJECT`）与 skill 挂载（`.claude/skills/toxlib` 给
+Claude；`.agents/skills/toxlib` 给 Codex / dsh）；哈希清单
+`.claude/toxlib-agent-home.manifest.json` 只更新缺失或内容等于上次自动生成哈希的文件，
+用户手改冲突只 WARN 不覆盖；`--no-skill` 跳过。更新器不删除/覆盖 `.claude/` 与
+`CLAUDE.md`/`AGENTS.md`，`pack_dist.py` 与公开快照不携带这些生成文件。
 
 ### 4.1 复用已有安装（b-1074 补充）
 

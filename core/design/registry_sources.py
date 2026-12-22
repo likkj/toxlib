@@ -40,7 +40,7 @@ import contextlib
 import contextvars
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 #: 内置来源标识。插件来源标识用 ``plugin_id``（见 :class:`RegistrationSource`）。
 BUILTIN_SOURCE = "builtin"
@@ -98,6 +98,9 @@ _candidates: dict[tuple[str, str], dict[str, Candidate]] = {}
 _active: dict[tuple[str, str], str] = {}
 # {registry: {key: source_id}}，由 adapters 从 settings.json 注入。
 _choices: dict[str, dict[str, str]] = {}
+# 注册表字典归各 registry 模块所有；reset() 清空簿记后由这些钩子按仍在字典里的
+# 实现恢复来源追踪，避免「注册表有实现、来源簿记却是空」的脱节状态。
+_resync_hooks: dict[str, Callable[[], None]] = {}
 
 _current: contextvars.ContextVar[Optional[RegistrationSource]] = contextvars.ContextVar(
     "toxlib_registration_source", default=None
@@ -326,11 +329,25 @@ def restore_state(state: Mapping[str, Any], registry: str) -> None:
         _active[key] = value
 
 
+def register_resync(registry: str, hook: Callable[[], None]) -> None:
+    """登记注册表模块的重同步钩子：``reset()`` 清空簿记后调用，按注册表字典重建来源。"""
+    if not isinstance(registry, str) or not registry or not callable(hook):
+        raise ValueError("register_resync 需要非空 registry 与可调用 hook")
+    _resync_hooks[registry] = hook
+
+
 def reset() -> None:
-    """清空追踪状态（**不动各注册表字典本身**；测试隔离用）。"""
+    """清空追踪状态（**不动各注册表字典本身**；测试隔离用）。
+
+    清空后调用已登记的 :func:`register_resync` 钩子，让仍留在注册表字典里的实现
+    重新登记来源（如已加载的 analysis 内置/插件后端），保证 ``active_source`` 与
+    注册表状态一致，不因调用顺序不同而返回 None。
+    """
     _candidates.clear()
     _active.clear()
     _choices.clear()
+    for hook in list(_resync_hooks.values()):
+        hook()
 
 
 __all__ = [
@@ -353,5 +370,6 @@ __all__ = [
     "snapshot",
     "snapshot_state",
     "restore_state",
+    "register_resync",
     "reset",
 ]

@@ -4,7 +4,8 @@
 - 每个会话持有对应协议客户端（Claude / Codex / dsh），客户端线程产生归一化事件，
   经 :class:`SessionRuntime` 附上 ``sessionId`` / ``ts``、更新状态（含待处理交互）并
   扇出到 SSE 订阅队列；
-- ``cwd`` **必须由调用方传入**并校验为含 ``study.toxproj`` 的项目根（后端不猜 cwd）；
+- ``cwd`` 可选：缺省/空串解析为软件安装根（开发态=仓库根，b-1309）；显式传入须为
+  含 ``study.toxproj`` 的项目根，或等于默认安装根（恢复默认全局 Agent 会话，b-1323）；
 - 停止 / 失败时清理客户端进程树；``stop_all`` 供进程退出时兜底。
 """
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import queue
 import re
 import sys
@@ -23,6 +25,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
+from adapters import resource_paths, updater
 from adapters.json_safe import json_safe
 from adapters.ui import plugin_state
 from claude_client import ClaudeClient
@@ -640,6 +643,8 @@ class SessionRuntime:
         self._queue_seq = 0
         self.turn_active = False
         self._dispatch_lock = threading.RLock()
+        # b-1318：运行中会话配置更新（model/effort/permissionMode）串行化
+        self._config_lock = threading.RLock()
         self._drain_timer: Optional[threading.Timer] = None
         self._interrupt_timer: Optional[threading.Timer] = None
         self._interrupt_wait = False
@@ -776,6 +781,14 @@ class SessionRuntime:
             elif event_type in ("approval_resolved", "question_resolved", "plan_resolved"):
                 interaction_id = str(event.get("interactionId") or "")
                 self.pending_interactions.pop(interaction_id, None)
+            elif event_type == "session_updated":
+                # b-1318：运行中会话配置更新（model/effort/permissionMode）落盘并广播
+                for key in ("model", "effort", "permissionMode"):
+                    if key in event and isinstance(event.get(key), str):
+                        self.record[key] = event[key]
+                if event.get("permissionPreset") is not None:
+                    self.record["permissionPreset"] = str(event.get("permissionPreset") or "")
+                persist = True
             # 历史落盘（已脱敏；异常安全，失败不阻断广播）
             summary = _persist_history_event(self.id, event)
             if summary:
@@ -1085,15 +1098,51 @@ def _persist_record(record: dict[str, Any]) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# cwd 校验
+# cwd 解析 / 校验（b-1309：全局 Agent 默认工作目录 = 软件安装根）
 # --------------------------------------------------------------------------- #
-def validate_cwd(cwd: Any) -> str:
-    """cwd 必须是调用方传入的、含 study.toxproj 的项目根；后端绝不自行猜测。"""
-    raw = str(cwd or "").strip()
-    if not raw:
+PROVIDER_TITLES = {"claude": "Claude", "codex": "Codex", "dsh": "dsh"}
+
+
+def resolve_agent_cwd() -> str:
+    """解析侧栏 Agent 默认工作目录（绝对路径），解析失败明确报错，绝不静默用进程 cwd。
+
+    - 冻结态（安装版）→ ``updater.resolve_install_dir()``（缺省回退可执行文件所在目录；
+      绝不取 ``bundle_root()`` 的 ``_internal``）；
+    - 开发态在仓库内运行（非冻结且仓库根含 ``.git``）→ 仓库根；
+    - 其它非冻结安装目录 → ``updater.resolve_install_dir()`` 或当前 bundle 根。
+    """
+    try:
+        if resource_paths.is_frozen():
+            root = updater.resolve_install_dir() or resource_paths.executable_dir()
+        else:
+            repo = resource_paths.bundle_root()
+            if (repo / ".git").exists():
+                root = repo
+            else:
+                root = updater.resolve_install_dir() or repo
+    except Exception as exc:  # noqa: BLE001
+        raise SessionError("E_AGENT_CWD_UNRESOLVED", f"无法解析软件安装根：{exc}") from None
+    if not root:
         raise SessionError(
-            "E_USAGE", "缺少 cwd（必须传项目根路径）", hint="由前端传入当前项目根"
+            "E_AGENT_CWD_UNRESOLVED",
+            "无法解析软件安装根（未找到安装目录）",
+            hint="请设置安装目录或通过安装器运行",
         )
+    try:
+        resolved = Path(root).expanduser().resolve()
+    except (OSError, RuntimeError):
+        raise SessionError("E_AGENT_CWD_UNRESOLVED", f"默认工作目录无法解析：{root}") from None
+    if not resolved.is_dir():
+        raise SessionError("E_AGENT_CWD_UNRESOLVED", f"默认工作目录不存在：{resolved}")
+    return str(resolved)
+
+
+def validate_cwd(cwd: Any) -> str:
+    """解析会话 cwd：缺省/空串 → ``resolve_agent_cwd()``；显式值须为含 ``study.toxproj`` 的
+    项目根，或等于默认安装根（b-1323：恢复默认全局 Agent 会话）。"""
+    raw = str(cwd or "").strip() if cwd is not None else ""
+    if not raw:
+        return resolve_agent_cwd()
     if any(char in raw for char in ("\x00", "\r", "\n")):
         raise SessionError("E_USAGE", "cwd 含非法控制字符")
     try:
@@ -1101,14 +1150,33 @@ def validate_cwd(cwd: Any) -> str:
     except (OSError, RuntimeError):
         raise SessionError("E_USAGE", "cwd 无法解析") from None
     if not root.is_dir():
-        raise SessionError("E_PROJECT_NOT_FOUND", f"项目根不存在：{root}")
-    if not (root / "study.toxproj").is_file():
-        raise SessionError(
-            "E_PROJECT_NOT_FOUND",
-            f"未在 {root} 找到 study.toxproj",
-            hint="cwd 必须是 toxlib 项目根",
-        )
-    return str(root)
+        raise SessionError("E_PROJECT_NOT_FOUND", f"工作目录不存在或不是目录：{root}")
+    if (root / "study.toxproj").is_file():
+        return str(root)
+    # b-1323：显式 cwd 等于默认安装根（开发态仓库根/冻结态安装根）时接受，
+    # 使 b-1309 默认会话（record.cwd=resolve_agent_cwd()，无 study.toxproj）可恢复/重启。
+    try:
+        default_root = resolve_agent_cwd()
+    except SessionError:
+        default_root = ""
+    if default_root and os.path.normcase(str(root)) == os.path.normcase(default_root):
+        return str(root)
+    raise SessionError(
+        "E_PROJECT_NOT_FOUND",
+        f"未在 {root} 找到 study.toxproj",
+        hint="显式 cwd 必须是 toxlib 项目根（含 study.toxproj），或等于默认软件安装根；缺省请省略 cwd 或传空串",
+    )
+
+
+def _default_session_title(payload_title: Any, provider: str, cwd: str) -> str:
+    """默认会话标题：显式 title > 项目根（含 study.toxproj）目录名 > provider 标签。"""
+    explicit = str(payload_title or "").strip()
+    if explicit:
+        return explicit
+    root = Path(cwd) if cwd else None
+    if root is not None and (root / "study.toxproj").is_file() and root.name:
+        return root.name
+    return PROVIDER_TITLES.get(provider, provider)
 
 
 # --------------------------------------------------------------------------- #
@@ -1659,7 +1727,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
         "provider": provider,
         "nativeSessionId": "",
         "cwd": cwd,
-        "title": str(payload.get("title") or Path(cwd).name or provider),
+        "title": _default_session_title(payload.get("title"), provider, cwd),
         "createdAt": now,
         "updatedAt": now,
         "status": "starting",
@@ -2042,6 +2110,156 @@ def stop_session(session_id: Any) -> dict[str, Any]:
     return {"stopped": True, "sessionId": sid, "session": copy.deepcopy(runtime.record)}
 
 
+LIVE_UPDATE_FIELDS = ("model", "effort", "permissionMode")
+
+
+def _allowed_session_models(
+    provider: str, record: dict[str, Any], runtime: SessionRuntime, settings: dict[str, Any]
+) -> set[str]:
+    cfg = _provider_settings(provider, settings)
+    ids: set[str] = set()
+    pools = (
+        cfg.get("discoveredModels"),
+        cfg.get("models"),
+        cfg.get("visibleModels"),
+        record.get("models"),
+        getattr(runtime.client, "models", None),
+    )
+    for pool in pools:
+        if not isinstance(pool, list):
+            continue
+        for item in pool:
+            if isinstance(item, str):
+                text = item.strip()
+            elif isinstance(item, dict):
+                text = str(
+                    item.get("id") or item.get("value") or item.get("model") or ""
+                ).strip()
+            else:
+                continue
+            if text:
+                ids.add(text)
+    default_model = str(cfg.get("defaultModel") or "").strip()
+    if default_model:
+        ids.add(default_model)
+    aliases = cfg.get("modelAliases")
+    if isinstance(aliases, dict):
+        for key in aliases:
+            text = str(key or "").strip()
+            if text:
+                ids.add(text)
+    return ids
+
+
+def update_session(session_id: Any, patch: dict[str, Any]) -> dict[str, Any]:
+    """POST session/update：校验并按 provider 实时更新运行中会话配置（b-1318）。
+
+    支持字段：``model``（空/null=回默认）、``effort``（空/null=默认）、``permissionMode``。
+    校验合法枚举后才调用客户端的 ``update_session``；失败不修改会话记录。
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise SessionError("E_USAGE", "缺少 sessionId")
+    runtime = _require_runtime(sid)
+    record = runtime.record
+    provider = str(record.get("provider") or "")
+    if provider not in PROVIDERS:
+        raise SessionError("E_USAGE", f"未知 provider：{provider!r}")
+    patch = patch if isinstance(patch, dict) else {}
+    unknown = sorted(key for key in patch if key not in LIVE_UPDATE_FIELDS and key != "sessionId")
+    if unknown:
+        raise SessionError(
+            "E_USAGE",
+            f"session/update 含未知字段：{', '.join(unknown)}",
+        )
+    if not any(key in patch for key in LIVE_UPDATE_FIELDS):
+        raise SessionError("E_USAGE", "至少提供 model / effort / permissionMode 之一")
+    settings = agent_config.load_settings()
+    provider_cfg = _provider_settings(provider, settings)
+    updates: dict[str, str] = {}
+    if "model" in patch:
+        raw = patch.get("model")
+        if raw is not None and not isinstance(raw, str):
+            raise SessionError("E_SCHEMA_INVALID", "model 必须是字符串或 null")
+        model = str(raw or "").strip()
+        if len(model) > 200:
+            raise SessionError("E_SCHEMA_INVALID", "model 过长（上限 200）")
+        allowed_models = _allowed_session_models(provider, record, runtime, settings)
+        if model and allowed_models and model not in allowed_models:
+            raise SessionError(
+                "E_SCHEMA_INVALID",
+                f"provider {provider} 不支持 model={model!r}",
+                hint=f"允许值：{', '.join(sorted(allowed_models))}",
+            )
+        updates["model"] = model
+    if "effort" in patch:
+        raw = patch.get("effort")
+        if raw is not None and not isinstance(raw, str):
+            raise SessionError("E_SCHEMA_INVALID", "effort 必须是字符串或 null")
+        effort = str(raw or "").strip()
+        allowed_efforts = agent_config.allowed_efforts(provider, provider_cfg)
+        if effort and effort not in allowed_efforts:
+            raise SessionError(
+                "E_SCHEMA_INVALID",
+                f"provider {provider} 不支持 effort={effort!r}",
+                hint=f"允许值：{', '.join(allowed_efforts)}",
+            )
+        updates["effort"] = effort
+    if "permissionMode" in patch:
+        raw = patch.get("permissionMode")
+        if not isinstance(raw, str) or not raw.strip():
+            raise SessionError("E_SCHEMA_INVALID", "permissionMode 必须是非空字符串")
+        mode = raw.strip()
+        if mode not in agent_config.PERMISSION_MODES[provider]:
+            raise SessionError(
+                "E_SCHEMA_INVALID",
+                f"provider {provider} 不支持 permissionMode={mode!r}",
+                hint=f"允许值：{', '.join(agent_config.PERMISSION_MODES[provider])}",
+            )
+        updates["permissionMode"] = mode
+    updater = getattr(runtime.client, "update_session", None)
+    if not callable(updater):
+        raise SessionError("E_UNSUPPORTED", f"{provider} 客户端不支持运行中配置更新")
+    with runtime._config_lock:
+        try:
+            updater(dict(updates))
+        except ClientError as exc:
+            raise SessionError(
+                exc.code, exc.message, hint=exc.hint, details=exc.details
+            ) from None
+        except SessionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise SessionError("E_SESSION_UPDATE_FAILED", f"会话配置更新失败：{exc}") from None
+        record["updatedAt"] = _now_ms()
+        if "model" in updates:
+            record["model"] = updates["model"] or str(provider_cfg.get("defaultModel") or "")
+        if "effort" in updates:
+            record["effort"] = updates["effort"]
+        if "permissionMode" in updates:
+            record["permissionMode"] = updates["permissionMode"]
+        event: dict[str, Any] = {
+            "type": "session_updated",
+            "provider": provider,
+            "model": str(record.get("model") or ""),
+            "effort": str(record.get("effort") or ""),
+            "permissionMode": str(record.get("permissionMode") or ""),
+        }
+        if provider == "dsh":
+            record["permissionPreset"] = DSH_PERMISSION_PRESETS.get(
+                str(record.get("permissionMode") or ""), ""
+            )
+            event["permissionPreset"] = record["permissionPreset"]
+        runtime.emit(event)
+        session = redact_obj(copy.deepcopy(record), runtime._secrets)
+    return {
+        "sessionId": sid,
+        "provider": provider,
+        "session": session,
+        "applied": dict(updates),
+    }
+
+
 def client_capabilities(client: Any) -> dict[str, bool]:
     """读取客户端如实声明能力；缺失/非法一律视为不支持（不假装有能力）。"""
     raw = getattr(client, "capabilities", None)
@@ -2223,7 +2441,8 @@ def fork_session(session_id: Any) -> dict[str, Any]:
         raise SessionError("E_SESSION_NOT_READY", "原会话尚未获得 native session id，无法分叉")
 
     old_record = runtime.record
-    cwd = str(old_record.get("cwd") or "")
+    # 旧会话分叉保留 record.cwd（Claude transcript 按 cwd 归档，不能改到默认安装根）
+    cwd = str(old_record.get("cwd") or "").strip() or resolve_agent_cwd()
     settings = agent_config.load_settings()
     provider_cfg = _provider_settings(provider, settings)
     env_extra = agent_config.effective_provider_env(provider, settings)
@@ -2233,7 +2452,7 @@ def fork_session(session_id: Any) -> dict[str, Any]:
     model = str(old_record.get("model") or "")
     effort = str(old_record.get("effort") or "")
     permission_mode = str(old_record.get("permissionMode") or "")
-    old_title = str(old_record.get("title") or Path(cwd).name or provider)
+    old_title = _default_session_title(old_record.get("title"), provider, cwd)
     title = old_title if old_title.endswith(" (fork)") else f"{old_title} (fork)"
 
     new_id = "sess-" + uuid.uuid4().hex[:12]
@@ -2492,6 +2711,7 @@ __all__ = [
     "HISTORY_PAGE_MAX",
     "SessionError",
     "SessionRuntime",
+    "resolve_agent_cwd",
     "validate_cwd",
     "get_history",
     "start_session",

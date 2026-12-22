@@ -592,9 +592,13 @@ function teardown() {
   engine.cache = { vw: 0, vh: 0, rects: [], left: null, top: null };
 }
 
+export function isTourActive() {
+  return Boolean(engine.active);
+}
+
 /** 打开一条教程。options：{ markSeen, step }。
- *  markSeen 只在按版本门控自动播放（新手指引）时为 true：跳过 / 完成 / Esc 都会写
- *  已读版本（b-1272）。从帮助菜单、教程目录、设置或命令面板复看时传 false（或不传）。 */
+ *  markSeen 只在按版本门控自动播放（新手指引 / 右栏 Agent 引导）时为 true：跳过 / 完成 / Esc 都会写
+ *  已读版本（b-1272 / b-1320）。从帮助菜单、教程目录、设置或命令面板复看时传 false（或不传）。 */
 export function openTour(tourId, options = {}) {
   const tour = TOURS[tourId];
   if (!tour) return false;
@@ -642,6 +646,7 @@ export function openTour(tourId, options = {}) {
 /** 关闭当前教程。若这次是按版本门控自动播放，会通知宿主写已读版本（含兼容 tutorial_seen）。 */
 export function closeTour() {
   const shouldMark = engine.active && engine.markSeen;
+  const tourId = engine.tour && engine.tour.id ? String(engine.tour.id) : '';
   teardown();
   engine.markSeen = false;
   const focus = engine.lastFocus;
@@ -654,7 +659,7 @@ export function closeTour() {
     }
   }
   if (shouldMark && engine.host && typeof engine.host.onMarkSeen === 'function') {
-    engine.host.onMarkSeen();
+    engine.host.onMarkSeen(tourId);
   }
 }
 

@@ -236,7 +236,7 @@ class CodexClient:
         node_path: str = "",
         model: str = "",
         effort: str = "",
-        permission_mode: str = "auto-review",
+        permission_mode: str = "yolo",
         safe_mode: str = "workspace-write",
         enable_ultra_effort: bool = False,
         response_style: str = "",
@@ -256,7 +256,7 @@ class CodexClient:
         self.node_path = str(node_path or "")
         self.model = str(model or "")
         self.effort = str(effort or "")
-        self.permission_mode = str(permission_mode or "auto-review")
+        self.permission_mode = str(permission_mode or "yolo")
         self.safe_mode = str(safe_mode or "workspace-write")
         self.enable_ultra_effort = bool(enable_ultra_effort)
         self.response_style = str(response_style or "")
@@ -1099,6 +1099,60 @@ class CodexClient:
             }
         )
         return thread_id
+
+    def update_session(self, updates: dict[str, str]) -> dict[str, str]:
+        """b-1318：把 model / effort / permissionMode 应用到当前 Codex 会话。
+
+        协议限制（app-server）：
+          - model / effort 在下一轮 ``turn/start`` 参数中下发（当前轮不打断）——真实生效；
+          - permissionMode 的 approvalPolicy / approvalsReviewer 也在下一轮 ``turn/start`` 生效，
+            但 sandbox 只在 ``thread/start`` 绑定：已有 thread 上跨 sandbox 的切换（yolo ↔ 其它）
+            不支持，显式抛 E_UNSUPPORTED（不静默假装成功）；同 sandbox 内 auto-review ↔ normal
+            可直接切换。thread 尚未建立时可按新模式创建。
+        """
+        if not self.is_alive():
+            raise ClientError("E_CLIENT_NOT_RUNNING", "Codex app-server 未运行")
+        applied: dict[str, str] = {}
+        new_model = self.model
+        new_effort = self.effort
+        new_mode = self.permission_mode
+        if "model" in updates:
+            new_model = str(updates.get("model") or "").strip()
+        if "effort" in updates:
+            new_effort = str(updates.get("effort") or "").strip()
+            if new_effort == "ultra" and not self.enable_ultra_effort:
+                raise ClientError(
+                    "E_USAGE", "Codex 未启用 ultra 推理强度（enableUltraEffort=false）"
+                )
+        if "permissionMode" in updates:
+            new_mode = str(updates.get("permissionMode") or "").strip()
+            old_mode = self.permission_mode
+            self.permission_mode = new_mode
+            _new_approval, _new_reviewer, new_sandbox = self._policy()
+            self.permission_mode = old_mode
+            _old_approval, _old_reviewer, old_sandbox = self._policy()
+            if self.thread_id and new_sandbox != old_sandbox:
+                raise ClientError(
+                    "E_UNSUPPORTED",
+                    "Codex 运行中会话切换权限模式会改变 sandbox（需重建 thread）；请新建会话或选择同 sandbox 模式",
+                    details={
+                        "current": old_mode,
+                        "requested": new_mode,
+                        "currentSandbox": old_sandbox,
+                        "requestedSandbox": new_sandbox,
+                    },
+                )
+        # 全部字段校验通过后才一次性落本地状态（下一轮 turn/start 生效）
+        if "model" in updates:
+            self.model = new_model
+            applied["model"] = new_model
+        if "effort" in updates:
+            self.effort = new_effort
+            applied["effort"] = new_effort
+        if "permissionMode" in updates:
+            self.permission_mode = new_mode
+            applied["permissionMode"] = new_mode
+        return applied
 
     def get_context_usage(self, detail: str = "summary") -> dict[str, Any]:
         """Codex 无按类上下文 RPC：返回 thread/tokenUsage/updated 缓存的汇总口径。"""

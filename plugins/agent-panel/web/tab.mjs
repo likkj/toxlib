@@ -12,24 +12,32 @@
  */
 
 import {
+  AGENT_CHAT_TOUR_ID,
   BASE,
   PERMISSION_MODES,
   PLUGIN_ID,
   PROVIDERS,
   PROVIDER_LABELS,
+  SETTINGS_PANEL_ID,
   TAB_ID,
   buildApprovalReply,
   buildMessagePayload,
+  buildSessionUpdatePayload,
   buildStartPayload,
   defaultPermissionFor,
   effectiveEfforts,
+  effortLabel,
+  effortSliderIndex,
   escapeHtml,
   formatError,
   lifecycleAction,
   modelEnablementWarning,
   modelOptionsFor,
+  modelSupportsEffort,
   providerSettingsOf,
   providerSwitchNeedsStop,
+  requestHostSettingsPanel,
+  requestHostTour,
 } from './shared.mjs';
 
 import {
@@ -77,6 +85,7 @@ export const EVENT_TYPES = [
   'compact_boundary',
   'compact_failed',
   'queue_updated',
+  'session_updated',
 ];
 
 let hostApi = null;
@@ -106,7 +115,6 @@ const ui = {
   starting: false,
   startGen: 0,
   startCancelReason: '',
-  startProject: '',
   startProvider: '',
   stopping: false,
   interrupting: false,
@@ -139,6 +147,10 @@ const ui = {
   activeTabKey: '',
   tabSeq: 0,
   historyDrawerOpen: false,
+  /* b-1318：实时更新的序号防旧响应 + Effort 滑块预览档位 */
+  liveSeqs: { model: 0, effort: 0, permissionMode: 0 },
+  effortLevels: [],
+  effortPreview: null,
   modePopOpen: false,
   modelPopOpen: false,
   fitObserver: null,
@@ -380,81 +392,87 @@ export function renderTab() {
   const providerOptions = PROVIDERS
     .map((provider) => `<option value="${escapeHtml(provider)}">${escapeHtml(PROVIDER_LABELS[provider])}</option>`)
     .join('');
-  return `<div class="agent-panel-root agent-panel-chat" data-ap-root>
-  <header class="agent-panel-chat-header">
-    <div class="agent-panel-chat-tabs" data-ap-tabs role="tablist" aria-label="会话标签"></div>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建会话" aria-label="新建会话">＋</button>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话">☰</button>
+  return `<div class="agent-panel-root agent-panel-chat" data-ap-root data-tour="tour-agent-root">
+  <header class="agent-panel-chat-header" data-tour="tour-agent-header">
+    <div class="agent-panel-chat-tabs" data-ap-tabs role="tablist" aria-label="会话标签" data-tour="tour-agent-tabs"></div>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建会话" aria-label="新建会话" data-tour="tour-agent-new-session">＋</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话" data-tour="tour-agent-history">☰</button>
     <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">↻</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-tour" title="新手引导" aria-label="新手引导" data-tour="tour-agent-guide">?</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-settings" title="Agent 设置" aria-label="Agent 设置" data-tour="tour-agent-settings-entry">⚙</button>
   </header>
-  <section class="agent-panel-sessions agent-panel-chat-drawer" data-ap-sessions hidden aria-label="历史会话">
+  <section class="agent-panel-sessions agent-panel-chat-drawer" data-ap-sessions hidden aria-label="历史会话" data-tour="tour-agent-sessions">
     <div class="agent-panel-chat-drawer-head">
       <span class="agent-panel-card-title">历史会话（<span class="agent-panel-meta" data-ap-session-count>0</span>）</span>
       <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="关闭" aria-label="关闭历史会话">✕</button>
     </div>
     <div class="agent-panel-sessions-list" data-ap-sessions-list></div>
   </section>
-  <div class="agent-panel-chat-banner">
+  <div class="agent-panel-chat-banner" data-tour="tour-agent-banner">
     <div class="agent-panel-warn" data-ap-unconfigured hidden></div>
     <div class="agent-panel-warn agent-panel-model-warning" data-ap-model-warning hidden></div>
     <div class="agent-panel-meta agent-panel-chat-project" data-ap-project></div>
     <div class="agent-panel-meta agent-panel-chat-env" data-ap-env></div>
   </div>
   <main class="agent-panel-chat-main">
-    <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息"></section>
+    <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息" data-tour="tour-agent-events"></section>
     <div class="agent-panel-row agent-panel-history-bar">
       <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="history-earlier" disabled>加载更早历史</button>
       <span class="agent-panel-meta" data-ap-history-status></span>
     </div>
   </main>
   <footer class="agent-panel-chat-footer">
-    <div class="agent-panel-chip" data-ap-chip data-ap-mode="auto" hidden></div>
-    <div class="agent-panel-chat-popover" data-ap-mode-popover data-ap-popover hidden>
-      <div class="agent-panel-chat-pop-title">权限模式 · Shift+Tab 切换</div>
-      <div class="agent-panel-chat-mode-list" data-ap-permission-list></div>
-      <div class="agent-panel-meta">切换后对新会话生效；当前会话权限由启动时确定。</div>
+    <div class="agent-panel-chip" data-ap-chip data-ap-mode="auto" hidden data-tour="tour-agent-linked-context"></div>
+    <div class="agent-panel-chat-popover" data-ap-mode-popover data-ap-popover hidden data-tour="tour-agent-mode-popover">
+      <div class="agent-panel-chat-mode-head"><span>MODES</span><span class="agent-panel-chat-mode-hint">⇧ + Tab to switch（Shift+Tab）</span></div>
+      <div class="agent-panel-chat-mode-list" data-ap-permission-list data-tour="tour-agent-permission-list"></div>
+      <div class="agent-panel-chat-pop-sep"></div>
+      <div class="agent-panel-chat-effort-box" data-ap-effort-box data-tour="tour-agent-effort-box">
+        <div class="agent-panel-chat-effort-head">Effort <b data-ap-effort-name>默认</b></div>
+        <div class="agent-panel-chat-effort-row">
+          <span>Faster</span>
+          <input type="range" class="agent-panel-chat-effort-range" data-ap-effort data-tour="tour-agent-effort-range" min="0" max="4" step="1" value="2" aria-label="Effort">
+          <span>Smarter</span>
+        </div>
+      </div>
+      <div class="agent-panel-meta agent-panel-chat-effort-unsupported" data-ap-effort-unsupported hidden>该模型不支持</div>
     </div>
-    <div class="agent-panel-chat-popover" data-ap-model-popover data-ap-popover hidden>
-      <div class="agent-panel-chat-pop-title">PROVIDER / 模型 / 推理强度</div>
+    <div class="agent-panel-chat-popover" data-ap-model-popover data-ap-popover hidden data-tour="tour-agent-model-popover">
+      <div class="agent-panel-chat-pop-title" data-ap-model-pop-title>CLAUDE CODE</div>
       <label class="agent-panel-field">Provider
-        <select class="agent-panel-input" data-ap-provider>${providerOptions}</select>
+        <select class="agent-panel-input" data-ap-provider data-tour="tour-agent-provider">${providerOptions}</select>
       </label>
-      <label class="agent-panel-field">模型
-        <select class="agent-panel-input" data-ap-model></select>
-      </label>
-      <label class="agent-panel-field">推理强度
-        <select class="agent-panel-input" data-ap-effort></select>
-      </label>
-      <div class="agent-panel-meta">这些选择用于下一个新建标签；已有会话保持启动时的配置。</div>
+      <div class="agent-panel-chat-model-list" data-ap-model data-ap-model-list role="listbox" aria-label="模型" data-tour="tour-agent-model-list"></div>
+      <div class="agent-panel-meta">选择实时应用到当前会话；无活跃会话时用于下一个新建标签。</div>
     </div>
     <div class="agent-panel-chat-composer-bar">
       <span class="agent-panel-dot" data-ap-dot data-state="idle" aria-hidden="true"></span>
       <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
       <span class="agent-panel-chat-spacer"></span>
-      <button type="button" class="agent-panel-chat-chip-btn agent-panel-context-trigger" data-ap-action="open-context" aria-haspopup="dialog" aria-label="上下文用量" title="上下文用量">
+      <button type="button" class="agent-panel-chat-chip-btn agent-panel-context-trigger" data-ap-action="open-context" aria-haspopup="dialog" aria-label="上下文用量" title="上下文用量" data-tour="tour-agent-context-trigger">
         <svg class="agent-panel-context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" data-ap-context-ring data-state="empty">
           <circle class="agent-panel-context-ring-bg" cx="8" cy="8" r="7"></circle>
           <circle class="agent-panel-context-ring-fg" cx="8" cy="8" r="7" data-ap-context-ring-fg transform="rotate(-90 8 8)"></circle>
         </svg>
         <span class="agent-panel-meta" data-ap-context-metric>—</span>
       </button>
-      <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="toggle-mode-pop" data-ap-mode-chip aria-expanded="false" title="权限模式（Shift+Tab 切换）">auto</button>
-      <button type="button" class="agent-panel-chat-chip-btn agent-panel-chat-model-btn" data-ap-action="toggle-model-pop" aria-expanded="false" title="模型与推理强度">
+      <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="toggle-mode-pop" data-ap-mode-chip aria-expanded="false" title="权限模式（Shift+Tab 切换）" data-tour="tour-agent-mode-chip">auto</button>
+      <button type="button" class="agent-panel-chat-chip-btn agent-panel-chat-model-btn" data-ap-action="toggle-model-pop" aria-expanded="false" title="模型与推理强度" data-tour="tour-agent-model-chip">
         <span class="agent-panel-chat-star">✳</span>
         <span class="agent-panel-chat-model-label" data-ap-model-label>默认模型</span>
         <span class="agent-panel-chat-effort-chip" data-ap-effort-label hidden></span>
       </button>
     </div>
     <div class="agent-panel-chat-composer-input">
-      <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送）" title="问点什么…（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）"></textarea>
+      <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input data-tour="tour-agent-input" rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）" title="问点什么…（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）"></textarea>
       <div class="agent-panel-chat-actions">
-        <button type="button" class="agent-panel-btn agent-panel-chat-stop-btn" data-ap-action="stop" hidden>停止</button>
-        <button type="button" class="agent-panel-btn agent-panel-btn-primary agent-panel-chat-send-btn" data-ap-action="send" disabled>发送</button>
+        <button type="button" class="agent-panel-btn agent-panel-chat-stop-btn" data-ap-action="stop" hidden data-tour="tour-agent-stop">停止</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-primary agent-panel-chat-send-btn" data-ap-action="send" disabled data-tour="tour-agent-send">发送</button>
       </div>
     </div>
     <div class="agent-panel-notice" data-ap-notice role="status" aria-live="polite" hidden></div>
   </footer>
-  <dialog class="dialog agent-panel-context-dialog" data-ap-context-panel aria-label="上下文用量">
+  <dialog class="dialog agent-panel-context-dialog" data-ap-context-panel aria-label="上下文用量" data-tour="tour-agent-context-dialog">
     <h2 class="agent-panel-context-dialog-title">上下文用量</h2>
     <div class="agent-panel-row">
       <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="summary">刷新（summary）</button>
@@ -560,17 +578,30 @@ function shortProviderLabel(provider) {
 function permissionModeLabel(provider, value) {
   const item = (PERMISSION_MODES[provider] || []).find((mode) => mode.value === value);
   if (!item) return String(value || '');
+  if (item.short) return String(item.short);
   return String(item.label || item.value).split('（')[0];
 }
 
 function permissionModeDesc(provider, value) {
   const item = (PERMISSION_MODES[provider] || []).find((mode) => mode.value === value);
   if (!item) return '';
+  if (item.desc) return String(item.desc);
   const label = String(item.label || '');
   const idx = label.indexOf('（');
   if (idx < 0) return '';
   return label.slice(idx).replace(/^（/, '').replace(/）$/, '');
 }
+
+function permissionModeIcon(provider, value) {
+  const item = (PERMISSION_MODES[provider] || []).find((mode) => mode.value === value);
+  return item && item.icon ? String(item.icon) : '';
+}
+
+const PROVIDER_POP_TITLES = {
+  claude: 'CLAUDE CODE',
+  codex: 'CODEX',
+  dsh: 'DSH',
+};
 
 function clearActiveForTab() {
   const state = uiState();
@@ -674,12 +705,6 @@ function newSessionTab() {
   const state = uiState();
   if (state.starting || state.stopping || state.sending) {
     setNotice('当前会话正在启动/停止/发送，请稍候再新建会话。', false);
-    paint();
-    return;
-  }
-  const project = currentProject();
-  if (!project) {
-    setNotice('请先打开项目（welcome / 未打开项目时无法开始会话）。', true);
     paint();
     return;
   }
@@ -855,13 +880,195 @@ function paintPermissionList(root, provider, selection) {
     row.type = 'button';
     row.dataset.apPermissionOption = mode.value;
     row.setAttribute('aria-pressed', on ? 'true' : 'false');
-    row.appendChild(makeNode(doc, 'span', 'agent-panel-chat-mode-name', permissionModeLabel(provider, mode.value)));
+    const icon = makeNode(doc, 'span', 'agent-panel-chat-mode-icon', permissionModeIcon(provider, mode.value));
+    row.appendChild(icon);
+    const textWrap = makeNode(doc, 'span', 'agent-panel-chat-mode-text');
+    textWrap.appendChild(makeNode(doc, 'span', 'agent-panel-chat-mode-name', permissionModeLabel(provider, mode.value)));
     const desc = permissionModeDesc(provider, mode.value);
-    if (desc) row.appendChild(makeNode(doc, 'span', 'agent-panel-chat-mode-desc', desc));
-    const check = makeNode(doc, 'span', 'agent-panel-chat-mode-check', on ? '✓' : '');
+    if (desc) textWrap.appendChild(makeNode(doc, 'span', 'agent-panel-chat-mode-desc', desc));
+    row.appendChild(textWrap);
+    const check = makeNode(doc, 'span', 'agent-panel-chat-mode-check', '✓');
     row.appendChild(check);
     box.appendChild(row);
   });
+}
+
+function paintModelList(root, provider, selection, modelChoices, defaultModel) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const box = root.querySelector('[data-ap-model-list]') || root.querySelector('[data-ap-model]');
+  if (!box) return;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return;
+  const current = String(selection.model || '');
+  const rows = [{ value: '', label: '跟随 CLI 默认', available: true }].concat(
+    modelChoices.map((item) => ({
+      value: item.value,
+      label: item.label,
+      available: item.available !== false,
+    })),
+  );
+  const sig = JSON.stringify([provider, current, defaultModel || '', rows]);
+  if (box.__apModelSig === sig) return;
+  box.__apModelSig = sig;
+  clearNode(box);
+  rows.forEach((item) => {
+    const on = String(item.value || '') === current;
+    const disabled = item.available === false;
+    const row = makeNode(
+      doc,
+      'button',
+      `agent-panel-chat-model-row${on ? ' on' : ''}${disabled ? ' unavailable' : ''}`,
+    );
+    row.type = 'button';
+    row.dataset.apModelOption = item.value;
+    row.disabled = disabled;
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', on ? 'true' : 'false');
+    row.appendChild(makeNode(doc, 'span', 'agent-panel-chat-m-star', '✳'));
+    row.appendChild(makeNode(
+      doc,
+      'span',
+      'agent-panel-chat-m-name',
+      disabled ? `${item.label}（不可用）` : item.label,
+    ));
+    row.appendChild(makeNode(doc, 'span', 'agent-panel-chat-m-check', '✓'));
+    box.appendChild(row);
+  });
+}
+
+/* ---------------- b-1318：运行中会话实时更新（乐观 + 序号防旧响应 + 失败回滚） ---------------- */
+
+function currentModeSelection() {
+  return selectionFor(ui.provider);
+}
+
+function nextLiveSeqs(fields) {
+  const seqs = {};
+  fields.forEach((field) => {
+    const next = (Number(ui.liveSeqs && ui.liveSeqs[field]) || 0) + 1;
+    if (!ui.liveSeqs) ui.liveSeqs = {};
+    ui.liveSeqs[field] = next;
+    seqs[field] = next;
+  });
+  return seqs;
+}
+
+async function applyLivePatch(patch, rollback) {
+  const provider = ui.provider;
+  const selection = selectionFor(provider);
+  const fields = Object.keys(patch || {});
+  if (!fields.length) return false;
+  const seqs = nextLiveSeqs(fields);
+  const sid = ui.sessionId;
+  if (!sid) {
+    ui.touched[provider] = true;
+    return true;
+  }
+  let body;
+  try {
+    body = buildSessionUpdatePayload(patch);
+  } catch (error) {
+    setNotice(`更新会话失败：${formatError(error)}`, true);
+    paint();
+    return false;
+  }
+  try {
+    const response = await hostApi(`${BASE}/session/update`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sessionId: sid, ...body }),
+    });
+    if (ui.sessionId !== sid) return false;
+    const fresh = fields.some((field) => ui.liveSeqs[field] === seqs[field]);
+    if (!fresh) return false;
+    const data = (response && response.data) || {};
+    if (data.session && typeof data.session === 'object') {
+      ui.session = { ...(ui.session && typeof ui.session === 'object' ? ui.session : {}), ...data.session };
+    }
+    if (typeof ui.sessionEventSeq === 'number') ui.sessionEventSeq += 1;
+    setNotice('', false);
+    paint();
+    return true;
+  } catch (error) {
+    if (ui.sessionId !== sid) return false;
+    let rolled = false;
+    fields.forEach((field) => {
+      if (ui.liveSeqs[field] !== seqs[field]) return;
+      if (rollback && Object.prototype.hasOwnProperty.call(rollback, field)) {
+        selection[field] = rollback[field];
+        rolled = true;
+      }
+    });
+    if (rolled) {
+      if (ui.liveSeqs) {
+        // 保留新序号：失败后旧响应/重复失败不会把状态再打回
+      }
+      setNotice(`更新会话失败：${formatError(error)}`, true);
+      paint();
+    }
+    return false;
+  }
+}
+
+function selectModelValue(value) {
+  const provider = ui.provider;
+  const selection = selectionFor(provider);
+  const nextModel = String(value || '');
+  if (selection.model === nextModel) {
+    ui.modelPopOpen = false;
+    paint();
+    return;
+  }
+  const cfg = providerSettingsOf(currentSettings(), provider);
+  const effortMap = cfg.effortByModel && typeof cfg.effortByModel === 'object' ? cfg.effortByModel : {};
+  const prev = { model: selection.model, effort: selection.effort };
+  const nextEffort = nextModel ? String(effortMap[nextModel] || '') : '';
+  const patch = { model: nextModel };
+  const rollback = { model: prev.model, effort: prev.effort };
+  selection.model = nextModel;
+  if (nextEffort !== prev.effort) {
+    selection.effort = nextEffort;
+    patch.effort = nextEffort;
+  }
+  ui.modelPopOpen = false;
+  ui.touched[provider] = true;
+  ui.effortPreview = null;
+  applyLivePatch(patch, rollback);
+  paint();
+}
+
+function selectEffortValue(value) {
+  const provider = ui.provider;
+  const selection = selectionFor(provider);
+  const nextEffort = String(value || '');
+  if (selection.effort === nextEffort) {
+    paint();
+    return;
+  }
+  const prev = selection.effort;
+  selection.effort = nextEffort;
+  ui.touched[provider] = true;
+  ui.effortPreview = null;
+  applyLivePatch({ effort: nextEffort }, { effort: prev });
+  paint();
+}
+
+function selectPermissionValue(value) {
+  const provider = ui.provider;
+  const selection = selectionFor(provider);
+  const modes = PERMISSION_MODES[provider] || [];
+  if (!modes.some((item) => item.value === value)) return;
+  const prev = selection.permissionMode;
+  if (prev === value) {
+    ui.modePopOpen = false;
+    paint();
+    return;
+  }
+  selection.permissionMode = value;
+  ui.modePopOpen = false;
+  ui.touched[provider] = true;
+  applyLivePatch({ permissionMode: value }, { permissionMode: prev });
+  paint();
 }
 
 function cyclePermissionMode() {
@@ -872,9 +1079,11 @@ function cyclePermissionMode() {
   const idx = modes.findIndex((item) => item.value === selection.permissionMode);
   const next = modes[(idx + 1) % modes.length];
   if (!next) return;
-  ui.touched[provider] = true;
+  const prev = selection.permissionMode;
   selection.permissionMode = next.value;
   ui.modePopOpen = false;
+  ui.touched[provider] = true;
+  applyLivePatch({ permissionMode: next.value }, { permissionMode: prev });
   paint();
 }
 
@@ -1590,7 +1799,7 @@ async function resumeSession(sessionId) {
     resumeSessionId: nativeSessionId,
     resumeFromSessionId: sid,
     linkedContext: linked || undefined,
-    cwd: record.cwd || currentProject(),
+    cwd: record.cwd || '',
     provider,
   });
 }
@@ -1605,7 +1814,7 @@ function paint() {
   if (projectEl) {
     projectEl.textContent = project
       ? `项目根：${project}`
-      : '未打开项目：请先打开 toxlib 项目（welcome 时无法新建会话）。';
+      : '未打开项目（全局 Agent 仍可用，默认工作目录为软件安装根）';
   }
   const envEl = root.querySelector('[data-ap-env]');
   if (envEl) envEl.textContent = envSummaryText();
@@ -1621,19 +1830,50 @@ function paint() {
 
   const models = modelOptionsFor(provider, settings, ui.models);
   const defaultModel = String(providerSettingsOf(settings, provider).defaultModel || '');
-  const modelChoices = [{ value: '', label: defaultModel ? `默认（${defaultModel}）` : '（默认）' }]
-    .concat(models.map((item) => ({
-      value: item.id,
-      label: item.available === false ? `${item.label}（不可用）` : item.label,
-    })));
-  fillSelect(root.querySelector('[data-ap-model]'), modelChoices, selection.model);
+  const modelChoices = models.map((item) => ({
+    value: item.id,
+    label: item.label,
+    available: item.available !== false,
+  }));
+  paintModelList(root, provider, selection, modelChoices, defaultModel);
 
-  const efforts = effectiveEfforts(provider, selection.model, settings, ui.models);
-  const effortChoices = [{ value: '', label: '（默认）' }]
-    .concat(efforts.map((value) => ({ value, label: value })));
-  fillSelect(root.querySelector('[data-ap-effort]'), effortChoices, selection.effort);
+  const resolvedModel = String(selection.model || defaultModel || (modelChoices[0] && modelChoices[0].value) || '');
+  const efforts = effectiveEfforts(provider, resolvedModel, settings, ui.models);
+  const supportsEffort = Boolean(efforts.length)
+    && modelSupportsEffort(provider, resolvedModel, settings, ui.models);
+  ui.effortLevels = supportsEffort ? efforts : [];
+  const effortBoxEl = root.querySelector('[data-ap-effort-box]');
+  if (effortBoxEl) effortBoxEl.hidden = !supportsEffort;
+  const effortUnsupportedEl = root.querySelector('[data-ap-effort-unsupported]');
+  if (effortUnsupportedEl) {
+    effortUnsupportedEl.textContent = '该模型不支持';
+    effortUnsupportedEl.hidden = supportsEffort;
+  }
+  const effortNameEl = root.querySelector('[data-ap-effort-name]');
+  const effortRangeEl = root.querySelector('[data-ap-effort]');
+  if (effortRangeEl) {
+    const maxIdx = Math.max(0, ui.effortLevels.length - 1);
+    effortRangeEl.max = String(maxIdx);
+    const idx = effortSliderIndex(ui.effortLevels, selection.effort);
+    effortRangeEl.value = String(idx >= 0 ? idx : 0);
+    effortRangeEl.disabled = !ui.effortLevels.length;
+  }
+  if (effortNameEl) {
+    if (!supportsEffort) {
+      effortNameEl.textContent = '该模型不支持';
+    } else if (Number.isInteger(ui.effortPreview) && ui.effortLevels[ui.effortPreview] != null) {
+      effortNameEl.textContent = effortLabel(ui.effortLevels[ui.effortPreview]);
+    } else {
+      effortNameEl.textContent = effortLabel(selection.effort);
+    }
+  }
 
   paintPermissionList(root, provider, selection);
+
+  const popTitleEl = root.querySelector('[data-ap-model-pop-title]');
+  if (popTitleEl) {
+    popTitleEl.textContent = PROVIDER_POP_TITLES[provider] || shortProviderLabel(provider).toUpperCase();
+  }
 
   const unconfiguredEl = root.querySelector('[data-ap-unconfigured]');
   if (unconfiguredEl) {
@@ -1654,7 +1894,7 @@ function paint() {
   const stopBtn = root.querySelector('[data-ap-action="stop"]');
   const sendBtn = root.querySelector('[data-ap-action="send"]');
   const providerDisabled = providerSettingsOf(settings, provider).enabled === false;
-  if (newBtn) newBtn.disabled = !project || providerDisabled || ui.busy || ui.starting || ui.stopping;
+  if (newBtn) newBtn.disabled = providerDisabled || ui.busy || ui.starting || ui.stopping;
   if (stopBtn) {
     const showStop = ui.starting || running;
     stopBtn.hidden = !showStop;
@@ -1666,16 +1906,22 @@ function paint() {
   const modelLabelEl = root.querySelector('[data-ap-model-label]');
   if (modelLabelEl) {
     const selected = modelChoices.find((choice) => choice.value === selection.model);
-    const modelText = selected ? selected.label : (defaultModel ? `默认（${defaultModel}）` : '默认模型');
+    const modelText = selected
+      ? selected.label
+      : (defaultModel ? `默认（${defaultModel}）` : '跟随 CLI 默认');
     modelLabelEl.textContent = `${shortProviderLabel(provider)} · ${modelText}`;
   }
   const effortLabelEl = root.querySelector('[data-ap-effort-label]');
   if (effortLabelEl) {
-    effortLabelEl.textContent = selection.effort || '';
-    effortLabelEl.hidden = !selection.effort;
+    effortLabelEl.textContent = selection.effort ? effortLabel(selection.effort) : '';
+    effortLabelEl.hidden = !selection.effort || !supportsEffort;
   }
   const modeChip = root.querySelector('[data-ap-mode-chip]');
-  if (modeChip) modeChip.textContent = permissionModeLabel(provider, selection.permissionMode) || 'mode';
+  if (modeChip) {
+    const modeText = permissionModeLabel(provider, selection.permissionMode) || 'mode';
+    modeChip.textContent = modeText;
+    modeChip.title = `权限模式：${modeText}（点击或 Shift+Tab 切换）`;
+  }
 
   const modePop = root.querySelector('[data-ap-mode-popover]');
   if (modePop) modePop.hidden = !ui.modePopOpen;
@@ -1697,7 +1943,7 @@ function paint() {
     else if (ui.status === 'error') parts.push('出错');
     else if (hasSession) parts.push('就绪');
     else if (ui.status === 'stopped') parts.push('已停止');
-    else parts.push(project ? '就绪' : '未打开项目');
+    else parts.push('就绪');
     if (ui.turn && ui.turn.model) parts.push(ui.turn.model);
     if (ui.turn && ui.turn.version) parts.push(`v${ui.turn.version}`);
     statusEl.textContent = parts.join(' · ');
@@ -1773,12 +2019,12 @@ async function postSessionStop(sid) {
   }
 }
 
-/** 在途 session/start 的取消判定（离开页签 / 切项目 / 切 provider / 显式停止 / 代次失效）。 */
-function pendingStartCancelReason(gen, provider, project) {
+/** 在途 session/start 的取消判定（离开页签 / 切 provider / 显式停止 / 代次失效）。
+ * b-1309：cwd 与当前项目解绑，切换项目不再取消或停止会话。 */
+function pendingStartCancelReason(gen, provider) {
   if (ui.startGen !== gen) return '已取消';
   if (ui.startCancelReason) return ui.startCancelReason;
   if (ui.provider !== provider) return '切换 provider';
-  if (project && !ui.startCwdOverride && currentProject() !== project) return '项目已切换';
   if (!panelActive()) return '离开页签';
   return '';
 }
@@ -1857,12 +2103,8 @@ function adoptSessionData(data, options = {}) {
 async function startSession(options = {}) {
   if (ui.busy || ui.starting || ui.sessionId) return;
   const opts = options && typeof options === 'object' ? options : {};
-  const project = opts.cwd || currentProject();
-  if (!project) {
-    setNotice('请先打开项目（welcome / 未打开项目时无法开始会话）。', true);
-    paint();
-    return;
-  }
+  // b-1309：只有显式 cwd（如旧会话恢复 record.cwd）才传；否则省略让后端用软件安装根
+  const cwdOverride = String(opts.cwd || '').trim();
   const provider = PROVIDERS.includes(opts.provider) ? opts.provider : ui.provider;
   if (ui.provider !== provider) ui.provider = provider;
   const selection = selectionFor(provider);
@@ -1876,7 +2118,7 @@ async function startSession(options = {}) {
   try {
     payload = buildStartPayload({
       provider,
-      cwd: project,
+      cwd: cwdOverride,
       model: selection.model,
       effort: selection.effort,
       permissionMode: selection.permissionMode,
@@ -1893,9 +2135,7 @@ async function startSession(options = {}) {
   const gen = ++ui.startGen;
   ui.starting = true;
   ui.startCancelReason = '';
-  ui.startProject = project;
   ui.startProvider = provider;
-  ui.startCwdOverride = opts.cwd && opts.cwd !== currentProject() ? project : '';
   ui.busy = true;
   if (panelActive() && ui.checkTimer === null) startCheckTimer();
   setNotice('', false);
@@ -1907,7 +2147,7 @@ async function startSession(options = {}) {
       body: JSON.stringify(payload),
     });
     const data = (body && body.data) || {};
-    const cancelReason = pendingStartCancelReason(gen, provider, project);
+    const cancelReason = pendingStartCancelReason(gen, provider);
     if (cancelReason) {
       const sid = String(data.sessionId || '');
       closeEventStream();
@@ -1933,11 +2173,11 @@ async function startSession(options = {}) {
       ui.turn,
       `${(opts.resumeSessionId || opts.resumeFromSessionId) ? '会话已恢复' : '会话已启动'}：${PROVIDER_LABELS[provider] || provider} · ${ui.sessionId}`,
     );
-    ui.lastProject = project;
+    ui.lastProject = currentProject();
     if (ui.sessionId) openEventStream(ui.sessionId);
     if (ui.sessionId && capabilityEnabled('context')) loadContextForSession('summary');
   } catch (error) {
-    const cancelReason = pendingStartCancelReason(gen, provider, project);
+    const cancelReason = pendingStartCancelReason(gen, provider);
     if (cancelReason) {
       closeEventStream();
       if (gen === ui.startGen) {
@@ -1959,9 +2199,7 @@ async function startSession(options = {}) {
       ui.starting = false;
       ui.busy = false;
       ui.startCancelReason = '';
-      ui.startProject = '';
       ui.startProvider = '';
-      ui.startCwdOverride = '';
       if (!ui.sessionId) stopCheckTimer();
       paint();
     }
@@ -2445,6 +2683,22 @@ function handleStreamMessage(sessionId, message) {
       detail: state.contextDetail,
     };
   }
+  if (event.type === 'session_updated') {
+    state.sessionEventSeq = (Number(state.sessionEventSeq) || 0) + 1;
+    if (state.session && typeof state.session === 'object') {
+      if (typeof event.model === 'string') state.session.model = event.model;
+      if (typeof event.effort === 'string') state.session.effort = event.effort;
+      if (typeof event.permissionMode === 'string') state.session.permissionMode = event.permissionMode;
+      if (event.permissionPreset != null) state.session.permissionPreset = String(event.permissionPreset || '');
+    }
+    if (state.turn && typeof state.turn === 'object') {
+      if (typeof event.model === 'string') state.turn.model = event.model;
+      if (typeof event.permissionMode === 'string') state.turn.permissionMode = event.permissionMode;
+      if (typeof event.effort === 'string') state.turn.effort = event.effort;
+    }
+    paint();
+    return;
+  }
   if (event.type === 'session_state') {
     state.sessionEventSeq = (Number(state.sessionEventSeq) || 0) + 1;
     if (event.state) state.status = String(event.state);
@@ -2637,7 +2891,7 @@ function enforceLifecycle() {
   const active = panelActive();
   const project = currentProject();
   if (ui.starting) {
-    const cancelReason = pendingStartCancelReason(ui.startGen, ui.startProvider, ui.startProject);
+    const cancelReason = pendingStartCancelReason(ui.startGen, ui.startProvider);
     if (cancelReason) {
       if (project !== ui.lastProject) ui.lastProject = project;
       teardownSession(cancelReason);
@@ -2646,18 +2900,11 @@ function enforceLifecycle() {
   }
   const action = lifecycleAction({
     panelActive: active,
-    project,
-    lastProject: ui.lastProject,
     hasSession: Boolean(ui.sessionId),
   });
   if (action === 'stop:left-tab') {
     stopCheckTimer();
     teardownSession('离开页签');
-    return;
-  }
-  if (action === 'stop:project-changed') {
-    ui.lastProject = project;
-    teardownSession('项目已切换');
     return;
   }
   if (!active) {
@@ -2698,6 +2945,12 @@ export function onDocumentVisibility() {
 
 /* ---------------- 绑定 / 激活 ---------------- */
 
+function isSendKey(event) {
+  if (!event || event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return false;
+  if (event.altKey || event.shiftKey) return false;
+  return Boolean(event.ctrlKey) !== Boolean(event.metaKey);
+}
+
 function bindTabControls(root, signal) {
   const opts = { signal };
   bindContextPanelEvents(root);
@@ -2716,15 +2969,13 @@ function bindTabControls(root, signal) {
     }
     const permOption = target.closest('[data-ap-permission-option]');
     if (permOption && !permOption.disabled) {
-      const provider = ui.provider;
       const value = String(permOption.dataset.apPermissionOption || '');
-      const legal = (PERMISSION_MODES[provider] || []).some((item) => item.value === value);
-      if (legal) {
-        ui.touched[provider] = true;
-        selectionFor(provider).permissionMode = value;
-      }
-      ui.modePopOpen = false;
-      paint();
+      selectPermissionValue(value);
+      return;
+    }
+    const modelOption = target.closest('[data-ap-model-option]');
+    if (modelOption && !modelOption.disabled) {
+      selectModelValue(String(modelOption.dataset.apModelOption || ''));
       return;
     }
     const codeCopy = target.closest('[data-ap-code-copy]');
@@ -2765,6 +3016,8 @@ function bindTabControls(root, signal) {
     const action = String(actionBtn.dataset.apAction || '');
     if (action === 'refresh-state') refreshState(true);
     else if (action === 'new-session' || action === 'start') newSessionTab();
+    else if (action === 'open-tour') requestHostTour(AGENT_CHAT_TOUR_ID);
+    else if (action === 'open-settings') requestHostSettingsPanel(SETTINGS_PANEL_ID);
     else if (action === 'toggle-history') {
       ui.historyDrawerOpen = !ui.historyDrawerOpen;
       paint();
@@ -2799,6 +3052,16 @@ function bindTabControls(root, signal) {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
     if (target.matches && target.matches('[data-ap-input]')) autosizeInput(target);
+    if (target.matches && target.matches('[data-ap-effort]')) {
+      const levels = ui.effortLevels || [];
+      const idx = Number(target.value);
+      if (Number.isInteger(idx) && levels[idx] != null) {
+        ui.effortPreview = idx;
+        const nameEl = root.querySelector('[data-ap-effort-name]');
+        if (nameEl) nameEl.textContent = effortLabel(levels[idx]);
+      }
+      return;
+    }
     const feedback = target.closest('[data-ap-plan-feedback]');
     if (!feedback) return;
     const card = target.closest('[data-ap-plan-card]');
@@ -2820,32 +3083,37 @@ function bindTabControls(root, signal) {
       return;
     }
     const provider = ui.provider;
-    const selection = selectionFor(provider);
-    if (target.matches('[data-ap-model]')) {
-      ui.touched[provider] = true;
-      selection.model = String(target.value || '');
-      const cfg = providerSettingsOf(currentSettings(), provider);
-      const effortMap = cfg.effortByModel && typeof cfg.effortByModel === 'object' ? cfg.effortByModel : {};
-      selection.effort = selection.model ? String(effortMap[selection.model] || '') : '';
-      paint();
-    } else if (target.matches('[data-ap-effort]')) {
-      ui.touched[provider] = true;
-      selection.effort = String(target.value || '');
-      paint();
-    } else if (target.matches('[data-ap-permission]')) {
-      ui.touched[provider] = true;
-      selection.permissionMode = String(target.value || '');
-      paint();
+    if (target.matches('[data-ap-effort]')) {
+      const levels = ui.effortLevels || [];
+      const idx = Number(target.value);
+      const value = Number.isInteger(idx) && levels[idx] != null ? levels[idx] : '';
+      selectEffortValue(value);
     }
   }, opts);
 
   root.addEventListener('keydown', (event) => {
     const target = event.target;
-    if (!target || !target.matches || !target.matches('[data-ap-input]')) return;
+    const isInput = Boolean(target && target.matches && target.matches('[data-ap-input]'));
+    if (!isInput) {
+      if (event.key === 'Escape' && (ui.modePopOpen || ui.modelPopOpen)) {
+        event.preventDefault();
+        ui.modePopOpen = false;
+        ui.modelPopOpen = false;
+        paint();
+      }
+      return;
+    }
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Tab' && event.shiftKey) {
       event.preventDefault();
       cyclePermissionMode();
+      return;
+    }
+    if (event.key === 'Escape' && (ui.modePopOpen || ui.modelPopOpen)) {
+      event.preventDefault();
+      ui.modePopOpen = false;
+      ui.modelPopOpen = false;
+      paint();
       return;
     }
     if (event.key === 'Escape' && (ui.sessionId || ui.starting)) {
@@ -2854,7 +3122,7 @@ function bindTabControls(root, signal) {
       else stopSession('手动停止');
       return;
     }
-    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+    if (isSendKey(event)) {
       event.preventDefault();
       sendMessage();
     }

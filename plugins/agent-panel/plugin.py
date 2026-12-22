@@ -11,10 +11,11 @@ GET 继承 no-store；SSE 仅 GET；不占 enable/disable/uninstall 尾段）：
 - ``POST install/cancel``           请求取消运行中任务
 - ``GET  install/events?jobId=``    SSE 任务进度流（snapshot/progress/log/done/error）
 - ``GET  install/job?jobId=``       任务状态轮询/重连
-- ``POST session/start``            启动会话（cwd 必须是含 study.toxproj 的项目根；b-1280 可带 linkedContext 冻结）
+- ``POST session/start``            启动会话（cwd 可选：缺省/空串解析为软件安装根，显式须为含 study.toxproj 的项目根或等于默认安装根；b-1309/b-1322/b-1323）
 - ``POST session/message``          发送用户消息（queue/steer；b-1280 首条正常消息注入冻结上下文，事件保留原文）
 - ``POST session/stop``             停止会话并清理进程树（同时清空 pending 队列）
 - ``POST session/interrupt``        只中断当前轮（保留会话/历史；b-1303）
+- ``POST session/update``           实时更新当前会话 model / effort / permissionMode（b-1318）
 - ``POST interaction/reply``        审批 / 问答 / 计划回复
 - ``GET  history?sessionId=&limit=&before=``  磁盘会话历史分页（seq 正序、limit 1..200）
 - ``GET  context?sessionId=&detail=summary|full``  归一上下文用量（b-1269）
@@ -38,9 +39,9 @@ import queue
 import sys
 import time
 import webbrowser
-from pathlib import Path
 from typing import Any, Optional
 
+from adapters import agent_home as agent_home_contract
 from adapters.ui import event_stream
 from adapters.ui.plugin_http import PluginRouteError, register_plugin_route
 
@@ -71,6 +72,7 @@ MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 MAX_REPLY_BYTES = 256 * 1024
 MAX_COMPACT_BYTES = 8 * 1024
 MAX_FORK_BYTES = 16 * 1024
+MAX_SESSION_UPDATE_BYTES = 8 * 1024
 SSE_HEARTBEAT_SECONDS = 15.0
 
 atexit.register(sessions.stop_all)
@@ -120,6 +122,80 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# --------------------------------------------------------------------------- #
+# 安装根 Agent 主目录 ensure（b-1310）
+# --------------------------------------------------------------------------- #
+AGENT_HOME_LAST: dict[str, Any] = {}
+
+
+def _agent_home_skill_source() -> str:
+    """共享源 skill 目录（与运行时数据根同口径；读不到时回默认根）。"""
+    try:
+        from adapters.ui import settings as ui_settings
+
+        return str(ui_settings.effective_data_paths()["skill_source"])
+    except Exception:  # noqa: BLE001
+        from adapters import data_root as data_root_mod
+
+        return str(data_root_mod.skill_source_dir(data_root_mod.default_data_root()))
+
+
+def ensure_agent_home(
+    install_root: Any = None,
+    *,
+    skill_source_dir: Any = None,
+    data_root: Any = None,
+) -> dict[str, Any]:
+    """幂等维护安装根 ``CLAUDE.md`` / ``AGENTS.md`` / ``.claude/settings.json`` / skill 挂载。"""
+    try:
+        root = str(install_root) if install_root else sessions.resolve_agent_cwd()
+    except Exception as exc:  # noqa: BLE001
+        result: dict[str, Any] = {
+            "ok": False,
+            "skipped": "cwd-unresolved",
+            "error": sanitize_line(f"{type(exc).__name__}: {exc}", limit=200),
+            "conflicts": [],
+            "errors": [],
+        }
+        AGENT_HOME_LAST.clear()
+        AGENT_HOME_LAST.update(result)
+        return result
+    if skill_source_dir is not None:
+        source: Any = skill_source_dir
+    elif data_root is not None:
+        from adapters import data_root as data_root_mod
+
+        source = data_root_mod.skill_source_dir(data_root)
+    else:
+        source = _agent_home_skill_source()
+    try:
+        result = agent_home_contract.ensure_agent_home(root, skill_source_dir=source)
+    except Exception as exc:  # noqa: BLE001 - ensure 失败不阻断会话启动
+        result = {
+            "ok": False,
+            "installRoot": str(root),
+            "error": sanitize_line(f"{type(exc).__name__}: {exc}", limit=200),
+            "conflicts": [],
+            "errors": [{"path": "", "reason": sanitize_line(str(exc), limit=200)}],
+        }
+    AGENT_HOME_LAST.clear()
+    AGENT_HOME_LAST.update(result)
+    return result
+
+
+def _auto_ensure_agent_home() -> dict[str, Any]:
+    """session/start 前的自动 ensure：开发态仓库根与安装根同一口径（b-1322 不再跳过 .git checkout）。"""
+    try:
+        root = sessions.resolve_agent_cwd()
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "skipped": "cwd-unresolved",
+            "error": sanitize_line(f"{type(exc).__name__}: {exc}", limit=200),
+        }
+    return ensure_agent_home(root)
+
+
 def _configured_cli_paths(settings: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
     for provider in ("claude", "codex", "dsh"):
@@ -155,6 +231,7 @@ def _state(ctx: Any) -> dict[str, Any]:
         "env": env_snapshot,
         "settings": agent_config.public_settings(settings),
         "sessions": sessions.list_sessions(),
+        "agentHome": dict(AGENT_HOME_LAST) if AGENT_HOME_LAST else None,
         "checkedAt": _now_ms(),
     }
 
@@ -306,6 +383,10 @@ def _install_events(ctx: Any) -> None:
 # --------------------------------------------------------------------------- #
 def _session_start(ctx: Any) -> dict[str, Any]:
     payload = _json_body(ctx, MAX_SESSION_START_BYTES)
+    try:
+        _auto_ensure_agent_home()
+    except Exception:  # noqa: BLE001 - 主目录 ensure 失败不阻断会话
+        pass
     snapshot = _call(sessions.start_session, payload)
     session = snapshot.get("session") or {}
     return {
@@ -336,6 +417,11 @@ def _session_stop(ctx: Any) -> dict[str, Any]:
 def _session_interrupt(ctx: Any) -> dict[str, Any]:
     payload = _json_body(ctx, MAX_START_BYTES)
     return _call(sessions.interrupt_session, payload.get("sessionId"))
+
+
+def _session_update(ctx: Any) -> dict[str, Any]:
+    payload = _json_body(ctx, MAX_SESSION_UPDATE_BYTES)
+    return _call(sessions.update_session, payload.get("sessionId"), payload)
 
 
 def _interaction_reply(ctx: Any) -> dict[str, Any]:
@@ -493,6 +579,7 @@ register_plugin_route("GET", "install/events", _install_events, stream=True)
 register_plugin_route("POST", "session/start", _session_start)
 register_plugin_route("POST", "session/message", _session_message)
 register_plugin_route("POST", "session/interrupt", _session_interrupt)
+register_plugin_route("POST", "session/update", _session_update)
 register_plugin_route("POST", "session/stop", _session_stop)
 register_plugin_route("POST", "interaction/reply", _interaction_reply)
 register_plugin_route("GET", "history", _history)

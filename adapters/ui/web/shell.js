@@ -120,7 +120,7 @@ import { loadPluginFrontends } from './plugin_frontends.mjs';
 import { getService, serviceContext, serviceContextFor } from './services.mjs';
 import { emit, eventContext, eventContextFor } from './events.mjs';
 import { withFrontendSource } from './frontend_source.mjs';
-import { configureTour, openTour, openTourCatalog } from './tour.mjs';
+import { configureTour, isTourActive, openTour, openTourCatalog } from './tour.mjs';
 import { TOURS, TOUR_ORDER } from './tour_data.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -142,6 +142,19 @@ registerBuiltinShellChrome();
 
 const ONBOARDING_TOUR_ID = 'onboarding';
 const TUTORIAL_SEEN_VERSION_LIMIT = 10;
+/* b-1320：右栏 Agent 引导 / Agent 设置页引导与宿主事件通道（插件经 document 自定义事件请求）。 */
+const AGENT_CHAT_TOUR_ID = 'agent-panel-chat';
+const AGENT_SETTINGS_TOUR_ID = 'agent-panel-settings';
+const AGENT_SETTINGS_PANEL_ID = 'agent-panel.settings';
+const AGENT_ONBOARDING_KEY_PREFIX = 'agent-panel:';
+const HOST_EVENT_OPEN_TOUR = 'toxlib:open-tour';
+const HOST_EVENT_OPEN_SETTINGS_PANEL = 'toxlib:open-settings-panel';
+/* b-1326：启动/引导状态必须声明在任何顶层调用之前——模块求值时
+ * registerRightPanelTab → syncRightPanelTabs → setRightPanelTab 会调用
+ * maybeAutoShowAgentOnboarding()；若 let 声明在后面会触发 TDZ ReferenceError，
+ * 使 shell.js 求值中断、boot() 永不执行（整个界面空白）。 */
+let bootUiStateLoaded = false;
+let bootSettled = false;
 
 const DEFAULT_UI_STATE = {
   last_editor: null,
@@ -5066,6 +5079,7 @@ export function setRightPanelTab(name, options) {
     }
   }
   if (!(options && options.silent)) persist({ right_panel_tab: tabId });
+  maybeAutoShowAgentOnboarding();
 }
 
 /* 内置页签在模块加载时登记（P6 运行期插件走同一个 registerRightPanelTab）。
@@ -5108,6 +5122,7 @@ function toggleRightPanel(force) {
   }
   syncMenuChecks();
   persist({ right_panel_open: open });
+  maybeAutoShowAgentOnboarding();
 }
 
 /** 左边缘拖宽：拖动中只改样式，松手才落盘（不每帧写盘）。 */
@@ -7403,7 +7418,45 @@ function maybeAutoShowOnboarding() {
   openTour(ONBOARDING_TOUR_ID, { markSeen: true });
 }
 
-let bootUiStateLoaded = false;
+/** b-1320：右栏 Agent 引导按版本门控自动播放一次（键写进同一 tutorial_seen_versions，
+ *  形如 `agent-panel:<版本>`，与宿主新手指引的纯版本键互不覆盖）。读不到版本 fail-safe 不弹；
+ *  宿主指引 / 原生对话框 / 右栏未展开时跳过，下次展开或切到 Agent 页签再判断。 */
+function agentOnboardingAlreadySeen() {
+  const version = shell.uiVersionNumber || '';
+  if (!version) return true;
+  return tutorialSeenVersions().includes(`${AGENT_ONBOARDING_KEY_PREFIX}${version}`);
+}
+
+function maybeAutoShowAgentOnboarding() {
+  if (!bootSettled || agentOnboardingAlreadySeen()) return;
+  if (isTourActive() || anyOpenDialog()) return;
+  const panel = $('right-panel');
+  if (!panel || panel.classList.contains('hidden')) return;
+  const active = document.querySelector('.right-panel-tab.active');
+  if (!active || active.dataset.rightTab !== 'agent-panel') return;
+  openTour(AGENT_CHAT_TOUR_ID, { markSeen: true });
+}
+
+function hostEventDetail(event) {
+  return event && event.detail && typeof event.detail === 'object' ? event.detail : {};
+}
+
+/** b-1320：插件「新手引导」按钮经 document 自定义事件请求宿主打开对应引导（不扩 plugin_api 导出面）。 */
+function onHostTourEvent(event) {
+  const detail = hostEventDetail(event);
+  const tourId = String(detail.tour || detail.id || '');
+  if (tourId === AGENT_CHAT_TOUR_ID || tourId === AGENT_SETTINGS_TOUR_ID) {
+    openTour(tourId, { markSeen: false });
+  }
+}
+
+function onHostSettingsPanelEvent(event) {
+  const detail = hostEventDetail(event);
+  const panelId = String(detail.panel || '');
+  if (panelId !== AGENT_SETTINGS_PANEL_ID) return;
+  settingsPanel.panel.pluginSettingsSelected = panelId;
+  openSettings(`plugin:${panelId}`);
+}
 
 async function loadHealth() {
   try {
@@ -7519,13 +7572,55 @@ async function boot() {
    * onMarkSeen 把当前版本追加进 tutorial_seen_versions（上限 10）并置兼容别名。 */
   let tourView = null;
   let tourReveal = null;
+  let tourAgentPopover = '';
+  let tourStepTimers = [];
+  const clearTourStepTimers = () => {
+    tourStepTimers.forEach((timer) => clearTimeout(timer));
+    tourStepTimers = [];
+  };
+  const runTourStepRetry = (attempt) => {
+    let left = 40;
+    const tick = () => {
+      let done = false;
+      try {
+        done = attempt() === true;
+      } catch (err) {
+        done = false;
+      }
+      if (done || left <= 0) return;
+      left -= 1;
+      tourStepTimers.push(setTimeout(tick, 100));
+    };
+    tick();
+  };
+  const closeTourAgentPopover = () => {
+    if (!tourAgentPopover) return;
+    const name = tourAgentPopover;
+    tourAgentPopover = '';
+    const chip = document.querySelector(
+      name === 'mode' ? '[data-ap-mode-chip]' : '[data-ap-action="toggle-model-pop"]',
+    );
+    const pop = document.querySelector(
+      name === 'mode' ? '[data-ap-mode-popover]' : '[data-ap-model-popover]',
+    );
+    if (chip && pop && !pop.hidden) {
+      try {
+        chip.click();
+      } catch (err) {
+        /* 关闭弹层失败不阻断清理 */
+      }
+    }
+  };
   const restoreTourReveal = () => {
     if (!tourReveal) return;
     const state = tourReveal;
     tourReveal = null;
     if (state.kind === 'right-panel') {
-      const panel = $('right-panel');
-      if (panel) panel.classList.add('hidden');
+      if (state.previousTab) setRightPanelTab(state.previousTab, { silent: true });
+      if (state.panelHidden) {
+        const panel = $('right-panel');
+        if (panel) panel.classList.add('hidden');
+      }
     } else if (state.kind === 'bottom-panel') {
       const panel = $('panel');
       if (panel) {
@@ -7539,6 +7634,38 @@ async function boot() {
       }
     }
     syncMenuChecks();
+  };
+  const prepareTourRightPanel = (tabId) => {
+    const panel = $('right-panel');
+    if (!panel) return;
+    const panelHidden = panel.classList.contains('hidden');
+    const active = document.querySelector('.right-panel-tab.active');
+    const currentTab = active ? String(active.dataset.rightTab || '') : '';
+    const needTab = Boolean(tabId) && currentTab !== tabId;
+    if (!panelHidden && !needTab) return;
+    if (!tourReveal) {
+      tourReveal = {
+        kind: 'right-panel',
+        panelHidden,
+        previousTab: needTab ? currentTab : '',
+      };
+    }
+    if (panelHidden) {
+      panel.classList.remove('hidden');
+      syncMenuChecks();
+    }
+    if (needTab) setRightPanelTab(tabId, { silent: true });
+  };
+  const showTourPluginSettings = (panelId) => {
+    if (!panelId) return;
+    const tabId = `plugin:${panelId}`;
+    settingsPanel.panel.pluginSettingsSelected = panelId;
+    settingsPanel.panel.tab = tabId;
+    if (shell.activeView !== 'settings') {
+      activateView('settings');
+    } else if (typeof settingsPanel.render === 'function') {
+      settingsPanel.render();
+    }
   };
   configureTour({
     activateView: (view) => {
@@ -7571,18 +7698,28 @@ async function boot() {
       return opened;
     },
     /* b-1272：步骤级布局准备——仅当目标区域默认收起时临时展开，不写 ui-state；
-     * 切步 / 关闭时由 cleanupStep 恢复。 */
+     * 切步 / 关闭时由 cleanupStep 恢复。b-1320：支持 rightTab 切右栏页签、设置页
+     * 插件面板 / 子页签切换、agentPopover 临时打开模型或权限弹层（缺元素时定时重试）。 */
     prepareStep: (step) => {
-      restoreTourReveal();
-      if (!step || !step.reveal) return;
-      if (step.reveal === 'right-panel') {
+      clearTourStepTimers();
+      const wantRight = Boolean(step && (step.reveal === 'right-panel' || step.rightTab));
+      const wantBottom = Boolean(step && step.reveal === 'bottom-panel');
+      if (tourReveal) {
+        if (tourReveal.kind === 'right-panel' && !wantRight) restoreTourReveal();
+        else if (tourReveal.kind === 'bottom-panel' && !wantBottom) restoreTourReveal();
+      }
+      if (!step) return;
+      if (wantRight) {
+        prepareTourRightPanel(String(step.rightTab || ''));
+      } else if (step.reveal === 'right-panel') {
         const panel = $('right-panel');
         if (panel && panel.classList.contains('hidden')) {
           panel.classList.remove('hidden');
-          tourReveal = { kind: 'right-panel' };
+          tourReveal = { kind: 'right-panel', panelHidden: true, previousTab: '' };
           syncMenuChecks();
         }
-      } else if (step.reveal === 'bottom-panel') {
+      }
+      if (step.reveal === 'bottom-panel' && !(tourReveal && tourReveal.kind === 'bottom-panel')) {
         const panel = $('panel');
         if (panel && panel.classList.contains('collapsed')) {
           panel.classList.remove('collapsed');
@@ -7596,26 +7733,71 @@ async function boot() {
           syncMenuChecks();
         }
       }
+      if (step.settingsPanel) showTourPluginSettings(String(step.settingsPanel));
+      if (step.settingsSubTab) {
+        const subTab = String(step.settingsSubTab);
+        runTourStepRetry(() => {
+          const btn = document.querySelector(`.agent-panel-settings [data-ap-settings-tab="${subTab}"]`);
+          if (!btn) return false;
+          if (btn.classList && btn.classList.contains('active')) return true;
+          btn.click();
+          return true;
+        });
+      }
+      if (step.agentPopover) {
+        const name = String(step.agentPopover);
+        if (name !== tourAgentPopover) closeTourAgentPopover();
+        tourAgentPopover = name;
+        runTourStepRetry(() => {
+          const chip = document.querySelector(
+            name === 'mode' ? '[data-ap-mode-chip]' : '[data-ap-action="toggle-model-pop"]',
+          );
+          const pop = document.querySelector(
+            name === 'mode' ? '[data-ap-mode-popover]' : '[data-ap-model-popover]',
+          );
+          if (!chip || !pop) return false;
+          if (pop.hidden) {
+            try {
+              chip.click();
+            } catch (err) {
+              return false;
+            }
+          }
+          return !pop.hidden;
+        });
+      } else {
+        closeTourAgentPopover();
+      }
     },
-    cleanupStep: () => restoreTourReveal(),
+    cleanupStep: () => {
+      clearTourStepTimers();
+      closeTourAgentPopover();
+      restoreTourReveal();
+    },
     /* b-1297：第 8 步按当前激活视图选变体——欢迎页按钮可见时走 welcome 文案与锚点，
      * 其余（有项目主工作台 / 板编辑器等）走 workspace 文案，只聚光文件菜单。 */
     stepVariant: (step) => {
       if (!step || !step.variants) return '';
       return shell.activeView === 'welcome' ? 'welcome' : 'workspace';
     },
-    onMarkSeen: () => {
+    onMarkSeen: (tourId) => {
       shell.uiState.tutorial_seen = true;
       const seen = tutorialSeenVersions().slice();
       const version = shell.uiVersionNumber || '';
-      if (version && !seen.includes(version)) {
-        seen.push(version);
+      const key = version
+        ? (tourId === AGENT_CHAT_TOUR_ID ? `${AGENT_ONBOARDING_KEY_PREFIX}${version}` : version)
+        : '';
+      if (key && !seen.includes(key)) {
+        seen.push(key);
         while (seen.length > TUTORIAL_SEEN_VERSION_LIMIT) seen.shift();
       }
       shell.uiState.tutorial_seen_versions = seen;
       persistNow({ tutorial_seen: true, tutorial_seen_versions: seen });
+      maybeAutoShowAgentOnboarding();
     },
   });
+  document.addEventListener(HOST_EVENT_OPEN_TOUR, onHostTourEvent);
+  document.addEventListener(HOST_EVENT_OPEN_SETTINGS_PANEL, onHostSettingsPanelEvent);
 
   try {
     const body = await app.api('/api/ui-state');
@@ -7711,7 +7893,9 @@ async function boot() {
   /* b-1272：按机器已读版本自动播一次新手指引——移出 if (!opened)，自动恢复项目的
    * 老用户升级后也会看到；同版本不重弹、老用户只有旧 tutorial_seen 视为未读、
    * 读不到版本 / ui-state 时 fail-safe 不弹。复看入口传 markSeen:false 不写。 */
+  bootSettled = true;
   maybeAutoShowOnboarding();
+  maybeAutoShowAgentOnboarding();
   /* b-670：设置页签角标（启动检查在服务端延迟几秒跑，这里补拉一次状态）。 */
   settingsPanel.loadUpdateBadge();
   window.__toxready = true;

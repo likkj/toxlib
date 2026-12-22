@@ -907,7 +907,7 @@ class DshClient:
         cwd: str,
         model: str = "",
         effort: str = "",
-        permission_mode: str = "normal",
+        permission_mode: str = "yolo",
         code_mode: Any = False,
         preset_plugins: Optional[list[str]] = None,
         system_prompt: str = "",
@@ -924,7 +924,7 @@ class DshClient:
         self.cwd = str(cwd)
         self.model = str(model or "")
         self.effort = str(effort or "")
-        self.permission_mode = str(permission_mode or "normal")
+        self.permission_mode = str(permission_mode or "yolo")
         if self.permission_mode not in DSH_PERMISSION_PRESETS:
             raise ClientError("E_USAGE", f"不支持的 dsh permissionMode：{self.permission_mode!r}")
         self.code_mode = normalize_code_mode(code_mode)
@@ -1765,6 +1765,70 @@ class DshClient:
             }
         )
         return {"accepted": True, "requestId": request_id}
+
+    def update_session(self, updates: dict[str, str]) -> dict[str, str]:
+        """b-1318：把 model / effort / permissionMode 实时应用到当前 dsh 会话。
+
+        - permissionMode → ``commands/execute`` 执行 ``/permission <preset>``（校验 success）；
+        - model / effort → ``session/selectModel``（模型 id 必须为 deepseek:<provider>/<model>）；
+          空 model（恢复 CLI 默认）不支持，显式抛 E_UNSUPPORTED（不假装成功）。
+        """
+        if not self.is_alive():
+            raise ClientError("E_CLIENT_NOT_RUNNING", "dsh 未运行")
+        if not self.native_session_id:
+            raise ClientError("E_DSH_SESSION_FAILED", "dsh 会话尚未创建")
+        old_mode = self.permission_mode
+        applied: dict[str, str] = {}
+        if "permissionMode" in updates:
+            mode = str(updates.get("permissionMode") or "").strip()
+            if mode not in DSH_PERMISSION_PRESETS:
+                raise ClientError("E_USAGE", f"dsh 不支持 permissionMode={mode!r}")
+            self.permission_mode = mode
+            try:
+                self._apply_permission()
+            except ClientError:
+                self.permission_mode = old_mode
+                raise
+            applied["permissionMode"] = mode
+        if "model" in updates or "effort" in updates:
+            if "model" in updates:
+                model = str(updates.get("model") or "").strip()
+                if not model:
+                    if "permissionMode" in applied:
+                        try:
+                            self.permission_mode = old_mode
+                            self._apply_permission()
+                        except ClientError:
+                            pass
+                    raise ClientError(
+                        "E_UNSUPPORTED", "dsh 运行中会话无法恢复 CLI 默认模型；请新建会话"
+                    )
+            else:
+                model = self.model
+            effort = str(updates.get("effort") or "").strip() if "effort" in updates else self.effort
+            if not model:
+                if effort:
+                    raise ClientError(
+                        "E_UNSUPPORTED", "dsh 未选择模型时无法应用 effort；请先选择模型"
+                    )
+                applied["effort"] = ""
+            else:
+                old_model, old_effort = self.model, self.effort
+                self.model, self.effort = model, effort
+                try:
+                    self._select_model()
+                except ClientError:
+                    self.model, self.effort = old_model, old_effort
+                    if "permissionMode" in applied:
+                        try:
+                            self.permission_mode = old_mode
+                            self._apply_permission()
+                        except ClientError:
+                            pass
+                    raise
+                applied["model"] = model
+                applied["effort"] = effort
+        return applied
 
     def get_context_usage(self, detail: str = "summary") -> dict[str, Any]:
         """session/projections → 归一 context（pressure/breakdown/tokenUsage/modelSelection）。"""

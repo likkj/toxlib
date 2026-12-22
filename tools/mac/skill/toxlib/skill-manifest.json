@@ -1,8 +1,8 @@
 {
-  "version": "1.6.1",
+  "version": "1.6.2",
   "files": {
-    "README.md": "8c186cda4f68498f530dbdc90296c2e5c77cd292c77b026d2dad98cfca2fea39",
-    "SKILL.md": "7299f469f70136245100ca4c51344a98b3931a529e76f0abdfa6623ccef3b7fe",
+    "README.md": "a2dde24f4545ddaaa585ec0377f7ae0055b34221db3ef7309bfa8a5d8fa04f07",
+    "SKILL.md": "5e853381b05ba055c92e9a3a9fded24a571aa93010f09083c55727cede8901c8",
     "references/analysis.md": "99162d862b055875533a39a172e2b4e2e1d13698020573945d391abe5fb691de",
     "references/experiment.md": "721e7602ee6e8ef706a69252fb0d6d03429c7b4b10c6c1f6e7936ca00fa25667",
     "references/exposure-acute.md": "7faf3fd570d34f11c49e6465e7c8cebfadec4252b0b21aa917e7ac492206ef54",

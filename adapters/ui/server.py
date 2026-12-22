@@ -2715,8 +2715,42 @@ def project_import_commit(payload: dict) -> tuple[Any, list]:
     return result, []
 
 
+#: ui-state.json 读写串行锁（b-1331）：与 settings.json 同类——Windows 上
+#: ``os.replace`` 不能覆盖仍被 GET /api/ui-state 并发打开的 ui-state.json
+#: （PermissionError WinError 5），写入会偶发失败（教程已读版本 / 最近使用写回）。
+_UI_STATE_IO_LOCK = threading.RLock()
+_UI_STATE_IO_RETRIES = 5
+
+
+def _read_ui_state_json(path: Path) -> dict[str, Any]:
+    with _UI_STATE_IO_LOCK:
+        for attempt in range(_UI_STATE_IO_RETRIES):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                return raw if isinstance(raw, dict) else {}
+            except PermissionError:
+                if attempt == _UI_STATE_IO_RETRIES - 1:
+                    return {}
+                time.sleep(0.02 * (attempt + 1))
+            except (FileNotFoundError, OSError, json.JSONDecodeError):
+                return {}
+    return {}
+
+
+def _write_ui_state_json(path: Path, state: dict[str, Any]) -> None:
+    with _UI_STATE_IO_LOCK:
+        for attempt in range(_UI_STATE_IO_RETRIES):
+            try:
+                write_json_atomic(path, state)
+                return
+            except PermissionError:
+                if attempt == _UI_STATE_IO_RETRIES - 1:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+
+
 def ui_state() -> tuple[Any, list]:
-    raw = _read_json_file(_ui_home() / "ui-state.json", {})
+    raw = _read_ui_state_json(_ui_home() / "ui-state.json")
     state = dict(UI_STATE_DEFAULTS)
     if isinstance(raw, dict):
         for key in UI_STATE_DEFAULTS:
@@ -2726,13 +2760,14 @@ def ui_state() -> tuple[Any, list]:
 
 
 def ui_state_write(payload: dict) -> tuple[Any, list]:
-    state, _warnings = ui_state()
-    for key in UI_STATE_DEFAULTS:
-        if key in payload:
-            state[key] = payload[key]
-    home = _ui_home()
-    home.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(home / "ui-state.json", state)
+    with _UI_STATE_IO_LOCK:
+        state, _warnings = ui_state()
+        for key in UI_STATE_DEFAULTS:
+            if key in payload:
+                state[key] = payload[key]
+        home = _ui_home()
+        home.mkdir(parents=True, exist_ok=True)
+        _write_ui_state_json(home / "ui-state.json", state)
     return state, []
 
 
@@ -11738,6 +11773,9 @@ class _Handler(BaseHTTPRequestHandler):
         allowed, _reason, message, action = self._plugin_origin_verdict()
         if not allowed:
             # **副作用之前**拒绝；关连接，避免未读的请求体被当成下一个请求。
+            # b-1328：关闭前先安全排空小请求体——Windows 带未读数据关 socket 会发
+            # RST，客户端可能在读 403 响应时收到 ConnectionAbortedError(10053)。
+            self._drain_request_body()
             self.close_connection = True
             self._send_json(
                 _failure(ApiError("E_FORBIDDEN", message, action=action)),
@@ -11753,6 +11791,7 @@ class _Handler(BaseHTTPRequestHandler):
             if ctype != "application/zip":
                 # 只收 application/zip：text/plain 等「简单请求」类型是浏览器跨站
                 # 不用预检就能发出的，必须挡在和解包之前。
+                self._drain_request_body()
                 self.close_connection = True
                 self._send_json(
                     _failure(ApiError("E_USAGE", "安装包必须是 application/zip")),
@@ -11772,6 +11811,7 @@ class _Handler(BaseHTTPRequestHandler):
             # b-981：导入包上传与插件安装同一套 raw 通路（只收 application/zip）。
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/zip":
+                self._drain_request_body()
                 self.close_connection = True
                 self._send_json(
                     _failure(ApiError("E_USAGE", "导入包必须是 application/zip")),
@@ -11917,6 +11957,41 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_bytes(body, content_type)
 
     # -- 底层 ---------------------------------------------------------- #
+    #: 拒绝响应关闭连接前最多排空的请求体字节数：覆盖正常小请求，不被大包拖住。
+    _DRAIN_BODY_MAX = 64 * 1024
+
+    def _drain_request_body(self) -> None:
+        """关闭连接前排空未读请求体（b-1328）。
+
+        Windows 上带未读接收数据关 socket 会发 RST，客户端可能读不到刚发出的
+        403 / 415 响应（``ConnectionAbortedError [WinError 10053]``）。只按
+        ``Content-Length`` 排空不超过 ``_DRAIN_BODY_MAX`` 的请求体，且给读取加
+        短超时；畸形头、超大包或慢客户端直接放弃，仍走原来的直接关闭，拒绝
+        语义与安全性不变。
+        """
+        raw_length = (self.headers.get("Content-Length") or "").strip()
+        try:
+            remaining = int(raw_length) if raw_length else 0
+        except ValueError:
+            return
+        if remaining <= 0 or remaining > self._DRAIN_BODY_MAX:
+            return
+        old_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(1.0)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 8192))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                self.connection.settimeout(old_timeout)
+            except OSError:
+                pass
+
     def _plugin_origin_verdict(self) -> tuple[bool, str, str, str]:
         """来源校验的完整结论：``(放行, 原因码, 拒绝文案, 建议)``（P6d / b-622、b-625）。
 

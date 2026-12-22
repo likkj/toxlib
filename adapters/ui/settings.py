@@ -26,6 +26,8 @@ import json
 import os
 import shutil
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -97,6 +99,15 @@ _settings_path_override: Optional[Path] = None
 #: 记录上一次运行时实际生效的备份份数（仅供测试/诊断）。
 _runtime: dict[str, Any] = {}
 
+#: settings.json 读写串行锁（b-1331）：Windows 上 ``os.replace`` 无法覆盖仍被
+#: 其他句柄以 ``open()`` 打开的 settings.json（PermissionError WinError 5/32）。
+#: 只读端点（如 ``/api/update/state``）与 ``POST /api/settings`` 并发时会让保存
+#: 偶发失败，前端随之回滚开关。读写都在本锁内完成，避免同进程内冲突。
+_SETTINGS_IO_LOCK = threading.RLock()
+
+#: 跨进程并发读时的短暂重试次数（本进程内由 ``_SETTINGS_IO_LOCK`` 串行，不触发）。
+_IO_RETRIES = 5
+
 
 # --------------------------------------------------------------------------- #
 # 位置
@@ -146,11 +157,33 @@ def settings_path() -> Path:
 # --------------------------------------------------------------------------- #
 def _read_raw() -> dict[str, Any]:
     path = settings_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    with _SETTINGS_IO_LOCK:
+        for attempt in range(_IO_RETRIES):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except PermissionError:
+                # 跨进程正在替换该文件：短暂重试，最后一次仍失败按读不到处理。
+                if attempt == _IO_RETRIES - 1:
+                    return {}
+                time.sleep(0.02 * (attempt + 1))
+            except (FileNotFoundError, OSError, ValueError):
+                return {}
+    return {}
+
+
+def _write_settings_file(data: dict[str, Any]) -> None:
+    """串行写 settings.json；替换遇并发读（跨进程）时短暂重试。"""
+    path = settings_path()
+    with _SETTINGS_IO_LOCK:
+        for attempt in range(_IO_RETRIES):
+            try:
+                write_json_atomic(path, data)
+                return
+            except PermissionError:
+                if attempt == _IO_RETRIES - 1:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
 
 
 def _merge(base: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
@@ -485,6 +518,13 @@ def save_settings(payload: dict[str, Any], *, dry_run: bool = False) -> dict[str
     copy 迁移（不是 move），旧目录原样保留。``dry_run`` 只做合并与校验、不落盘
     （CLI 的 ``settings set --dry-run`` 用；b-655）。
     """
+    if dry_run:
+        return _save_settings(payload, dry_run=True)
+    with _SETTINGS_IO_LOCK:
+        return _save_settings(payload, dry_run=False)
+
+
+def _save_settings(payload: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
     current = load_settings()
     before = current["settings"]
     raw = _read_raw()
@@ -535,7 +575,7 @@ def save_settings(payload: dict[str, Any], *, dry_run: bool = False) -> dict[str
         migrated = _migrate_changed_paths(before, merged)
 
     if not dry_run:
-        write_json_atomic(settings_path(), saved_raw)
+        _write_settings_file(saved_raw)
         apply_runtime(merged)
         result = load_settings()
     else:

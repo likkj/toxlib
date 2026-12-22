@@ -181,6 +181,29 @@ UPDATE_KNOWN_TOP_FILES = (
     "LICENSE",
     ".gitignore",
 )
+#: b-1310：安装根 Agent 主目录（toxlib 自动维护、用户可手改；更新既不删除也不覆盖）。
+AGENT_HOME_PROTECTED_FILES = ("CLAUDE.md", "AGENTS.md")
+AGENT_HOME_PROTECTED_DIRS = (".claude", ".agents")
+_AGENT_HOME_PROTECTED_FILES_FOLDED = frozenset(name.casefold() for name in AGENT_HOME_PROTECTED_FILES)
+_AGENT_HOME_PROTECTED_DIRS_FOLDED = frozenset(name.casefold() for name in AGENT_HOME_PROTECTED_DIRS)
+
+
+def _is_agent_home_path(rel: str) -> bool:
+    """是否为安装根 Agent 主目录受保护路径（CLAUDE.md/AGENTS.md/.claude/.agents）。
+
+    b-1322：统一分隔符并 casefold，覆盖 Windows 大小写不敏感文件系统的变体
+    （``claude.md`` / ``.Claude/settings.json`` / ``.AGENTS\\...`` 等）。
+    """
+    text = str(rel).replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    parts = PurePosixPath(text).parts
+    if not parts:
+        return False
+    folded = [part.casefold() for part in parts]
+    if len(folded) == 1 and folded[0] in _AGENT_HOME_PROTECTED_FILES_FOLDED:
+        return True
+    return folded[0] in _AGENT_HOME_PROTECTED_DIRS_FOLDED
 #: 不属于源码集、更新绝不动的目录/文件（运行时、薄壳、更新自身、安装器产物）。
 #: b-1140：r_portable 仍在源码覆写/回滚之外；更新成功后仅由 ``ensure_r_packages``
 #: 往 ``r_portable/library`` 补装缺失的 R 目标包（只增不改，失败只记 warning）。
@@ -950,7 +973,7 @@ def _iter_source_files(root: Path) -> list[str]:
             rel = (rel_dir / name).as_posix()
             if rel.startswith("./"):
                 rel = rel[2:]
-            if _is_safe_rel_path(rel):
+            if _is_safe_rel_path(rel) and not _is_agent_home_path(rel):
                 found.append(rel)
     return sorted(found)
 
@@ -1069,14 +1092,18 @@ def _previous_source_files(install: Path) -> set[str]:
         for entry in previous["files"]:
             if isinstance(entry, dict):
                 rel = str(entry.get("path") or "")
-                if _is_safe_rel_path(rel):
+                if _is_safe_rel_path(rel) and not _is_agent_home_path(rel):
                     paths.add(rel)
     for root_name in UPDATE_SOURCE_ROOTS:
         base = install / root_name
         if base.is_dir() and not base.is_symlink():
             for rel in _iter_source_files(base):
-                paths.add(f"{root_name}/{rel}")
+                key = f"{root_name}/{rel}"
+                if not _is_agent_home_path(key):
+                    paths.add(key)
     for name in UPDATE_KNOWN_TOP_FILES:
+        if _is_agent_home_path(name):
+            continue
         try:
             if (install / name).is_file():
                 paths.add(name)
@@ -4030,8 +4057,22 @@ def _apply_update_in_place(
         emit("已迁移旧版薄壳到根级")
     old_version = read_version_at(install) or previous_version
     delete_paths = sorted(
-        rel for rel in _previous_source_files(install) if rel and rel not in new_paths
+        rel
+        for rel in _previous_source_files(install)
+        if rel and rel not in new_paths and not _is_agent_home_path(rel)
     )
+    protected_new_entries = [
+        entry for entry in new_entries if _is_agent_home_path(str(entry.get("path") or ""))
+    ]
+    if protected_new_entries:
+        emit(
+            "跳过发布包里的 Agent 主目录路径（不覆盖安装根用户文件）："
+            + ", ".join(sorted(str(entry.get("path")) for entry in protected_new_entries)[:10])
+        )
+        new_entries = [
+            entry for entry in new_entries
+            if not _is_agent_home_path(str(entry.get("path") or ""))
+        ]
     applied_path = applied_manifest_path(install)
     old_applied_bytes = (
         applied_path.read_bytes() if applied_path.is_file() else None

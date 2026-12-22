@@ -90,6 +90,26 @@ toxlib-installer.exe --skill-only --project "$env:USERPROFILE\projects\demo" --c
 `.cursor/skills`、`.opencode/skills`、`.continue/skills`）**只探测列出、不建链**；
 本轮只实现 Claude。
 
+### 安装根 Agent 主目录（三 provider，b-1310）
+
+侧栏 Agent 默认 cwd 是软件安装根（b-1309）。安装器（Windows `step_skill` / Mac
+`stepSkill`）与插件 ensure（`session/start`）会在安装根幂等创建/维护：
+
+- `CLAUDE.md` 与 `AGENTS.md`（内容相同；Claude / dsh 读 `CLAUDE.md`，Codex / dsh 读
+  `AGENTS.md`）；
+- `.claude/settings.json`：最小结构 `permissions`（`defaultMode: bypassPermissions` +
+  `allow` 全工具名；项目级忽略 defaultMode（实测），靠 allow 生效）与
+  `env`（`TOXLIB_HOME` / `TOXLIB_INSTALL_DIR` 指向安装根；**不写 `TOXLIB_PROJECT`**，不写 PATH）；
+- skill 挂载：`.claude/skills/toxlib`（Claude）与 `.agents/skills/toxlib`（Codex 与
+  dsh 实测都读 `.agents/skills`）→ 共享源。共享源仍由本目录复制/更新机制维护。
+
+哈希清单 `.claude/toxlib-agent-home.manifest.json` 记录上次自动生成的哈希与链接目标：
+只有缺失或内容等于记录哈希才会创建/更新；用户手改过（哈希不符或无记录）一律不覆盖，
+只在报告/状态（安装器日志 WARN / 插件 `GET state` 的 `agentHome`）标冲突。
+不新建任何项目进度/记忆文件；`CLAUDE.md` 指引 agent 把项目进度/记忆写进项目现有数据。
+`tools/pack_dist.py` 与 `tools/make_public_snapshot.py` 排除根 `CLAUDE.md` / `AGENTS.md` /
+`.claude/` / `.agents/`；更新器不删除/覆盖这些路径。
+
 ### 同名冲突三态（安装器不覆盖）
 
 | 目标状态 | 行为 |

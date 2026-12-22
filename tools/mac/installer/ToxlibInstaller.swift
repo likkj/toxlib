@@ -33,7 +33,7 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.6.1"
+let kInstallerVersion = "1.6.2"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -48,6 +48,56 @@ let kLegacyDataDir = "~/.toxlocal"
 // 项目级 .claude/skills/toxlib 只是软链指向它，所以仓库换版本时再刷新这一份即可。
 let kDefaultSkillSourceDir = "~/.toxlib/skill-source/toxlib"
 let kDefaultScanRoot = "~"
+
+// b-1310：安装根 Agent 主目录（CLAUDE.md / AGENTS.md / .claude/settings.json / skill 挂载）。
+// 与 adapters/agent_home.py 共用同一模板与哈希清单契约（Windows 安装器 + 插件 ensure）。
+let kAgentHomeManifestRel = ".claude/toxlib-agent-home.manifest.json"
+let kAgentHomeManifestSchema = "toxlib.agent-home/1"
+let kAgentHomeManifestOwner = "toxlib"
+let kAgentHomeClaudeMdName = "CLAUDE.md"
+let kAgentHomeAgentsMdName = "AGENTS.md"
+let kAgentHomeSettingsRel = ".claude/settings.json"
+// Claude 读 .claude/skills；Codex 与 dsh 都读 .agents/skills（b-1310 本机实测）。
+let kAgentHomeSkillMountRels = [".claude/skills/toxlib", ".agents/skills/toxlib"]
+// 真实受支持的 toxlib 环境变量（不写 TOXLIB_PROJECT）。
+let kAgentHomeEnvKeys = ["TOXLIB_HOME", "TOXLIB_INSTALL_DIR"]
+let kAgentHomePermissionMode = "bypassPermissions"
+let kAgentHomeAllowedTools = [
+    "Task", "Bash", "CronCreate", "CronDelete", "CronList", "Edit",
+    "EnterWorktree", "ExitWorktree", "Glob", "Grep", "ListAgents", "Monitor",
+    "NotebookEdit", "Read", "ReportFindings", "ScheduleWakeup", "SendMessage",
+    "Skill", "TaskStop", "ToolSearch", "WebFetch", "WebSearch", "Workflow", "Write",
+]
+// 与 adapters/agent_home.py::CLAUDE_MD_TEMPLATE 逐字一致（tests/mac 契约测试锁定）。
+let kAgentHomeClaudeMdTemplate = """
+# toxlib Agent 主目录（软件安装根）
+
+本目录是 toxlib 的安装根，也是右侧栏 Agent 的默认工作目录。本文件（同目录 `AGENTS.md`
+内容相同）与 `.claude/settings.json`、`.claude/skills/toxlib`、`.agents/skills/toxlib`
+由 toxlib 安装器/插件自动维护（哈希清单 `.claude/toxlib-agent-home.manifest.json`）；
+你手动改过后 toxlib 不会覆盖。
+
+## 能用什么
+
+- 唯一入口是 **toxlib CLI**。项目数据只经 CLI 读写；不要手改项目里的 `study.toxproj`、
+  实验 / 板 / 记录 JSON，也不要调 GUI 的 `/api/...` 端点。
+- toxlib skill：Claude 从 `.claude/skills/toxlib` 加载；Codex 与 dsh 从
+  `.agents/skills/toxlib` 加载。按需读其中的 `SKILL.md` 与 `references/`。
+- 环境变量 `TOXLIB_HOME` / `TOXLIB_INSTALL_DIR` 已指向本安装根。CLI 定位：
+  - Windows：`"%TOXLIB_HOME%\\.venv\\Scripts\\toxlib.exe"`（或 PATH 里的 `toxlib.cmd`）；
+  - Mac：`"$TOXLIB_HOME/.venv/bin/toxlib"` 或 `~/.local/bin/toxlib`。
+  也可读 `~/.toxlib/installer.json` 的 `install_dir` 再拼 `.venv` 下的入口。
+- **没有默认项目**：`TOXLIB_PROJECT` 未设置。项目命令一律显式 `--project <项目根>`；
+  不要从本目录或 cwd 猜项目。不知道项目在哪就 `toxlib project list --json` 或问用户。
+- 机器读一律加 `--json`；写命令先 `--dry-run`（详见 skill 的硬规则）。
+
+## 项目进度与记忆
+
+- 不要在本安装根或项目里新建固定的进度 / 记忆文件（例如 `.toxlocal/agent-memory.md`、
+  `PROGRESS.md` 等）。
+- 项目进度、决策与记忆写进项目**现有**数据或文件，通过 toxlib CLI 读写（实验 / 记录 /
+  试剂 / 分析等）；不属于任何项目的会话记忆不要落盘成新文件。
+""" + "\n"
 
 // 项目级 .claude 的探测判据（survey b-661 Q5）。
 let kProjectMarkers = [".git", "study.toxproj", ".claude"]
@@ -105,6 +155,76 @@ func expandPath(_ path: String) -> String {
 func canonicalPath(_ path: String) -> String {
     let expanded = NSString(string: path).expandingTildeInPath
     return (expanded as NSString).standardizingPath
+}
+
+// b-1322：与 adapters/agent_home.py::_dump_manifest / render_settings_json 逐字节一致的
+// canonical JSON 写入器（UTF-8、2 空格缩进、字典键按 Unicode 标量升序、`"key": value`、
+// 非 ASCII 原样、不转义 `/`；调用方在末尾加一个换行）。不用 JSONSerialization：
+// 它输出 `"key" : value` 并转义 `/`，与 Python 字节不一致。
+func agentHomeJSONEscape(_ text: String) -> String {
+    var out = "\""
+    for scalar in text.unicodeScalars {
+        switch scalar.value {
+        case 0x22:
+            out += "\\\""
+        case 0x5C:
+            out += "\\\\"
+        case 0x08:
+            out += "\\b"
+        case 0x0C:
+            out += "\\f"
+        case 0x0A:
+            out += "\\n"
+        case 0x0D:
+            out += "\\r"
+        case 0x09:
+            out += "\\t"
+        default:
+            if scalar.value < 0x20 {
+                out += String(format: "\\u%04x", scalar.value)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+    }
+    out += "\""
+    return out
+}
+
+func agentHomeCanonicalJSON(_ value: Any, indent: Int = 0) -> String {
+    let pad = String(repeating: "  ", count: indent)
+    let childPad = String(repeating: "  ", count: indent + 1)
+    if let dict = value as? [String: Any] {
+        if dict.isEmpty { return "{}" }
+        let keys = dict.keys.sorted { left, right in
+            Array(left.unicodeScalars).lexicographicallyPrecedes(Array(right.unicodeScalars))
+        }
+        var lines: [String] = []
+        for key in keys {
+            guard let raw = dict[key] else { continue }
+            let rendered = agentHomeCanonicalJSON(raw, indent: indent + 1)
+            lines.append(childPad + agentHomeJSONEscape(key) + ": " + rendered)
+        }
+        return "{\n" + lines.joined(separator: ",\n") + "\n" + pad + "}"
+    }
+    if let array = value as? [Any] {
+        if array.isEmpty { return "[]" }
+        var lines: [String] = []
+        for item in array {
+            lines.append(childPad + agentHomeCanonicalJSON(item, indent: indent + 1))
+        }
+        return "[\n" + lines.joined(separator: ",\n") + "\n" + pad + "]"
+    }
+    if let text = value as? String {
+        return agentHomeJSONEscape(text)
+    }
+    if let flag = value as? Bool {
+        return flag ? "true" : "false"
+    }
+    if let number = value as? NSNumber {
+        return number.stringValue
+    }
+    return "null"
 }
 
 /// b-1084 attempt-2：未显式自定义时的 skill 共享源默认位置（跟随当前数据根）。
@@ -2315,6 +2435,11 @@ final class Installer {
             }
         }
         config.skillSourceDir = shared
+        if dryRun {
+            plan("ensure \(installDir)/CLAUDE.md、\(installDir)/AGENTS.md、\(installDir)/.claude/settings.json 与 skill 挂载（用户手改不覆盖）")
+        } else {
+            ensureAgentHome(shared: shared)
+        }
 
         var failures: [String] = []
         let projectRoots = options.projectRoots.map { expandPath($0) }
@@ -2337,6 +2462,161 @@ final class Installer {
             failures.append("\(requested) 暂未实现")
         }
         return failures
+    }
+
+    /// 安装根 Agent 主目录 ensure（b-1310）：CLAUDE.md / AGENTS.md / .claude/settings.json
+    /// 与三 provider skill 挂载；哈希清单保护用户手改（冲突只 WARN，不覆盖、不记失败）。
+    func ensureAgentHome(shared: String) {
+        let root = installDir
+        guard isDirectory(root) else {
+            print("[WARN] 安装根不存在，跳过 Agent 主目录 ensure：\(root)")
+            return
+        }
+        let manifestPath = root + "/" + kAgentHomeManifestRel
+        var manifest: [String: Any] = [
+            "schema": kAgentHomeManifestSchema,
+            "owner": kAgentHomeManifestOwner,
+            "files": [String: Any](),
+            "links": [String: Any](),
+        ]
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+           let raw = try? JSONSerialization.jsonObject(with: data),
+           let object = raw as? [String: Any],
+           let schema = object["schema"] as? String, schema == kAgentHomeManifestSchema {
+            manifest["files"] = object["files"] as? [String: Any] ?? [String: Any]()
+            manifest["links"] = object["links"] as? [String: Any] ?? [String: Any]()
+        }
+        var filesRec = manifest["files"] as? [String: Any] ?? [String: Any]()
+        var linksRec = manifest["links"] as? [String: Any] ?? [String: Any]()
+        let beforeManifest = (try? Data(contentsOf: URL(fileURLWithPath: manifestPath))) ?? Data()
+
+        func sha256Hex(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+
+        func writeAtomic(_ path: String, _ data: Data) -> Bool {
+            do {
+                let parent = (path as NSString).deletingLastPathComponent
+                try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                return true
+            } catch {
+                print("[WARN] Agent 主目录写入失败：\(path)（\(error)）")
+                return false
+            }
+        }
+
+        let templateData = kAgentHomeClaudeMdTemplate.data(using: .utf8) ?? Data()
+        let settingsText = sharedSettingsJSON(root: root)
+        let settingsData = settingsText.data(using: .utf8) ?? Data()
+        let expected: [(String, Data)] = [
+            (kAgentHomeClaudeMdName, templateData),
+            (kAgentHomeAgentsMdName, templateData),
+            (kAgentHomeSettingsRel, settingsData),
+        ]
+
+        for (rel, newData) in expected {
+            let path = root + "/" + rel
+            let newSha = sha256Hex(newData)
+            let rec = filesRec[rel] as? [String: Any]
+            let recSha = (rec?["sha256"] as? String) ?? ""
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
+            if isSymlink(path) || (exists && isDir.boolValue) {
+                print("[WARN] Agent 主目录冲突（保留用户内容，不覆盖）：\(rel)（not-regular-file）")
+                continue
+            }
+            if !exists {
+                if writeAtomic(path, newData) {
+                    filesRec[rel] = ["sha256": newSha]
+                    print("[ OK ] Agent 主目录创建：\(rel)")
+                }
+                continue
+            }
+            guard let cur = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+                print("[WARN] Agent 主目录读取失败：\(rel)")
+                continue
+            }
+            let curSha = sha256Hex(cur)
+            if !recSha.isEmpty && curSha == recSha {
+                if curSha == newSha {
+                    print("[ OK ] Agent 主目录已就绪：\(rel)")
+                } else if writeAtomic(path, newData) {
+                    filesRec[rel] = ["sha256": newSha]
+                    print("[ OK ] Agent 主目录更新：\(rel)")
+                }
+                continue
+            }
+            if recSha.isEmpty && curSha == newSha {
+                print("[ OK ] Agent 主目录已就绪：\(rel)")
+                continue
+            }
+            let reason = recSha.isEmpty ? "no-manifest-record" : "user-modified"
+            print("[WARN] Agent 主目录冲突（保留用户内容，不覆盖）：\(rel)（\(reason)）")
+        }
+
+        if fileExists(shared + "/SKILL.md") {
+            let sharedCanon = canonicalPath(shared)
+            for rel in kAgentHomeSkillMountRels {
+                let link = root + "/" + rel
+                let rec = linksRec[rel] as? [String: Any]
+                let recTarget = (rec?["target"] as? String) ?? ""
+                let exists = fileExists(link) || isSymlink(link)
+                if exists && canonicalPath(link) == sharedCanon {
+                    linksRec[rel] = ["target": sharedCanon]
+                    print("[ OK ] Agent 主目录已就绪：\(rel)")
+                    continue
+                }
+                if !exists {
+                    let parent = (link as NSString).deletingLastPathComponent
+                    do {
+                        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: shared)
+                        linksRec[rel] = ["target": sharedCanon]
+                        print("[ OK ] Agent 主目录创建：\(rel) → \(shared)")
+                    } catch {
+                        print("[WARN] Agent 主目录 link 失败：\(rel)（\(error)）")
+                    }
+                    continue
+                }
+                if !recTarget.isEmpty && canonicalPath(link) == canonicalPath(recTarget) {
+                    do {
+                        try FileManager.default.removeItem(atPath: link)
+                        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: shared)
+                        linksRec[rel] = ["target": sharedCanon]
+                        print("[ OK ] Agent 主目录更新：\(rel) → \(shared)")
+                    } catch {
+                        print("[WARN] Agent 主目录 link 更新失败：\(rel)（\(error)）")
+                    }
+                    continue
+                }
+                print("[WARN] Agent 主目录冲突（保留用户内容，不覆盖）：\(rel)（link-points-elsewhere）")
+            }
+        } else {
+            print("[WARN] skill 共享源缺 SKILL.md，跳过 Agent 主目录 skill 挂载：\(shared)")
+        }
+
+        manifest["files"] = filesRec
+        manifest["links"] = linksRec
+        // b-1322：manifest 与 Python _dump_manifest 同 canonical 字节（sorted keys + 2 空格 + LF）。
+        let manifestText = agentHomeCanonicalJSON(manifest) + "\n"
+        if let data = manifestText.data(using: .utf8), data != beforeManifest {
+            _ = writeAtomic(manifestPath, data)
+        }
+    }
+
+    /// .claude/settings.json：最小结构（permissions + env），与 Python 模板同键同值同字节（b-1322）。
+    func sharedSettingsJSON(root: String) -> String {
+        var env: [String: Any] = [:]
+        for key in kAgentHomeEnvKeys {
+            env[key] = root
+        }
+        let permissions: [String: Any] = [
+            "defaultMode": kAgentHomePermissionMode,
+            "allow": kAgentHomeAllowedTools,
+        ]
+        let payload: [String: Any] = ["permissions": permissions, "env": env]
+        return agentHomeCanonicalJSON(payload) + "\n"
     }
 
     /// 把 skill 本体复制到共享源。共享源必须是实体副本：项目级软链都指向它，

@@ -15,6 +15,7 @@
  */
 
 import {
+  AGENT_SETTINGS_TOUR_ID,
   BASE,
   CC_SWITCH_ROW,
   CODEX_REASONING_SUMMARIES,
@@ -54,6 +55,7 @@ import {
   parseModelsText,
   parsePresetPluginsYaml,
   providerSettingsOf,
+  requestHostTour,
   validateCliPathText,
 } from './shared.mjs';
 import {
@@ -84,6 +86,13 @@ const TAB_LABELS = {
   codex: 'Codex',
   dsh: 'dsh',
   install: '安装与依赖',
+};
+/* b-1320：子页签引导锚点（每个名字在源文件里只定义一次）。 */
+const TAB_TOUR_ANCHORS = {
+  claude: 'tour-agent-settings-tab-claude',
+  codex: 'tour-agent-settings-tab-codex',
+  dsh: 'tour-agent-settings-tab-dsh',
+  install: 'tour-agent-settings-tab-install',
 };
 const SCOPE_LABELS = {
   shared: '共享（所有 provider）',
@@ -237,8 +246,8 @@ export function releaseSettingsUi() {
 
 /* ---------------- 静态 HTML（仅常量 / 转义拼接） ---------------- */
 
-function toggleRowHtml(field, checked, title, desc) {
-  return `<label class="agent-panel-toggle-row">
+function toggleRowHtml(field, checked, title, desc, extraAttr = '') {
+  return `<label class="agent-panel-toggle-row"${extraAttr}>
     <input type="checkbox" class="agent-panel-toggle-input" data-ap-field="${escapeHtml(field)}"${checked ? ' checked' : ''}>
     <span class="agent-panel-toggle-text">
       <span class="agent-panel-toggle-title">${escapeHtml(title)}</span>
@@ -249,6 +258,8 @@ function toggleRowHtml(field, checked, title, desc) {
 
 function providerPaneHtml(provider) {
   const label = escapeHtml(PROVIDER_LABELS[provider]);
+  /* b-1320：引导锚点只挂在 Claude 面板的具名元素上，避免同一模板三份渲染出重复 data-tour。 */
+  const claudeTour = (name) => (provider === 'claude' ? ` data-tour="${name}"` : '');
   const permOptions = (PERMISSION_MODES[provider] || [])
     .map((item) => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`)
     .join('');
@@ -327,7 +338,7 @@ function providerPaneHtml(provider) {
   }
   return `<div class="agent-panel-settings-pane" data-ap-settings-pane="${escapeHtml(provider)}" data-ap-provider="${escapeHtml(provider)}" role="tabpanel" hidden>
     <section class="agent-panel-card agent-panel-cli-card">
-      <details class="agent-panel-cli-details" data-ap-cli-details>
+      <details class="agent-panel-cli-details" data-ap-cli-details${claudeTour('tour-agent-claude-cli')}>
         <summary class="agent-panel-cli-summary">
           <span class="agent-panel-cli-dot" data-ap-cli-dot data-state="checking" aria-hidden="true"></span>
           <span class="agent-panel-cli-name">${label}</span>
@@ -343,7 +354,7 @@ function providerPaneHtml(provider) {
             <input class="agent-panel-input" type="text" data-ap-field="cliPath" autocomplete="off" placeholder="留空 = 自动检测；或填自定义可执行文件绝对路径">
           </label>
           <div class="agent-panel-row">
-            <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="clear-cli-path" data-provider="${escapeHtml(provider)}">清空并恢复自动检测</button>
+            <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="clear-cli-path" data-provider="${escapeHtml(provider)}"${claudeTour('tour-agent-claude-clear-cli-path')}>清空并恢复自动检测</button>
             <span class="agent-panel-meta">保存时校验绝对路径与非法字符；自定义路径不会自动清空。</span>
           </div>
           <div class="agent-panel-warn agent-panel-cli-candidate-warning" data-ap-cli-candidate-warning hidden></div>
@@ -352,7 +363,7 @@ function providerPaneHtml(provider) {
         </div>
       </details>
       <div class="agent-panel-row agent-panel-row-between">
-        ${toggleRowHtml('enabled', true, '启用该 provider', '关闭后 Agent 页签不显示该 provider；安装页「显示」开关同步（enabled）。')}
+        ${toggleRowHtml('enabled', true, '启用该 provider', '关闭后 Agent 页签不显示该 provider；安装页「显示」开关同步（enabled）。', claudeTour('tour-agent-claude-enabled'))}
         <label class="agent-panel-field agent-panel-field-inline">
           <span class="agent-panel-field-title">安装方式</span>
           <select class="agent-panel-input" data-ap-field="installationMethod">
@@ -362,19 +373,19 @@ function providerPaneHtml(provider) {
       </div>
     </section>
     <div class="agent-panel-warn agent-panel-model-warning" data-ap-model-warning role="alert" hidden></div>
-    <section class="agent-panel-card agent-panel-models-card">
+    <section class="agent-panel-card agent-panel-models-card"${claudeTour('tour-agent-claude-models')}>
       <div class="agent-panel-card-head">
         <div>
           <h4 class="agent-panel-title">可见模型</h4>
           <div class="agent-panel-card-desc">选择出现在 Agent 页签模型选择器中的模型；拖动 ⋮⋮ 或聚焦把手后按 ↑ / ↓ 调整顺序。模型选择、排序、别名、移除与全部清除会立即保存。</div>
         </div>
-        <button type="button" class="agent-panel-btn" data-ap-action="discover-models" data-provider="${escapeHtml(provider)}">发现模型</button>
+        <button type="button" class="agent-panel-btn" data-ap-action="discover-models" data-provider="${escapeHtml(provider)}"${claudeTour('tour-agent-claude-discover')}>发现模型</button>
       </div>
       <div class="agent-panel-model-discovery" data-ap-model-discovery-status role="status" aria-live="polite"></div>
       <div class="agent-panel-meta agent-panel-model-summary" data-ap-model-summary></div>
       <div class="agent-panel-row agent-panel-row-between agent-panel-selected-head">
         <span class="agent-panel-section-title" data-ap-selected-title>已选模型（0）</span>
-        <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-model-clear-all>全部清除</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-model-clear-all${claudeTour('tour-agent-claude-clear-models')}>全部清除</button>
       </div>
       <div class="agent-panel-model-list" data-ap-visible-models></div>
       <details class="agent-panel-model-catalog" data-ap-model-catalog-details>
@@ -401,9 +412,9 @@ function providerPaneHtml(provider) {
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">默认模型（优先）</span>
         <span class="agent-panel-field-desc">留空时自动使用首个可用已选模型（Claudian 语义）；显式选择优先作为默认模型（defaultModel）。</span>
-        <select class="agent-panel-input" data-ap-field="defaultModel"></select>
+        <select class="agent-panel-input" data-ap-field="defaultModel"${claudeTour('tour-agent-claude-default-model')}></select>
       </label>
-      <div class="agent-panel-field" data-ap-efforts-label>
+      <div class="agent-panel-field" data-ap-efforts-label${claudeTour('tour-agent-claude-efforts')}>
         <span class="agent-panel-field-title">每模型推理强度</span>
         <div class="agent-panel-efforts" data-ap-efforts></div>
       </div>
@@ -413,17 +424,17 @@ function providerPaneHtml(provider) {
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">默认权限模式</span>
         <span class="agent-panel-field-desc">新会话启动时默认使用的权限模式（permissionMode）。</span>
-        <select class="agent-panel-input" data-ap-field="permissionMode">${permOptions}</select>
+        <select class="agent-panel-input" data-ap-field="permissionMode"${claudeTour('tour-agent-claude-permission')}>${permOptions}</select>
       </label>
       ${extras}
     </section>
     <section class="agent-panel-card">
       <h4 class="agent-panel-title">环境变量</h4>
       <div class="agent-panel-meta">每行 KEY=VALUE；${escapeHtml(provider)} 只允许前缀：${escapeHtml((ENV_PREFIXES[provider] || []).join(' / '))}；键名含 ${escapeHtml(SENSITIVE_ENV_HINTS.join(' / '))} 等敏感字样一律拒绝。本插件不自管 API key / 凭据，凭据由外部凭据工具或原生 CLI 配置。</div>
-      <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="env" rows="3" placeholder="${escapeHtml((ENV_PREFIXES[provider] || [''])[0])}EXAMPLE=..."></textarea>
+      <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="env"${claudeTour('tour-agent-claude-env')} rows="3" placeholder="${escapeHtml((ENV_PREFIXES[provider] || [''])[0])}EXAMPLE=..."></textarea>
     </section>
     <div class="agent-panel-row agent-panel-save-row">
-      <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-save="${escapeHtml(provider)}">保存 ${label} 设置</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-save="${escapeHtml(provider)}"${claudeTour('tour-agent-claude-save')}>保存 ${label} 设置</button>
       <button type="button" class="agent-panel-btn" data-ap-action="reprobe">重新探测</button>
       <span class="agent-panel-meta">保存按钮保存本页其余字段；模型选择 / 排序 / 别名 / 移除 / 全部清除会立即保存。</span>
     </div>
@@ -434,7 +445,8 @@ export function renderSettingsPanel() {
   const activeTab = TABS.includes(settingsUi.activeTab) ? settingsUi.activeTab : 'general';
   const tabButtons = TABS.map((tab) => {
     const on = tab === activeTab;
-    return `<button type="button" role="tab" class="agent-panel-tab${on ? ' active' : ''}" data-ap-settings-tab="${tab}" aria-selected="${on ? 'true' : 'false'}">${escapeHtml(TAB_LABELS[tab])}</button>`;
+    const tourAttr = TAB_TOUR_ANCHORS[tab] ? ` data-tour="${TAB_TOUR_ANCHORS[tab]}"` : '';
+    return `<button type="button" role="tab" class="agent-panel-tab${on ? ' active' : ''}" data-ap-settings-tab="${tab}" aria-selected="${on ? 'true' : 'false'}"${tourAttr}>${escapeHtml(TAB_LABELS[tab])}</button>`;
   }).join('');
   const generalOptions = PROVIDERS
     .map((provider) => `<option value="${escapeHtml(provider)}">${escapeHtml(PROVIDER_LABELS[provider])}</option>`)
@@ -442,22 +454,23 @@ export function renderSettingsPanel() {
   const scopeOptions = ENV_SNIPPET_SCOPES
     .map((scope) => `<option value="${escapeHtml(scope)}">${escapeHtml(SCOPE_LABELS[scope] || scope)}</option>`)
     .join('');
-  return `<div class="agent-panel-settings" data-ap-settings-root>
-  <div class="agent-panel-tabs" role="tablist" aria-label="Agent 面板设置子页签">${tabButtons}</div>
+  return `<div class="agent-panel-settings" data-ap-settings-root data-tour="tour-agent-settings-root">
+  <div class="agent-panel-tabs" role="tablist" aria-label="Agent 面板设置子页签" data-tour="tour-agent-settings-tabs">${tabButtons}</div>
   <div class="agent-panel-settings-bar">
     <span class="agent-panel-meta" data-ap-dirty></span>
-    <button type="button" class="agent-panel-btn" data-ap-action="reprobe">重新探测环境</button>
+    <button type="button" class="agent-panel-btn" data-ap-action="tour-guide" data-tour="tour-agent-settings-guide">新手引导</button>
+    <button type="button" class="agent-panel-btn" data-ap-action="reprobe" data-tour="tour-agent-settings-reprobe">重新探测环境</button>
   </div>
   <div class="agent-panel-notice" data-ap-settings-notice role="status" aria-live="polite"></div>
 
-  <div class="agent-panel-settings-pane" data-ap-settings-pane="general" role="tabpanel"${activeTab === 'general' ? '' : ' hidden'}>
+  <div class="agent-panel-settings-pane" data-tour="tour-agent-settings-general" data-ap-settings-pane="general" role="tabpanel"${activeTab === 'general' ? '' : ' hidden'}>
     <section class="agent-panel-card">
       <h4 class="agent-panel-title">通用</h4>
       <div class="agent-panel-card-desc">默认 provider、下载来源与代理、管理员安装权限和全局系统提示。</div>
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">默认 provider</span>
         <span class="agent-panel-field-desc">打开 Agent 页签时预选（defaultProvider）。</span>
-        <select class="agent-panel-input" data-ap-general="defaultProvider">${generalOptions}</select>
+        <select class="agent-panel-input" data-ap-general="defaultProvider" data-tour="tour-agent-settings-default-provider">${generalOptions}</select>
       </label>
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">下载来源模式</span>
@@ -484,10 +497,10 @@ export function renderSettingsPanel() {
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">全局系统提示</span>
         <span class="agent-panel-field-desc">对 Claude / Codex / dsh 三个 provider 均生效；追加为 CLI 系统提示，不污染用户消息正文（systemPrompt）。</span>
-        <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="systemPrompt" rows="3" placeholder="可留空"></textarea>
+        <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="systemPrompt" data-tour="tour-agent-settings-system-prompt" rows="3" placeholder="可留空"></textarea>
       </label>
       <div class="agent-panel-row">
-        <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-save="general">保存通用设置</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-save="general" data-tour="tour-agent-settings-save-general">保存通用设置</button>
       </div>
     </section>
     <section class="agent-panel-card">
@@ -496,7 +509,7 @@ export function renderSettingsPanel() {
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">共享环境变量</span>
         <span class="agent-panel-field-desc">写入 sharedEnvironmentVariables；不含凭据。</span>
-        <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="sharedEnvironmentVariables" rows="3" placeholder="KEY=VALUE"></textarea>
+        <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="sharedEnvironmentVariables" data-tour="tour-agent-settings-shared-env" rows="3" placeholder="KEY=VALUE"></textarea>
       </label>
       <div class="agent-panel-row">
         <label class="agent-panel-field agent-panel-field-inline">
@@ -506,7 +519,7 @@ export function renderSettingsPanel() {
         <button type="button" class="agent-panel-btn" data-ap-snippet-save-current>保存当前 env 为片段</button>
         <button type="button" class="agent-panel-btn" data-ap-snippet-new>新建片段</button>
       </div>
-      <div class="agent-panel-snippets" data-ap-snippets-list></div>
+      <div class="agent-panel-snippets" data-ap-snippets-list data-tour="tour-agent-settings-snippets"></div>
       <div class="agent-panel-snippet-editor" data-ap-snippet-editor hidden>
         <label class="agent-panel-field">片段名称
           <input class="agent-panel-input" type="text" data-ap-snippet-name autocomplete="off" placeholder="例如：Bedrock 运行时">
@@ -534,7 +547,7 @@ export function renderSettingsPanel() {
   ${providerPaneHtml('codex')}
   ${providerPaneHtml('dsh')}
 
-  <div class="agent-panel-settings-pane" data-ap-settings-pane="install" role="tabpanel"${activeTab === 'install' ? '' : ' hidden'}>
+  <div class="agent-panel-settings-pane" data-tour="tour-agent-install-pane" data-ap-settings-pane="install" role="tabpanel"${activeTab === 'install' ? '' : ' hidden'}>
     <section class="agent-panel-card">
       <div class="agent-panel-card-head">
         <div>
@@ -545,8 +558,8 @@ export function renderSettingsPanel() {
       <div class="agent-panel-row agent-panel-row-between agent-panel-updates-bar">
         <div class="agent-panel-meta" data-ap-updates-last>尚未检查更新</div>
         <div class="agent-panel-row">
-          <button type="button" class="agent-panel-btn" data-ap-action="check-updates">检查更新</button>
-          <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-action="upgrade-all" disabled>全部升级 (0)</button>
+          <button type="button" class="agent-panel-btn" data-ap-action="check-updates" data-tour="tour-agent-install-check-updates">检查更新</button>
+          <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-action="upgrade-all" disabled data-tour="tour-agent-install-upgrade-all">全部升级 (0)</button>
           <button type="button" class="agent-panel-btn" data-ap-action="reprobe">重新探测</button>
         </div>
       </div>
@@ -3054,6 +3067,8 @@ export function bindSettingsPanel(el, ctx) {
         discoverModels(String(actionBtn.dataset.provider || (pane && pane.dataset.apProvider) || ''));
       } else if (action === 'clear-cli-path') {
         clearCliPath(String(actionBtn.dataset.provider || ''));
+      } else if (action === 'tour-guide') {
+        requestHostTour(AGENT_SETTINGS_TOUR_ID);
       }
       return;
     }

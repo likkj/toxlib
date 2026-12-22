@@ -31,8 +31,17 @@ from adapters.ui import plugin_state
 PLUGIN_ID = "agent-panel"
 SETTINGS_FILE = "settings.json"
 SCHEMA_VERSION = 1
-#: 2 = b-1278 Claudian 语义（modelAliases / visibleModels 显式枚举 / bool codeMode 等）。
-SETTINGS_REVISION = 2
+#: 2 = b-1278 Claudian 语义（modelAliases / visibleModels 显式枚举 / bool codeMode 等）；
+#: 3 = b-1309 三 provider 默认权限全部放开（旧默认一次性迁移）。
+SETTINGS_REVISION = 3
+#: b-1278 Claudian 迁移的「非旧版」下限（rev 2 及以后不再重复做 visibleModels 补种）。
+_CLAUDIAN_REVISION = 2
+#: b-1309 权限默认值迁移前的旧默认（仅用于一次性迁移判据）。
+LEGACY_DEFAULT_PERMISSION = {
+    "claude": "auto",
+    "codex": "auto-review",
+    "dsh": "normal",
+}
 
 PROVIDERS = ("claude", "codex", "dsh")
 NODE_SOURCE_IDS = ("nodejs", "npmmirror", "tuna", "ustc", "huaweicloud")
@@ -46,6 +55,21 @@ PERMISSION_MODES: dict[str, tuple[str, ...]] = {
     "codex": ("auto-review", "normal", "yolo"),
     "dsh": ("normal", "yolo", "read-only"),
 }
+#: 各 provider 合法 Effort 档位（与 web/shared.mjs EFFORT_OPTIONS 镜像；codex ultra 另受 enableUltraEffort 门控）。
+EFFORT_OPTIONS: dict[str, tuple[str, ...]] = {
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("minimal", "low", "medium", "high", "xhigh"),
+    "dsh": ("low", "medium", "high", "max"),
+}
+
+
+def allowed_efforts(provider: str, provider_cfg: Optional[dict[str, Any]] = None) -> tuple[str, ...]:
+    """provider 合法 Effort 列表；Codex enableUltraEffort=true 时追加 ultra。"""
+    values = list(EFFORT_OPTIONS.get(provider, ()))
+    if provider == "codex" and isinstance(provider_cfg, dict) and provider_cfg.get("enableUltraEffort"):
+        if "ultra" not in values:
+            values.append("ultra")
+    return tuple(values)
 #: Codex safeMode 按 Claudian：workspace-write | read-only（旧 danger-full-access 迁移见下）。
 CODEX_SAFE_MODES = ("workspace-write", "read-only")
 #: dsh 旧枚举（仅用于旧 settings.json 迁移：both → true，其余 → false）。
@@ -133,7 +157,7 @@ def default_provider_settings(provider: str) -> dict[str, Any]:
     if provider == "claude":
         base.update(
             {
-                "permissionMode": "auto",
+                "permissionMode": "yolo",
                 "promptSuggestions": False,
                 "outputStyle": None,
                 "discoveredOutputStyles": [],
@@ -144,7 +168,7 @@ def default_provider_settings(provider: str) -> dict[str, Any]:
     elif provider == "codex":
         base.update(
             {
-                "permissionMode": "auto-review",
+                "permissionMode": "yolo",
                 "safeMode": "workspace-write",
                 "enableUltraEffort": False,
                 "responseStyle": "pragmatic",
@@ -155,7 +179,7 @@ def default_provider_settings(provider: str) -> dict[str, Any]:
     elif provider == "dsh":
         base.update(
             {
-                "permissionMode": "normal",
+                "permissionMode": "yolo",
                 "codeMode": False,
                 "presetPlugins": "",
                 "preferredReasoningByModel": {},
@@ -1469,6 +1493,49 @@ def _deep_merge(base: Any, patch: Any) -> Any:
 # --------------------------------------------------------------------------- #
 # 旧 settings.json 迁移（宽松读取；不因旧/坏数据阻断启动）
 # --------------------------------------------------------------------------- #
+def _is_legacy_permission_default(provider: str, block: Any) -> bool:
+    """b-1309：旧版（settingsRevision < 3）仍为旧默认权限的 provider 判据。
+
+    claude: permissionMode == "auto"；dsh: permissionMode == "normal"；
+    codex: permissionMode ∈ {缺省, "auto-review"} 且 safeMode ∈ {缺省, "workspace-write"}。
+    用户显式选过的非默认模式/安全模式不迁移。
+    """
+    if not isinstance(block, dict):
+        return False
+    if provider == "claude":
+        return block.get("permissionMode") == "auto"
+    if provider == "codex":
+        return (
+            block.get("permissionMode") in (None, "auto-review")
+            and block.get("safeMode") in (None, "workspace-write")
+            and ("permissionMode" in block or "safeMode" in block)
+        )
+    if provider == "dsh":
+        return block.get("permissionMode") == "normal"
+    return False
+
+
+def _migrate_legacy_permission_default(
+    provider: str, cleaned: dict[str, Any], raw_block: Any
+) -> None:
+    if _is_legacy_permission_default(provider, raw_block):
+        cleaned["permissionMode"] = "yolo"
+
+
+def _needs_permission_migration(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("settingsRevision") == SETTINGS_REVISION:
+        return False
+    providers = raw.get("providers")
+    if not isinstance(providers, dict):
+        return False
+    return any(
+        _is_legacy_permission_default(provider, providers.get(provider))
+        for provider in PROVIDERS
+    )
+
+
 def _migrate_provider_block(provider: str, block: Any, *, legacy: bool) -> Any:
     if not isinstance(block, dict):
         return block
@@ -1571,7 +1638,9 @@ def _sanitize_loaded_settings(raw: Any) -> dict[str, Any]:
     try:
         if raw.get("schemaVersion") not in (None, SCHEMA_VERSION):
             return settings
-        legacy = raw.get("settingsRevision") != SETTINGS_REVISION
+        raw_revision = raw.get("settingsRevision")
+        legacy = raw_revision not in (_CLAUDIAN_REVISION, SETTINGS_REVISION)
+        permission_legacy = raw_revision != SETTINGS_REVISION
         providers = raw.get("providers")
         if isinstance(providers, dict):
             for provider in PROVIDERS:
@@ -1582,6 +1651,8 @@ def _sanitize_loaded_settings(raw: Any) -> dict[str, Any]:
                     cleaned = _validate_provider_patch(provider, migrated)
                 except ConfigError:
                     continue
+                if permission_legacy:
+                    _migrate_legacy_permission_default(provider, cleaned, providers[provider])
                 if legacy:
                     _seed_visible_models(provider, cleaned)
                 settings["providers"][provider].update(cleaned)
@@ -1630,15 +1701,36 @@ def settings_path() -> Path:
     return plugin_state.plugin_state_path(PLUGIN_ID, SETTINGS_FILE)
 
 
-def load_settings() -> dict[str, Any]:
+def _load_settings_sanitized() -> dict[str, Any]:
     raw = plugin_state.read_plugin_state_json(PLUGIN_ID, SETTINGS_FILE, None)
     return _sanitize_loaded_settings(raw)
+
+
+def load_settings() -> dict[str, Any]:
+    raw = plugin_state.read_plugin_state_json(PLUGIN_ID, SETTINGS_FILE, None)
+    settings = _sanitize_loaded_settings(raw)
+    if not _needs_permission_migration(raw):
+        return settings
+    # b-1309 一次性迁移：持久化 settingsRevision=3 与迁移后的权限模式，避免用户之后
+    # 显式选择旧默认值时被再次改写；写回失败时仍返回内存中已迁移的结果。
+    try:
+        with plugin_state.plugin_state_lock(PLUGIN_ID):
+            latest = plugin_state.read_plugin_state_json(PLUGIN_ID, SETTINGS_FILE, None)
+            migrated = _sanitize_loaded_settings(latest)
+            if _needs_permission_migration(latest):
+                migrated["schemaVersion"] = SCHEMA_VERSION
+                migrated["settingsRevision"] = SETTINGS_REVISION
+                plugin_state.write_plugin_state_json(PLUGIN_ID, SETTINGS_FILE, migrated)
+            settings = migrated
+    except Exception:  # noqa: BLE001 - 迁移写回失败不阻断读取
+        return settings
+    return settings
 
 
 def update_settings(patch: Any) -> dict[str, Any]:
     cleaned = validate_settings_patch(patch)
     with plugin_state.plugin_state_lock(PLUGIN_ID):
-        current = load_settings()
+        current = _load_settings_sanitized()
         merged = _deep_merge(current, cleaned)
         merged["schemaVersion"] = SCHEMA_VERSION
         merged["settingsRevision"] = SETTINGS_REVISION
@@ -1662,7 +1754,7 @@ def update_discovered_models(
             list(output_styles or []), "providers.claude.discoveredOutputStyles"
         )
     with plugin_state.plugin_state_lock(PLUGIN_ID):
-        current = load_settings()
+        current = _load_settings_sanitized()
         merged = _deep_merge(current, {"providers": {provider: patch}})
         merged["schemaVersion"] = SCHEMA_VERSION
         merged["settingsRevision"] = SETTINGS_REVISION
@@ -1802,6 +1894,8 @@ __all__ = [
     "NODE_SOURCE_IDS",
     "NPM_SOURCE_IDS",
     "PERMISSION_MODES",
+    "EFFORT_OPTIONS",
+    "allowed_efforts",
     "CODEX_SAFE_MODES",
     "CODEX_RESPONSE_STYLES",
     "CODEX_RESPONSE_VERBOSITIES",

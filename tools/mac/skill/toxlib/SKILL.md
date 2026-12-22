@@ -119,6 +119,12 @@ PYTHONPATH="<仓库根>" python3 -m adapters.cli project info --project "$TOXLIB
 `skill-source/.backup/`），并在新版本启动时再做一次幂等校验；项目级复制回退副本仅在
 内容未被手改时一并刷新，junction / 软链跟随共享源无需重链。详见 `references/settings.md`。
 
+**安装根 Agent 主目录（b-1310）**：侧栏 Agent 默认 cwd = 软件安装根；安装器与插件 ensure
+会在安装根维护 `CLAUDE.md`（`AGENTS.md` 内容相同）、`.claude/settings.json` 与 skill 挂载
+（Claude `.claude/skills/toxlib`；Codex / dsh `.agents/skills/toxlib`）。settings 的 `env`
+只写 `TOXLIB_HOME` / `TOXLIB_INSTALL_DIR`（不写 `TOXLIB_PROJECT`）；手改由哈希清单
+`.claude/toxlib-agent-home.manifest.json` 保护不被覆盖。
+
 ---
 
 ## 五、按需读 references

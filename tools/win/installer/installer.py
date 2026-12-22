@@ -65,7 +65,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.6.1"
+INSTALLER_VERSION = "1.6.2"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -3795,8 +3795,62 @@ def _link_project_skill(
         ctx.log(f"[ OK ] {dest}（junction 不可用，已复制）")
 
 
+def _load_agent_home_module(root: Path):
+    """动态加载 ``<安装根>/adapters/agent_home.py``（b-1310：与插件共用同一逻辑/模板源）。"""
+    candidates = [
+        root / "adapters" / "agent_home.py",
+        Path(__file__).resolve().parents[3] / "adapters" / "agent_home.py",
+    ]
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location(
+                "toxlib_agent_home_installer", candidate
+            )
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:  # noqa: BLE001 - 加载失败按缺失处理，不阻断安装
+            continue
+    return None
+
+
+def ensure_agent_home(ctx: Context) -> dict | None:
+    """安装根 Agent 主目录 ensure（b-1310）：CLAUDE.md / settings.json / 三 provider skill 挂载。
+
+    幂等；只更新缺失或未被手改的文件；用户手改冲突只在日志标 WARN，不覆盖、不记失败。
+    """
+    module = _load_agent_home_module(ctx.root)
+    if module is None:
+        ctx.log("[WARN] 找不到 adapters/agent_home.py，跳过 Agent 主目录 ensure")
+        return None
+    try:
+        result = module.ensure_agent_home(ctx.root, skill_source_dir=ctx.skill_source_dir)
+    except Exception as exc:  # noqa: BLE001 - ensure 失败不拖垮 skill 步骤
+        ctx.log(f"[WARN] Agent 主目录 ensure 失败：{exc}")
+        return None
+    for rel in result.get("created") or []:
+        ctx.log(f"[ OK ] Agent 主目录创建：{rel}")
+    for rel in result.get("updated") or []:
+        ctx.log(f"[ OK ] Agent 主目录更新：{rel}")
+    for rel in result.get("unchanged") or []:
+        ctx.log(f"[ OK ] Agent 主目录已就绪：{rel}")
+    for item in result.get("conflicts") or []:
+        path = item.get("path") if isinstance(item, dict) else str(item)
+        reason = item.get("reason") if isinstance(item, dict) else ""
+        ctx.log(f"[WARN] Agent 主目录冲突（保留用户内容，不覆盖）：{path}（{reason}）")
+    for item in result.get("errors") or []:
+        path = item.get("path") if isinstance(item, dict) else str(item)
+        reason = item.get("reason") if isinstance(item, dict) else ""
+        ctx.log(f"[WARN] Agent 主目录写入失败：{path}（{reason}）")
+    return result
+
+
 def step_skill(ctx: Context) -> list[str]:
-    """6/6 skill：复制到共享源；项目级用 junction（免提权）或复制。"""
+    """6/6 skill：复制到共享源；安装根 Agent 主目录 ensure；项目级用 junction（免提权）或复制。"""
     ctx.begin(6, "安装 skill")
     if ctx.no_skill:
         ctx.log("--no-skill：跳过共享源与链接")
@@ -3804,6 +3858,7 @@ def step_skill(ctx: Context) -> list[str]:
         return []
     source = ctx.root / "tools" / "mac" / "skill" / "toxlib"
     _install_skill_source(source, ctx.skill_source_dir, ctx)
+    ensure_agent_home(ctx)
     failures: list[str] = []
     for project in ctx.projects:
         _link_project_skill(

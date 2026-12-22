@@ -18,8 +18,11 @@
  * 不承诺：材料与方法段落（D-09）、设计模板库、急性/抗氧化界面结果面板。
  */
 
-/* b-1272：新手指引 id 用常量引用（不是宿主 DOM id，不扩 host_builtin_dom_ids 基线）。 */
+/* b-1272：新手指引 id 用常量引用（不是宿主 DOM id，不扩 host_builtin_dom_ids 基线）。
+ * b-1320：Agent 引导 id 同样引用常量（避免宿主 DOM id 扫描器误当成静态 DOM id）。 */
 const ONBOARDING_ID = 'onboarding';
+const AGENT_CHAT_TOUR_ID = 'agent-panel-chat';
+const AGENT_SETTINGS_TOUR_ID = 'agent-panel-settings';
 
 export const TOURS = {
   /* ---------------- b-1272：新手指引（宿主内建，独立分组） ----------------
@@ -162,6 +165,267 @@ export const TOURS = {
         ],
         targets: ['tour-palette-open', 'tour-menu-help'],
         missingCallout: '顶栏搜索按钮或帮助菜单不可见时，可用 Ctrl+F 与 Ctrl+? 打开命令面板 / 教程目录。',
+      },
+    ],
+  },
+
+  /* ---------------- b-1320：Agent 引导（右栏 Agent 页签 + Agent 面板设置） ----------------
+   * 锚点全部写在 plugins/agent-panel/web/{tab.mjs,settings_panel.mjs} 的 data-tour 上；
+   * 右栏引导 keepView 并用 rightTab 切到 Agent 页签（reveal 展开右栏），弹层步骤
+   * agentPopover 由宿主临时点击芯片打开；设置页引导 keepView 并用 settingsPanel /
+   * settingsSubTab 切到设置 → 插件 → Agent 面板设置与对应子页签。目标缺失 / 隐藏时
+   * 引擎跳过该锚点，全部找不到时卡片居中 + missingCallout，不阻断聊天操作。 */
+  [AGENT_CHAT_TOUR_ID]: {
+    id: AGENT_CHAT_TOUR_ID,
+    group: 'Agent 引导',
+    view: 'welcome',
+    keepView: true,
+    title: '右栏 Agent',
+    description: '认识右栏 Agent：会话、模型与权限、输入发送、上下文用量和设置入口。',
+    steps: [
+      {
+        title: '右栏 Agent 与新手引导入口',
+        body: [
+          '这里是右栏「Agent」页签：Claude / Codex / dsh 的本地会话面板，消息、工具卡、审批与问答都在中间消息区滚动显示。',
+          '右上「?」是永久的新手引导入口，随时可点它重播本教程；「⚙」打开 Agent 设置页。',
+        ],
+        targets: ['tour-agent-root', 'tour-agent-header', 'tour-agent-guide', 'tour-agent-events'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '右栏 Agent 页签尚未打开或插件未启用；打开活动栏「右侧栏」并切到 Agent 页签后再看本步。',
+      },
+      {
+        title: '会话标签：新建与切换',
+        body: [
+          '顶部标签条切换已打开的会话标签；点「＋」新建会话标签并自动启动会话，关闭标签会停止该会话。',
+          '点「☰」展开历史会话抽屉，可恢复旧会话；「↻」刷新当前状态。',
+        ],
+        targets: ['tour-agent-tabs', 'tour-agent-new-session', 'tour-agent-history', 'tour-agent-sessions'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '当前未渲染会话标签栏；确认 Agent 页签处于激活状态。',
+      },
+      {
+        title: 'Provider 与模型菜单',
+        body: [
+          '点右下模型芯片打开菜单：Provider 下拉在 Claude / Codex / dsh 之间切换；模型列表首项是「跟随 CLI 默认」，其余是设置里已启用的可见模型。',
+          '选择会实时应用到当前会话；无活跃会话时用于下一个新建标签。',
+        ],
+        targets: ['tour-agent-model-chip', 'tour-agent-model-popover', 'tour-agent-provider', 'tour-agent-model-list'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        agentPopover: 'model',
+        missingCallout: '模型菜单暂不可见；点底部模型芯片（✳ 默认模型）即可打开。',
+      },
+      {
+        title: '权限模式 MODES 与 Shift+Tab',
+        body: [
+          '点权限芯片打开 MODES 菜单：按 provider 列出合法权限模式（Auto / Manual / Edit automatically / Bypass 等），行内显示图标、说明与当前 ✓。',
+          '在输入框里按 Shift+Tab 快速循环切换权限模式；当前模式显示在底部芯片上。',
+        ],
+        targets: ['tour-agent-mode-chip', 'tour-agent-mode-popover', 'tour-agent-permission-list'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        agentPopover: 'mode',
+        missingCallout: '权限菜单暂不可见；点底部权限芯片或聚焦输入框按 Shift+Tab 即可切换。',
+      },
+      {
+        title: 'Effort 推理强度滑块',
+        body: [
+          '权限弹层下半是 Effort 滑块：Faster ↔ Smarter 调节当前模型的推理强度，松手实时应用到运行中的会话。',
+          '当前模型不支持时显示「该模型不支持」并隐藏滑块；默认档位跟随 CLI 默认。',
+        ],
+        targets: ['tour-agent-effort-box', 'tour-agent-effort-range', 'tour-agent-mode-chip'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        agentPopover: 'mode',
+        missingCallout: '该模型可能不支持 Effort；切到支持的模型后打开权限弹层可见滑块。',
+      },
+      {
+        title: '输入框与发送快捷键',
+        body: [
+          '在底部输入框写消息：Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切权限模式；也可点「发送」按钮发送。',
+          '还没有会话时先点顶部「＋」新建会话标签，发送按钮才会启用。',
+        ],
+        targets: ['tour-agent-input', 'tour-agent-send'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '输入框当前不可见；确认右栏 Agent 页签已渲染。',
+      },
+      {
+        title: '停止 / 排队 / 插话',
+        body: [
+          '运行中再发送会按运行态自动走插话（steer）或排队（queue）；入队消息标「排队中」，当前轮结束后按 FIFO 自动继续。',
+          '运行中显示「停止」按钮（Esc 也可停止）：只中断当前轮，保留会话与历史，可继续发送。',
+        ],
+        targets: ['tour-agent-stop', 'tour-agent-input', 'tour-agent-send'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '当前没有运行中的回合，停止按钮暂时隐藏；发送一条消息后会出现。',
+      },
+      {
+        title: '上下文用量圆环与弹窗',
+        body: [
+          '状态栏的 16×16 圆环显示上下文占用；点圆环或百分比打开「上下文用量」弹窗。',
+          '弹窗显示模型、已用 / 上限 tokens、百分比（精确 / 估算）、进度条与分类明细；数据缺失显示 —，不伪造 0%；可刷新 summary / full。',
+        ],
+        targets: ['tour-agent-context-trigger', 'tour-agent-context-dialog'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '上下文用量按钮暂不可见；确认 Agent 页签状态栏已渲染。',
+      },
+      {
+        title: '界面上下文 linkedContext',
+        body: [
+          '输入区上方的「界面上下文」芯片显示当前视图自动带入的 linkedContext（设计 / 板 / 分析 / 记录等按视图白名单派生），点 × 可取消自动关联。',
+          '首条消息发送成功后才会冻结上下文；界面无法派生时芯片隐藏。',
+        ],
+        targets: ['tour-agent-linked-context', 'tour-agent-input'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '当前没有可关联的界面上下文（如欢迎页 / 未打开项目），芯片已隐藏。',
+      },
+      {
+        title: '项目横幅与未配置提示',
+        body: [
+          '顶部横幅显示当前项目根、环境摘要，以及未配置或模型未启用等警告；点状态栏「重新探测环境」可在设置页刷新。',
+        ],
+        targets: ['tour-agent-banner', 'tour-agent-events'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '横幅当前不可见；确认 Agent 页签已渲染。',
+      },
+      {
+        title: '设置入口与重播',
+        body: [
+          '点右上「⚙」可直接打开「设置 → 插件 → 第三方插件 → Agent 面板（Agent 面板设置）」；也可从设置左栏进入。',
+          '设置页内同样有「新手引导」按钮，可重播设置页引导；右上「?」可再次打开本教程。',
+        ],
+        targets: ['tour-agent-settings-entry', 'tour-agent-guide'],
+        rightTab: 'agent-panel',
+        reveal: 'right-panel',
+        missingCallout: '设置入口按钮暂不可见；可从 设置 → 插件 → Agent 面板 进入。',
+      },
+    ],
+  },
+
+  [AGENT_SETTINGS_TOUR_ID]: {
+    id: AGENT_SETTINGS_TOUR_ID,
+    group: 'Agent 引导',
+    view: 'settings',
+    keepView: true,
+    title: 'Agent 设置页',
+    description: '配置 Agent 设置页：CLI、模型、权限、env 与安装。',
+    steps: [
+      {
+        title: 'Agent 面板设置与子页签',
+        body: [
+          '这里是「设置 → 插件 → 第三方插件 → Agent 面板」的 Agent 面板设置：子页签有 通用 / Claude / Codex / dsh / 安装与依赖。',
+          '右上「新手引导」可随时重播本页引导；右栏 Agent 页签的「?」可重播右栏引导。',
+        ],
+        targets: ['tour-agent-settings-root', 'tour-agent-settings-tabs', 'tour-agent-settings-guide'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'general',
+        missingCallout: 'Agent 面板设置未加载；请确认 agent-panel 插件已启用并从设置左栏进入「Agent 面板」。',
+      },
+      {
+        title: '通用：provider 与系统提示',
+        body: [
+          '通用页设置默认 provider（打开右栏 Agent 时预选）、下载来源模式、代理 URL、允许管理员安装，以及全局系统提示 systemPrompt（对 Claude / Codex / dsh 均生效）。',
+          '改完点「保存通用设置」；各子页签只保存本页字段。',
+        ],
+        targets: ['tour-agent-settings-general', 'tour-agent-settings-default-provider', 'tour-agent-settings-system-prompt', 'tour-agent-settings-save-general'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'general',
+        missingCallout: '通用子页签内容尚未渲染；等待设置加载或切到「通用」。',
+      },
+      {
+        title: '共享环境变量与环境片段',
+        body: [
+          '共享环境变量每行 KEY=VALUE，对所有 provider 生效；系统提示 systemPrompt 与 env 均拒绝敏感键（KEY / TOKEN / SECRET / AUTH 等）。',
+          '环境片段可保存复用，并按片段范围插入到共享变量或对应 provider 的环境变量文本框。',
+        ],
+        targets: ['tour-agent-settings-shared-env', 'tour-agent-settings-snippets'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'general',
+        missingCallout: '共享环境变量区尚未渲染；切到「通用」子页签查看。',
+      },
+      {
+        title: 'Claude 子页签：CLI 路径',
+        body: [
+          '点 Claude 子页签：CLI 卡片显示检测状态 / 版本与来源；「CLI 路径」留空 = 自动检测（PATH、常见安装目录与 Windows 注册表），手填须为绝对路径。',
+          '「清空并恢复自动检测」会清除自定义路径；保存时校验非法字符。',
+        ],
+        targets: ['tour-agent-settings-tab-claude', 'tour-agent-claude-cli', 'tour-agent-claude-clear-cli-path'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'claude',
+        missingCallout: 'Claude 子页签尚未渲染；点 Claude 页签后再看本步。',
+      },
+      {
+        title: '模型管理：可见模型与发现',
+        body: [
+          '可见模型区：点「发现模型」拉取 CLI 模型；可搜索 / 按 provider 筛选、拖动 ⋮⋮ 或按 ↑↓ 排序、设别名、× 移除或「全部清除」。',
+          '模型选择、排序、别名、移除与全部清除会立即保存；不可用模型会标注并禁用。',
+        ],
+        targets: ['tour-agent-settings-tab-claude', 'tour-agent-claude-models', 'tour-agent-claude-discover', 'tour-agent-claude-clear-models'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'claude',
+        missingCallout: '模型管理区尚未渲染；等待设置加载或切到 Claude 子页签。',
+      },
+      {
+        title: '默认模型与 effortByModel',
+        body: [
+          '默认模型（defaultModel）留空时自动使用首个可用已选模型，显式选择优先。',
+          '「每模型推理强度」按模型配置 effortByModel 档位；右栏 Effort 滑块就用这里的档位列表，不支持时显示「该模型不支持」。',
+        ],
+        targets: ['tour-agent-claude-default-model', 'tour-agent-claude-efforts'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'claude',
+        missingCallout: '默认模型 / 推理强度区尚未渲染；切到 Claude 子页签查看。',
+      },
+      {
+        title: '权限模式 / 专属项',
+        body: [
+          '默认权限模式（permissionMode）是新会话启动时的权限起点；「启用该 provider」开关控制它是否出现在右栏 Agent。',
+          'Claude 专属还有 promptSuggestions、输出风格 outputStyle、加载用户设置与 Chrome 集成开关。',
+        ],
+        targets: ['tour-agent-claude-enabled', 'tour-agent-claude-permission'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'claude',
+        missingCallout: '权限模式区尚未渲染；切到 Claude 子页签查看。',
+      },
+      {
+        title: '环境变量与保存 / 重探 / 重置',
+        body: [
+          'provider 环境变量每行 KEY=VALUE，只允许对应前缀（Claude 为 ANTHROPIC_ / CLAUDE_）且拒绝敏感键名；本插件不自管 API key / 凭据。',
+          '改完点「保存 Claude 设置」；「重新探测」刷新 CLI 状态；要重置可改回字段或「全部清除」模型列表。',
+        ],
+        targets: ['tour-agent-claude-env', 'tour-agent-claude-save', 'tour-agent-settings-reprobe'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'claude',
+        missingCallout: '环境变量 / 保存区尚未渲染；切到 Claude 子页签查看。',
+      },
+      {
+        title: 'Codex / dsh 专属项',
+        body: [
+          'Codex 子页签含沙箱模式 safeMode、允许 ultra 推理强度 enableUltraEffort、回复风格 / 详细程度 / 推理摘要。',
+          'dsh 子页签含代码模式与预设插件 presetPlugins（YAML 插件行列表）；权限模式同样按 provider 合法枚举展示。',
+        ],
+        targets: ['tour-agent-settings-tab-codex', 'tour-agent-settings-tab-dsh'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'claude',
+        missingCallout: 'Codex / dsh 子页签按钮尚未渲染；等待设置面板加载。',
+      },
+      {
+        title: '安装与依赖子页签',
+        body: [
+          '安装与依赖页只读检测 Node / npm / 三个 CLI 与 CC Switch；「检查更新」「全部升级」先生成只读计划，核对确认框后再执行。',
+          '下载来源可手选并保留其余源做失败回退；本插件不自动安装，取消或过期不会执行任何命令。',
+        ],
+        targets: ['tour-agent-install-pane', 'tour-agent-settings-tab-install', 'tour-agent-install-check-updates', 'tour-agent-install-upgrade-all'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'install',
+        missingCallout: '安装与依赖子页签尚未渲染；点「安装与依赖」页签后再看本步。',
       },
     ],
   },
@@ -1341,6 +1605,8 @@ export const TOURS = {
  * b-1272：新手指引（onboarding）独立成组，排在目录最前。 */
 export const TOUR_ORDER = [
   'onboarding',
+  AGENT_CHAT_TOUR_ID,
+  AGENT_SETTINGS_TOUR_ID,
   'base-project',
   'base-experiment',
   'base-plate',
