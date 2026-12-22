@@ -14,7 +14,7 @@
     "kind": { "const": "study" },
     "study_id": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{2,63}$"
     },
     "title": { "type": "string" },
     "purpose": { "type": "string" },
@@ -81,7 +81,7 @@
         "type": "object",
         "required": ["exp_id", "type", "file"],
         "properties": {
-          "exp_id": { "type": "string", "minLength": 1 },
+          "exp_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{2,63}$" },
           "type": {
             "type": "string",
             "enum": [

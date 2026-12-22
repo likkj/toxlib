@@ -120,8 +120,8 @@ CLI 等价列里的 `toxlib <组> <动词>` 由 `tools/skill_audit.py` 的 A6 �
 | 95 | 只读实时跟随刷新（树 / 运行记录 / 当前视图 / 分析结果） | 插件状态栏 + 自动刷新 | — | exempt | b-1185 / b-1187：迁入内置可停用插件 `live-follow`（插件 SSE `/api/plugins/live-follow/events`）；纯只读 UI 展示，不新增 CLI 写能力，停用插件即无实时 |
 | 96 | 任务进度展示（运行中 / 最近完成或失败） | 插件任务浮层 | — | exempt | b-1185 / b-1187：内部进度元数据 `.toxlocal/task-status/`（CLI 写命令自动写、best-effort，无独立 CLI 命令）；`GET /api/plugins/live-follow/tasks` 同源 |
 | 97 | 手动重新载入（重拉当前视图与数据） | 插件状态栏 `#live-follow-refresh` | — | exempt | b-1185 / b-1187：纯 UI 重拉；CLI 无会话态 |
-| 98 | UI 状态读取（多窗口 / 含草稿实际值） | 插件 `ui-inspector` 采集上报 | `toxlib ui state` | parity | b-1187：`toxlib ui state [--window ID 或 --all] --json` 薄包装调 `ui-inspector.state`，等价 `toxlib plugin action ui-inspector.state`；状态只落本地 `plugin-state/ui-inspector/windows.json`（15s TTL），停用插件给 `E_PLUGIN` |
-| 99 | 界面截图（toxlib 自身窗口 / 无头渲染） | 显式命令（无 UI 按钮） | `toxlib ui screenshot` | parity | b-1187：`toxlib ui screenshot --out PATH --json [--method auto / window / render]` 薄包装调 `ui-inspector.screenshot`；`--out` 必填、目录不自动创建；Windows 窗口实测、无头 render 可用、Mac 路径未实机核 |
+| 98 | UI 状态读取（多窗口 / 含草稿实际值） | 插件 `ui-inspector` 采集上报 | `toxlib ui state` | parity | b-1187：`toxlib ui state [--window ID 或 --all] --json` 薄包装调 `ui-inspector.state`，等价 `toxlib plugin action ui-inspector.state`；状态只落本地 `plugin-state/ui-inspector/windows.json`（15s TTL），停用插件给 `E_PLUGIN`；`window_count:0` + `ok:true` 是正常空窗态；`front.state` 含 `board.plates[]` / `board.groups[]` / `records` / `analysis` / `drafts`（project / design / analysis / board 板编辑器输入）与 `records.draft` |
+| 99 | 界面截图（toxlib 自身窗口 / 无头渲染） | 显式命令（无 UI 按钮） | `toxlib ui screenshot` | parity | b-1187：`toxlib ui screenshot --out PATH --json [--method auto / window / render] [--window ID] [--url URL]` 薄包装调 `ui-inspector.screenshot`；`--out` 必填、目录不自动创建；Windows window 仅选 toxlib 进程的可见非最小化窗口（排除标题含 toxlib 的浏览器等）；render 轮询异步落盘、默认端口不跟 `--port` 需 `--url`；Mac 无 Chrome/Edge 或未授权时按预期报 `E_BROWSER_UNAVAILABLE` / `E_CAPTURE_DENIED` 并降级 `ui state` |
 
 ## 待办与降级（按状态归拢）
 

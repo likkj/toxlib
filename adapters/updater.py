@@ -78,6 +78,7 @@ __all__ = [
     "read_version_at",
     "rebuild_app",
     "record_apply_failure",
+    "repair_install_on_startup",
     "record_apply_failure_from_result",
     "record_check_error",
     "record_check_result",
@@ -89,6 +90,7 @@ __all__ = [
     "skill_file_hashes",
     "skill_tree_digest",
     "read_skill_manifest",
+    "sync_app_plist_version",
     "sync_skill_source",
     "sync_skill_on_startup",
     "should_check_for_update",
@@ -119,6 +121,9 @@ DEFAULT_CONFIG_PATH = "~/.toxlib/installer.json"
 SKILL_SOURCE_REL = Path("tools") / "mac" / "skill" / "toxlib"
 SKILL_MANIFEST_NAME = "skill-manifest.json"
 SKILL_BACKUP_DIR_NAME = ".backup"
+#: b-1220：CLI shim（与 Windows 安装器 CLI_SHIM_NAME / CLI_SHIM_MARKER 同口径）。
+CLI_SHIM_NAME = "toxlib.cmd"
+CLI_SHIM_MARKER = "rem toxlib cli shim"
 #: 判断一个目录是不是 toxlib 安装根（与 Windows 薄壳 ``ToxlibLauncher.py`` 同一判据）。
 INSTALL_ROOT_MARKER = Path("adapters") / "ui" / "server.py"
 PYWEBVIEW_VERSION = "6.2.1"
@@ -195,6 +200,8 @@ UPDATE_RUNTIME_NAMES = (
     UPDATE_DIR_NAME,
 )
 _UPDATE_IGNORE_PARTS = {"__pycache__", UPDATE_DIR_NAME, ".venv", ".python", "r_portable", "toxlib.egg-info"}
+#: b-1220：清安装根 __pycache__ 时跳过的目录（运行时 / 更新自身）。
+PYCACHE_SKIP_PARTS = frozenset({".venv", ".python", "r_portable", UPDATE_DIR_NAME})
 #: 旧版（b-1120 前）兄弟目录后缀：成功后清理，不再新建。
 STAGING_SUFFIX = "-staging"
 #: b-930 旧薄壳布局：子目录 ``<root>\\toxlib\\toxlib.exe``（A1 迁移目标为根级）。
@@ -1153,7 +1160,9 @@ def _copy_file_atomic(source: Path, destination: Path) -> None:
     try:
         shutil.copyfile(source, temp)
         try:
-            shutil.copystat(source, temp)
+            # b-1220：只复制权限位（保留可执行位），不把发布包的固定 mtime 复制到安装根；
+            # 新写入源码带当前 mtime，旧 __pycache__ 不会因同秒+同字节数命中。
+            shutil.copymode(source, temp)
         except OSError:
             pass
         os.replace(str(temp), str(destination))
@@ -1404,6 +1413,51 @@ def _cleanup_update_artifacts(install: Path, staged: Path, backup_dir: Path) -> 
         backup_root(install).rmdir()
     except OSError:
         pass
+
+
+def _clear_install_pycache(install: Path) -> int:
+    """清理安装根源码根下的 ``__pycache__`` 目录，返回删除个数（b-1220）。
+
+    importlib 判断 ``.pyc`` 是否新鲜只看「源文件整数秒 mtime + 字节数」；发布 tar
+    把文件 mtime 固定为 2000-01-01，同字节数改动会命中旧字节码。参照
+    ``adapters/plugins/manager.py`` 的 ``_clear_plugin_pycache`` 先例：只清源码根，
+    跳过 ``.venv`` / ``.python`` / ``r_portable`` / ``.toxlib-update``（运行时缓存不动）。
+    任何失败都忽略，不拖垮更新 / 启动。
+    """
+    install = Path(install)
+    if not install.is_dir():
+        return 0
+    cleared = 0
+    try:
+        for current, dirnames, _filenames in os.walk(install, topdown=True):
+            current_path = Path(current)
+            try:
+                rel_parts = current_path.relative_to(install).parts
+            except ValueError:
+                dirnames[:] = []
+                continue
+            if any(part in PYCACHE_SKIP_PARTS for part in rel_parts):
+                dirnames[:] = []
+                continue
+            keep: list[str] = []
+            for name in dirnames:
+                if name in PYCACHE_SKIP_PARTS:
+                    continue
+                if name == "__pycache__":
+                    cache = current_path / name
+                    try:
+                        if not cache.is_symlink():
+                            shutil.rmtree(cache, ignore_errors=True)
+                            if not cache.exists():
+                                cleared += 1
+                    except OSError:
+                        pass
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+    except OSError:
+        pass
+    return cleared
 
 
 def _ps_single_quote(text: str) -> str:
@@ -2330,6 +2384,349 @@ def _sync_skill_after_update(
             "warnings": [f"skill 同步异常：{exc}"],
             "skipped": "error",
         }
+
+
+# --------------------------------------------------------------------------- #
+# CLI shim 刷新 / 启动自愈（b-1220）
+# --------------------------------------------------------------------------- #
+class _WinRegStore:
+    """HKCU\\Environment\\Path 读写（仅 Windows；失败由调用方降级 warning）。"""
+
+    def read_user_path(self) -> str:
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ
+            ) as key:
+                value, _kind = winreg.QueryValueEx(key, "Path")
+                return str(value)
+        except FileNotFoundError:
+            return ""
+
+    def write_user_path(self, value: str) -> None:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, value)
+
+
+def _path_entry_key(value: str) -> str:
+    raw = value.strip().strip('"')
+    expanded = os.path.expandvars(raw)
+    return os.path.normcase(os.path.normpath(expanded))
+
+
+def _ensure_user_path_entry(bin_dir: Path, *, registry: Any = None) -> dict[str, Any]:
+    """把 ``bin_dir`` 幂等追加到 HKCU\\Environment\\Path（不覆盖已有值，失败只 warning）。"""
+    result: dict[str, Any] = {
+        "changed": False,
+        "bin_dir": str(bin_dir),
+        "backup": None,
+        "warning": None,
+    }
+    store = registry if registry is not None else _WinRegStore()
+    try:
+        old = store.read_user_path()
+    except Exception as exc:  # noqa: BLE001 - 读不到用户 PATH 不阻断更新
+        result["warning"] = f"读取用户 PATH 失败，未追加：{exc}"
+        return result
+    result["backup"] = old
+    target = _path_entry_key(str(bin_dir))
+    entries = [part for part in str(old or "").split(";") if part.strip()]
+    if any(_path_entry_key(part) == target for part in entries):
+        return result
+    new_value = (
+        (str(old).rstrip(";") + ";" if old and str(old).strip() else "")
+        + str(bin_dir)
+    )
+    try:
+        store.write_user_path(new_value)
+    except Exception as exc:  # noqa: BLE001 - 写 PATH 失败不阻断更新
+        result["warning"] = f"写入用户 PATH 失败：{exc}"
+        return result
+    result["changed"] = True
+    return result
+
+
+def _cli_shim_text(cli_exe: Path) -> str:
+    return f'@{CLI_SHIM_MARKER}\r\n@"{cli_exe}" %*\r\n'
+
+
+def _strip_win_extended_prefix(path: str) -> str:
+    if os.name == "nt" and path.startswith("\\\\?\\"):
+        stripped = path[4:]
+        if stripped.startswith("UNC\\"):
+            return "\\\\" + stripped[4:]
+        return stripped
+    return path
+
+
+def _same_link_target(link: Path, source: Path) -> bool:
+    try:
+        raw = os.readlink(str(link))
+    except OSError:
+        return False
+    resolved = raw if os.path.isabs(raw) else os.path.join(str(link.parent), raw)
+    try:
+        return os.path.normcase(
+            _strip_win_extended_prefix(os.path.realpath(resolved))
+        ) == os.path.normcase(
+            _strip_win_extended_prefix(os.path.realpath(str(source)))
+        )
+    except OSError:
+        return False
+
+
+def _refresh_cli_shim_posix(
+    install: Path, bin_dir: Path, info: dict[str, Any]
+) -> dict[str, Any]:
+    source = install / "tools" / "mac" / "toxlib"
+    info["source"] = str(source)
+    if not source.is_file():
+        info["action"] = "source_missing"
+        info["warnings"].append(f"CLI shim 源文件缺失：{source}")
+        return info
+    try:
+        if (os.stat(source).st_mode & 0o777) != 0o755:
+            os.chmod(source, 0o755)
+            info["source_chmod"] = True
+    except OSError as exc:
+        info["warnings"].append(f"设置 CLI shim 源可执行位失败：{exc}")
+    target = bin_dir / "toxlib"
+    info["shim"] = str(target)
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            if _same_link_target(target, source):
+                info["action"] = "noop"
+                return info
+            temp = bin_dir / f".toxlib.new-{os.getpid()}"
+            try:
+                if temp.is_symlink() or temp.exists():
+                    temp.unlink()
+            except OSError:
+                pass
+            os.symlink(str(source), str(temp))
+            os.replace(str(temp), str(target))
+            info["action"] = "relinked"
+            info["changed"] = True
+            return info
+        if target.exists():
+            info["action"] = "kept_foreign_file"
+            info["warnings"].append(f"CLI shim 目标是普通文件，保留不覆盖：{target}")
+            return info
+        os.symlink(str(source), str(target))
+        info["action"] = "created"
+        info["changed"] = True
+        return info
+    except OSError as exc:
+        info["action"] = "error"
+        info["warnings"].append(f"刷新 CLI shim 失败（{target}）：{exc}")
+        return info
+
+
+def _refresh_cli_shim_windows(
+    install: Path, bin_dir: Path, info: dict[str, Any], *, registry: Any = None
+) -> dict[str, Any]:
+    cli = install / ".venv" / "Scripts" / "toxlib.exe"
+    info["source"] = str(cli)
+    if not cli.is_file():
+        info["action"] = "cli_missing"
+        return info
+    shim = bin_dir / CLI_SHIM_NAME
+    info["shim"] = str(shim)
+    expected = _cli_shim_text(cli)
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if shim.exists() and shim.is_dir():
+            info["action"] = "kept_foreign_entry"
+            info["warnings"].append(f"CLI shim 路径是目录，保留不覆盖：{shim}")
+            return info
+        old_text: Optional[str] = None
+        if shim.is_file():
+            try:
+                old_text = shim.read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                old_text = None
+        if old_text is not None and CLI_SHIM_MARKER not in old_text:
+            info["action"] = "kept_foreign_file"
+            info["warnings"].append(f"CLI shim 不是 toxlib 自有文件，保留不覆盖：{shim}")
+            return info
+        if old_text == expected:
+            info["action"] = "noop"
+        else:
+            temp = shim.with_name(f"{shim.name}.tmp-{os.getpid()}")
+            try:
+                temp.write_bytes(expected.encode("utf-8"))
+                os.replace(str(temp), str(shim))
+            except OSError:
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+                raise
+            info["action"] = "created" if old_text is None else "refreshed"
+            info["changed"] = True
+        path_result = _ensure_user_path_entry(bin_dir, registry=registry)
+        info["path"] = path_result
+        if path_result.get("warning"):
+            info["warnings"].append(str(path_result["warning"]))
+        return info
+    except OSError as exc:
+        info["action"] = "error"
+        info["warnings"].append(f"刷新 CLI shim 失败（{shim}）：{exc}")
+        return info
+
+
+def _refresh_cli_shim(
+    install: Path, *, registry: Any = None
+) -> dict[str, Any]:
+    """更新后 / 启动自愈刷新用户 CLI 入口（b-1220）；永不抛出，失败只 warning。
+
+    POSIX：确保 ``<install>/tools/mac/toxlib`` 存在且 0o755，维护
+    ``~/.local/bin/toxlib`` 软链（缺失创建、旧/悬空/指向别处原子改指、正确 no-op、
+    普通文件保留不覆盖）。Windows：维护自有 ``~/.local/bin/toxlib.cmd``（缺失创建、
+    内容不同原子刷新、非自有不覆盖；``.venv/Scripts/toxlib.exe`` 不存在则跳过），
+    并幂等追加 ``~/.local/bin`` 到 HKCU Path。
+    """
+    info: dict[str, Any] = {
+        "platform": "windows" if IS_WINDOWS else "posix",
+        "shim": None,
+        "source": None,
+        "action": "skipped",
+        "changed": False,
+        "path": None,
+        "warnings": [],
+    }
+    try:
+        install = Path(install)
+        home = Path.home()
+        bin_dir = home / ".local" / "bin"
+        if IS_WINDOWS:
+            return _refresh_cli_shim_windows(install, bin_dir, info, registry=registry)
+        return _refresh_cli_shim_posix(install, bin_dir, info)
+    except Exception as exc:  # noqa: BLE001 - CLI shim 刷新失败不能拖垮更新 / 启动
+        info["action"] = "error"
+        info["warnings"].append(f"刷新 CLI shim 异常：{exc}")
+        return info
+
+
+def repair_install_on_startup(
+    *,
+    config_file: Optional[str | Path] = None,
+    code_root: Optional[str | Path] = None,
+    registry: Any = None,
+) -> dict[str, Any]:
+    """启动自愈（b-1220）：清安装根 ``__pycache__`` + 刷新自有 CLI shim；永不抛出。
+
+    守卫与 ``sync_skill_on_startup`` 一致：无 ``installer.json`` / 配置无效 /
+    运行根不是安装根（开发态）跳过。用于覆盖「旧版进程执行 apply_staged」首跳
+    （Mac 1.5.x→1.6.0）场景——新入口在重型模块 import 之前调用本函数。
+    """
+    result: dict[str, Any] = {
+        "changed": False,
+        "skipped": None,
+        "pycache_cleared": 0,
+        "cli_shim": None,
+        "app_plist": None,
+        "warnings": [],
+    }
+    try:
+        cfg_file = Path(config_file) if config_file else config_path()
+        if not cfg_file.is_file():
+            result["skipped"] = "no_config"
+            return result
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result["skipped"] = "invalid_config"
+            return result
+        if not isinstance(raw, dict):
+            result["skipped"] = "invalid_config"
+            return result
+        install_raw = raw.get("install_dir")
+        if not isinstance(install_raw, str) or not install_raw.strip():
+            result["skipped"] = "no_install_dir"
+            return result
+        install = Path(_expand(install_raw))
+        if not install.is_dir():
+            result["skipped"] = "install_missing"
+            return result
+        running_root = (
+            Path(code_root)
+            if code_root is not None
+            else Path(__file__).resolve().parents[1]
+        )
+        try:
+            same_root = os.path.normcase(
+                os.path.realpath(str(install))
+            ) == os.path.normcase(os.path.realpath(str(running_root)))
+        except OSError:
+            same_root = False
+        if not same_root:
+            result["skipped"] = "dev_mode"
+            return result
+        try:
+            result["pycache_cleared"] = _clear_install_pycache(install)
+        except Exception as exc:  # noqa: BLE001
+            result["warnings"].append(f"清理安装根 __pycache__ 失败：{exc}")
+        try:
+            shim = _refresh_cli_shim(install, registry=registry)
+        except Exception as exc:  # noqa: BLE001
+            shim = {"action": "error", "warnings": [f"刷新 CLI shim 异常：{exc}"]}
+        result["cli_shim"] = shim
+        warnings = [str(item) for item in (shim.get("warnings") or [])]
+        result["warnings"] = list(result.get("warnings") or []) + warnings
+        # b-1234：已装 Toxlib.app 的 Info.plist 版本跟随安装根 core/version.py；
+        # 旧版更新器不碰 .app，新版本启动时在这里补同步（Mac 上生效，其它平台无 plist 时跳过）。
+        try:
+            app_dir_raw = raw.get("app_dir")
+            plist_app_dir = app_dir_raw if isinstance(app_dir_raw, str) and app_dir_raw.strip() else "~/Applications"
+            plist_sync = sync_app_plist_version(
+                read_version_at(install), app_dir=plist_app_dir
+            )
+        except Exception as exc:  # noqa: BLE001
+            plist_sync = {"synced": False, "changed": False, "reason": "error", "error": str(exc)}
+        result["app_plist"] = plist_sync
+        if plist_sync.get("reason") in ("write-failed", "error"):
+            result["warnings"] = list(result.get("warnings") or []) + [
+                f"同步 Toxlib.app Info.plist 版本失败：{plist_sync.get('error') or plist_sync.get('reason')}"
+            ]
+        result["changed"] = bool(
+            result.get("pycache_cleared")
+            or shim.get("changed")
+            or (shim.get("path") or {}).get("changed")
+            or plist_sync.get("changed")
+        )
+        try:
+            append_update_log(
+                "startup",
+                "repair",
+                details={
+                    "skipped": None,
+                    "pycache_cleared": result["pycache_cleared"],
+                    "cli_shim_action": shim.get("action"),
+                    "cli_shim_changed": bool(shim.get("changed")),
+                    "app_plist": plist_sync,
+                    "warnings": result["warnings"],
+                },
+            )
+        except Exception:
+            pass
+        return result
+    except Exception as exc:  # noqa: BLE001 - 启动自愈失败不能阻断 CLI / UI
+        result["warnings"] = list(result.get("warnings") or []) + [
+            f"启动自愈失败：{exc}"
+        ]
+        result["skipped"] = "error"
+        try:
+            append_update_log("startup", "repair_failed", error=exc)
+        except Exception:
+            pass
+        return result
 
 
 # --------------------------------------------------------------------------- #
@@ -3564,11 +3961,15 @@ def _commit_applied_version(
             marked = mark_feedback_resolved(resolved_feedback_ids)["updated"]
         except Exception:  # noqa: BLE001 - 反馈标记失败不阻断更新
             marked = []
+    try:
+        plist_sync = sync_app_plist_version(str(version))
+    except Exception as exc:  # noqa: BLE001 - plist 同步失败不阻断更新
+        plist_sync = {"synced": False, "changed": False, "reason": "error", "error": str(exc)}
     append_update_log(
         log_phase,
         "state_committed",
         version=str(version),
-        details={"marked_feedback": len(marked)},
+        details={"marked_feedback": len(marked), "app_plist": plist_sync},
     )
     return marked
 
@@ -3694,6 +4095,16 @@ def _apply_update_in_place(
                 "deleted": len(delete_paths),
                 "deleted_paths": delete_paths[:50],
             },
+        )
+        # b-1220：清安装根源码根 __pycache__（发布 tar 固定 mtime 会让旧 pyc 命中
+        # 同字节数的新文件）；跳过 .venv/.python/r_portable/.toxlib-update。
+        emit("清理旧字节码缓存")
+        pycache_cleared = _clear_install_pycache(install)
+        append_update_log(
+            "apply",
+            "pycache_cleared",
+            version=version,
+            details={"cleared": pycache_cleared},
         )
         deps_updated = False
         pyproject_changed = (
@@ -3856,6 +4267,20 @@ def _apply_update_in_place(
             "project_copies": skill_sync.get("project_copies") or [],
         },
     )
+    # b-1220：更新提交后刷新用户 CLI shim（POSIX 软链 / Windows toxlib.cmd + PATH）；
+    # 失败只 warning，不拖垮已完成的更新。
+    cli_shim = _refresh_cli_shim(install)
+    append_update_log(
+        "apply",
+        "cli_shim",
+        version=version,
+        details={
+            "action": cli_shim.get("action"),
+            "changed": bool(cli_shim.get("changed")),
+            "shim": cli_shim.get("shim"),
+            "warnings": cli_shim.get("warnings") or [],
+        },
+    )
     append_update_log(
         "apply",
         "applied",
@@ -3868,6 +4293,8 @@ def _apply_update_in_place(
             "r_package_warnings": r_packages.get("warnings") or [],
             "skill_sync_changed": bool(skill_sync.get("changed")),
             "skill_sync_warnings": skill_sync.get("warnings") or [],
+            "pycache_cleared": pycache_cleared,
+            "cli_shim": cli_shim.get("action"),
             "manifest": str(manifest_path) if manifest_path else "",
         },
     )
@@ -3881,6 +4308,8 @@ def _apply_update_in_place(
         "migrated_layout": bool(migration.get("migrated")),
         "r_packages": r_packages,
         "skill_sync": skill_sync,
+        "pycache_cleared": pycache_cleared,
+        "cli_shim": cli_shim,
     }
 
 
@@ -3964,6 +4393,25 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
                 )
             except Exception as exc:  # noqa: BLE001 - 补包失败不能拖垮已完成的更新
                 r_packages = {"checked": False, "warnings": [f"R 包补装异常：{exc}"]}
+            # b-1220：legacy_swap 分支同样清安装根 __pycache__ 并刷新 CLI shim。
+            legacy_pycache_cleared = _clear_install_pycache(install)
+            append_update_log(
+                "finalize",
+                "pycache_cleared",
+                version=latest,
+                details={"cleared": legacy_pycache_cleared},
+            )
+            legacy_cli_shim = _refresh_cli_shim(install)
+            append_update_log(
+                "finalize",
+                "cli_shim",
+                version=latest,
+                details={
+                    "action": legacy_cli_shim.get("action"),
+                    "changed": bool(legacy_cli_shim.get("changed")),
+                    "warnings": legacy_cli_shim.get("warnings") or [],
+                },
+            )
             # b-1216：legacy_swap 分支同样刷新 skill 共享源（失败只 warning）。
             skill_sync = _sync_skill_after_update(
                 install, str(config.get("data_dir") or "") or None, str(latest)
@@ -3998,6 +4446,8 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
                 "deps_updated": False,
                 "r_packages": r_packages,
                 "skill_sync": skill_sync,
+                "pycache_cleared": legacy_pycache_cleared,
+                "cli_shim": legacy_cli_shim,
             }
         raise UpdateError(
             "E_UPDATE_STAGED",
@@ -4068,6 +4518,8 @@ def finalize_applied_update(config: dict[str, Any]) -> dict[str, Any]:
         "deps_updated": outcome.get("deps_updated", False),
         "r_packages": outcome.get("r_packages", {}),
         "skill_sync": outcome.get("skill_sync", {}),
+        "pycache_cleared": outcome.get("pycache_cleared", 0),
+        "cli_shim": outcome.get("cli_shim", {}),
     }
 
 
@@ -4936,6 +5388,8 @@ def _apply_staged_inner(
         "deps_updated": outcome.get("deps_updated", False),
         "r_packages": outcome.get("r_packages", {}),
         "skill_sync": outcome.get("skill_sync", {}),
+        "pycache_cleared": outcome.get("pycache_cleared", 0),
+        "cli_shim": outcome.get("cli_shim", {}),
     }
 
 
@@ -4999,6 +5453,69 @@ APP_BUNDLE_NAME = "Toxlib.app"
 #: 构建期间与换入时的同目录临时名（同卷 rename 才是原子的）。
 APP_BUNDLE_TEMP = ".Toxlib.app.new"
 APP_BUNDLE_BACKUP = ".Toxlib.app.bak"
+
+_APP_PLIST_VERSION_RE = re.compile(
+    r"(<key>\s*CFBundleShortVersionString\s*</key>\s*<string>)([^<]*)(</string>)"
+)
+
+
+def sync_app_plist_version(
+    version: Optional[str] = None, *, app_dir: Optional[str] = None
+) -> dict[str, Any]:
+    """把已装 ``Toxlib.app`` 的 ``Info.plist`` 版本同步到版本真源（b-1234）。
+
+    更新器只换源码头、不重建 .app；若首次安装写下旧版本号，Finder / 版本探测会一直
+    读到旧号。这里只改写 ``CFBundleShortVersionString`` 的值（不动其它键与二进制），
+    不重建 bundle；plist 不存在 / 字段缺失 / 写入失败都如实返回，不抛异常、不阻断更新。
+    """
+    config = load_config()
+    app_home = Path(_expand(app_dir or config.get("app_dir") or "~/Applications"))
+    plist = app_home / APP_BUNDLE_NAME / "Contents" / "Info.plist"
+    resolved = str(version or "").strip()
+    if not resolved:
+        install_raw = config.get("install_dir")
+        if isinstance(install_raw, str) and install_raw:
+            resolved = str(read_version_at(Path(_expand(install_raw))) or "").strip()
+        if not resolved:
+            resolved = str(config.get("version") or "").strip()
+    result: dict[str, Any] = {
+        "synced": False,
+        "changed": False,
+        "plist": str(plist),
+        "version": resolved,
+        "reason": "",
+    }
+    if not resolved:
+        result["reason"] = "no-version"
+        return result
+    try:
+        text = plist.read_text(encoding="utf-8")
+    except OSError:
+        result["reason"] = "missing"
+        return result
+    match = _APP_PLIST_VERSION_RE.search(text)
+    if not match:
+        result["reason"] = "no-version-key"
+        return result
+    previous = match.group(2)
+    if previous == resolved:
+        result["synced"] = True
+        result["reason"] = "up-to-date"
+        result["previous"] = previous
+        return result
+    try:
+        updated = _APP_PLIST_VERSION_RE.sub(
+            lambda m: m.group(1) + resolved + m.group(3), text, count=1
+        )
+        temp = plist.with_name(plist.name + ".tmp")
+        temp.write_text(updated, encoding="utf-8")
+        os.replace(temp, plist)
+    except OSError as exc:
+        result["reason"] = "write-failed"
+        result["error"] = str(exc)
+        return result
+    result.update(synced=True, changed=True, previous=previous, reason="updated")
+    return result
 
 
 def _find_swiftc() -> Optional[str]:

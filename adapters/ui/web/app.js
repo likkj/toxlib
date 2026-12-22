@@ -29,6 +29,7 @@ import { formatSolubility } from './solubility.mjs';
 import { configureServiceTransport, getService } from './services.mjs';
 import { emit } from './events.mjs';
 import { emitUiEvent, registerUiStateProvider } from './ui_host.mjs';
+import { collectBoardDraft } from './board_draft.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -6623,7 +6624,7 @@ registerUiStateProvider('app', () => {
         well_count: Array.isArray(group.wells) ? group.wells.length : null,
       }))
     : [];
-  return {
+  const chunk = {
     board: {
       project: state.project || null,
       exp: state.exp || null,
@@ -6653,6 +6654,10 @@ registerUiStateProvider('app', () => {
       reagentPlanStale: Boolean(state.reagentPlanStale),
     },
   };
+  // b-1234：板编辑器输入草稿只在板视图 / 相关弹层打开时采集；无控件时不写 drafts.board。
+  const boardDraft = typeof document !== 'undefined' ? collectBoardDraft(document) : null;
+  if (boardDraft) chunk.drafts = { board: boardDraft };
+  return chunk;
 });
 
 /* b-1092：把宿主传输注入前端服务层（内置 provider 经它调既有 HTTP 端点）。 */

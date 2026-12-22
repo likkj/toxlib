@@ -1321,7 +1321,7 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   min-width: 130px;
   min-height: 0;
   overflow-y: auto;
@@ -1334,8 +1334,8 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
   background: none;
   border: 1px solid transparent;
   border-radius: 6px;
-  padding: 6px 10px;
-  min-height: 28px;
+  padding: 3px 10px;
+  min-height: 24px;
   color: var(--fg);
 }
 .settings-tab.active { background: var(--bg); border-color: var(--line); font-weight: 600; }
@@ -2143,3 +2143,55 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
 .app-icon-crop-zoom-row input[type="range"] { flex: 1 1 auto; }
 .app-icon-crop-zoom-value { font-size: 12px; color: var(--muted); min-width: 42px; text-align: right; }
 .app-icon-crop-actions { margin-top: 8px; }
+
+/* 设置左栏：插件设置分组导航（b-1289）：核心插件 / 第三方插件 + 筛选框 + 仅插件名条目。 */
+.settings-plugin-nav-groups {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
+.settings-plugin-filter {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 1px;
+  padding: 1px 8px;
+  min-height: 22px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--fg);
+  font-size: 12px;
+}
+.settings-plugin-nav-group { display: flex; flex-direction: column; gap: 1px; }
+.settings-plugin-nav-group + .settings-plugin-nav-group {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
+.settings-plugin-nav-title {
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--muted);
+}
+.settings-plugin-tab {
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 2px 8px;
+  min-height: 24px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.settings-plugin-tab:hover { background: #eaeef2; }
+.settings-plugin-tab.active { background: var(--bg); border-color: var(--line); font-weight: 600; }
+.settings-plugin-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.settings-plugin-nav-empty { margin: 2px 8px; font-size: 12px; color: var(--muted); }
+.settings-plugin-pane { flex: 1 1 auto; min-width: 0; }
+.settings-plugin-pane-empty { margin: 0; color: var(--muted); }
+.settings-plugin-pane-error { margin: 0; }

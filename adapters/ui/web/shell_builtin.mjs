@@ -254,6 +254,14 @@ export const BUILTIN_MENU_ITEMS = [
   },
   /* 帮助 */
   {
+    id: 'help.onboarding',
+    menu: 'help',
+    action: 'tour-onboarding',
+    title: '新手指引…',
+    when: 'always',
+    order: 5,
+  },
+  {
     id: 'help.tour-help',
     menu: 'help',
     action: 'tour-help',

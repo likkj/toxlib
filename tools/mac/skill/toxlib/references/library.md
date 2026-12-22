@@ -110,4 +110,6 @@ toxlib rules list --json
 toxlib rules show RULE-ID --json
 ```
 
-只读条文参考，**不执行校验**；急性判据在 `acute check`（见 `references/exposure-acute.md`）。
+只读条文参考，**不执行校验**；`rules list` 的内置规则里**没有 TG 202 条目**，查
+`rules show tg_202` 会报 `E_USAGE`（规则不存在）。急性 TG 202 判据走 `acute check`
+（见 `references/exposure-acute.md`，返回参考判据 findings，不是标准原文）。

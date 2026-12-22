@@ -187,7 +187,8 @@ COMPOUND_EDITABLE_FIELDS = (
 #: ``background`` / ``rationale`` 结构化形态的四个子项（各自可选）。
 BACKGROUND_KEYS = ("problem", "objective", "hypothesis", "assessment_endpoints")
 
-_STUDY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+# b-1232：允许大写并保留原样大小写（示例 SAMPLE-PROJECT 等既有 ID 合规）。
+_STUDY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,63}$")
 _SOLUBILITY_UNITS = ("mg/mL", "mg/kg", "µg/mL", "mM", "µM", "%", "µL")
 
 
@@ -335,7 +336,7 @@ def apply_study_changes(study: "Study", changes: dict[str, Any]) -> list[str]:
             if not text:
                 raise ValueError("study_id 不能为空")
             if not _STUDY_ID_RE.match(text):
-                raise ValueError("study_id 需匹配 ^[a-z0-9][a-z0-9-]{2,63}$")
+                raise ValueError("study_id 需匹配 ^[A-Za-z0-9][A-Za-z0-9-]{2,63}$")
             study.study_id = text
         elif key == "period":
             _merge_period(study, value)

@@ -326,7 +326,7 @@ from . import settings as settings_store
 from . import app_icon as app_icon_store
 from .render_svg import render_plate_svg
 
-from core.version import TOOL_VERSION
+from core.version import TOOL_VERSION, TOOL_VERSION_NUMBER
 
 PROJECT_FILE = "study.toxproj"
 # 冻结感知：开发态为仓库根，PyInstaller onedir 下为 ``_MEIPASS``（``_internal/``）。
@@ -672,7 +672,9 @@ def _install_time_text() -> str:
 def _build_stamp() -> dict[str, str]:
     """界面版本戳：结构化数据 + 一条拼好的展示串。
 
-    - ``version``：版本号；
+    - ``version``：版本号（展示串，带 ``toxlib`` 前缀）；
+    - ``version_number``：纯版本号（``core.version.TOOL_VERSION_NUMBER``，b-1272），
+      门控按它比较，不受展示串前缀影响；
     - ``installed_at``：真实安装 / 更新时间戳（UTC ISO8601），没有则空串；
     - ``display``：给界面直接渲染的展示串（``<版本> · 安装 <本地时间>``，
       没有时间时就是版本号）。
@@ -685,6 +687,7 @@ def _build_stamp() -> dict[str, str]:
     return {
         "name": "toxlib",
         "version": TOOL_VERSION,
+        "version_number": TOOL_VERSION_NUMBER,
         "installed_at": installed_at,
         "display": display,
     }
@@ -708,6 +711,9 @@ UI_STATE_DEFAULTS: dict[str, Any] = {
     "recent_palette": [],
     # b-967：新手教程是否看过（每机器一次；与 web/shell.js 的 DEFAULT_UI_STATE 同名成对）
     "tutorial_seen": False,
+    # b-1272：新手指引已读版本列表（按机器记录，上限 10 条；门控以它为准，
+    # tutorial_seen 保留为兼容别名。与 web/shell.js 的 DEFAULT_UI_STATE 同名成对）
+    "tutorial_seen_versions": [],
     # b-1023 P4：关于页 Star 横幅是否被关闭（每机器一次，存 ui-state.json）。
     "about_star_dismissed": False,
 }
@@ -5015,7 +5021,7 @@ def _optional_int(value: Any) -> Optional[int]:
 
 
 def _derive_study_id(name: str) -> str:
-    """目录名 → 合法 study_id（`08` §2：``^[a-z0-9][a-z0-9-]{2,63}$``）。"""
+    """目录名 → 合法 study_id（`08` §2：``^[A-Za-z0-9][A-Za-z0-9-]{2,63}$``）。"""
     chars = [
         ch if (ch.isascii() and (ch.isalnum() or ch == "-")) else "-"
         for ch in name.lower()

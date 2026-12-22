@@ -255,6 +255,7 @@ function draftAreaOf(target) {
   if (target.closest('#records-form')) return 'records';
   if (target.closest('#analysis-dialog') || target.closest('#view-analysis')) return 'analysis';
   if (target.closest('#view-board')) return 'board';
+  if (target.closest('#group-info-dialog')) return 'board';
   if (target.closest('#right-panel')) return 'layout';
   return null;
 }

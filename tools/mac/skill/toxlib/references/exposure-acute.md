@@ -46,6 +46,9 @@ toxlib acute check --project P --exp EXP-1 --json
 ```
 
 - 对实验设计跑 **TG 202 参考判据**；**全部是 warning**，不阻断写入。
+- **TG 202 不在 `rules` 内置规则列表里**：`rules list` 查不到、`rules show tg_202` 会报 `E_USAGE`；
+  要拿 TG 202 判据（参考判据，不是标准原文）用 `acute check` 的 `findings`（如 `rule_id` / `source` /
+  `message`）。
 - 全局「默认不适用」规则集在设置 `acute.not_applicable_rules`
   （`toxlib settings set --set acute.not_applicable_rules='["..."]'`），`acute check` 会读它。
 - 返回 `findings`、`summary`、`overrides`（设计里的覆盖理由）。

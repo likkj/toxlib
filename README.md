@@ -4,7 +4,7 @@
 
 96 孔板与 7 列 CSV · 试剂与溶液 · 仪器读数与 qPCR · 统计、剂量反应与作图 · CLI 与 AI 助手协作 · 插件扩展
 
-当前版本 1.5.2 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
+当前版本 1.6.0 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
 
 [核心流程](#核心流程) · [核心能力](#核心能力) · [插件生态](#插件生态) · [快速开始](#快速开始) · [进阶使用](#进阶使用) · [技术栈](#技术栈) · [数据与限制](#数据与限制) · [文档与许可](#文档与许可)
 
@@ -120,7 +120,7 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 - `live-follow`（内置默认启用、可停用）：经只读 SSE `GET /api/plugins/live-follow/events` 亚秒级跟随同项目其他进程（CLI / AI）写入，自动刷新树 / 实验列表 / 右栏运行记录 / 当前视图；编辑态不被静默覆盖，只提示「外部有修改，点击重新载入」。
 - 任务进度：写命令与 `analysis run` 写 `.toxlocal/task-status/<task_id>.json`，右下角任务浮层显示运行中与最近完成 / 失败。
 - `ui-inspector`（内置默认启用、可停用）：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿实际值（`--window ID` / `--all`）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`），只落本机状态目录、显式触发、不自动上传。
-- 5 个内置插件：`demo-overview`（示例：概览附注与注册表示例）、`analysis-toolkit`（内置分析与 xlsx / prism / svg 导出）、`plot-toolkit`（箱线图 / 折线图）、`live-follow`、`ui-inspector`。
+- 7 个内置插件：`demo-overview`（示例：概览附注与注册表示例）、`analysis-toolkit`（内置分析与 xlsx / prism / svg 导出）、`plot-toolkit`（箱线图 / 折线图）、`live-follow`、`ui-inspector`、`agent-panel`（右侧栏 Agent 面板）、`notify-hub`（通知中心）。
 
 </td>
 </tr>
@@ -163,13 +163,15 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 
 ## 插件生态
 
-内置统计和界面不够时，可以用插件扩展分析后端、绘图与前端界面；软件自带 5 个插件，也能从 zip 安装自己的插件。
+内置统计和界面不够时，可以用插件扩展分析后端、绘图与前端界面；软件自带 7 个插件，也能从 zip 安装自己的插件。
 
 - **`demo-overview`** — 示例插件：概览附注与注册表示例。
 - **`analysis-toolkit`** — 内置分析与 xlsx / prism / svg 导出。
 - **`plot-toolkit`** — 箱线图 / 折线图。
 - **`live-follow`** — 只读实时跟随与任务进度，默认启用、可停用。
 - **`ui-inspector`** — 界面状态与截图，默认启用、可停用。
+- **`agent-panel`** — 右侧栏 Agent 面板：按项目与 Claude / Codex / dsh CLI 会话、环境探测与一键安装，默认启用、可停用。
+- **`notify-hub`** — 通知中心：注册 `notify.broker` 服务供其它插件投递本机通知，保留本地历史，默认启用、可停用。
 
 **管理与生命周期**：`plugin install <zip>` / `list` / `enable` / `disable` / `uninstall` / `restart` / `registrations` / `action`；安装、启用、停用与卸载写清单，重启进程后生效（`plugin restart` 触发重启）；用户插件在 `<state_home>/plugins/<id>/`，随包插件目录只读；manifest 严格校验，zip 限制文件数与体积、拒绝路径穿越与符号链接。
 
@@ -241,7 +243,7 @@ python -m adapters.cli analysis run --project demo --method describe --record re
 
 ### 设置与网络
 
-8 个页签——通用 / 快捷键 / 存储位置 / 依赖与环境 / 运行 / 网络 / 插件 / 关于；35 条命令注册表可改键、导入导出；存储位置迁移只复制不删除旧目录。本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板暂不实现。
+8 个页签——通用 / 快捷键 / 存储位置 / 依赖与环境 / 运行 / 网络 / 插件 / 关于；35 条命令注册表可改键、导入导出；存储位置迁移只复制不删除旧目录。本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供（默认启用、可停用）。
 
 > [!NOTE]
 > 实时跟随是单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突仍是 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。
@@ -295,7 +297,7 @@ toxlib 以 Python 实现、界面为原生前端，运行期第三方依赖只�
 | 实时跟随 | 单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突为 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。 |
 | UI 状态与截图 | 草稿值与截图可能含敏感信息，只落本地且必须显式命令触发；多窗口 front 是启发式，状态 TTL 15s；Windows 窗口匹配依赖标题含 `toxlib` 且窗口可见非最小化，DPI / 多屏 / 缩放组合未穷举；无头 render 只能还原磁盘态（不含未保存草稿与打开中的对话框）；macOS `screencapture` 路径未实机核验。 |
 | 安装与平台 | 重建应用仅 macOS GUI 提供；Mac 原生文件选择面板 / 安装流程 / R 包实机运行未手测；首次安装的安装器下载、DOI 校验与插件自身网络请求不读取「设置 → 网络」里的代理。 |
-| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板暂不实现。 |
+| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh CLI（真实 CLI 登录会话未纳入自动化验证）。 |
 
 > [!TIP]
 > 换机或备份时可用 `project export` / `import` 迁出 / 迁入项目包（可挑成员、映射 ID、处理冲突）；项目数据与私有状态都留在本机，不会自动上传。

@@ -1069,6 +1069,26 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
 - 边界：不升版本（四处真源仍 1.5.1，1.5.2 留发布批）、不发布、不重建/替换 1.5.1 资产、
   不碰公开仓/线上桥/实装/HOME/端口；不新增依赖；仅本地 commit。
 
+### 18.5 更新后清理字节码缓存与 CLI shim 刷新（b-1220）
+
+- 原地更新（`_apply_update_in_place` 与 `finalize_applied_update` legacy_swap 分支）提交
+  后清安装根源码根 `__pycache__`（跳过 `.venv` / `.python` / `r_portable` /
+  `.toxlib-update`，返回 `pycache_cleared` 仅信息性），并刷新用户 CLI shim：Windows 维护
+  自有 `%USERPROFILE%\.local\bin\toxlib.cmd`（带 `rem toxlib cli shim` 标记、指向
+  `<安装根>\.venv\Scripts\toxlib.exe`）——缺失创建、内容不同原子刷新、非自有文件保留
+  不覆盖，且幂等追加 `%USERPROFILE%\.local\bin` 到 HKCU Path（不覆盖已有值、失败只
+  warning）；`.venv\Scripts\toxlib.exe` 不存在时跳过。
+- `_copy_file_atomic` 由 `copystat` 改为 `copymode`：保留可执行位，不把发布 tar 的固定
+  mtime（946684800）复制到安装根（防御纵深：旧 pyc 不再命中同字节数新文件）。
+- 启动自愈 `repair_install_on_startup()`：无 `installer.json` / 开发态（运行根 ≠ 安装根）
+  跳过；只清安装根 `__pycache__` + 刷新自有 CLI shim；失败不阻断。UI / CLI 入口在重型
+  模块 import 之前调用（覆盖 Mac 1.5.x→1.6.0 旧进程执行首跳场景；Windows helper 跑新
+  暂存代码则直接受益于原地更新路径）。
+- 测试：`tests/updater/test_cli_shim_pycache_b1220.py`（固定 mtime tar 复现、`.venv` /
+  `r_portable` 缓存保留、POSIX shim 五种状态、Windows cmd 刷新 + 假注册表 PATH 幂等、
+  启动自愈生效与开发态跳过、legacy_swap 分支清 pycache）。不升版本（仍 1.5.2），
+  安装器未改，未打包 / 发布。
+
 ## 变更日志
 
 - **2026-12-21 · v1.22（b-1218）**：发布号 1.5.1 → 1.5.2 同步（`INSTALLER_VERSION` 与四处
@@ -1125,6 +1145,12 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   取消、skill 非核心失败区分、GUI 弹窗/drain/关窗取消/非阻塞扫描）、依赖扫描选择对齐
   （dependency_probe 共享纯函数与 provider 接口、三态选择、预填、去重分组、偏好持久化、
   设置页共用）；新增/更新测试与隔离 `--yes` 端到端；发布号仍 1.5.0。
+- **2026-12-21 · v1.23（b-1220）**：更新后清安装根 `__pycache__`（`_clear_install_pycache`）、
+  `_copy_file_atomic` 改 `copymode`、新增 `_refresh_cli_shim`（Windows 自有 `toxlib.cmd`
+  创建/刷新 + 幂等 HKCU Path，POSIX 软链）与启动自愈 `repair_install_on_startup()`（UI/CLI
+  入口重型 import 前调用）；新增 `tests/updater/test_cli_shim_pycache_b1220.py`。为什么：
+  发布 tar 固定 mtime 会让同字节数改动命中旧 pyc，且 `toxlib.cmd` 只在安装器维护。影响面：
+  仅更新器与启动入口（不改 tools/、不升版本、不打包 / 发布）。
 - **2026-12-19 · v1.14（b-1187）**：发布号维持 1.5.0；新增插件 `live-follow` / `ui-inspector`
   与 Windows 窗口截图实现（PowerShell System.Drawing + user32 PrintWindow/DWM，DPI-aware），安装
   器 / 下载器逻辑未改；发布准备仍暂缓。影响面：docs 29。

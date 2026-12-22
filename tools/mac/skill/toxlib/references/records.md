@@ -48,7 +48,8 @@ toxlib record revise --project P REC-1 --summary "改正取样量" --timepoint 2
 ```
 
 - `record list` 的 `--exp` 必填，取值是实验 id 或 `all`；默认只列**当前版本**，
-  修订过的旧版本要加 `--history`。
+  修订过的旧版本要加 `--history`。漏写 `--exp` 会得到 argparse 的 `E_USAGE`（`the following
+  arguments are required: --exp`，无 hint），先补上再重试。
 - `record show` 支持当前版本与历史版本 id；`--preview` 只回长表首部，省 token。
 - `record export` **必须给 `--out`**（`.xlsx`）；按指标分 sheet；目标已存在加 `--force`。
 - `record revise`：**只增不改**。没显式给的字段沿用旧版本（含 `--timepoint` / `--notes`）；

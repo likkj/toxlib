@@ -33,7 +33,7 @@
       "type": "acute_toxicity",
       "file": "experiments/exp-acute-01.toxj",
       "title": "急性经口毒性",
-      "latest_run_id": "2026-12-03T06-31-05Z-exp-acute-01-a3f9"
+      "latest_run_id": "2026-12-03T06-31-05Z-exp-acute-01-a3f9c1"
     }
   ],
   "reagents": ["STOCK-DRUGX-1"],
@@ -45,5 +45,5 @@
       "added_at": "2026-11-19T18:02:00+08:00"
     }
   ],
-  "latest_run_id": "2026-12-03T06-31-05Z-exp-acute-01-a3f9"
+  "latest_run_id": "2026-12-03T06-31-05Z-exp-acute-01-a3f9c1"
 }

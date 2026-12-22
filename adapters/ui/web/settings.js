@@ -11,6 +11,16 @@ import * as iconCrop from './icon_crop.mjs';
 import { downloadPluginGuide } from './plugin_guide.mjs';
 import { openTourCatalog } from './tour.mjs';
 import { OPEN_SOURCE_REFS } from './open_source_refs.mjs';
+import {
+  hasSettingsPanel,
+  registeredSettingsPanels,
+  settingsPanelSource,
+} from './settings_registry.mjs';
+import { withFrontendSource } from './frontend_source.mjs';
+import { getUiState } from './ui_host.mjs';
+import { navigate, readOnlyState } from './slot_host.mjs';
+import { serviceContext, serviceContextFor } from './services.mjs';
+import { eventContext, eventContextFor } from './events.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -37,6 +47,7 @@ export const panel = {
   onSaved: null,
   inited: false,
   pluginRestarting: false,
+  pluginSettingsSelected: null,
 };
 
 /* ---------------- 文案 ---------------- */
@@ -124,6 +135,7 @@ export async function ensureLoaded() {
 }
 
 async function save() {
+  if (isPluginSettingsTab(panel.tab)) return;
   const conflicts = conflictList();
   if (conflicts.length) {
     status(app.msg('settings.l121_0', { message: conflicts[0].message }), true);
@@ -305,6 +317,23 @@ function onRecordKey(event) {
 
 /* ---------------- 渲染 ---------------- */
 export function render() {
+  if (isPluginSettingsTab(panel.tab)) {
+    const target = pluginSettingsPanelId(panel.tab);
+    const visible = visiblePluginSettingsEntries().some((entry) => entry.desc.id === target);
+    if (visible) {
+      panel.pluginSettingsSelected = target;
+    } else {
+      releasePluginSettings();
+      const next = firstVisiblePluginSettingsPanel();
+      if (next) {
+        panel.tab = pluginSettingsTabId(next.id);
+        panel.pluginSettingsSelected = next.id;
+      } else {
+        panel.tab = 'plugins';
+        panel.pluginSettingsSelected = null;
+      }
+    }
+  }
   document.querySelectorAll('.settings-tab').forEach((tab) => {
     const active = tab.dataset.settingsTab === panel.tab;
     tab.classList.toggle('active', active);
@@ -312,8 +341,11 @@ export function render() {
   });
   const saveButton = $('settings-save');
   if (saveButton) saveButton.disabled = conflictList().length > 0;
+  syncSettingsActionsRow();
+  renderPluginSettingsNav();
   const body = $('settings-body');
   if (!body) return;
+  if (!isPluginSettingsTab(panel.tab)) clearPluginSettingsView();
   body.innerHTML = '';
   if (panel.tab === 'general') renderGeneral(body);
   else if (panel.tab === 'shortcuts') renderShortcuts(body);
@@ -322,6 +354,7 @@ export function render() {
   else if (panel.tab === 'run') renderRun(body);
   else if (panel.tab === 'network') renderNetwork(body);
   else if (panel.tab === 'plugins') renderPlugins(body);
+  else if (isPluginSettingsTab(panel.tab)) renderPluginSettingsTab(body);
   else if (panel.tab === 'about') renderAbout(body);
 }
 
@@ -2257,7 +2290,7 @@ function renderUpdate(body) {
  * 做全量指纹，不能轮询）。重启后只探 /api/health。 */
 let pluginPanel = null;
 
-function renderPlugins(body) {
+function renderPlugins(body, preloadedRecords = null) {
   /* b-610：插件页的规范入口。与「参考」栏下载同一个端点，不复制文件。 */
   const guide = el('div', { className: 'row' });
   const guideButton = el('button', {
@@ -2296,25 +2329,357 @@ function renderPlugins(body) {
   const wrap = el('div', { id: 'settings-plugins' });
   body.appendChild(wrap);
   pluginPanel = wrap;
-  refreshPlugins();
+  if (Array.isArray(preloadedRecords)) {
+    drawPlugins(wrap, preloadedRecords);
+  } else {
+    refreshPlugins();
+  }
 }
 
-async function refreshPlugins() {
+/* ---------------- 插件设置（b-1236 / b-1289） ----------------
+ * 设置页左栏的分组导航（核心插件 / 第三方插件 + 筛选框）与右栏自渲染面板：
+ * 左侧条目只显示插件名（来自 /api/plugins 的 name，缺失回落 plugin_id；标题放
+ * title / aria-label）；右侧由选中面板自渲染。分类来自注册表来源 + 最近一次
+ * /api/plugins 快照的 source（builtin=核心，user/未知/agent-panel 占位=第三方）。
+ * 禁用 / manifest 错误 / 卸载后的插件面板不出现在左栏、不可进入；当前 plugin:*
+ * 面板失效时清理并回退到其余可见面板中 order 最前者，否则回退「插件」管理页签。
+ * 不新增静态 DOM id（只用 class / data 属性，DOM 基线零漂移）；不改 8 个顶部页签。 */
+const PLUGIN_SETTINGS_TAB_PREFIX = 'plugin:';
+const PLUGIN_SETTINGS_GROUPS = ['core', 'third-party'];
+let pluginSettingsPaneBox = null;
+let pluginSettingsCleanups = [];
+let pluginSettingsActiveKey = null;
+let pluginSettingsFilter = '';
+
+function isPluginSettingsTab(tab) {
+  return typeof tab === 'string' && tab.startsWith(PLUGIN_SETTINGS_TAB_PREFIX);
+}
+
+function pluginSettingsPanelId(tab) {
+  return isPluginSettingsTab(tab) ? tab.slice(PLUGIN_SETTINGS_TAB_PREFIX.length) : '';
+}
+
+function pluginSettingsTabId(panelId) {
+  return `${PLUGIN_SETTINGS_TAB_PREFIX}${panelId}`;
+}
+
+function pluginSettingsLabel(desc) {
+  if (desc.titleCode) {
+    const entry = app.state.labels[desc.titleCode];
+    if (entry && entry.zh) return entry.zh;
+  }
+  return String(desc.title || desc.id);
+}
+
+function pluginSettingsPluginId(desc) {
+  const source = settingsPanelSource(desc.id) || '';
+  return source === 'builtin' || source === 'host' ? '' : source;
+}
+
+function pluginSettingsGroup(desc) {
+  const pluginId = pluginSettingsPluginId(desc);
+  if (!pluginId) return 'core';
+  /* 用户拍板（b-1287）：agent-panel 归「第三方插件」占位。 */
+  if (pluginId === 'agent-panel') return 'third-party';
+  return pluginManager.pluginSourceOf(pluginId) === 'builtin' ? 'core' : 'third-party';
+}
+
+function pluginSettingsEntry(desc) {
+  const pluginId = pluginSettingsPluginId(desc);
+  const pluginName = pluginId ? pluginManager.pluginNameOf(pluginId) : '';
+  return {
+    desc,
+    pluginId,
+    group: pluginSettingsGroup(desc),
+    name: pluginName || pluginId || pluginSettingsLabel(desc),
+    title: pluginSettingsLabel(desc),
+  };
+}
+
+function pluginSettingsEntryVisible(entry) {
+  if (!entry.pluginId) return true;
+  return pluginManager.pluginEnabledOf(entry.pluginId);
+}
+
+function visiblePluginSettingsEntries() {
+  return registeredSettingsPanels()
+    .map(pluginSettingsEntry)
+    .filter(pluginSettingsEntryVisible);
+}
+
+function firstVisiblePluginSettingsPanel() {
+  const entries = visiblePluginSettingsEntries();
+  return entries.length ? entries[0].desc : null;
+}
+
+function warnPluginSettingsError(target, phase, error) {
+  const message = error && error.message ? error.message : String(error);
+  if (typeof console !== 'undefined' && console.warn) {
+    console.warn(`[settings] ${target} ${phase} 失败：${message}`);
+  }
+}
+
+function releasePluginSettings() {
+  const cleanups = pluginSettingsCleanups;
+  pluginSettingsCleanups = [];
+  const key = pluginSettingsActiveKey;
+  pluginSettingsActiveKey = null;
+  for (let index = cleanups.length - 1; index >= 0; index -= 1) {
+    try {
+      cleanups[index]();
+    } catch (error) {
+      warnPluginSettingsError(key || '?', 'cleanup', error);
+    }
+  }
+}
+
+function clearPluginSettingsView() {
+  releasePluginSettings();
+  pluginSettingsPaneBox = null;
+}
+
+function syncSettingsActionsRow() {
+  const actions = typeof document.querySelector === 'function'
+    ? document.querySelector('.settings-actions')
+    : null;
+  if (!actions) return;
+  actions.hidden = isPluginSettingsTab(panel.tab);
+}
+
+function selectedPluginSettingsPanel() {
+  const entries = visiblePluginSettingsEntries();
+  if (!entries.length) {
+    panel.pluginSettingsSelected = null;
+    return null;
+  }
+  const tabId = isPluginSettingsTab(panel.tab) ? pluginSettingsPanelId(panel.tab) : '';
+  const desired = tabId || panel.pluginSettingsSelected || '';
+  const match = entries.find((entry) => entry.desc.id === desired);
+  if (match) {
+    panel.pluginSettingsSelected = match.desc.id;
+    return match.desc;
+  }
+  panel.pluginSettingsSelected = entries[0].desc.id;
+  return entries[0].desc;
+}
+
+function renderPluginSettingsNavEntries(container) {
+  Array.from(container.children || []).forEach((node) => {
+    if (node && node.classList && node.classList.contains('settings-plugin-filter')) return;
+    container.removeChild(node);
+  });
+  const entries = visiblePluginSettingsEntries();
+  const needle = pluginSettingsFilter.trim().toLowerCase();
+  const filteredEntries = needle
+    ? entries.filter((entry) => `${entry.name} ${entry.title}`.toLowerCase().includes(needle))
+    : entries;
+  let count = 0;
+  PLUGIN_SETTINGS_GROUPS.forEach((groupKey) => {
+    const groupEntries = filteredEntries.filter((entry) => entry.group === groupKey);
+    if (!groupEntries.length) return;
+    const group = el('div', { className: 'settings-plugin-nav-group' });
+    group.dataset.pluginGroup = groupKey;
+    const title = el('div', {
+      className: 'settings-plugin-nav-title',
+      textContent: app.msg(groupKey === 'core' ? 'settings.plugins.group.core' : 'settings.plugins.group.third_party'),
+    });
+    title.setAttribute('role', 'presentation');
+    group.appendChild(title);
+    groupEntries.forEach((entry) => {
+      const active = panel.tab === pluginSettingsTabId(entry.desc.id);
+      const button = el('button', {
+        type: 'button',
+        className: `settings-plugin-tab${active ? ' active' : ''}`,
+        textContent: entry.name,
+        title: entry.title,
+      });
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+      button.setAttribute('aria-label', entry.title);
+      button.dataset.settingsPanelId = entry.desc.id;
+      button.dataset.pluginId = entry.pluginId || settingsPanelSource(entry.desc.id) || '';
+      button.addEventListener('click', () => selectPluginSettingsPanel(entry.desc.id));
+      group.appendChild(button);
+      count += 1;
+    });
+    container.appendChild(group);
+  });
+  if (needle && count === 0) {
+    container.appendChild(el('p', {
+      className: 'hint settings-plugin-nav-empty',
+      textContent: app.msg('settings.plugins.no_match'),
+    }));
+  }
+}
+
+function renderPluginSettingsNav() {
+  const nav = $('settings-tabs');
+  if (!nav) return;
+  Array.from(nav.querySelectorAll ? nav.querySelectorAll('.settings-plugin-nav-groups') : [])
+    .forEach((node) => node.remove());
+  const groups = el('div', { className: 'settings-plugin-nav-groups' });
+  const filter = el('input', {
+    type: 'search',
+    className: 'settings-plugin-filter',
+    placeholder: '筛选插件…',
+    value: pluginSettingsFilter,
+  });
+  filter.setAttribute('aria-label', app.msg('settings.plugins.list_label'));
+  filter.addEventListener('input', () => {
+    pluginSettingsFilter = filter.value;
+    renderPluginSettingsNavEntries(groups);
+  });
+  groups.appendChild(filter);
+  nav.appendChild(groups);
+  renderPluginSettingsNavEntries(groups);
+}
+
+function selectPluginSettingsPanel(target) {
+  if (!target || !hasSettingsPanel(target)) return;
+  const entry = visiblePluginSettingsEntries().find((item) => item.desc.id === target);
+  if (!entry) return;
+  const tab = pluginSettingsTabId(target);
+  if (panel.tab === tab) {
+    panel.pluginSettingsSelected = target;
+    return;
+  }
+  panel.pluginSettingsSelected = target;
+  setTab(tab);
+}
+
+function renderPluginSettingsPane() {
+  const pane = pluginSettingsPaneBox;
+  if (!pane) return;
+  releasePluginSettings();
+  pane.innerHTML = '';
+  pane.removeAttribute('data-settings-panel-active');
+  const desc = selectedPluginSettingsPanel();
+  if (!desc) {
+    pane.dataset.settingsPanelState = 'empty';
+    pane.appendChild(el('p', {
+      className: 'hint settings-plugin-pane-empty settings-plugin-settings-empty',
+      textContent: app.msg('settings.plugins.empty'),
+    }));
+    return;
+  }
+  const source = settingsPanelSource(desc.id) || '';
+  pane.dataset.settingsPanelState = 'ready';
+  pane.dataset.settingsPanelActive = desc.id;
+  pluginSettingsActiveKey = desc.id;
+  const rerender = () => {
+    if (pluginSettingsPaneBox === pane) renderPluginSettingsPane();
+  };
+  const ctx = Object.freeze({
+    pluginId: source,
+    panelId: desc.id,
+    id: desc.id,
+    panel: desc,
+    host: pane,
+    container: pane,
+    term,
+    msg: app.msg,
+    api: app.api,
+    navigate,
+    state: readOnlyState(),
+    getUiState,
+    services: source ? serviceContextFor(source) : serviceContext,
+    events: source ? eventContextFor(source) : eventContext,
+    rerender,
+    refresh: rerender,
+  });
+  try {
+    const output = withFrontendSource(source, () => desc.render(ctx));
+    if (typeof output === 'string') {
+      pane.innerHTML = output;
+    } else if (output && typeof output === 'object' && typeof pane.appendChild === 'function') {
+      pane.innerHTML = '';
+      pane.appendChild(output);
+    }
+    if (typeof desc.cleanup === 'function') {
+      const descriptorCleanup = desc.cleanup;
+      pluginSettingsCleanups.push(() => withFrontendSource(source, () => descriptorCleanup(ctx)));
+    }
+    if (typeof desc.mounted === 'function') {
+      const maybeCleanup = withFrontendSource(source, () => desc.mounted(pane, ctx));
+      if (typeof maybeCleanup === 'function') pluginSettingsCleanups.push(maybeCleanup);
+    }
+  } catch (error) {
+    warnPluginSettingsError(desc.id, 'render', error);
+    pane.dataset.settingsPanelState = 'error';
+    pane.innerHTML = '';
+    pane.appendChild(el('p', {
+      className: 'hint error settings-plugin-pane-error settings-plugin-settings-error',
+      textContent: app.msg('settings.plugins.render_failed', {
+        message: (error && error.message) || String(error),
+      }),
+    }));
+  }
+}
+
+function renderPluginSettingsTab(body) {
+  const pane = el('div', { className: 'settings-plugin-pane' });
+  pane.setAttribute('role', 'tabpanel');
+  body.appendChild(pane);
+  pluginSettingsPaneBox = pane;
+  renderPluginSettingsPane();
+}
+
+/* 启停 / 安装 / 卸载后的刷新：快照已更新，重建左栏并让当前 plugin:* 页签清理 /
+ * 回退；仍合法则重画当前面板。其他静态页签只刷新左栏与操作行可见性。 */
+function refreshPluginSettingsView(records) {
+  let fellBackToPlugins = false;
+  if (isPluginSettingsTab(panel.tab)) {
+    const target = pluginSettingsPanelId(panel.tab);
+    const visible = visiblePluginSettingsEntries().some((entry) => entry.desc.id === target);
+    if (visible) {
+      panel.pluginSettingsSelected = target;
+    } else {
+      releasePluginSettings();
+      const next = firstVisiblePluginSettingsPanel();
+      if (next) {
+        panel.tab = pluginSettingsTabId(next.id);
+        panel.pluginSettingsSelected = next.id;
+      } else {
+        panel.tab = 'plugins';
+        panel.pluginSettingsSelected = null;
+        fellBackToPlugins = true;
+      }
+    }
+  }
+  renderPluginSettingsNav();
+  syncSettingsActionsRow();
+  if (fellBackToPlugins) {
+    clearPluginSettingsView();
+    const body = $('settings-body');
+    if (body) {
+      body.innerHTML = '';
+      renderPlugins(body, records);
+    }
+    return;
+  }
+  if (isPluginSettingsTab(panel.tab)) render();
+}
+
+async function refreshPlugins({ refreshSettings = true } = {}) {
   const wrap = pluginPanel;
-  if (!wrap) return;
-  wrap.innerHTML = '';
-  wrap.appendChild(el('p', { className: 'hint', textContent: app.msg('settings.l927_0') }));
+  if (wrap) {
+    wrap.innerHTML = '';
+    wrap.appendChild(el('p', { className: 'hint', textContent: app.msg('settings.l927_0') }));
+  }
   let records = [];
   try {
     records = await pluginManager.loadPlugins(app.api);
   } catch (err) {
     app.handleError(err);
-    wrap.innerHTML = '';
-    wrap.appendChild(el('p', { className: 'hint', textContent: app.term('settings.l934_0') }));
+    if (wrap && pluginPanel === wrap) {
+      wrap.innerHTML = '';
+      wrap.appendChild(el('p', { className: 'hint', textContent: app.term('settings.l934_0') }));
+    }
     return;
   }
-  if (pluginPanel !== wrap) return; // 已切到别的页签
-  drawPlugins(wrap, records);
+  pluginManager.rememberPluginRecords(records);
+  if (wrap && pluginPanel === wrap) drawPlugins(wrap, records);
+  if (refreshSettings) refreshPluginSettingsView(records);
 }
 
 function drawPlugins(wrap, records) {
@@ -2631,6 +2996,7 @@ function setTab(tab) {
 }
 
 function resetTab() {
+  if (isPluginSettingsTab(panel.tab)) return;
   if (panel.tab === 'shortcuts') {
     panel.overrides = {};
     panel.draft.keybindings = {};
@@ -2657,6 +3023,7 @@ function resetTab() {
 }
 
 function cancel() {
+  if (isPluginSettingsTab(panel.tab)) return;
   panel.recording = null;
   panel.dirty = false;
   refresh();

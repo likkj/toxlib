@@ -162,10 +162,17 @@ CLI 写命令（含 `analysis run`）会在项目内 `.toxlocal/task-status/` �
 - `toxlib ui state` / `toxlib ui screenshot` 报 `E_PLUGIN`：`ui-inspector` 插件未启用或未加载；
   `toxlib plugin enable ui-inspector` 后重启界面 / 进程再试；内置 `live-follow` / `ui-inspector`
   默认启用，可在设置 → 插件停用。
+- `ui state` 返回 `ok: true`、`window_count: 0`、`front: null`（退出码 0）不是报错：GUI 未开、窗口
+  最小化 / 隐藏、刚启动还没到首次心跳（4s）或超过 15s TTL。先把窗口恢复可见并停留 >4s 再读，别反复
+  试 `--window`。
 - `ui state --window ID` 报 `E_WINDOW_NOT_FOUND`：该窗口未上报或已超过 15s TTL；保持界面打开稍等
   心跳（4s）或省略 `--window` 读当前 front（`focused && visible && updated_at` 最新）。
 - `ui screenshot` 报 `E_OUTPUT_DIR_NOT_FOUND`：`--out` 的父目录必须已存在（工具不自动创建）；
   `E_BROWSER_UNAVAILABLE`：`--method render` 找不到 Chrome / Edge（设 `TOXLIB_BROWSER` 或用
-  `--method window`）；`E_WINDOW_NOT_FOUND`：没有标题含 `toxlib` 的可见非最小化窗口；
-  `E_CAPTURE_DENIED`：桌面会话 / 屏幕录制权限不足（Mac 路径未实机核）；`E_SCREENSHOT_FAILED`：
-  其它失败。草稿实际值与截图只落本地 / 显式 `--out`，不自动上传。
+  `--method window`；Mac 只认 `/Applications` 的 Chrome / Edge，只有 Safari 时这是预期失败）；
+  `E_WINDOW_NOT_FOUND`：没有属于 toxlib 自身进程（python / pythonw / python3 / toxlib）、标题含
+  `toxlib` 的可见非最小化窗口（最小化窗口会被跳过，先把窗口恢复可见；标题含 toxlib 的浏览器 / 编辑器
+  不会入选）；`E_CAPTURE_DENIED`：桌面会话不足，或 Mac 未给 System Events 辅助功能 / 屏幕录制权限；
+  `E_SCREENSHOT_FAILED`：其它失败（含 render 轮询超时未产出文件）。render 默认读设置端口 8765，不跟随
+  启动参数 `--port`，实际端口不同时必须传 `--url <协议>://localhost:<实际端口>/`。草稿实际值与截图只落
+  本地 / 显式 `--out`，不自动上传；Mac 上截图两路失败可预期，降级为只读 `ui state`。

@@ -48,21 +48,46 @@ toxlib plugin action        ACTION_ID --value '{"x":1}' --json
 toxlib ui state --json
 toxlib ui state --window WINDOW_ID --json
 toxlib ui state --all --json
-toxlib ui screenshot --out /tmp/shot.png --json
-toxlib ui screenshot --out /tmp/shot.png --method render --json
+toxlib ui screenshot --out <已有目录>/shot.png --json
+toxlib ui screenshot --out <已有目录>/shot.png --method render --url <协议>://localhost:<端口>/ --json
+toxlib ui screenshot --out <已有目录>/shot.png --method window --window WINDOW_ID --json
 toxlib plugin action ui-inspector.state --value '{"op":"state"}' --json
-toxlib plugin action ui-inspector.screenshot --value '{"op":"screenshot","out":"/tmp/shot.png","method":"window"}' --json
+toxlib plugin action ui-inspector.screenshot --value '{"op":"screenshot","out":"<已有目录>/shot.png","method":"window"}' --json
 ```
 
-- `ui state`：读本机多窗口 UI 状态（活动视图 / 标签、选中实验 / 板 / 选区、对话框、布局、窗口焦点
-  可见性与未保存草稿实际值）；返回 `windows[]` / `selected_window_id`（focused && visible 且最新）
-  / `front` / `ttl_seconds`；状态只落 `<state_home>/plugin-state/ui-inspector/windows.json`（15s TTL），
-  草稿值仅本地、不上传。`--window ID` 缺失报 `E_WINDOW_NOT_FOUND`。
+- `ui state`：读本机多窗口 UI 状态。`front.state` 字段：`project` / `exp` / `plate` / `activeView` /
+  `tabs` / `tree` / `selection`（`plateId` / `wells` / `count` / `anchor` / `focusWell`）/ `dialogs` /
+  `overlays` / `editing`（含 `board`）/ `layout` / `board`（`board.plates` 含全部板 `id`/`name`/`linked`，
+  可直接省掉一次 `plate list`；`board.groups` 含 `id`/`alias`/`type`/`role`/`replicate_count`/`bio`/`tech`/
+  `well_count`）/ `records` / `analysis` / `drafts` / `boardState` / `window`。返回 `windows[]` /
+  `selected_window_id`（focused && visible 且最新）/ `front` / `ttl_seconds` / `window_count`；状态只落
+  `<state_home>/plugin-state/ui-inspector/windows.json`（15s TTL，前端 4s 心跳），草稿值仅本地、不上传。
+  - **空窗语义**：`window_count: 0`、`front: null` 且 `ok: true` / 退出码 0 是正常态——GUI 未开、窗口最小化 /
+    隐藏、刚启动还没到首次心跳或超过 15s TTL。先看 `window_count` / `front`，把窗口恢复可见并停留 >4s 再读，
+    不要反复试 `--window`。`--window ID` 缺失或过期报 `E_WINDOW_NOT_FOUND`。
+  - **drafts 范围**：`drafts` 含 `project`（项目信息表单）/ `design`（设计页）/ `analysis`（分析方法与参数）/
+    `board`（板编辑器输入：`#group-name` 组别前缀、`#group-bio`、`#group-tech`、复制别名
+    `#copy-alias-input`、逐位统一编辑 `.segment-input`（`index`/`value`/`readOnly`）；仅在板视图激活或相关
+    弹层打开时出现）。记录表单草稿在 `state.records.draft`（`formOpen` 为真时有值）。不采集无关大字段。
 - `ui screenshot`：显式触发截图；`--out` **必填**且父目录必须已存在（不自动创建，缺报
-  `E_OUTPUT_DIR_NOT_FOUND`）；`--method auto|window|render`（Windows OS 窗口实测；无头 Chrome/Edge
-  重渲染不含未保存草稿；Mac `screencapture` 路径未实机核）；只截 toxlib 自身窗口；临时文件清理；
-  错误码 `E_WINDOW_NOT_FOUND` / `E_CAPTURE_DENIED` / `E_BROWSER_UNAVAILABLE` /
-  `E_SCREENSHOT_FAILED`。`--out` 由薄包装放进插件 payload（宿主不转发顶层 `--out`）。
+  `E_OUTPUT_DIR_NOT_FOUND`）；`--method auto|window|render`；`--window <id|标题串>`（`--method window`：
+  可传 `ui state` 的 `window_id` 或含 `toxlib` 的标题串；省略按 toxlib 窗口匹配）；`--url URL`
+  （`--method render` 打开的页面；默认读设置里的服务端口 8765，**不跟随启动参数 `--port`**——实际端口不是
+  8765 时必须显式传 `--url <协议>://localhost:<实际端口>/`）。临时文件与浏览器 profile 在 `finally` 清理；
+  错误码 `E_WINDOW_NOT_FOUND` / `E_CAPTURE_DENIED` / `E_BROWSER_UNAVAILABLE` / `E_SCREENSHOT_FAILED` /
+  `E_OUTPUT_DIR_NOT_FOUND` / `E_USAGE`。`--out` 由薄包装放进插件 payload（宿主不转发顶层 `--out`）。
+  - `window`（Windows）：按窗口标题含 `toxlib` **且属于 toxlib 自身进程（python / pythonw / python3 /
+    toxlib）** 选取；浏览器 / 编辑器等其它进程的窗口即使标题含 `toxlib` 也不会入选；最小化窗口跳过；多个
+    toxlib 窗口时优先精确标题、前台、面积最大。仍建议先 `ui state` 确认窗口可见并用 `--window <window_id>`
+    指定；最小化窗口先恢复。没有可见候选报 `E_WINDOW_NOT_FOUND`。
+  - `render`：本机 Chrome / Edge 无头重渲染，**不含未保存草稿与打开中的对话框**；输出文件会轮询等待异步
+    落盘（Windows Edge 启动器会先返回），超时或未产出报 `E_SCREENSHOT_FAILED`。`--out` 的父目录必须已存在
+    （Windows 不要写 `/tmp/...` 这类当前盘根路径，先用已存在的目录）。
+  - Mac 预期：`render` 只认 `/Applications` 下的 Chrome / Edge，未装时报 `E_BROWSER_UNAVAILABLE`；`window`
+    走 System Events + `screencapture`，需要辅助功能 / 屏幕录制权限，否则 `E_CAPTURE_DENIED`。两种失败都
+    可预期，降级为先读 `ui state`，不要反复重试。
 - 两者都要求 `ui-inspector` 插件已启用并加载；停用 / 未加载给可读 `E_PLUGIN`。内置 `live-follow`
   （实时跟随 / 任务进度）与 `ui-inspector` 默认启用，可在设置 → 插件停用（重启生效）；停用
-  `live-follow` 后无实时端点 / 无实时刷新 / 无任务 UI。详见 `docs/插件制作指南.md` 的插件路由 / 状态目录 / UI hook / CLI 与隐私各小节。
+  `live-follow` 后无实时端点 / 无实时刷新 / 无任务 UI。**live-follow 没有 CLI 命令或插件 action**，只有 GUI
+  使用的 HTTP/SSE 端点（agent 不要直调）；是否加载看 `toxlib plugin list --json`（`loaded: true` 即已加载），
+  SSE 连接态不在 `ui state` 字段里。详见 `docs/插件制作指南.md` 的插件路由 / 状态目录 / UI hook / CLI 与隐私各小节。

@@ -1,0 +1,1255 @@
+"""Claude Code stream-json 控制协议客户端（agent-panel，1.6.0）。
+
+启动（b-1227/b-1230 实测 2.1.347/2.1.346 无需 --print；失败自动回退带 --print）：
+
+    claude --output-format stream-json --verbose --input-format stream-json \
+           --setting-sources user,project,local --permission-mode <mode> \
+           [--enable-auto-mode] [--model <m>] [--effort <e>] [--resume=<id>]
+
+- stdin/stdout 逐行 JSON 帧；控制帧：
+  - 发 ``{"type":"control_request","request_id":"req_N","request":{"subtype":"initialize","hooks":null}}``；
+  - 收 ``control_response`` 取 models / supportedEffortLevels / account.tokenSource；
+  - 收 ``control_request`` subtype ``can_use_tool`` → 归一化 ``approval_request``（AskUserQuestion
+    类工具 → ``question_request``）；``reply()`` 回 ``control_response`` allow/deny
+    （allow_always 附 ``updatedPermissions``；deny 可带 interrupt）。
+- 用户消息：``{"type":"user","message":{"role":"user","content":...},"parent_tool_use_id":null,
+  "session_id": ...}``；中断：``control_request subtype=interrupt``。
+- 输出归一化：assistant/user/stream_event/result → text_delta / thinking_delta /
+  tool_started / tool_input / tool_completed / turn_completed / session_state / error。
+- 进程清理：关 stdin → 等 3s → ``taskkill /T /F``（Windows）或 killpg（POSIX）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from typing import Any, Callable, Optional
+
+import proc_util
+from client_base import (
+    ClientError,
+    EventSink,
+    bound_context_payload,
+    error_event,
+    normalize_command_list,
+    normalize_payload_decision,
+    text_of_content,
+)
+
+PERMISSION_MAP = {
+    "auto": "auto",
+    "manual": "default",
+    "acceptEdits": "acceptEdits",
+    "yolo": "bypassPermissions",
+}
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MAX_LINE_BYTES = 4 * 1024 * 1024
+INIT_TIMEOUT_SECONDS = 60.0
+GRACEFUL_EXIT_SECONDS = 3.0
+CONTROL_TIMEOUT_SECONDS = 15.0
+COMPACT_TEXT_LIMIT = 4000
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _first_number(*values: Any) -> Optional[float]:
+    for value in values:
+        if _is_number(value):
+            return value
+    return None
+
+
+def _claude_capabilities(commands: list[dict[str, Any]]) -> dict[str, bool]:
+    names = {str(item.get("name") or "") for item in commands if isinstance(item, dict)}
+    return {"context": True, "compact": "compact" in names, "fork": True}
+
+
+def normalize_claude_context(
+    data: Any, *, detail: str = "summary", session_id: str = ""
+) -> dict[str, Any]:
+    """把 get_context_usage 控制响应归一化为统一 context 结构（不伪造缺失字段）。"""
+    raw = data if isinstance(data, dict) else {}
+    detail_s = "full" if detail == "full" else "summary"
+    raw_categories = raw.get("categories") if isinstance(raw.get("categories"), list) else []
+    raw_max = raw.get("rawMaxTokens")
+    if not _is_number(raw_max):
+        raw_max = raw.get("maxTokens")
+    total = raw.get("totalTokens")
+    if not _is_number(total):
+        total = None
+    denom = raw_max if (_is_number(raw_max) and raw_max > 0) else None
+    categories: list[dict[str, Any]] = []
+    for item in raw_categories:
+        if not isinstance(item, dict):
+            continue
+        tokens = _first_number(item.get("tokens"))
+        name = str(item.get("name") or "")
+        if tokens is None or not name:
+            continue
+        kind = str(item.get("kind") or "used")
+        if kind not in ("used", "free", "buffer", "deferred"):
+            kind = "used"
+        entry: dict[str, Any] = {"name": name, "tokens": tokens, "kind": kind}
+        if denom is not None:
+            entry["percent"] = round(float(tokens) / float(denom) * 100.0, 1)
+        if isinstance(item.get("color"), str) and item.get("color"):
+            entry["color"] = item["color"]
+        if "isDeferred" in item:
+            entry["isDeferred"] = bool(item.get("isDeferred"))
+        if detail_s != "full":
+            entry["approx"] = True
+        categories.append(entry)
+
+    def _list(key: str, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        raw_list = raw.get(key)
+        if not isinstance(raw_list, list):
+            return out
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            record: dict[str, Any] = {}
+            for field in fields:
+                if field in item and item[field] is not None:
+                    record[field] = item[field]
+            if record:
+                out.append(record)
+        return out
+
+    memory_files = _list("memoryFiles", ("path", "type", "tokens"))
+    memory_files.sort(key=lambda row: float(row.get("tokens") or 0), reverse=True)
+    agents = _list("agents", ("agentType", "source", "tokens"))
+    agents.sort(key=lambda row: float(row.get("tokens") or 0), reverse=True)
+
+    percentage = _first_number(raw.get("percentage"))
+    if percentage is None and denom is not None and total is not None:
+        percentage = round(float(total) / float(denom) * 100.0, 1)
+    free_tokens = sum(
+        float(cat["tokens"]) for cat in categories if cat.get("kind") == "free"
+    )
+    result: dict[str, Any] = {
+        "provider": "claude",
+        "sessionId": session_id or "",
+        "detail": detail_s,
+        "available": True,
+        "source": "claude_context_usage",
+        "exact": detail_s == "full",
+        "model": str(raw.get("model") or ""),
+        "usedTokens": total,
+        "maxTokens": raw_max if _is_number(raw_max) else None,
+        "percentage": percentage,
+        "categories": categories,
+        "memoryFiles": memory_files,
+        "agents": agents,
+        "mcpTools": _list("mcpTools", ("name", "serverName", "tokens", "isLoaded")),
+        "systemTools": _list("systemTools", ("name", "tokens")),
+        "systemPromptSections": _list("systemPromptSections", ("name", "tokens")),
+        "notes": [],
+    }
+    if _is_number(raw.get("rawMaxTokens")):
+        result["rawMaxTokens"] = raw.get("rawMaxTokens")
+    if categories:
+        result["freeTokens"] = (
+            free_tokens
+            if free_tokens > 0
+            else max(0, float(denom) - float(total))
+            if (denom is not None and total is not None)
+            else None
+        )
+        if result.get("freeTokens") is None:
+            result.pop("freeTokens", None)
+    for optional in (
+        "messageBreakdown",
+        "apiUsage",
+        "gridRows",
+        "autoCompactThreshold",
+        "isAutoCompactEnabled",
+        "skills",
+        "slashCommands",
+        "overLimit",
+    ):
+        if optional in raw and raw.get(optional) is not None:
+            key = optional
+            if optional == "apiUsage":
+                key = "usage"
+            result[key] = raw[optional]
+    if detail_s != "full":
+        result["notes"].append(
+            "summary 由上一轮响应 usage 与本地估计得出，分类为近似值；精确分类请用 detail=full"
+        )
+    return bound_context_payload(result)
+
+
+def _compact_boundary_event(
+    metadata: dict[str, Any], *, text: str = "", duration_ms: Optional[float] = None
+) -> dict[str, Any]:
+    meta = metadata if isinstance(metadata, dict) else {}
+    trigger = str(meta.get("trigger") or "manual")
+    if trigger not in ("manual", "auto"):
+        trigger = "manual"
+    event: dict[str, Any] = {"type": "compact_boundary", "provider": "claude", "trigger": trigger}
+    pre = _first_number(meta.get("pre_tokens"), meta.get("preTokens"))
+    if pre is not None:
+        event["preTokens"] = pre
+    post = _first_number(meta.get("post_tokens"), meta.get("postTokens"))
+    if post is not None:
+        event["postTokens"] = post
+    duration = _first_number(meta.get("duration_ms"), meta.get("durationMs"), duration_ms)
+    if duration is not None:
+        event["durationMs"] = duration
+    segment = meta.get("preserved_segment")
+    if segment is None:
+        segment = meta.get("preservedSegment")
+    if isinstance(segment, dict):
+        event["preservedSegment"] = segment
+    messages = meta.get("preserved_messages")
+    if messages is None:
+        messages = meta.get("preservedMessages")
+    if isinstance(messages, dict):
+        event["preservedMessages"] = messages
+    if text:
+        clipped = text if len(text) <= COMPACT_TEXT_LIMIT else text[: COMPACT_TEXT_LIMIT - 1] + "…"
+        event["text"] = clipped
+    return event
+
+
+def normalize_output_styles(value: Any) -> list[str]:
+    """Claude initialize ``available_output_styles`` → 去重非空样式名列表（保序）。"""
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def build_argv(
+    cli_path: str,
+    *,
+    cwd: str = "",
+    model: str = "",
+    effort: str = "",
+    permission_mode: str = "auto",
+    resume_session_id: str = "",
+    include_print: bool = False,
+    fork_session: bool = False,
+    load_user_settings: bool = True,
+    system_prompt: str = "",
+    output_style: Optional[str] = None,
+    prompt_suggestions: bool = False,
+    enable_chrome: bool = False,
+) -> list[str]:
+    """构造 Claude CLI argv（不含 cwd；cwd 由 Popen cwd 传入）。
+
+    b-1278（对齐 Claudian）：``loadUserSettings`` 控制 ``--setting-sources``
+    （true → user,project,local；false → project,local）；``outputStyle`` /
+    ``promptSuggestions`` 经 ``--settings`` JSON 覆盖；``enableChrome`` 传 ``--chrome``；
+    全局 ``systemPrompt`` 以 ``--append-system-prompt`` 追加（不替换内置系统提示）。
+    """
+    mode = PERMISSION_MAP.get(str(permission_mode or "auto"), "auto")
+    setting_sources = "user,project,local" if load_user_settings else "project,local"
+    argv = [
+        str(cli_path),
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--setting-sources",
+        setting_sources,
+    ]
+    if include_print:
+        argv.append("--print")
+    argv.extend(["--permission-mode", mode])
+    if mode == "auto":
+        argv.append("--enable-auto-mode")
+    if model:
+        argv.extend(["--model", str(model)])
+    if effort and str(effort) in VALID_EFFORTS:
+        argv.extend(["--effort", str(effort)])
+    prompt_text = str(system_prompt or "").strip()
+    if prompt_text:
+        argv.extend(["--append-system-prompt", prompt_text])
+    style = str(output_style or "").strip()
+    if style or prompt_suggestions:
+        settings_obj: dict[str, Any] = {}
+        if style:
+            settings_obj["outputStyle"] = style
+        if prompt_suggestions:
+            # 对齐 Claudian：settings 层显式开启 promptSuggestionEnabled（覆盖 settings.json 关闭）
+            settings_obj["promptSuggestionEnabled"] = True
+        argv.extend(["--settings", json.dumps(settings_obj, ensure_ascii=False, separators=(",", ":"))])
+    if enable_chrome:
+        argv.append("--chrome")
+    if resume_session_id:
+        argv.append(f"--resume={resume_session_id}")
+    if fork_session:
+        # --fork-session 必须与 --resume 同用：恢复旧 transcript 但分配新 session id
+        argv.append("--fork-session")
+    return argv
+
+
+def build_env(env_extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    env = proc_util.merged_env(env_extra)
+    env.pop("CLAUDECODE", None)
+    env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-py"
+    return env
+
+
+class ClaudeClient:
+    provider = "claude"
+
+    def __init__(
+        self,
+        *,
+        cli_path: str,
+        cwd: str,
+        model: str = "",
+        effort: str = "",
+        permission_mode: str = "auto",
+        env_extra: Optional[dict[str, str]] = None,
+        resume_session_id: str = "",
+        fork_session: bool = False,
+        load_user_settings: bool = True,
+        system_prompt: str = "",
+        output_style: Optional[str] = None,
+        prompt_suggestions: bool = False,
+        enable_chrome: bool = False,
+        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        secrets: Any = (),
+        spawn_fn: Optional[Callable[..., Any]] = None,
+        argv_override: Optional[list[str]] = None,
+    ) -> None:
+        self.cli_path = str(cli_path)
+        self.cwd = str(cwd)
+        self.model = str(model or "")
+        self.effort = str(effort or "")
+        self.permission_mode = str(permission_mode or "auto")
+        self.env_extra = dict(env_extra or {})
+        self.resume_session_id = str(resume_session_id or "")
+        self.fork_session = bool(fork_session)
+        self.load_user_settings = bool(load_user_settings)
+        self.system_prompt = str(system_prompt or "")
+        self.output_style = str(output_style).strip() if output_style else None
+        self.prompt_suggestions = bool(prompt_suggestions)
+        self.enable_chrome = bool(enable_chrome)
+        self.sink = EventSink(on_event, secrets=secrets)
+        self.secrets = tuple(secrets or ())
+        self._spawn_fn = spawn_fn or proc_util.spawn_process
+        self._argv_override = list(argv_override) if argv_override else None
+
+        self._proc: Any = None
+        self._stdout_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._pending_control: dict[str, dict[str, Any]] = {}
+        self._request_seq = 0
+        self._interaction_seq = 0
+        self._stderr_lines: list[str] = []
+        self._init_event = threading.Event()
+        self._init_response: Optional[dict[str, Any]] = None
+        self._init_error: str = ""
+        self._stopping = False
+        self._closed = False
+        self._exited_event = threading.Event()
+        self.status = "idle"
+        self.native_session_id = self.resume_session_id or ""
+        self.models: list[dict[str, Any]] = []
+        self.claude_code_version = ""
+        self.token_source = ""
+        self.account: dict[str, Any] = {}
+        self._include_print = False
+        self._init_request_id = ""
+        self.cli_permission_mode = ""
+        self.commands: list[dict[str, Any]] = []
+        self.agents: list[Any] = []
+        self.capabilities: dict[str, bool] = _claude_capabilities([])
+        self.available_output_styles: list[str] = []
+        self._compact_metadata: Optional[dict[str, Any]] = None
+        self._compact_output = ""
+
+    # ------------------------------------------------------------------ #
+    # 生命周期
+    # ------------------------------------------------------------------ #
+    def start(self, timeout: float = INIT_TIMEOUT_SECONDS) -> dict[str, Any]:
+        """启动并完成 initialize 握手；失败带 --print 重试一次。"""
+        last_error: Optional[ClientError] = None
+        for attempt_print in (False, True):
+            self._cleanup_process()
+            self._reset_handshake_state()
+            try:
+                self._start_once(include_print=attempt_print, timeout=timeout)
+                return {"models": self.models, "version": self.claude_code_version}
+            except ClientError as exc:
+                last_error = exc
+                stderr_text = "\n".join(self._stderr_lines)
+                retryable = (
+                    not attempt_print
+                    and ("requires --print" in stderr_text or "requires --print" in exc.message)
+                )
+                self._cleanup_process()
+                if not retryable:
+                    raise
+        raise last_error or ClientError("E_CLAUDE_INIT_FAILED", "Claude 初始化失败")
+
+    def _reset_handshake_state(self) -> None:
+        self._init_event.clear()
+        self._init_response = None
+        self._init_error = ""
+        self._stderr_lines = []
+        self._exited_event.clear()
+        self._closed = False
+        self._stopping = False
+        with self._lock:
+            self._pending.clear()
+            self._pending_control.clear()
+
+    def _start_once(self, *, include_print: bool, timeout: float) -> None:
+        self._include_print = include_print
+        if self._argv_override is not None:
+            argv = list(self._argv_override)
+        else:
+            argv = build_argv(
+                self.cli_path,
+                cwd=self.cwd,
+                model=self.model,
+                effort=self.effort,
+                permission_mode=self.permission_mode,
+                resume_session_id=self.resume_session_id,
+                include_print=include_print,
+                fork_session=self.fork_session,
+                load_user_settings=self.load_user_settings,
+                system_prompt=self.system_prompt,
+                output_style=self.output_style,
+                prompt_suggestions=self.prompt_suggestions,
+                enable_chrome=self.enable_chrome,
+            )
+        try:
+            proc = self._spawn_fn(
+                argv,
+                env=build_env(self.env_extra),
+                cwd=self.cwd or None,
+            )
+        except (OSError, ValueError) as exc:
+            raise ClientError(
+                "E_CLIENT_START_FAILED", self.sink.redact(f"无法启动 Claude CLI：{exc}")
+            ) from None
+        self._proc = proc
+        self.status = "starting"
+        self._stdout_thread = threading.Thread(
+            target=self._read_stdout, args=(proc,), daemon=True, name="agent-panel-claude-out"
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._read_stderr, args=(proc,), daemon=True, name="agent-panel-claude-err"
+        )
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+        self.sink.emit({"type": "session_state", "state": "starting", "provider": "claude"})
+
+        self._init_request_id = self._next_request_id()
+        self._send(
+            {
+                "type": "control_request",
+                "request_id": self._init_request_id,
+                "request": {"subtype": "initialize", "hooks": None},
+            }
+        )
+        if not self._init_event.wait(timeout):
+            stderr_tail = self.sink.redact("\n".join(self._stderr_lines[-5:]), limit=300)
+            raise ClientError(
+                "E_CLAUDE_INIT_TIMEOUT",
+                f"Claude initialize 超时（{int(timeout)}s）" + (f"：{stderr_tail}" if stderr_tail else ""),
+            )
+        if self._init_error:
+            raise ClientError(
+                "E_CLAUDE_INIT_FAILED", self.sink.redact(self._init_error, limit=400)
+            )
+        if not isinstance(self._init_response, dict):
+            raise ClientError("E_CLAUDE_INIT_FAILED", "Claude initialize 响应缺失")
+        self._apply_initialize_response(self._init_response)
+
+    def _apply_initialize_response(self, response: dict[str, Any]) -> None:
+        self.claude_code_version = str(response.get("claude_code_version") or "")
+        account = response.get("account") if isinstance(response.get("account"), dict) else {}
+        self.account = dict(account)
+        self.token_source = str(account.get("tokenSource") or "")
+        self.cli_permission_mode = str(response.get("current_permission_mode") or "")
+        self.available_output_styles = normalize_output_styles(
+            response.get("available_output_styles")
+        )
+        raw_models = response.get("models") if isinstance(response.get("models"), list) else []
+        models: list[dict[str, Any]] = []
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            model_id = str(item.get("value") or item.get("id") or "").strip()
+            if not model_id:
+                continue
+            efforts = item.get("supportedEffortLevels")
+            if not isinstance(efforts, list):
+                efforts = []
+            models.append(
+                {
+                    "id": model_id,
+                    "value": model_id,
+                    "label": str(item.get("displayName") or item.get("resolvedModel") or model_id),
+                    "resolvedModel": str(item.get("resolvedModel") or ""),
+                    "description": str(item.get("description") or ""),
+                    "supportedEffortLevels": [str(e) for e in efforts],
+                    "efforts": [str(e) for e in efforts],
+                    "supportsEffort": bool(item.get("supportsEffort")),
+                    "supportsAdaptiveThinking": bool(item.get("supportsAdaptiveThinking")),
+                    "supportsAutoMode": bool(item.get("supportsAutoMode")),
+                }
+            )
+        self.models = models
+        # b-1269：initialize 响应带 commands / agents；commands 含 compact 才声明 compact 能力
+        self.commands = normalize_command_list(response.get("commands"))
+        raw_agents = response.get("agents")
+        self.agents = list(raw_agents) if isinstance(raw_agents, list) else []
+        self.capabilities = _claude_capabilities(self.commands)
+        session_id = response.get("session_id") or response.get("sessionId")
+        if isinstance(session_id, str) and session_id:
+            self.native_session_id = session_id
+        self.status = "ready"
+        self.sink.emit(
+            {
+                "type": "session_state",
+                "state": "ready",
+                "provider": "claude",
+                "sessionId": self.native_session_id or None,
+                "model": self.model or (models[0]["id"] if models else ""),
+                "models": models,
+                "permissionMode": self.permission_mode,
+                "currentPermissionMode": self.cli_permission_mode,
+                "version": self.claude_code_version,
+                "account": {"tokenSource": self.token_source, "apiProvider": account_provider(self.account)},
+                "commands": list(self.commands),
+                "capabilities": dict(self.capabilities),
+                "outputStyles": list(self.available_output_styles),
+                "efforts": sorted(
+                    {effort for model in models for effort in model.get("supportedEffortLevels") or []}
+                ),
+            }
+        )
+
+    def _cleanup_process(self) -> None:
+        proc = self._proc
+        if proc is not None:
+            proc_util.kill_process_tree(proc, grace=1.0)
+        self._proc = None
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._stopping = True
+        self.status = "stopped"
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            deadline = time.monotonic() + GRACEFUL_EXIT_SECONDS
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if proc.poll() is None:
+                proc_util.kill_process_tree(proc, grace=1.0)
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1.0)
+        self._proc = None
+        with self._lock:
+            self._pending.clear()
+            self._pending_control.clear()
+        self.sink.emit({"type": "session_state", "state": "stopped", "provider": "claude", "sessionId": self.native_session_id or None})
+
+    def is_alive(self) -> bool:
+        proc = self._proc
+        return bool(proc is not None and proc.poll() is None)
+
+    # ------------------------------------------------------------------ #
+    # 读线程
+    # ------------------------------------------------------------------ #
+    def _read_stdout(self, proc: Any) -> None:
+        stream = proc.stdout
+        buffer = b""
+        try:
+            while True:
+                chunk = stream.read1(4096) if hasattr(stream, "read1") else os.read(stream.fileno(), 4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, _, buffer = buffer.partition(b"\n")
+                    if len(line) > MAX_LINE_BYTES:
+                        self.sink.emit(error_event("E_CLAUDE_PROTOCOL", "Claude 输出单行超过上限", secrets=self.secrets))
+                        buffer = b""
+                        continue
+                    text = line.decode("utf-8", "replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        frame = json.loads(text)
+                    except ValueError:
+                        self.sink.emit(
+                            error_event(
+                                "E_CLAUDE_PROTOCOL",
+                                f"Claude 输出不是合法 JSON：{self.sink.redact(text, limit=120)}",
+                                secrets=self.secrets,
+                            )
+                        )
+                        continue
+                    if isinstance(frame, dict):
+                        try:
+                            self._handle_frame(frame)
+                        except Exception as exc:  # noqa: BLE001
+                            self.sink.emit(
+                                error_event(
+                                    "E_CLAUDE_PROTOCOL",
+                                    f"处理 Claude 帧失败：{exc}",
+                                    secrets=self.secrets,
+                                )
+                            )
+            # 退出后清理残留
+            rc = proc.wait()
+            self._exited_event.set()
+            if not self._stopping and not self._closed:
+                stderr_tail = self.sink.redact("\n".join(self._stderr_lines[-5:]), limit=300)
+                if not self._init_event.is_set():
+                    self._init_error = (
+                        f"Claude CLI 在 initialize 完成前退出（exit {rc}）"
+                        + (f"：{stderr_tail}" if stderr_tail else "")
+                    )
+                    self._init_event.set()
+                else:
+                    self.status = "error"
+                    self.sink.emit(
+                        error_event(
+                            "E_CLAUDE_EXITED",
+                            f"Claude CLI 已退出（exit {rc}）" + (f"：{stderr_tail}" if stderr_tail else ""),
+                            secrets=self.secrets,
+                        )
+                    )
+                    self.sink.emit(
+                        {"type": "session_state", "state": "error", "provider": "claude", "sessionId": self.native_session_id or None}
+                    )
+        except Exception as exc:  # noqa: BLE001
+            if not self._stopping and not self._closed:
+                self.sink.emit(error_event("E_CLAUDE_PROTOCOL", f"读取 Claude 输出失败：{exc}", secrets=self.secrets))
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _read_stderr(self, proc: Any) -> None:
+        stream = proc.stderr
+        try:
+            for raw in iter(stream.readline, b""):
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if not line:
+                    continue
+                self._stderr_lines.append(line)
+                if len(self._stderr_lines) > 80:
+                    del self._stderr_lines[: len(self._stderr_lines) - 80]
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------------ #
+    # 发送
+    # ------------------------------------------------------------------ #
+    def _next_request_id(self) -> str:
+        with self._lock:
+            self._request_seq += 1
+            return f"req_{self._request_seq}"
+
+    def _send(self, frame: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            raise ClientError("E_CLIENT_NOT_RUNNING", "Claude CLI 未运行")
+        payload = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with self._write_lock:
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise ClientError("E_CLIENT_NOT_RUNNING", self.sink.redact(f"写入 Claude stdin 失败：{exc}")) from None
+
+    def _send_control_request(self, subtype: str, **fields: Any) -> str:
+        request_id = self._next_request_id()
+        request: dict[str, Any] = {"subtype": subtype}
+        request.update(fields)
+        self._send({"type": "control_request", "request_id": request_id, "request": request})
+        return request_id
+
+    # ------------------------------------------------------------------ #
+    # 帧处理
+    # ------------------------------------------------------------------ #
+    def _handle_frame(self, frame: dict[str, Any]) -> None:
+        frame_type = str(frame.get("type") or "")
+        if frame_type == "control_response":
+            self._handle_control_response(frame)
+        elif frame_type == "control_request":
+            self._handle_incoming_control_request(frame)
+        elif frame_type == "control_cancel_request":
+            request_id = str(frame.get("request_id") or "")
+            with self._lock:
+                for interaction_id, entry in list(self._pending.items()):
+                    if entry.get("request_id") == request_id:
+                        self._pending.pop(interaction_id, None)
+        elif frame_type == "stream_event":
+            self._handle_stream_event(frame.get("event") if isinstance(frame.get("event"), dict) else {})
+        elif frame_type == "assistant":
+            self._handle_assistant(frame)
+        elif frame_type == "user":
+            self._handle_user(frame)
+        elif frame_type == "result":
+            self._handle_result(frame)
+        elif frame_type == "system":
+            subtype = str(frame.get("subtype") or "")
+            session_id = frame.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                self.native_session_id = session_id
+            if subtype == "init" and not self._init_event.is_set():
+                # 有些版本先发 system/init 再回 control_response；只记录 session
+                pass
+            elif subtype == "compact_boundary":
+                metadata = frame.get("compact_metadata")
+                metadata = metadata if isinstance(metadata, dict) else {}
+                trigger = str(metadata.get("trigger") or "manual")
+                if trigger == "auto":
+                    # 自动压缩不挂在 /compact 的 result 上：立即归一化下发
+                    self.sink.emit(_compact_boundary_event(metadata))
+                else:
+                    self._compact_metadata = dict(metadata)
+            elif subtype == "local_command_output":
+                content = frame.get("content")
+                if isinstance(content, str) and content:
+                    self._compact_output = content
+        # 未知类型容忍
+
+    def _handle_control_response(self, frame: dict[str, Any]) -> None:
+        response = frame.get("response")
+        if not isinstance(response, dict):
+            return
+        subtype = str(response.get("subtype") or "")
+        request_id = str(response.get("request_id") or "")
+        if subtype == "success":
+            if request_id == self._init_request_id and not self._init_event.is_set():
+                body = response.get("response")
+                self._init_response = body if isinstance(body, dict) else {}
+                self._init_event.set()
+                return
+            with self._lock:
+                waiter = self._pending_control.pop(request_id, None)
+                if waiter is not None:
+                    waiter["result"] = response.get("response")
+                    waiter["event"].set()
+                    return
+        else:
+            error_text = str(response.get("error") or "control_response error")
+            if request_id == self._init_request_id and not self._init_event.is_set():
+                self._init_error = error_text
+                self._init_event.set()
+                return
+            if self._init_response is None and not self._init_event.is_set():
+                self._init_error = error_text
+                self._init_event.set()
+                return
+            with self._lock:
+                waiter = self._pending_control.pop(request_id, None)
+                if waiter is not None:
+                    waiter["error"] = error_text
+                    waiter["event"].set()
+                    return
+            self.sink.emit(error_event("E_CLAUDE_CONTROL_ERROR", error_text, secrets=self.secrets))
+
+    def _handle_incoming_control_request(self, frame: dict[str, Any]) -> None:
+        request = frame.get("request") if isinstance(frame.get("request"), dict) else {}
+        request_id = str(frame.get("request_id") or "")
+        subtype = str(request.get("subtype") or "")
+        if subtype == "can_use_tool":
+            tool_name = str(request.get("tool_name") or "")
+            raw_input = request.get("input")
+            input_data = raw_input if isinstance(raw_input, dict) else {}
+            suggestions = request.get("permission_suggestions")
+            suggestions_list = list(suggestions) if isinstance(suggestions, list) else []
+            tool_use_id = str(request.get("tool_use_id") or "")
+            with self._lock:
+                self._interaction_seq += 1
+                interaction_id = f"claude-int-{self._interaction_seq}"
+                self._pending[interaction_id] = {
+                    "kind": "approval",
+                    "request_id": request_id,
+                    "tool_name": tool_name,
+                    "input": dict(input_data),
+                    "suggestions": suggestions_list,
+                    "tool_use_id": tool_use_id,
+                }
+            lowered = tool_name.lower()
+            questions = input_data.get("questions")
+            turn_id = str(request.get("turn_id") or request.get("turnId") or "")
+            if lowered in ("askuserquestion", "ask_user_question") and isinstance(questions, list):
+                with self._lock:
+                    self._pending[interaction_id]["kind"] = "question"
+                self.sink.emit(
+                    {
+                        "type": "question_request",
+                        "interactionId": interaction_id,
+                        "provider": "claude",
+                        "toolName": tool_name,
+                        "toolUseId": tool_use_id,
+                        "questions": questions,
+                        "input": input_data,
+                    }
+                )
+            elif lowered == "exitplanmode":
+                # ExitPlanMode：归一为 plan_request（计划待确认），回复仍走现有
+                # control_response 路径（allow → behavior allow / deny+feedback → deny）
+                with self._lock:
+                    self._pending[interaction_id]["kind"] = "plan"
+                raw_plan = input_data.get("plan")
+                if not isinstance(raw_plan, str):
+                    raw_plan = input_data.get("planText") if isinstance(input_data.get("planText"), str) else ""
+                plan_file = input_data.get("planFilePath") or input_data.get("plan_file_path") or ""
+                summary = request.get("summary") or request.get("decision_reason") or ""
+                if not summary:
+                    for line in raw_plan.splitlines():
+                        if line.strip():
+                            summary = line.strip()
+                            break
+                plan_event: dict[str, Any] = {
+                    "type": "plan_request",
+                    "interactionId": interaction_id,
+                    "provider": "claude",
+                    "toolName": tool_name,
+                    "name": tool_name,
+                    "plan": raw_plan,
+                    "planFilePath": str(plan_file or ""),
+                    "input": input_data,
+                    "toolUseId": tool_use_id,
+                    "decisionOptions": ["allow", "deny", "cancel"],
+                    "summary": self.sink.redact(summary or "计划待确认", limit=200),
+                }
+                if turn_id:
+                    plan_event["turnId"] = turn_id
+                self.sink.emit(plan_event)
+            else:
+                summary_source = (
+                    request.get("summary")
+                    or request.get("decision_reason")
+                    or input_data.get("description")
+                    or input_data.get("command")
+                    or input_data.get("path")
+                    or tool_name
+                )
+                approval_event: dict[str, Any] = {
+                    "type": "approval_request",
+                    "interactionId": interaction_id,
+                    "provider": "claude",
+                    "toolName": tool_name,
+                    "name": tool_name,
+                    "input": input_data,
+                    "suggestions": suggestions_list,
+                    "toolUseId": tool_use_id,
+                    "decisionOptions": ["allow", "allow_always", "deny", "cancel"],
+                    "decisionReason": str(request.get("decision_reason") or ""),
+                    "summary": self.sink.redact(summary_source, limit=200),
+                }
+                if turn_id:
+                    approval_event["turnId"] = turn_id
+                self.sink.emit(approval_event)
+            return
+        if subtype in ("hook_callback", "mcp_message"):
+            # 不在支持范围：回空 success，避免 CLI 卡住
+            self._send(
+                {
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": request_id, "response": {}},
+                }
+            )
+            return
+        self._send(
+            {
+                "type": "control_response",
+                "response": {
+                    "subtype": "error",
+                    "request_id": request_id,
+                    "error": f"unsupported control request subtype: {subtype}",
+                },
+            }
+        )
+
+    def _block_text(self, block: Any) -> None:
+        if not isinstance(block, dict):
+            return
+        block_type = str(block.get("type") or "")
+        if block_type == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                self.sink.emit({"type": "text_delta", "text": text})
+        elif block_type == "thinking":
+            text = block.get("thinking")
+            if isinstance(text, str) and text:
+                self.sink.emit({"type": "thinking_delta", "text": text})
+        elif block_type == "tool_use":
+            tool_id = str(block.get("id") or "")
+            name = str(block.get("name") or "")
+            block_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+            self.sink.emit(
+                {
+                    "type": "tool_started",
+                    "toolUseId": tool_id,
+                    "toolCallId": tool_id,
+                    "toolName": name,
+                    "name": name,
+                    "input": block_input,
+                }
+            )
+            if block_input:
+                self.sink.emit(
+                    {
+                        "type": "tool_input",
+                        "toolUseId": tool_id,
+                        "toolCallId": tool_id,
+                        "text": json.dumps(block_input, ensure_ascii=False),
+                    }
+                )
+        elif block_type == "tool_result":
+            content = block.get("content")
+            self.sink.emit(
+                {
+                    "type": "tool_completed",
+                    "toolUseId": str(block.get("tool_use_id") or ""),
+                    "toolCallId": str(block.get("tool_use_id") or ""),
+                    "content": text_of_content(content) if not isinstance(content, str) else content,
+                    "isError": bool(block.get("is_error")),
+                }
+            )
+
+    def _handle_assistant(self, frame: dict[str, Any]) -> None:
+        message = frame.get("message") if isinstance(frame.get("message"), dict) else {}
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                self._block_text(block)
+        session_id = frame.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            self.native_session_id = session_id
+        if self.status in ("ready", "idle"):
+            self.status = "running"
+
+    def _handle_user(self, frame: dict[str, Any]) -> None:
+        message = frame.get("message") if isinstance(frame.get("message"), dict) else {}
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    self._block_text(block)
+        session_id = frame.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            self.native_session_id = session_id
+
+    def _handle_stream_event(self, event: dict[str, Any]) -> None:
+        event_type = str(event.get("type") or "")
+        if event_type == "content_block_delta":
+            delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
+            delta_type = str(delta.get("type") or "")
+            if delta_type == "text_delta" and isinstance(delta.get("text"), str):
+                self.sink.emit({"type": "text_delta", "text": delta["text"]})
+            elif delta_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                self.sink.emit({"type": "thinking_delta", "text": delta["thinking"]})
+            elif delta_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                self.sink.emit(
+                    {
+                        "type": "tool_input",
+                        "toolUseId": str(event.get("tool_use_id") or ""),
+                        "text": delta["partial_json"],
+                        "partial": True,
+                    }
+                )
+        elif event_type == "content_block_start":
+            block = event.get("content_block") if isinstance(event.get("content_block"), dict) else {}
+            if block.get("type") == "tool_use":
+                tool_id = str(block.get("id") or "")
+                name = str(block.get("name") or "")
+                self.sink.emit(
+                    {
+                        "type": "tool_started",
+                        "toolUseId": tool_id,
+                        "toolCallId": tool_id,
+                        "toolName": name,
+                        "name": name,
+                        "input": block.get("input") if isinstance(block.get("input"), dict) else {},
+                    }
+                )
+
+    def _handle_result(self, frame: dict[str, Any]) -> None:
+        session_id = frame.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            self.native_session_id = session_id
+        self.status = "idle"
+        is_error = bool(frame.get("is_error"))
+        local_command = str(frame.get("local_command") or frame.get("localCommand") or "")
+        raw_result = frame.get("result")
+        duration_ms = _first_number(frame.get("duration_ms"), frame.get("durationMs"))
+        # b-1269：/compact 回合在 result 处结算（compact_boundary / local_command_output 可能先到）
+        if local_command == "compact" or self._compact_metadata is not None:
+            if is_error:
+                message = (
+                    raw_result
+                    if isinstance(raw_result, str) and raw_result
+                    else (self._compact_output or "上下文压缩失败")
+                )
+                self.sink.emit(
+                    {
+                        "type": "compact_failed",
+                        "provider": "claude",
+                        "message": self.sink.redact(message, limit=400),
+                    }
+                )
+            else:
+                metadata = self._compact_metadata or {}
+                text = self._compact_output
+                if not text and isinstance(raw_result, str):
+                    text = raw_result
+                self.sink.emit(
+                    _compact_boundary_event(metadata, text=text, duration_ms=duration_ms)
+                )
+            self._compact_metadata = None
+            self._compact_output = ""
+        else:
+            # 非 compact 回合的 local_command_output 不跨回合残留
+            self._compact_output = ""
+        turn_event: dict[str, Any] = {
+            "type": "turn_completed",
+            "provider": "claude",
+            "sessionId": self.native_session_id or None,
+            "subtype": str(frame.get("subtype") or ""),
+            "isError": is_error,
+            "result": raw_result if not is_error else self.sink.redact(raw_result or "", limit=400),
+            "usage": frame.get("usage") if isinstance(frame.get("usage"), dict) else {},
+            "stopReason": frame.get("stop_reason") or frame.get("stopReason") or "",
+        }
+        if local_command:
+            turn_event["localCommand"] = local_command
+        if duration_ms is not None:
+            turn_event["durationMs"] = duration_ms
+        model_usage = frame.get("modelUsage")
+        if model_usage is None:
+            model_usage = frame.get("model_usage")
+        if isinstance(model_usage, dict):
+            turn_event["modelUsage"] = model_usage
+        total_cost = _first_number(frame.get("total_cost_usd"), frame.get("totalCostUsd"))
+        if total_cost is not None:
+            turn_event["totalCostUsd"] = total_cost
+        self.sink.emit(turn_event)
+        self.sink.emit(
+            {
+                "type": "session_state",
+                "state": "idle",
+                "provider": "claude",
+                "sessionId": self.native_session_id or None,
+            }
+        )
+
+    # ------------------------------------------------------------------ #
+    # 交互 / 消息 / 中断
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _normalize_decision(payload: dict[str, Any]) -> str:
+        return normalize_payload_decision(payload, default="allow", provider="claude")
+
+    def reply(self, interaction_id: str, payload: Optional[dict[str, Any]] = None) -> bool:
+        payload = payload if isinstance(payload, dict) else {}
+        with self._lock:
+            entry = self._pending.pop(str(interaction_id), None)
+        if entry is None:
+            return False
+        decision = self._normalize_decision(payload)
+        request_id = entry["request_id"]
+        feedback = payload.get("feedback")
+        message_text = payload.get("message")
+        if (message_text is None or str(message_text) == "") and feedback is not None:
+            message_text = feedback
+        if entry.get("kind") == "question" and decision not in ("deny", "cancel"):
+            answers = payload.get("answers") if isinstance(payload.get("answers"), dict) else {}
+            updated = dict(entry.get("input") or {})
+            updated["answers"] = answers
+            response: dict[str, Any] = {"behavior": "allow", "updatedInput": updated}
+        elif decision in ("allow", "allow_always"):
+            updated = payload.get("updatedInput") if isinstance(payload.get("updatedInput"), dict) else entry.get("input") or {}
+            response = {"behavior": "allow", "updatedInput": updated}
+            if decision == "allow_always":
+                suggestions = entry.get("suggestions") or []
+                if suggestions:
+                    response["updatedPermissions"] = suggestions
+                else:
+                    response["updatedPermissions"] = []
+        elif decision == "cancel":
+            response = {
+                "behavior": "deny",
+                "message": str(message_text or "用户取消"),
+                "interrupt": True,
+            }
+        else:
+            response = {"behavior": "deny", "message": str(message_text or "用户拒绝")}
+            if payload.get("interrupt") is True:
+                response["interrupt"] = True
+        frame = {
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response},
+        }
+        try:
+            self._send(frame)
+        except ClientError:
+            return False
+        return True
+
+    def send_user_message(self, text: str, mode: str = "queue") -> dict[str, Any]:
+        if not isinstance(text, str) or not text.strip():
+            raise ClientError("E_USAGE", "消息内容不能为空")
+        if mode == "steer":
+            try:
+                self._send_control_request("interrupt")
+            except ClientError:
+                pass
+        frame = {
+            "type": "user",
+            "message": {"role": "user", "content": text},
+            "parent_tool_use_id": None,
+            "session_id": self.native_session_id or "default",
+        }
+        self._send(frame)
+        self.status = "running"
+        self.sink.emit({"type": "session_state", "state": "running", "provider": "claude", "sessionId": self.native_session_id or None})
+        return {"accepted": True}
+
+    def request_control(
+        self, subtype: str, *, timeout: float = CONTROL_TIMEOUT_SECONDS, **fields: Any
+    ) -> Any:
+        """发送 control_request 并等待同 request_id 的 control_response（b-1269）。"""
+        request_id = self._next_request_id()
+        event = threading.Event()
+        waiter: dict[str, Any] = {"event": event}
+        with self._lock:
+            self._pending_control[request_id] = waiter
+        request: dict[str, Any] = {"subtype": subtype}
+        request.update(fields)
+        try:
+            self._send(
+                {
+                    "type": "control_request",
+                    "request_id": request_id,
+                    "request": request,
+                }
+            )
+        except ClientError:
+            with self._lock:
+                self._pending_control.pop(request_id, None)
+            raise
+        if not event.wait(timeout):
+            with self._lock:
+                self._pending_control.pop(request_id, None)
+            raise ClientError(
+                "E_CLAUDE_CONTROL_TIMEOUT",
+                f"Claude {subtype} 控制请求超时（{int(timeout)}s）",
+            )
+        with self._lock:
+            self._pending_control.pop(request_id, None)
+        error_text = waiter.get("error")
+        if error_text:
+            message = str(error_text)
+            lowered = message.lower()
+            if "unsupported" in lowered or "unknown" in lowered or "not supported" in lowered:
+                raise ClientError(
+                    "E_UNSUPPORTED",
+                    f"Claude 不支持 control_request {subtype}：{self.sink.redact(message, limit=200)}",
+                    details={"subtype": subtype},
+                )
+            raise ClientError(
+                "E_CLAUDE_CONTROL_ERROR",
+                f"Claude {subtype} 控制请求失败：{self.sink.redact(message, limit=300)}",
+                details={"subtype": subtype},
+            )
+        return waiter.get("result")
+
+    def get_context_usage(self, detail: str = "summary") -> dict[str, Any]:
+        """control_request ``get_context_usage``；detail=summary|full。"""
+        detail_s = str(detail or "summary").strip().lower() or "summary"
+        if detail_s not in ("summary", "full"):
+            raise ClientError("E_USAGE", "detail 只允许 summary / full")
+        if not self.is_alive():
+            raise ClientError("E_CLIENT_NOT_RUNNING", "Claude CLI 未运行")
+        response = self.request_control("get_context_usage", detail=detail_s, timeout=CONTROL_TIMEOUT_SECONDS)
+        return normalize_claude_context(
+            response, detail=detail_s, session_id=self.native_session_id or ""
+        )
+
+    def compact(self) -> dict[str, Any]:
+        """手动压缩上下文：发送用户文本 ``/compact``（事件由 system/result 帧归一）。"""
+        if not self.capabilities.get("compact"):
+            raise ClientError(
+                "E_UNSUPPORTED",
+                "当前 Claude CLI 未声明 compact 命令，无法手动压缩上下文",
+            )
+        self._compact_metadata = None
+        self._compact_output = ""
+        result = self.send_user_message("/compact", "queue")
+        return {"accepted": True, **(result if isinstance(result, dict) else {})}
+
+    def interrupt(self) -> bool:
+        """发送 interrupt 控制请求（等待短暂确认；超时不算失败）。"""
+        request_id = self._next_request_id()
+        event = threading.Event()
+        waiter = {"event": event}
+        with self._lock:
+            self._pending_control[request_id] = waiter
+        try:
+            self._send(
+                {
+                    "type": "control_request",
+                    "request_id": request_id,
+                    "request": {"subtype": "interrupt"},
+                }
+            )
+        except ClientError:
+            with self._lock:
+                self._pending_control.pop(request_id, None)
+            return False
+        event.wait(2.0)
+        with self._lock:
+            self._pending_control.pop(request_id, None)
+        return True
+
+
+def account_provider(account: dict[str, Any]) -> str:
+    return str(account.get("apiProvider") or "")
+
+
+__all__ = [
+    "ClaudeClient",
+    "build_argv",
+    "normalize_output_styles",
+    "build_env",
+    "PERMISSION_MAP",
+    "VALID_EFFORTS",
+    "normalize_claude_context",
+]

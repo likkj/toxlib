@@ -16,18 +16,18 @@
 </head>
 <body>
 <div id="app">
-  <header id="titlebar" class="titlebar">
+  <header id="titlebar" class="titlebar" data-tour="tour-titlebar">
     <div class="titlebar-left">
       <span class="brand">toxlib</span>
       <span id="title-project" class="title-project">未打开项目</span>
-      <nav class="menubar" aria-label="主菜单"><!-- b-1088：由 shell.js 按 workbench 注册表渲染 6 个顶部菜单与菜单项 --></nav>
+      <nav class="menubar" aria-label="主菜单" data-tour="tour-menubar"><!-- b-1088：由 shell.js 按 workbench 注册表渲染 6 个顶部菜单与菜单项 --></nav>
     </div>
     <div class="titlebar-center">
-      <button type="button" id="palette-open" class="palette-open-btn" aria-label="搜索功能、实验、运行与教程" title="搜索（Ctrl+F）">⌕ 搜索</button>
+      <button type="button" id="palette-open" class="palette-open-btn" data-tour="tour-palette-open" aria-label="搜索功能、实验、运行与教程" title="搜索（Ctrl+F）">⌕ 搜索</button>
     </div>
     <div class="titlebar-right">
       <span id="title-badge" class="badge" hidden="hidden">只读</span>
-      <div class="layout-controls" role="group" aria-label="布局切换"><!-- b-1088：由 shell.js 按 layout_control 注册表渲染 --></div>
+      <div class="layout-controls" role="group" aria-label="布局切换" data-tour="tour-layout-controls"><!-- b-1088：由 shell.js 按 layout_control 注册表渲染 --></div>
     </div>
   </header>
 
@@ -54,9 +54,9 @@
   </div>
 
   <div class="workbench">
-    <nav id="activity-bar" class="activity-bar" aria-label="活动栏"><!-- b-1088：由 shell.js 按 activity_bar 注册表渲染 --></nav>
+    <nav id="activity-bar" class="activity-bar" aria-label="活动栏" data-tour="tour-activity-bar"><!-- b-1088：由 shell.js 按 activity_bar 注册表渲染 --></nav>
 
-    <aside id="explorer" class="explorer" aria-label="资源管理器">
+    <aside id="explorer" class="explorer" aria-label="资源管理器" data-tour="tour-explorer">
       <div class="explorer-head">
         <span class="explorer-title">资源管理器</span>
       </div>
@@ -71,7 +71,7 @@
         <p class="hint">新建一个实验后，树里会出现设计与板</p>
         <button type="button" id="tree-empty-new">新建实验…</button>
       </div>
-      <div id="explorer-empty" class="empty-state" hidden="hidden">
+      <div id="explorer-empty" class="empty-state" hidden="hidden" data-tour="tour-explorer-empty">
         <p>未打开文件夹</p>
         <p class="hint">打开一个含 study.toxproj 的目录</p>
         <button type="button" id="explorer-open">打开文件夹…</button>
@@ -81,18 +81,18 @@
     <main class="editor-area">
       <div id="error-summary" class="error-summary" role="alert" hidden="hidden"></div>
 
-      <div id="editor-tabs" class="editor-tabs" role="tablist" aria-label="打开的编辑器"></div>
+      <div id="editor-tabs" class="editor-tabs" role="tablist" aria-label="打开的编辑器" data-tour="tour-editor-tabs"></div>
 
       <!-- b-1203：Obsidian 风格标签页头部行（空容器，条目由 shell.js 按 workbench 注册表渲染）。
            路径 / 模式为静态 slot 占位，空时由 CSS :empty 隐藏，不放死 UI 文案。 -->
-      <div id="tab-header" class="tab-header" role="toolbar" aria-label="标签页工具栏">
+      <div id="tab-header" class="tab-header" role="toolbar" aria-label="标签页工具栏" data-tour="tour-tab-header">
         <div id="tab-header-start" class="tab-header-group" data-header-area="start"></div>
         <div id="tab-header-path" class="tab-header-slot"></div>
         <div id="tab-header-mode" class="tab-header-slot"></div>
         <div id="tab-header-end" class="tab-header-group" data-header-area="end"></div>
       </div>
 
-      <div id="editor-views" class="editor-views">
+      <div id="editor-views" class="editor-views" data-tour="tour-editor-views">
         <!-- 欢迎 -->
         <section id="view-welcome" class="editor-view" role="tabpanel" aria-label="欢迎">
           <div class="welcome">
@@ -1286,7 +1286,7 @@
         </div>
       </div>
 
-      <section id="panel" class="bottom-panel collapsed" aria-label="输出面板">
+      <section id="panel" class="bottom-panel collapsed" aria-label="输出面板" data-tour="tour-bottom-panel">
         <div class="panel-head">
           <div class="panel-tabs" role="tablist" aria-label="面板">
             <button type="button" class="panel-tab active" data-panel-tab="problems" role="tab" aria-selected="true">问题 <span id="problems-count" class="count">0</span></button>
@@ -1310,10 +1310,10 @@
     </main>
 
     <!-- 右侧栏（b-481）：工作台第四栏，与资源管理器、主区同级 -->
-    <aside id="right-panel" class="right-panel hidden" aria-label="右侧栏">
+    <aside id="right-panel" class="right-panel hidden" aria-label="右侧栏" data-tour="tour-right-panel">
       <div id="right-panel-resizer" class="right-panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度"></div>
       <div class="right-panel-head">
-        <div class="right-panel-tabs" role="tablist" aria-label="右侧栏内容">
+        <div class="right-panel-tabs" role="tablist" aria-label="右侧栏内容" data-tour="tour-right-panel-tabs">
           <button type="button" class="right-panel-tab" data-right-tab="runs" role="tab" aria-selected="false">运行记录</button>
           <button type="button" class="right-panel-tab active" data-right-tab="assets" role="tab" aria-selected="true">素材</button>
           <button type="button" class="right-panel-tab" data-right-tab="terms" role="tab" aria-selected="false">本页信息</button>
@@ -1359,7 +1359,7 @@
     </aside>
   </div>
 
-  <footer id="status-bar" class="status-bar">
+  <footer id="status-bar" class="status-bar" data-tour="tour-status-bar">
     <span id="status-project" class="status-item">未打开项目</span>
     <span id="status-crumbs" class="status-item status-crumbs"></span>
     <span id="status-selection" class="status-item status-center">已选 0 孔</span>
@@ -1395,10 +1395,10 @@
 <!-- 新建项目 -->
 <dialog id="new-project-dialog" class="dialog">
   <h2>新建项目</h2>
-  <div class="field" data-field="project.path">
+  <div class="field" data-field="project.new_path">
     <label for="new-project-path">项目根</label>
     <input id="new-project-path" type="text" placeholder="D:\\path\\to\\project" />
-    <p class="hint">指向含 study.toxproj 的目录</p>
+    <p class="hint">指向要新建项目的目录（空目录）</p>
   </div>
   <div class="field" data-field="project.study_id">
     <label for="new-study-id">项目编号（可选）</label>

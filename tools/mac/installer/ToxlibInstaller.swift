@@ -33,7 +33,7 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.5.2"
+let kInstallerVersion = "1.6.0"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -828,6 +828,27 @@ func parseManifest(_ data: Data) -> Result<Manifest, Error> {
         tagName: (object["tag_name"] as? String) ?? "v\(version)",
         assets: assets
     ))
+}
+
+/// b-1234：从安装根源码的 ``core/version.py`` 读取 ``TOOL_VERSION_NUMBER``（版本唯一真源）。
+/// Toxlib.app 的 ``Info.plist`` 版本用它派生，避免「清单版本 / 安装器模板 / 源码版本」三处漂移；
+/// 找不到时由调用方回退到 ``manifest.version``。
+func sourceVersionAt(_ installDir: String) -> String? {
+    let path = installDir + "/core/version.py"
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+    for rawLine in text.components(separatedBy: .newlines) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard line.hasPrefix("TOOL_VERSION_NUMBER") else { continue }
+        guard let eq = line.firstIndex(of: "=") else { continue }
+        let rhs = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        guard let quote = rhs.first, quote == "\"" || quote == "'" else { continue }
+        let rest = rhs.dropFirst()
+        if let end = rest.firstIndex(of: quote) {
+            let value = String(rest[..<end]).trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { return value }
+        }
+    }
+    return nil
 }
 
 // MARK: - 配置
@@ -2034,10 +2055,11 @@ final class Installer {
         section("4/6 薄壳 Toxlib.app")
         let sourceFile = installDir + "/tools/mac/launcher/ToxlibLauncher.swift"
         let executable = appPath + "/Contents/MacOS/toxlib"
+        let appVersion = sourceVersionAt(installDir) ?? manifest.version
 
         if dryRun {
             plan("swiftc -O -swift-version 5 -framework Foundation \(sourceFile) -o \(executable)")
-            plan("写 \(appPath)/Contents/Info.plist（版本 \(manifest.version)）")
+            plan("写 \(appPath)/Contents/Info.plist（版本 \(appVersion)）")
             plan("写 \(appPath)/Contents/Resources/installdir = \(installDir)")
             plan("从 \(installDir)/tools/mac/launcher/AppIcon.png 生成图标（有 sips/iconutil 时 .icns）")
             plan("codesign --force --deep --sign - \(appPath)")
@@ -2130,7 +2152,7 @@ final class Installer {
                 <key>CFBundleIdentifier</key><string>local.toxlib.app</string>
                 <key>CFBundleExecutable</key><string>toxlib</string>
                 <key>CFBundlePackageType</key><string>APPL</string>
-                <key>CFBundleShortVersionString</key><string>\(manifest.version)</string>
+                <key>CFBundleShortVersionString</key><string>\(appVersion)</string>
                 <key>CFBundleVersion</key><string>1</string>
             \(iconEntry)
                 <key>LSMinimumSystemVersion</key><string>11.0</string>

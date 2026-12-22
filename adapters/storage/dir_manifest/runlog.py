@@ -25,9 +25,10 @@ from .errors import PathEscape, RunImmutable, StorageError
 from .paths import resolve_inside
 from .schema import check_major
 
-EXP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+# b-1232：允许大写并保留原样大小写（示例项目 SAMPLE-* 等既有 ID 合规）。
+EXP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,63}$")
 RUN_ID_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z-[a-z0-9][a-z0-9-]{2,63}-[0-9a-f]{6}$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z-[A-Za-z0-9][A-Za-z0-9-]{2,63}-[0-9a-f]{6}$"
 )
 #: 磁盘清单文件名。08 §5 / 12 §8 / contracts 用 ``manifest.json``；
 #: 任务书写作 ``run.manifest.json``，读侧两种都认。
@@ -46,7 +47,7 @@ def generate_run_id(exp_id: str, when: datetime | None = None) -> tuple[str, str
 
 def validate_exp_id(exp_id: Any) -> str:
     if not isinstance(exp_id, str) or not EXP_ID_RE.match(exp_id):
-        raise StorageError(f"非法 exp_id {exp_id!r}（^[a-z0-9][a-z0-9-]{{2,63}}$）")
+        raise StorageError(f"非法 exp_id {exp_id!r}（^[A-Za-z0-9][A-Za-z0-9-]{{2,63}}$）")
     return exp_id
 
 

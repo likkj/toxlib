@@ -1,0 +1,185 @@
+/* notify-hub 插件样式（b-1261，1.1.0）。只复用宿主 8 个 CSS 变量与 .notify-hub-* 前缀，无硬编码颜色 / 无 @media。 */
+.notify-hub-panel,
+.notify-hub-settings {
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.notify-hub-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px;
+  margin-bottom: 8px;
+  background: var(--bg);
+}
+
+.notify-hub-title {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.notify-hub-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.notify-hub-row-between {
+  justify-content: space-between;
+}
+
+.notify-hub-meta,
+.notify-hub-muted {
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-error {
+  color: var(--danger);
+}
+
+.notify-hub-label {
+  display: block;
+  margin: 6px 0 2px;
+  color: var(--fg);
+}
+
+.notify-hub-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-check[hidden] {
+  display: none;
+}
+
+.notify-hub-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.notify-hub-input-num {
+  width: 88px;
+}
+
+.notify-hub-input:focus-visible,
+.notify-hub-btn:focus-visible,
+.notify-hub-summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.notify-hub-btn {
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.notify-hub-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.notify-hub-btn:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.notify-hub-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+
+.notify-hub-btn-primary:hover {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--bg);
+}
+
+.notify-hub-notice {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-notice[data-kind='error'] {
+  color: var(--danger);
+}
+
+.notify-hub-details {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  background: var(--bg);
+}
+
+.notify-hub-summary {
+  cursor: pointer;
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.notify-hub-topics,
+.notify-hub-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 0;
+}
+
+.notify-hub-messages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.notify-hub-msg {
+  border-top: 1px solid var(--line);
+  padding: 4px 0;
+}
+
+.notify-hub-msg:first-child {
+  border-top: 0;
+}
+
+.notify-hub-msg-head {
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-msg-body {
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-msg-time {
+  color: var(--muted);
+  font-size: 11px;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}

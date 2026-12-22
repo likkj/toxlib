@@ -1,6 +1,6 @@
 ---
 name: toxlib
-description: 本机实验项目（项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 记录 / run / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / qPCR / 更新）的客户端规程，唯一入口是 toxlib CLI。凡任务落在「读取或修改本机 toxlib 项目数据」范围内就用它——建项目与多项目管理、把随包示例重置成干净样例、导出/导入项目包（zip，可逐成员勾选）、建实验与设计组、五目的（急性/抗氧化/基因定量/其他/慢性）设计写回、慢性毒性的观察时点、按目的显隐设计与两层试剂引用、建板铺孔挂板改板与板级撤销、录实验记录与长表、记录派生预处理、导酶标仪读数、导 7 列 CSV / xlsx、修订记录、发布不可变 run、删除/恢复实验与回收站、跑统计与剂量效应、跑急性 probit / LC50、解析 qPCR 仪器 .xls 算 ΔΔCt、登记环境暴露基准并换算、查化合物库 / 试剂 / 检测项 / 规则条文、发布溶液产物、装启停卸载插件与查注册表、改本机设置、检查更新。常见说法：建个项目、这个项目在哪、把示例重置一下、导出一个项目包、新建实验、把设计改成 5 个处理、慢性 28 天怎么记、这块板铺孔、生成组、板改名、导酶标仪数据、录一条记录、把这条记录关联到另一条、预处理公式、跑 t 检验 / ANOVA / 剂量效应、跑 LC50、算相对表达量、登记一条水样基准、查一下这个化合物、查 TG 202 怎么说、发布溶液、装个插件、插件注册表、检查更新。不要绕开 CLI 直接改项目里的 JSON，也不要去调 GUI 的 HTTP 端点。相邻地盘不要抢：文献检索与入库走 paperflow、Office 文档编辑走 officecli、统计绘图流水线走 tox-figure。
+description: 本机实验项目（项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 记录 / run / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / qPCR / 更新）的客户端规程，唯一入口是 toxlib CLI。凡任务落在「读取或修改本机 toxlib 项目数据」范围内就用它——建项目与多项目管理、把随包示例重置成干净样例、导出/导入项目包（zip，可逐成员勾选）、建实验与设计组、五目的（急性/抗氧化/基因定量/其他/慢性）设计写回、慢性毒性的观察时点、按目的显隐设计与两层试剂引用、建板铺孔挂板改板与板级撤销、录实验记录与长表、记录派生预处理、导酶标仪读数、导 7 列 CSV / xlsx、修订记录、发布不可变 run、删除/恢复实验与回收站、跑统计与剂量效应、跑急性 probit / LC50、解析 qPCR 仪器 .xls 算 ΔΔCt、登记环境暴露基准并换算、查化合物库 / 试剂 / 检测项 / 规则条文、发布溶液产物、装启停卸载插件与查注册表、改本机设置、检查更新。常见说法：建个项目、这个项目在哪、把示例重置一下、导出一个项目包、新建实验、把设计改成 5 个处理、慢性 28 天怎么记、这块板铺孔、生成组、板改名、导酶标仪数据、录一条记录、把这条记录关联到另一条、预处理公式、跑 t 检验 / ANOVA / 剂量效应、跑 LC50、算相对表达量、登记一条水样基准、查一下这个化合物、查急性 TG 202 判据、发布溶液、装个插件、插件注册表、检查更新。不要绕开 CLI 直接改项目里的 JSON，也不要去调 GUI 的 HTTP 端点。相邻地盘不要抢：文献检索与入库走 paperflow、Office 文档编辑走 officecli、统计绘图流水线走 tox-figure。
 allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 ---
 
@@ -25,11 +25,12 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 「查一下这个化合物」「把 PubChem 的化合物导进来」「归档化合物」 | `compound …` | `references/library.md` |
 | 「建一条试剂」「配母液」「稀释到 10 µM」「mg/L 换成 µM」「改一条试剂」 | `reagent …` | `references/library.md` |
 | 「发布一份溶液产物」 | `solution publish` | `references/library.md` |
-| 「有哪些检测项」「这个实验目的该测哪些指标」「TG 202 的原文怎么说」 | `assay …` / `rules …` | `references/library.md` |
+| 「有哪些检测项」「这个实验目的该测哪些指标」 | `assay …` / `rules …` | `references/library.md` |
+| 「这个急性设计合不合 TG 202 判据」「TG 202 怎么说」 | `acute check`（`acute check --project P --exp EXP-ID`） | `references/exposure-acute.md`（`rules list` 无 TG 202 条目，`rules show tg_202` 会 `E_USAGE`） |
 | 「新建实验」「把设计改成 5 个处理」「慢性 28 天怎么配」「母液 / 工作液怎么挂」 | `experiment …` / `experiment design set` | `references/experiment.md` |
 | 「撤销设计」「重做设计」 | `experiment design undo` | `references/experiment.md` |
 | 「建一块板」「铺孔」「生成组」「批量别名」「同步设计」「板改名」「撤销板操作」「导 7 列 CSV / SVG」 | `plate …` | `references/plate.md` |
-| 「录一条记录」「慢性第 28 天记一条」「把这批长表录进去」「导 xlsx」「修订记录」 | `record add` / `list` / `revise` | `references/records.md` |
+| 「录一条记录」「慢性第 28 天记一条」「把这批长表录进去」「导 xlsx」「修订记录」 | `record add` / `list` / `revise`（`record list` 必填 `--exp <id>|all`，缺了会吃 argparse `E_USAGE` 且无 hint） | `references/records.md` |
 | 「预处理 / 公式校验 / 派生预览」 | `record preprocess` | `references/records.md` |
 | 「导酶标仪数据」「把仪器读数录成实验记录」 | `record import-instrument` | `references/records.md` |
 | 「发布一次 run」「这条记录关联到另一条」 | `run record` / `record --record-ref` | `references/records.md` |
@@ -59,7 +60,7 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 
 | # | 规则 | 为什么 / 怎么表现 |
 |:--:|:--|:--|
-| 1 | **项目命令一律显式 `--project <项目根>`**（或先设 `TOXLIB_PROJECT`） | CLI **不读 GUI 上次打开的项目**，也不从 cwd 向上找 `study.toxproj`；没给就退 1 `E_PROJECT_NOT_FOUND`。不存在「默认项目」，先确认路径，别猜。`project list` / `settings` / `plugin` / `update` / `external` 是本机级命令，不需要项目；`project list` 给了 `--project` 只用来标 `active`。 |
+| 1 | **项目命令一律显式 `--project <项目根>`**（或先设 `TOXLIB_PROJECT`） | CLI **不读 GUI 上次打开的项目**，也不从 cwd 向上找 `study.toxproj`；没给就退 1 `E_PROJECT_NOT_FOUND`。不存在「默认项目」，先确认路径，别猜。`project list` / `settings` / `plugin` / `update` / `external` / `ui` / `feedback` / `assay` / `rules` 是本机级命令，不需要项目；`project list` 给了 `--project` 只用来标 `active`。 |
 | 2 | **机器读一律 `--json`**，stdout 只有一个 `{ok,data,error,warnings}` 信封 | 人读格式会变，信封字段不会。用 `data`，别解析人类视图。 |
 | 3 | **看退出码分支**：`0` 成功 / `1` 用户或参数错误 / `2` 环境错误（锁、IO、权限）/ `3` 降级或部分完成 | 仅 warning 不算失败仍退 0；降级由命令显式定义。`error.code` 稳定，`error.message` 不承诺稳定。 |
 | 4 | **写命令先 `--dry-run`**：只校验、返回 `written:false` / `would_write` | **dry-run 也会取写锁**（写实现先拿锁再校验）。锁被别人占着时 dry-run 一样退 2，不代表命令写坏了。个别命令没有预览实现（如 `plate undo --mode record`）会**拒绝** dry-run，不静默写盘。 |
@@ -88,16 +89,21 @@ Claude 的 Bash 是 **non-interactive shell**，不加载 shell 配置；**不�
 # Mac：安装器软链到 ~/.local/bin/toxlib（非交互直接用这个路径）
 ~/.local/bin/toxlib project info --project "$TOXLIB_PROJECT" --json
 
-# Windows：安装根 .venv 里的 CLI，或安装器建的 shim（~/.local/bin/toxlib.cmd）
-"<安装根>\.venv\Scripts\toxlib.exe" project info --project "$TOXLIB_PROJECT" --json
-"$USERPROFILE/.local/bin/toxlib.cmd" project info --project "$TOXLIB_PROJECT" --json
+# Windows：先读 ~/.toxlib/installer.json 的 install_dir（可能是自定义路径，不一定是
+# 默认 %LOCALAPPDATA%\toxlib），再拼 <install_dir>\.venv\Scripts\toxlib.exe；
+# 不要假设 toxlib 在 PATH 里，也不要假设 %USERPROFILE%\.local\bin\toxlib.cmd 一定存在。
+"<install_dir>\.venv\Scripts\toxlib.exe" project info --project "$TOXLIB_PROJECT" --json
 
 # 开发态源码直跑（仓库根；仅开发用，不是已装用户入口）
 PYTHONPATH="<仓库根>" python3 -m adapters.cli project info --project "$TOXLIB_PROJECT" --json
 ```
 
-Windows 安装器会在 `%USERPROFILE%\.local\bin` 建 `toxlib.cmd` 并把该目录追加到用户 PATH
-（幂等，新开终端后可直接 `toxlib …`）；不要用 `pip install -e .` 作为已装用户的入口写法。
+- **Windows 找 CLI 的顺序**：① `Read` / `cat` `~/.toxlib/installer.json` 取 `install_dir` →
+  拼 `<install_dir>\.venv\Scripts\toxlib.exe`；② 若安装器确实建了 shim 且文件存在，才可用
+  `%USERPROFILE%\.local\bin\toxlib.cmd`；③ 两者都不存在再用开发态源码直跑。部分旧实装没有
+  shim，跳过原文件猜测可省掉 `command not found` / 路径不存在的往返。
+- **Mac 找 CLI**：`~/.local/bin/toxlib` 软链（`installer.json` 的 `install_dir` 可定位源码根）；
+  非交互 shell 的 PATH 通常不含 `~/.local/bin`，显式写路径。
 
 `TOXLIB_PROJECT` 是**占位符不是 shell 变量**——用前先 `echo "$TOXLIB_PROJECT"` 或
 `Read` 一次环境，拿到字面值再拼命令。

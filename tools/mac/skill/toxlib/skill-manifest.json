@@ -1,19 +1,19 @@
 {
-  "version": "1.5.2",
+  "version": "1.6.0",
   "files": {
     "README.md": "8c186cda4f68498f530dbdc90296c2e5c77cd292c77b026d2dad98cfca2fea39",
-    "SKILL.md": "f01385f444adb7bb16bc531cb9748ca6c386863f85dcb3f5d828b55ecb7dd496",
+    "SKILL.md": "7299f469f70136245100ca4c51344a98b3931a529e76f0abdfa6623ccef3b7fe",
     "references/analysis.md": "99162d862b055875533a39a172e2b4e2e1d13698020573945d391abe5fb691de",
     "references/experiment.md": "721e7602ee6e8ef706a69252fb0d6d03429c7b4b10c6c1f6e7936ca00fa25667",
-    "references/exposure-acute.md": "5ed12b2826789c6c983d5e4afafee4331be3c28ad5e67ead150eb0b3a13d3fe3",
-    "references/library.md": "ae0f8719322d86fff1ff8be8bd06e877fa3d66138be702cc2578a504d1f87182",
-    "references/parity.md": "86e77a96173ddb0ea9d826d4f201700f05c70222649fee74955f87b1b16333ed",
+    "references/exposure-acute.md": "7faf3fd570d34f11c49e6465e7c8cebfadec4252b0b21aa917e7ac492206ef54",
+    "references/library.md": "a59e2607a2dfc80bc0ee4a6d1ef2c3425da7290c11088e4e5f868129a3b12579",
+    "references/parity.md": "d61027fde01a84de58220dc7940557271c7d956e547a5eb9f99fd0b1b482b051",
     "references/plate.md": "546ff9e1a20c8f0089cc26ecde2259e3db7fba47eec095482a1ca5ead04120d1",
-    "references/plugin.md": "2944f08b28fa4de8fd88fe743a8abb68a27ae2066d5a3efb652e64ff39890935",
+    "references/plugin.md": "ec1e25e429e651769b758ab4c7d40ae2127bd8cd648aae9cb46adc44b8b703dc",
     "references/project.md": "bdcf4a1bff2a0e6c4fa4ef2218cb4d84014f866f78a026cda5811ca7bd37c790",
     "references/qpcr.md": "2cb0f4592146c36e7b0cde73df517ce3f5a3503ebbabbaee8663e06604584bb0",
-    "references/records.md": "94e61e49ae602aa799ae3aa2a72f180d70e7e86fe7f51024d3e480501ab4daf2",
+    "references/records.md": "9ba4a53b930e4b5190c643462f1bbd9d69b505698efd3dcb06c35de9b9687bd7",
     "references/settings.md": "7bce354354e5d68b4d4e8049fa3d248f81d5d6ffc8f306edd8210b4a2148a644",
-    "references/troubleshooting.md": "c9202e057ed3905d8e7f16c164ffd3a7ab6ce51974d70c62c86d8f0a42bf975d"
+    "references/troubleshooting.md": "752a5e8987250cc83372c425f71c1954d95cd726ec057f6f1ad4eb3de19a7243"
   }
 }

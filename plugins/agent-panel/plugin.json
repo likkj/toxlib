@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 1,
+  "plugin_id": "agent-panel",
+  "name": "Agent 面板（Claude / Codex / dsh）",
+  "version": "1.0.0",
+  "host_api_version": "1.6.0",
+  "description": "1.6.0 纯插件：右栏 Agent 页签与设置面板「Agent 面板设置」（通用 / Claude / Codex / dsh / 安装与依赖子页签）；CC Switch 风格安装与依赖页（5 目标 + CC Switch 本体检测/官网入口、已安装/未检测到分组、显示开关复用 providers.enabled、检查更新 GET updates 缓存与上次检查持久化、全部升级一次合并确认后串行 plan→confirm→start）；Claudian 对齐设置（CLI 安装卡片 auto/custom 徽标与保存校验、Native Windows Installation method、模型发现 GET models / 启用排序别名默认/不可用标记/未启用警告、Claude promptSuggestions/outputStyle/loadUserSettings/enableChrome、Codex safeMode/enableUltraEffort/枚举严格化、dsh bool codeMode/presetPlugins YAML/Desktop 路径、全局 systemPrompt 与 env 片段，敏感 env 键继续拒绝）；环境探测与来源排序/下载校验/一键安装任务、Claude stream-json / Codex app-server / dsh npm 0.3.0-rc.4 三协议客户端、会话生命周期、有界脱敏磁盘历史分页、plan 事件、P2 统一上下文用量 / 手动压缩 / 整会话分叉与 SSE 事件流；不自管凭据（不读写旧 secrets.json）。",
+  "author": "toxlib",
+  "entry": {
+    "backend": "plugin.py",
+    "frontend": "web/plugin.mjs"
+  },
+  "provides": [
+    {"registry": "http_route", "key": "agent-panel.state", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.settings", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.sources", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.install.plan", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.install.start", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.install.cancel", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.install.job", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.install.events", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.session.start", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.session.message", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.session.stop", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.interaction.reply", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.history", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.context", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.session.compact", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.session.fork", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.events", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.updates", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.open-external", "replace": false},
+    {"registry": "http_route", "key": "agent-panel.models", "replace": false}
+  ]
+}

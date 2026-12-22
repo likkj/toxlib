@@ -24,6 +24,15 @@ import urllib.request
 import webbrowser
 from urllib.parse import quote
 
+# b-1220：启动自愈（清安装根 __pycache__ + 刷新自有 CLI shim）必须早于重型模块
+# import，否则旧字节码可能已被加载；开发态 / 无 installer.json 时 no-op，失败不阻断。
+try:
+    from adapters import updater as _startup_updater
+
+    _startup_updater.repair_install_on_startup()
+except Exception:
+    pass
+
 from . import settings as settings_store
 from adapters.plugins import load_plugins
 from adapters.resource_paths import bundle_root

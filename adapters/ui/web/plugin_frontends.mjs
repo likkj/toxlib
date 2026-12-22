@@ -19,6 +19,7 @@
 import { api as hostApi, term, msg } from './app.js';
 import { clearFrontendSource, setFrontendSource } from './frontend_source.mjs';
 import { applyPluginContributions } from './plugin_contributions.mjs';
+import { rememberPluginRecords } from './plugin_manager.mjs';
 
 const loadErrors = [];
 
@@ -78,6 +79,8 @@ export async function loadPluginFrontends(options = {}) {
   }
 
   const records = (body && body.data && body.data.plugins) || [];
+  /* b-1289：设置页左栏插件分组 / 启用隐藏复用本次快照，不另发请求。 */
+  rememberPluginRecords(records);
   for (const record of records) {
     const pluginId = record.plugin_id;
     const url = record.frontend_url;

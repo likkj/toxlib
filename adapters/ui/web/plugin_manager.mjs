@@ -36,6 +36,53 @@ export async function loadPlugins(api) {
   return (body && body.data && body.data.plugins) || [];
 }
 
+/* ---------------- 最近一次 /api/plugins 快照（b-1289） ----------------
+ * 设置页左栏插件分组 / 启用过滤复用 boot 与刷新时已拉取的记录，不新增轮询或
+ * 渲染期网络请求。``rememberPluginRecords`` 以最近一次刷新替换快照；未加载过
+ * 快照时 ``pluginEnabledOf`` 返回 true（兼容旧行为：面板保持可见）。 */
+const pluginRecords = new Map();
+let pluginRecordsLoaded = false;
+
+function rememberRecord(record) {
+  if (!record || typeof record !== 'object' || typeof record.plugin_id !== 'string') return;
+  if (!record.plugin_id) return;
+  pluginRecords.set(record.plugin_id, {
+    source: typeof record.source === 'string' ? record.source : '',
+    name: typeof record.name === 'string' ? record.name : '',
+    enabled: record.enabled !== false,
+    manifest_error: record.manifest_error || '',
+  });
+}
+
+export function rememberPluginRecords(records) {
+  if (!Array.isArray(records)) return;
+  pluginRecords.clear();
+  records.forEach(rememberRecord);
+  pluginRecordsLoaded = true;
+}
+
+/** 插件在最近一次快照里的 source（builtin / user / ''；缺记录或未加载返回 ''）。 */
+export function pluginSourceOf(pluginId) {
+  const record = pluginRecords.get(pluginId);
+  return record ? record.source : '';
+}
+
+/** 插件显示名（/api/plugins 的 name；缺失回落 ''）。 */
+export function pluginNameOf(pluginId) {
+  const record = pluginRecords.get(pluginId);
+  return record ? record.name : '';
+}
+
+/**
+ * 插件是否可见（未加载过快照 → true 兼容；已加载后缺失=卸载隐藏，
+ * enabled===false 或 manifest_error 也隐藏）。
+ */
+export function pluginEnabledOf(pluginId) {
+  if (!pluginRecordsLoaded) return true;
+  const record = pluginRecords.get(pluginId);
+  return Boolean(record && record.enabled !== false && !record.manifest_error);
+}
+
 export function setPluginEnabled(api, pluginId, enabled) {
   return postJson(api, pluginUrl(pluginId, enabled ? 'enable' : 'disable'));
 }

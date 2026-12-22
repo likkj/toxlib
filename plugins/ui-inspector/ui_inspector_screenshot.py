@@ -5,12 +5,17 @@
 - ``window``：截取 toxlib 自身窗口。
   * Windows：调用同目录 ``window_capture.ps1``（PowerShell + .NET System.Drawing
     + user32 PrintWindow / DWM 扩展边框，DPI-aware；PrintWindow 不可用时退回屏幕
-    抓取并如实记 ``mode=screen``）；只匹配标题含 ``toxlib`` 的可见非最小化窗口；
+    抓取并如实记 ``mode=screen``）；只匹配标题含 ``toxlib``、属于 toxlib 进程
+    （python / pythonw / python3 / toxlib）的可见非最小化窗口；浏览器 / 其它进程
+    标题含 toxlib 的窗口不会入选；
   * macOS：经 ``osascript`` 取窗口位置尺寸后调用系统 ``screencapture -x -R``
     （需「屏幕录制」权限；当前开发机为 Windows，**未实机核验**）；
   * 其它平台：报错 ``E_SCREENSHOT_FAILED``。
 - ``render``：本机 Chrome / Edge 无头模式重渲染 UI 页面（磁盘态，不含未保存草稿 /
   打开中的对话框），输出 PNG 与元数据；找不到浏览器报 ``E_BROWSER_UNAVAILABLE``。
+  Windows 上浏览器启动器会异步返回，输出文件轮询到稳定 PNG 或超时报
+  ``E_SCREENSHOT_FAILED``（超时同时清理残留浏览器子进程与临时目录）。
+  ``--url`` 显式指向实际服务端口（默认读设置端口，不跟随启动参数 ``--port``）。
 - ``auto``：Windows / macOS 走 ``window``，其它平台走 ``render``。
 
 通用约定：
@@ -31,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +48,10 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SCREENSHOT_METHODS = ("auto", "window", "render")
 DEFAULT_RENDER_SIZE = (1280, 800)
 CAPTURE_TIMEOUT_SECONDS = 30.0
+#: Windows 上 msedge 启动器会先返回（rc=0），PNG 异步落盘（b-1234：实测约 +0.5s）。
+#: 因此 subprocess 返回后轮询输出文件到稳定且带 PNG 签名，最长等这么久。
+RENDER_POLL_TIMEOUT_SECONDS = 10.0
+RENDER_POLL_INTERVAL_SECONDS = 0.05
 
 
 def _now_iso() -> str:
@@ -317,6 +327,74 @@ def _render_url(payload: dict[str, Any]) -> str:
     return url
 
 
+def _wait_for_render_output(
+    path: Path,
+    *,
+    timeout: float | None = None,
+    interval: float = RENDER_POLL_INTERVAL_SECONDS,
+) -> bool:
+    """等无头浏览器把 PNG 异步写完：文件存在、非空、带 PNG 签名且大小稳定。"""
+    budget = RENDER_POLL_TIMEOUT_SECONDS if timeout is None else max(0.0, timeout)
+    deadline = time.monotonic() + budget
+    last_size = -1
+    while True:
+        try:
+            if path.is_file():
+                size = path.stat().st_size
+                # 至少覆盖 PNG 签名 + IHDR 头（33 字节），避免把写到一半的文件当成品。
+                if size >= 33:
+                    with path.open("rb") as handle:
+                        signature = handle.read(len(PNG_SIGNATURE))
+                    if signature == PNG_SIGNATURE and size == last_size:
+                        return True
+                    last_size = size
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def _terminate_render_browser(profile: Path) -> None:
+    """超时/失败时清掉仍占用本次临时 profile 目录的浏览器子进程（仅 Windows）。"""
+    if os.name != "nt":
+        return
+    try:
+        ps = _powershell()
+    except PluginActionError:
+        return
+    needle = str(profile).replace("'", "''")
+    script = (
+        "$p = '" + needle + "'; "
+        "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    try:
+        subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _cleanup_temp_dir(path: Path) -> None:
+    """临时目录清理；Windows 上浏览器退出瞬间仍可能占文件，短暂重试。"""
+    for attempt in range(3):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 2:
+                break
+            time.sleep(0.1 * (attempt + 1))
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _render_capture(tmp_png: Path, payload: dict[str, Any]) -> dict[str, Any]:
     browser = find_browser()
     url = _render_url(payload)
@@ -349,10 +427,13 @@ def _render_capture(tmp_png: Path, payload: dict[str, Any]) -> dict[str, Any]:
             timeout=CAPTURE_TIMEOUT_SECONDS + 15.0,
         )
     except subprocess.TimeoutExpired:
+        _terminate_render_browser(profile)
         raise PluginActionError("E_SCREENSHOT_FAILED", "无头浏览器渲染超时") from None
     except OSError as exc:
+        _terminate_render_browser(profile)
         raise PluginActionError("E_BROWSER_UNAVAILABLE", f"无法启动浏览器：{exc}") from None
-    if not tmp_png.is_file() or tmp_png.stat().st_size == 0:
+    if not _wait_for_render_output(tmp_png):
+        _terminate_render_browser(profile)
         detail = ((proc.stderr or proc.stdout or "").strip())[-300:]
         raise PluginActionError(
             "E_SCREENSHOT_FAILED",
@@ -408,7 +489,7 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
         meta = _png_metadata(data)
         write_atomic(out, data)
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        _cleanup_temp_dir(temp_dir)
     result: dict[str, Any] = {
         "op": "screenshot",
         "method": method,

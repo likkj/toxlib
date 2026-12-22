@@ -303,6 +303,13 @@
     "unit": null
   },
   {
+    "code": "project.new_path",
+    "zh": "项目根",
+    "definition": "指向要新建项目的目录（空目录）",
+    "help": "指向要新建项目的目录（空目录）",
+    "unit": null
+  },
+  {
     "code": "project.study_id",
     "zh": "项目编号（可选）",
     "definition": "留空则按目录名生成",

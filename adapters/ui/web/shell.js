@@ -140,6 +140,9 @@ function registerBuiltinShellChrome() {
 }
 registerBuiltinShellChrome();
 
+const ONBOARDING_TOUR_ID = 'onboarding';
+const TUTORIAL_SEEN_VERSION_LIMIT = 10;
+
 const DEFAULT_UI_STATE = {
   last_editor: null,
   last_board: null,
@@ -152,13 +155,17 @@ const DEFAULT_UI_STATE = {
   right_panel_width: 320,
   right_panel_tab: 'assets',
   recent_palette: [],
-  /* b-967：新手教程是否看过（每机器一次，存 ~/.toxlocal/ui-state.json）。
+  /* b-967：新手教程是否看过（每机器一次）。
    * 必须与 server.py 的 UI_STATE_DEFAULTS 同名成对，只改一端会被服务端静默丢弃。 */
   tutorial_seen: false,
+  /* b-1272：新手指引已读版本列表（按机器记录，上限 10 条；门控以它为准，
+   * tutorial_seen 保留为兼容别名并在写已读时同时置 true）。 */
+  tutorial_seen_versions: [],
 };
 
 const shell = {
   uiState: { ...DEFAULT_UI_STATE },
+  uiVersionNumber: '',
   expanded: new Set(),
   selectedNodeId: null,
   /* b-979：选中节点的**对象本身**。节点 id 自 b-976 起带 ``project:<path>:`` 前缀，
@@ -5898,6 +5905,8 @@ const NON_VIEW_ACTIONS = {
   feedback: () => openFeedbackDialog(feedbackContext()),
   /* b-967：「帮助 → 新手教程…」打开教程目录（复看不写 tutorial_seen）。 */
   'tour-help': () => openTourCatalog(),
+  /* b-1272：「帮助 → 新手指引…」直接重播新手指引（复看不写已读版本）。 */
+  'tour-onboarding': () => openTour(ONBOARDING_TOUR_ID, { markSeen: false }),
   /* b-976：「帮助 → 重置示例项目…」：旧示例移入回收站后重新复制。 */
   'reset-sample': () => resetSampleProject(),
   /* b-610：「参考」菜单的对外规范下载，与参考视图 / 设置插件页同一端点。 */
@@ -6151,6 +6160,21 @@ function persist(patch) {
       /* 本机态写失败不阻断操作 */
     }
   }, 300);
+}
+
+/* b-1272：门控写入（关闭 / 跳过 / Esc 记已读版本）立即 POST，不等 300ms 防抖，
+ * 避免用户关掉窗口时版本尚未落盘导致下次启动再弹一次。 */
+function persistNow(patch) {
+  Object.assign(shell.uiState, patch);
+  clearTimeout(shell.saveTimer);
+  shell.saveTimer = null;
+  try {
+    return Promise.resolve(app.api('/api/ui-state', app.postOptions(shell.uiState))).catch(
+      () => {},
+    );
+  } catch (err) {
+    return Promise.resolve();
+  }
 }
 
 function persistTree() {
@@ -7318,16 +7342,68 @@ registerUiStateProvider('shell', () => {
 });
 
 /* ---------------- 版本标识 ---------------- */
+/** b-1272：把 /api/ui-version 的版本戳归一成纯版本号（1.6.0）。
+ *  优先用服务端 version_number，旧服务没有该字段时才从 'toxlib 1.6.0' 去前缀。 */
+function uiVersionNumberFrom(data) {
+  if (!data) return '';
+  const raw = data.version_number || data.version || '';
+  return String(raw).trim().replace(/^toxlib\s+/i, '').trim();
+}
+
 async function loadUiVersion() {
   try {
     const body = await app.api('/api/ui-version');
-    const display = body.data && body.data.display;
+    const data = (body && body.data) || {};
+    const display = data.display;
     const el = $('status-version');
     if (el && display) el.textContent = app.msg('shell.l5575_0', { display: display });
+    shell.uiVersionNumber = uiVersionNumberFrom(data);
   } catch (err) {
-    /* 旧服务没有此接口时不阻断；静态页已由服务端注入版本戳 */
+    /* 旧服务没有此接口时不阻断；读不到版本时门控 fail-safe（不自动弹新手指引）。 */
+    shell.uiVersionNumber = '';
   }
 }
+
+function tutorialSeenVersions() {
+  return Array.isArray(shell.uiState.tutorial_seen_versions)
+    ? shell.uiState.tutorial_seen_versions.filter((item) => typeof item === 'string' && item)
+    : [];
+}
+
+function onboardingAlreadySeen() {
+  const version = shell.uiVersionNumber || '';
+  if (!version) return true; // 版本读不到 → fail-safe 不弹，避免每次启动误弹
+  return tutorialSeenVersions().includes(version);
+}
+
+function anyOpenDialog() {
+  return Boolean(document.querySelector('dialog[open]'));
+}
+
+/** b-1272：按机器已读版本自动播放一次新手指引；若启动时有原生对话框（如实现冲突）
+ *  已打开，等它关闭后再弹，避免 top layer 压住自绘遮罩。 */
+function maybeAutoShowOnboarding() {
+  if (!bootUiStateLoaded || onboardingAlreadySeen()) return;
+  if (anyOpenDialog()) {
+    const open = Array.from(document.querySelectorAll('dialog[open]'));
+    let remaining = open.length;
+    const onClose = () => {
+      remaining -= 1;
+      if (remaining > 0) return;
+      if (!bootUiStateLoaded || onboardingAlreadySeen()) return;
+      if (anyOpenDialog()) {
+        maybeAutoShowOnboarding();
+        return;
+      }
+      openTour(ONBOARDING_TOUR_ID, { markSeen: true });
+    };
+    open.forEach((dialog) => dialog.addEventListener('close', onClose, { once: true }));
+    return;
+  }
+  openTour(ONBOARDING_TOUR_ID, { markSeen: true });
+}
+
+let bootUiStateLoaded = false;
 
 async function loadHealth() {
   try {
@@ -7438,8 +7514,32 @@ async function boot() {
   };
   bindShellEvents();
   applyMenuContext();
-  /* b-967：教程引擎只经宿主注入拿导航与「看过」写入，不 import shell 本身。 */
+  /* b-967：教程引擎只经宿主注入拿导航与「看过」写入，不 import shell 本身。
+   * b-1272：步骤钩子临时展开默认收起的右栏 / 底部面板并在切步 / 关闭时恢复；
+   * onMarkSeen 把当前版本追加进 tutorial_seen_versions（上限 10）并置兼容别名。 */
   let tourView = null;
+  let tourReveal = null;
+  const restoreTourReveal = () => {
+    if (!tourReveal) return;
+    const state = tourReveal;
+    tourReveal = null;
+    if (state.kind === 'right-panel') {
+      const panel = $('right-panel');
+      if (panel) panel.classList.add('hidden');
+    } else if (state.kind === 'bottom-panel') {
+      const panel = $('panel');
+      if (panel) {
+        panel.classList.add('collapsed');
+        panel.style.height = '';
+      }
+      const toggle = $('panel-toggle');
+      if (toggle) {
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.setAttribute('aria-label', app.term('shell.l4317_0'));
+      }
+    }
+    syncMenuChecks();
+  };
   configureTour({
     activateView: (view) => {
       tourView = view;
@@ -7470,17 +7570,54 @@ async function boot() {
       if (opened && tourView) activateView(tourView);
       return opened;
     },
+    /* b-1272：步骤级布局准备——仅当目标区域默认收起时临时展开，不写 ui-state；
+     * 切步 / 关闭时由 cleanupStep 恢复。 */
+    prepareStep: (step) => {
+      restoreTourReveal();
+      if (!step || !step.reveal) return;
+      if (step.reveal === 'right-panel') {
+        const panel = $('right-panel');
+        if (panel && panel.classList.contains('hidden')) {
+          panel.classList.remove('hidden');
+          tourReveal = { kind: 'right-panel' };
+          syncMenuChecks();
+        }
+      } else if (step.reveal === 'bottom-panel') {
+        const panel = $('panel');
+        if (panel && panel.classList.contains('collapsed')) {
+          panel.classList.remove('collapsed');
+          panel.style.height = `${shell.uiState.panel_height || 220}px`;
+          tourReveal = { kind: 'bottom-panel' };
+          const toggle = $('panel-toggle');
+          if (toggle) {
+            toggle.setAttribute('aria-expanded', 'true');
+            toggle.setAttribute('aria-label', app.term('shell.l4317_1'));
+          }
+          syncMenuChecks();
+        }
+      }
+    },
+    cleanupStep: () => restoreTourReveal(),
     onMarkSeen: () => {
       shell.uiState.tutorial_seen = true;
-      persist({ tutorial_seen: true });
+      const seen = tutorialSeenVersions().slice();
+      const version = shell.uiVersionNumber || '';
+      if (version && !seen.includes(version)) {
+        seen.push(version);
+        while (seen.length > TUTORIAL_SEEN_VERSION_LIMIT) seen.shift();
+      }
+      shell.uiState.tutorial_seen_versions = seen;
+      persistNow({ tutorial_seen: true, tutorial_seen_versions: seen });
     },
   });
 
   try {
     const body = await app.api('/api/ui-state');
     shell.uiState = { ...DEFAULT_UI_STATE, ...body.data };
+    bootUiStateLoaded = true;
   } catch (err) {
     shell.uiState = { ...DEFAULT_UI_STATE };
+    bootUiStateLoaded = false;
   }
   if (shell.uiState.panel_height) {
     $('panel').classList.remove('collapsed');
@@ -7494,8 +7631,13 @@ async function boot() {
   /* b-536：运行期插件前端（注册 slot / 右栏页签 / 命令）。放在 syncRightPanelTabs /
    * mountSlotHosts 之前：插件注册在首轮挂载时就位；失败已由加载器隔离。 */
   await loadPluginFrontends();
-  /* b-603（2c）：有未决实现冲突时弹窗让用户选；无冲突不弹。不阻塞启动。 */
-  app.openRegistryConflicts().catch(() => {});
+  /* b-603（2c）：有未决实现冲突时弹窗让用户选；等它落定再继续，便于门控避开
+   * 原生 dialog（b-1272：冲突弹窗在 top layer，会压住自绘导览遮罩）。 */
+  try {
+    await app.openRegistryConflicts();
+  } catch (err) {
+    /* 冲突弹窗失败不阻断启动 */
+  }
   /* b-526：右栏页签按注册表现算（运行期注册的新页签也补齐），再挂载插件 slot。 */
   syncRightPanelTabs();
   mountSlotHosts();
@@ -7559,13 +7701,11 @@ async function boot() {
   }
   if (!opened) {
     await showWelcome();
-    /* b-967：首启仅在最终落到欢迎页（没有打开项目）时自动播一遍；
-     * 跳过 / 完成 / Esc 都会写 tutorial_seen=true，第二次启动不再弹。
-     * 从帮助菜单或设置复看不写该键。 */
-    if (shell.uiState.tutorial_seen !== true) {
-      openTour('welcome', { markSeen: true });
-    }
   }
+  /* b-1272：按机器已读版本自动播一次新手指引——移出 if (!opened)，自动恢复项目的
+   * 老用户升级后也会看到；同版本不重弹、老用户只有旧 tutorial_seen 视为未读、
+   * 读不到版本 / ui-state 时 fail-safe 不弹。复看入口传 markSeen:false 不写。 */
+  maybeAutoShowOnboarding();
   /* b-670：设置页签角标（启动检查在服务端延迟几秒跑，这里补拉一次状态）。 */
   settingsPanel.loadUpdateBadge();
   window.__toxready = true;

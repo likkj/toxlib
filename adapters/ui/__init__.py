@@ -8,6 +8,15 @@
 
 from __future__ import annotations
 
+# b-1220：``python -m adapters.ui`` 会先执行本包 __init__，启动自愈必须早于
+# .render_svg / .server 导入（重型模块 + 旧字节码风险）；开发态 / 无配置时 no-op。
+try:
+    from adapters.updater import repair_install_on_startup as _repair_install_on_startup
+
+    _repair_install_on_startup()
+except Exception:
+    pass
+
 from .render_svg import render_plate_svg
 from .server import make_server
 

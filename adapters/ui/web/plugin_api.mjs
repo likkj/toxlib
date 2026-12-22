@@ -8,6 +8,9 @@
  *     registerTreeProvider / registerActionHandler。每个 register* 返回可释放句柄
  *     （{ dispose / unregister }），只注销本插件条目；内置条目不可删除。
  *   - 标签页头部（b-1203）：registerHeaderItem / registerTabMenuItem（24 → 26 个导出）。
+ *   - 设置 → 插件页（b-1236）：registerSettingsPanel（26 → 27 个导出）——插件注册
+ *     自有设置面板，宿主在「设置 → 插件」页左侧列出、右侧渲染；manifest
+ *     ``contributions`` 仍 7 键（不新增 ``contributions.settings``）。
  *   - 只读：readOnlyState（深拷贝 + 深冻结的 state 快照）；
  *   - 受控：navigate（view / experiment / plate / project，复用宿主既有流程）；
  *   - 受控请求：api（宿主现成的 JSON 信封 fetch 包装，b-596 起也给 slot ctx）；
@@ -42,6 +45,7 @@ import {
   declareSlotHost as registryDeclareSlotHost,
 } from './slot_registry.mjs';
 import { registerView as registryRegisterView } from './view_registry.mjs';
+import { registerSettingsPanel as registryRegisterSettingsPanel } from './settings_registry.mjs';
 
 export { registerCommand } from './command_registry.mjs';
 export { registerContextMenuItem } from './context_menu_registry.mjs';
@@ -101,4 +105,22 @@ export function registerView(desc, options = {}) {
     );
   }
   return registryRegisterView(desc, options);
+}
+
+/**
+ * 注册插件设置面板（b-1236）：在「设置 → 插件」页左侧列出（按 order 升序）、
+ * 右侧由选中面板自渲染。plugin_api 面**始终**按插件来源处理——来源缺失
+ * （加载期之外的异步续段 / 回调）一律拒绝；命名空间（``<plugin_id>.`` /
+ * ``<plugin_id>-``）、宿主内置 DOM id 保护与跨插件覆盖限制在 settings_registry.mjs
+ * 执行。描述符：``{ id, title?, titleCode?, order?, render(ctx), mounted?(el, ctx), cleanup?(ctx) }``。
+ */
+export function registerSettingsPanel(desc, options = {}) {
+  const source = currentFrontendSource();
+  if (!source) {
+    throw new Error(
+      'registerSettingsPanel 只能在插件前端加载期间（入口顶层，或有插件来源绑定的同步回调）调用：'
+      + '无法确认来源插件，拒绝注册设置面板',
+    );
+  }
+  return registryRegisterSettingsPanel(desc, options);
 }

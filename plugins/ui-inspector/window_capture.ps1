@@ -1,6 +1,9 @@
 param(
   [Parameter(Mandatory=$true)][string]$Out,
-  [string]$TitleMatch = "toxlib"
+  [string]$TitleMatch = "toxlib",
+  # b-1234: only capture windows owned by toxlib's own process (not browsers/editors
+  # that merely have "toxlib" in their title).
+  [string]$AllowedProcesses = "python,pythonw,python3,toxlib"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +30,7 @@ public static class ToxlibShotNative {
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   public static void TryDpi() { try { SetProcessDPIAware(); } catch {} }
@@ -47,6 +51,12 @@ public static class ToxlibShotNative {
 try {
   [ToxlibShotNative]::TryDpi()
   $needle = $TitleMatch.ToLowerInvariant()
+  $allowed = @()
+  foreach ($name in $AllowedProcesses.Split(',')) {
+    $trimmed = $name.Trim().ToLowerInvariant()
+    if ($trimmed) { $allowed += $trimmed }
+  }
+  $procNames = @{}
   $foreground = [ToxlibShotNative]::GetForegroundWindow()
   $found = New-Object System.Collections.ArrayList
   $callback = [ToxlibShotNative+EnumWindowsProc]{
@@ -56,18 +66,28 @@ try {
       if ([ToxlibShotNative]::IsIconic($hWnd)) { return $true }
       $title = [ToxlibShotNative]::ReadTitle($hWnd)
       if (-not $title) { return $true }
-      if ($title.ToLowerInvariant().Contains($needle)) {
-        $rect = New-Object ToxlibShotNative+RECT
-        if ([ToxlibShotNative]::GetWindowRect($hWnd, [ref]$rect)) {
-          $w = $rect.Right - $rect.Left
-          $h = $rect.Bottom - $rect.Top
-          if ($w -gt 0 -and $h -gt 0) {
-            [void]$found.Add([pscustomobject]@{
-              hwnd = $hWnd.ToInt64(); title = $title; left = $rect.Left; top = $rect.Top;
-              right = $rect.Right; bottom = $rect.Bottom; width = $w; height = $h;
-              foreground = ($hWnd -eq $foreground)
-            })
-          }
+      $lower = $title.ToLowerInvariant()
+      if (-not $lower.Contains($needle)) { return $true }
+      [uint32]$winPid = 0
+      [void][ToxlibShotNative]::GetWindowThreadProcessId($hWnd, [ref]$winPid)
+      if ($winPid -eq 0) { return $true }
+      $pname = $procNames[[int]$winPid]
+      if ($null -eq $pname) {
+        $proc = Get-Process -Id ([int]$winPid) -ErrorAction SilentlyContinue
+        $pname = if ($proc) { $proc.ProcessName.ToLowerInvariant() } else { "" }
+        $procNames[[int]$winPid] = $pname
+      }
+      if ($allowed -notcontains $pname) { return $true }
+      $rect = New-Object ToxlibShotNative+RECT
+      if ([ToxlibShotNative]::GetWindowRect($hWnd, [ref]$rect)) {
+        $w = $rect.Right - $rect.Left
+        $h = $rect.Bottom - $rect.Top
+        if ($w -gt 0 -and $h -gt 0) {
+          [void]$found.Add([pscustomobject]@{
+            hwnd = $hWnd.ToInt64(); title = $title; left = $rect.Left; top = $rect.Top;
+            right = $rect.Right; bottom = $rect.Bottom; width = $w; height = $h;
+            foreground = ($hWnd -eq $foreground); exact = ($lower -eq $needle)
+          })
         }
       }
     } catch {}
@@ -76,10 +96,10 @@ try {
   [void][ToxlibShotNative]::EnumWindows($callback, [IntPtr]::Zero)
 
   if ($found.Count -eq 0) {
-    Emit-Result @{ ok = $false; code = "E_WINDOW_NOT_FOUND"; message = ("no visible toxlib window title matching '" + $TitleMatch + "' (may be minimized or not running)") }
+    Emit-Result @{ ok = $false; code = "E_WINDOW_NOT_FOUND"; message = ("no visible toxlib process window title matching '" + $TitleMatch + "' (allowed processes: " + ($allowed -join ",") + "; may be minimized or not running)") }
     exit 0
   }
-  $chosen = $found | Sort-Object @{ Expression = { if ($_.foreground) { 1 } else { 0 } }; Descending = $true }, @{ Expression = { $_.width * $_.height }; Descending = $true } | Select-Object -First 1
+  $chosen = $found | Sort-Object @{ Expression = { if ($_.exact) { 1 } else { 0 } }; Descending = $true }, @{ Expression = { if ($_.foreground) { 1 } else { 0 } }; Descending = $true }, @{ Expression = { $_.width * $_.height }; Descending = $true } | Select-Object -First 1
 
   $hwnd = [IntPtr]$chosen.hwnd
   $left = $chosen.left

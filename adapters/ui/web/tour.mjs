@@ -11,8 +11,10 @@
  *   - scrollIntoView({block:'nearest'})、找不到目标时卡片居中 + missingCallout
  *   - 0.5px 容差、Esc 关闭、←→ 上一步/下一步、Tab 在卡片内循环、点击遮罩吞掉底层
  *
- * 宿主通过 configureTour({ activateView, onMarkSeen }) 注入能力，避免与 shell.js
- * 互相 import（settings.js / shell.js 都可安全 import 本模块）。
+ * 宿主通过 configureTour({ activateView, openProject, onMarkSeen, prepareStep, cleanupStep })
+ * 注入能力，避免与 shell.js 互相 import（settings.js / shell.js 都可安全 import 本模块）。
+ * b-1272：prepareStep / cleanupStep 为步骤级钩子（临时展开右栏 / 底部面板等），
+ * tour.keepView 为真时不切视图（新手指引保持用户当前项目与视图）。
  */
 
 import { TOURS, TOUR_ORDER } from './tour_data.mjs';
@@ -35,6 +37,7 @@ const engine = {
   tour: null,
   index: 0,
   markSeen: false,
+  preparedStep: null,
   lastFocus: null,
   layer: null,
   svg: null,
@@ -429,8 +432,32 @@ function buildCard(step) {
 
 /* ---------------- 单步渲染 / 每帧测量 ---------------- */
 
+/** b-1272：步骤级准备 / 清理钩子。宿主可临时展开右栏 / 底部面板等高亮默认收起的
+ *  区域；切步与关闭导览时由引擎回调 cleanupStep，宿主负责恢复原布局。 */
+function releasePreparedStep() {
+  if (!engine.preparedStep) return;
+  const step = engine.preparedStep;
+  engine.preparedStep = null;
+  if (engine.host && typeof engine.host.cleanupStep === 'function') {
+    try {
+      engine.host.cleanupStep(step);
+    } catch (err) {
+      /* 清理失败不阻断关闭 / 切步 */
+    }
+  }
+}
+
 function renderStep() {
+  releasePreparedStep();
   const step = engine.tour.steps[engine.index];
+  if (engine.host && typeof engine.host.prepareStep === 'function') {
+    engine.preparedStep = step;
+    try {
+      engine.host.prepareStep(step);
+    } catch (err) {
+      /* 准备失败按原样测量，找不到锚点时走 missingCallout */
+    }
+  }
   if (engine.card) engine.card.remove();
   engine.card = buildCard(step);
   engine.layer.appendChild(engine.card);
@@ -513,6 +540,7 @@ function prevStep() {
 }
 
 function teardown() {
+  releasePreparedStep();
   engine.active = false;
   stopLoop();
   if (engine.layer) engine.layer.remove();
@@ -525,8 +553,8 @@ function teardown() {
 }
 
 /** 打开一条教程。options：{ markSeen, step }。
- *  markSeen 只在首启自动播放时为 true：跳过 / 完成 / Esc 都会写 tutorial_seen。
- *  从帮助菜单或设置复看时传 false（或省略）。 */
+ *  markSeen 只在按版本门控自动播放（新手指引）时为 true：跳过 / 完成 / Esc 都会写
+ *  已读版本（b-1272）。从帮助菜单、教程目录、设置或命令面板复看时传 false（或不传）。 */
 export function openTour(tourId, options = {}) {
   const tour = TOURS[tourId];
   if (!tour) return false;
@@ -559,7 +587,7 @@ export function openTour(tourId, options = {}) {
     }
   }
 
-  if (engine.host && typeof engine.host.activateView === 'function' && tour.view) {
+  if (engine.host && typeof engine.host.activateView === 'function' && tour.view && !tour.keepView) {
     engine.host.activateView(tour.view);
   }
 
@@ -570,7 +598,7 @@ export function openTour(tourId, options = {}) {
   return true;
 }
 
-/** 关闭当前教程。若这次是首启自动播放，会通知宿主写 tutorial_seen。 */
+/** 关闭当前教程。若这次是按版本门控自动播放，会通知宿主写已读版本（含兼容 tutorial_seen）。 */
 export function closeTour() {
   const shouldMark = engine.active && engine.markSeen;
   teardown();
