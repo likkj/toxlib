@@ -403,7 +403,7 @@ function buildCard(step) {
   const skip = node('button', 'tour-skip', '跳过');
   skip.type = 'button';
   skip.hidden = engine.index === total - 1;
-  skip.addEventListener('click', () => closeTour());
+  skip.addEventListener('click', () => closeTour({ completed: false }));
   head.appendChild(skip);
   card.appendChild(head);
 
@@ -561,7 +561,7 @@ function stopLoop() {
 function nextStep() {
   if (!engine.active) return;
   if (engine.index >= engine.tour.steps.length - 1) {
-    closeTour();
+    closeTour({ completed: true });
     return;
   }
   engine.index += 1;
@@ -643,8 +643,11 @@ export function openTour(tourId, options = {}) {
   return true;
 }
 
-/** 关闭当前教程。若这次是按版本门控自动播放，会通知宿主写已读版本（含兼容 tutorial_seen）。 */
-export function closeTour() {
+/** 关闭当前教程。若这次是按版本门控自动播放，会通知宿主写已读版本（含兼容 tutorial_seen）。
+ *  options.completed=true 表示走完最后一步「开始使用」；跳过 / Esc / 外部关闭为 false。
+ *  b-1389：既有 onMarkSeen 行为不变；另在 completed=true 时回调 host.onComplete(tourId)。 */
+export function closeTour(options = {}) {
+  const completed = Boolean(options && options.completed);
   const shouldMark = engine.active && engine.markSeen;
   const tourId = engine.tour && engine.tour.id ? String(engine.tour.id) : '';
   teardown();
@@ -660,6 +663,13 @@ export function closeTour() {
   }
   if (shouldMark && engine.host && typeof engine.host.onMarkSeen === 'function') {
     engine.host.onMarkSeen(tourId);
+  }
+  if (completed && tourId && engine.host && typeof engine.host.onComplete === 'function') {
+    try {
+      engine.host.onComplete(tourId);
+    } catch (err) {
+      /* 完成回调失败不阻断关闭 */
+    }
   }
 }
 
@@ -853,7 +863,7 @@ function onKeyDown(event) {
   if (event.key === 'Escape') {
     event.preventDefault();
     event.stopPropagation();
-    closeTour();
+    closeTour({ completed: false });
     return;
   }
   if (event.key === 'ArrowRight') {

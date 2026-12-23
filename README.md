@@ -4,7 +4,7 @@
 
 96 孔板与 7 列 CSV · 试剂与溶液 · 仪器读数与 qPCR · 统计、剂量反应与作图 · CLI 与 AI 助手协作 · 插件扩展
 
-当前版本 1.6.2 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
+当前版本 1.7.0 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
 
 [核心流程](#核心流程) · [核心能力](#核心能力) · [插件生态](#插件生态) · [快速开始](#快速开始) · [进阶使用](#进阶使用) · [技术栈](#技术栈) · [数据与限制](#数据与限制) · [文档与许可](#文档与许可)
 
@@ -99,6 +99,7 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 - 线性回归 / 标准曲线（斜率、截距与置信区间、R²、按 Y 反推 X 及 95% CI）；内置 probit LC50（35 档概率、拟合优度、置信区间；`analysis crosscheck-probit` 与 R 交叉复核）；R `drc` 剂量反应（LL.4 / LL.3 / W1.4 / BC.5，ED10/50/90、平行性与相对毒力）。
 - 作图：分组柱图、剂量反应曲线、qPCR 三图、箱线图、折线图（误差线 SD / SEM 与原始点叠加）；自动图（残差图 / QQ 图 / 差异 CI 图 / 回归残差图，默认关）；受控重绘只改格式 / 坐标轴 / 标注 / 字母分组，不重算统计、不覆盖旧结果（写新 `analysis_id`）。
 - `analysis export` 一次导出 xlsx 数据表、`.prism` 数据表 zip 与 SVG 图；`analysis methods` 列当前可用方法。
+- 分析结果页「进入 Prism 修改图」：按当前分析生成含数据表与分析节点（不含图、不预写计算结果）的 `.prism` 与同名 `.json` 旁注，另存后按系统文件关联打开，打开后需在 Prism 中点开分析表触发重算；尚未支持的统计方法按钮置灰并给出中文原因（宿主不含 Prism 知识，能力由 `analysis-toolkit` 插件提供）。
 
 </td>
 </tr>
@@ -107,7 +108,7 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 
 **命令行与自动化**
 
-- 图形界面是六区工作台（标题栏 + 菜单栏 / 活动栏 / 资源管理器 / 多标签主区 / 底部面板 / 状态栏，外加欢迎视图）；命令行 `toxlib`（或 `python -m adapters.cli`）共 21 组、104 个叶子命令，两者读写同一份项目数据。
+- 图形界面是六区工作台（标题栏 + 菜单栏 / 活动栏 / 资源管理器 / 多标签主区 / 底部面板 / 状态栏，外加欢迎视图）；命令行 `toxlib`（或 `python -m adapters.cli`）共 22 组、113 个叶子命令（含安装与依赖 CLI 化的 `agent` 组），两者读写同一份项目数据。
 - 全局选项 `--project PATH`（或环境变量 `TOXLIB_PROJECT`，必填，CLI 不从当前目录猜项目）、`--json`、`--out`、`--quiet`、`--dry-run`、`--force`、`--format {json,md,html,csv,png}`、`--version`。
 - 统一输出 `{ok, data, error, warnings}` 信封；退出码 0 成功 / 1 业务或闸门失败 / 2 用法错误。
 - `external run -- CMD…` 在受管工作目录跑外部 CLI（`--timeout` / `--expect` / `--workdir` / `--keep`）；`feedback submit` / `list` / `resolve` / `export` 本机记录、标记与打包使用反馈。
@@ -127,9 +128,9 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 </table>
 
 <details>
-<summary>21 组命令清单与典型调用</summary>
+<summary>22 组命令清单与典型调用</summary>
 
-`project` / `experiment` / `trash` / `compound` / `reagent` / `solution` / `plate` / `run` / `rules` / `assay` / `plugin` / `ui` / `settings` / `external` / `analysis` / `feedback` / `exposure` / `acute` / `record` / `qpcr` / `update`。
+`project` / `experiment` / `trash` / `compound` / `reagent` / `solution` / `plate` / `run` / `rules` / `assay` / `plugin` / `ui` / `agent` / `settings` / `external` / `analysis` / `feedback` / `exposure` / `acute` / `record` / `qpcr` / `update`。
 
 ```bash
 python -m adapters.cli project init demo --study-id demo --purpose "示例研究"
@@ -151,13 +152,13 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 <summary>插件扩展点</summary>
 
 - 后端扩展点：`analysis`（分析后端）、`figure_renderer`（图渲染）、`external_tool`（外部工具）、`service`（服务）、`register_plugin_action`（插件后端动作）、`http_route`（宿主 HTTP/SSE 路由，挂 `/api/plugins/<plugin_id>/…`，停用不注册）。
-- 前端扩展：`plugin_api` 的 `getUiState` / `subscribeUiEvents` / `refreshView` / `refreshCurrentView` 与 7 类 `contributions` 声明。
+- 前端扩展：`plugin_api` 的 `getUiState` / `subscribeUiEvents` / `refreshView` / `refreshCurrentView` / `createPluginViewState`（插件视图状态持久化，宿主路由 `/api/plugin-view-state/<plugin_id>`）与 7 类 `contributions` 声明。
 - 状态目录：`plugin_state_dir` = `<state_home>/plugin-state/<plugin_id>/`，只存本机。
 
 </details>
 
 > [!NOTE]
-> 统计与绘图是可插拔的分析后端，不替代专用统计软件，也不是通用科学计算器。内置方法暂不含双向 ANOVA、相关分析、广义线性模型、卡方、生存分析等（以 `toxlib analysis methods --json` 为准）；R 剂量效应需要本机 R 与 `drc` 包；R 剂量效应与 qPCR 三图不支持受控重绘；`.prism` 只写数据表 zip，不含 analyses / graphs。
+> 统计与绘图是可插拔的分析后端，不替代专用统计软件，也不是通用科学计算器。内置方法暂不含双向 ANOVA、相关分析、广义线性模型、卡方、生存分析等（以 `toxlib analysis methods --json` 为准）；R 剂量效应需要本机 R 与 `drc` 包；R 剂量效应与 qPCR 三图不支持受控重绘；`analysis export` 的 `.prism` 只写数据表 zip，不含 analyses / graphs；结果页「进入 Prism 修改图」生成的 `.prism` 含数据表 + 分析节点但不含图、不预写计算结果，打开后需在 Prism 中触发重算，未支持的方法置灰（Prism 实机自动重算与版本差异未纳入自动化验证）。
 
 ---
 
@@ -166,11 +167,11 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 内置统计和界面不够时，可以用插件扩展分析后端、绘图与前端界面；软件自带 7 个插件，也能从 zip 安装自己的插件。
 
 - **`demo-overview`** — 示例插件：概览附注与注册表示例。
-- **`analysis-toolkit`** — 内置分析与 xlsx / prism / svg 导出。
+- **`analysis-toolkit`** — 内置分析与 xlsx / prism / svg 导出，以及分析结果页「进入 Prism 修改图」。
 - **`plot-toolkit`** — 箱线图 / 折线图。
 - **`live-follow`** — 只读实时跟随与任务进度，默认启用、可停用。
 - **`ui-inspector`** — 界面状态与截图，默认启用、可停用。
-- **`agent-panel`** — 右侧栏 Agent 面板：按项目与 Claude / Codex / dsh CLI 会话、环境探测与一键安装，默认启用、可停用。
+- **`agent-panel`** — 右侧栏 Agent 面板：Claude / Codex / dsh / Hermes 四 provider 会话（Hermes 走 ACP over stdio）、会话附件上传与图片粘贴 / 预览、会话标签与历史管理、复制提示词、环境探测与一键安装（另有 `toxlib agent` 命令行组同能力），默认启用、可停用。
 - **`notify-hub`** — 通知中心：注册 `notify.broker` 服务供其它插件投递本机通知，保留本地历史，默认启用、可停用。
 
 **管理与生命周期**：`plugin install <zip>` / `list` / `enable` / `disable` / `uninstall` / `restart` / `registrations` / `action`；安装、启用、停用与卸载写清单，重启进程后生效（`plugin restart` 触发重启）；用户插件在 `<state_home>/plugins/<id>/`，随包插件目录只读；manifest 严格校验，zip 限制文件数与体积、拒绝路径穿越与符号链接。
@@ -178,7 +179,7 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 **信任模型**：插件后端与宿主同进程运行——不是安全沙箱，可读写文件与网络，只安装可信来源的插件。扩展点与状态目录见「核心能力」折叠块；制作方法见《插件制作指南》。
 
 > [!WARNING]
-> 插件更新尚无后端；Prism / SPSS / toxfig 外部引擎插件尚未内置（`analysis-toolkit` 只按系统文件关联打开 Prism；toxfig 表投影目前只有定义与测试，未接导出）。
+> 插件更新尚无后端；Prism / SPSS / toxfig 外部引擎插件尚未内置（`analysis-toolkit` 可按分析生成含数据表与分析节点的 `.prism` 并按系统文件关联打开，但不含图、方法支持范围有限且未支持的方法置灰；toxfig 表投影目前只有定义与测试，未接导出）。
 
 ---
 
@@ -236,6 +237,10 @@ python -m adapters.cli analysis run --project demo --method describe --record re
 
 `ui-inspector` 插件默认启用：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿的实际值（支持 `--window ID` / `--all`）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`；Windows OS 窗口实测、无头 Chrome / Edge render；macOS `screencapture` 路径已实现但未实机核验）。状态与截图只落本机状态目录、显式触发、不自动上传。
 
+### Agent 面板与 `toxlib agent`
+
+右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
+
 ### 外部命令与反馈
 
 **外部命令**：`toxlib external run -- CMD…` 在受管工作目录跑外部 CLI，可设 `--timeout`、`--expect`、`--workdir`、`--keep`。
@@ -290,14 +295,14 @@ toxlib 以 Python 实现、界面为原生前端，运行期第三方依赖只�
 | 方面 | 已知限制 |
 |---|---|
 | 内置统计 | 暂不含双向 ANOVA、相关分析、广义线性模型、卡方、生存分析等；当前方法清单以 `toxlib analysis methods --json` 为准。 |
-| 分析与导出 | `.prism` 只写数据表 zip，不含 analyses / graphs；R 剂量效应与 qPCR 三图不支持受控重绘；R 剂量效应需本机 R 与 `drc` 包。 |
-| 外部引擎插件 | Prism / SPSS / toxfig 外部引擎插件尚未内置（`analysis-toolkit` 只按系统文件关联打开 Prism；toxfig 表投影目前只有定义与测试，未接导出）。 |
+| 分析与导出 | `analysis export` 的 `.prism` 只写数据表 zip，不含 analyses / graphs；结果页「进入 Prism 修改图」生成的分析节点 `.prism` 不含图、不预写结果，打开后需在 Prism 中触发重算，未支持的方法置灰；R 剂量效应与 qPCR 三图不支持受控重绘；R 剂量效应需本机 R 与 `drc` 包。 |
+| 外部引擎插件 | Prism / SPSS / toxfig 外部引擎插件尚未内置（`analysis-toolkit` 可按分析生成数据表 + 分析节点 `.prism` 并按系统文件关联打开，未支持的方法置灰；toxfig 表投影目前只有定义与测试，未接导出）。 |
 | 回收站与试剂导出 | CLI `trash purge` 无法把条目送系统回收站（报 `E_TRASH_SYSTEM_UNAVAILABLE` 并保留条目；界面「回收站」页删除所选可送系统回收站）；试剂表 xlsx 未实现（`reagent plan` 可导 md / html）。 |
 | 插件 | 插件后端与宿主同进程运行（非沙箱，可读写文件 / 网络），只安装可信来源的插件；插件更新尚无后端。 |
 | 实时跟随 | 单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突为 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。 |
 | UI 状态与截图 | 草稿值与截图可能含敏感信息，只落本地且必须显式命令触发；多窗口 front 是启发式，状态 TTL 15s；Windows 窗口匹配依赖标题含 `toxlib` 且窗口可见非最小化，DPI / 多屏 / 缩放组合未穷举；无头 render 只能还原磁盘态（不含未保存草稿与打开中的对话框）；macOS `screencapture` 路径未实机核验。 |
 | 安装与平台 | 重建应用仅 macOS GUI 提供；Mac 原生文件选择面板 / 安装流程 / R 包实机运行未手测；首次安装的安装器下载、DOI 校验与插件自身网络请求不读取「设置 → 网络」里的代理。 |
-| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh CLI（真实 CLI 登录会话未纳入自动化验证）。 |
+| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh / Hermes CLI（真实 CLI 登录会话、附件发送与 Hermes 真实模型会话未纳入自动化验证；真实浏览器剪贴板粘贴 / 拖拽 / 预览弹窗观感未人工实测）。 |
 
 > [!TIP]
 > 换机或备份时可用 `project export` / `import` 迁出 / 迁入项目包（可挑成员、映射 ID、处理冲突）；项目数据与私有状态都留在本机，不会自动上传。

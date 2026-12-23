@@ -352,12 +352,17 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 | 5/6 CLI | Windows 不需要 shell shim，直接用 `<root>\.venv\Scripts\toxlib.exe` | 同上 | 退 1 |
 | 6/6 skill | 复制 `<root>\tools\mac\skill\toxlib` → 共享源 `%USERPROFILE%\.toxlib\skill-source\toxlib`；安装根 ensure Agent 主目录（b-1310）；项目级用 **junction（`mklink /J`，30s 超时可取消）或复制** | 共享源 + `<root>\CLAUDE.md`、`<root>\AGENTS.md`、`<root>\.claude\settings.json`、`<root>\.claude\skills\toxlib`、`<root>\.agents\skills\toxlib` + `<项目>\.claude\skills\toxlib` | 记失败，核心安装已完成并报 `InstallerNonFatalError`（整体退 1，文案区分非核心失败） |
 
-**安装根 Agent 主目录（b-1310）**：步骤 6/6 在安装根幂等 ensure `CLAUDE.md` /
-`AGENTS.md`、`.claude/settings.json`（`permissions` 全放开 + `env` 的 `TOXLIB_HOME` /
-`TOXLIB_INSTALL_DIR`，不写 `TOXLIB_PROJECT`）与 skill 挂载（`.claude/skills/toxlib` 给
-Claude；`.agents/skills/toxlib` 给 Codex / dsh）；哈希清单
-`.claude/toxlib-agent-home.manifest.json` 只更新缺失或内容等于上次自动生成哈希的文件，
-用户手改冲突只 WARN 不覆盖；`--no-skill` 跳过。更新器不删除/覆盖 `.claude/` 与
+**安装根 Agent 主目录（b-1310 / b-1390）**：步骤 6/6 在安装根幂等 ensure `CLAUDE.md` /
+`AGENTS.md`（内容相同）、`.claude/settings.json`（`permissions` 全放开 + `env` 的
+`TOXLIB_HOME` / `TOXLIB_INSTALL_DIR`，不写 `TOXLIB_PROJECT`）与四 provider skill 挂载
+（`.claude/skills/toxlib` 给 Claude；`.agents/skills/toxlib` 给 Codex / dsh；Hermes 项目级同读
+`.agents/skills` 但需 git 根 + `hermes skills trust`，故 Hermes home 已存在时另幂等挂用户级
+`<HERMES_HOME>\skills\toxlib`，Windows 默认 `%LOCALAPPDATA%\hermes\skills\toxlib`）；
+哈希清单 `.claude/toxlib-agent-home.manifest.json` 只更新缺失或内容等于上次自动生成哈希的
+文件，用户手改冲突只 WARN 不覆盖；`--no-skill` 跳过。b-1390 模板新增 `toxlib agent` 能力与
+版本守卫、skill 共享源与先读 `SKILL.md`、Hermes 第四 provider、需人确认动作清单、plan 明文
+`confirmToken`（TTL 900s）与 `settings set` 改不了 agent-panel 配置的提醒，模板哈希随之变化
+（旧安装根未手改模板会被刷新，手改保留）。更新器不删除/覆盖 `.claude/` 与
 `CLAUDE.md`/`AGENTS.md`，`pack_dist.py` 与公开快照不携带这些生成文件。
 
 ### 4.1 复用已有安装（b-1074 补充）

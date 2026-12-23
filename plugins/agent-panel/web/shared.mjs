@@ -46,37 +46,46 @@ export function requestHostSettingsPanel(panelId) {
   }
 }
 
-export const PROVIDERS = ['claude', 'codex', 'dsh'];
+export const PROVIDERS = ['claude', 'codex', 'dsh', 'hermes'];
 export const PROVIDER_LABELS = {
   claude: 'Claude',
   codex: 'Codex',
   dsh: 'dsh（DeepSeek Harness）',
+  hermes: 'Hermes',
 };
 /* Claudian 警告文案中的 provider 应用名 */
 export const PROVIDER_MODEL_NAMES = {
   claude: 'Claude Code',
   codex: 'Codex',
   dsh: 'DeepSeek Harness',
+  hermes: 'Hermes Agent',
 };
 
 /* 与 docs/agent-panel-1.6.0-api.md / agent_config.py 保持一致（b-1318：dashboard 风格
  * short/icon/desc 仅用于会话权限菜单展示；value 仍是各 provider 合法枚举）。 */
 export const PERMISSION_MODES = {
   claude: [
-    { value: 'auto', label: 'auto（自动；CLI --enable-auto-mode）', short: 'Auto', icon: '⚡', desc: 'Claude 自动判断并在需要时询问' },
-    { value: 'manual', label: 'manual（默认权限 / 逐次询问）', short: 'Manual', icon: '✋', desc: 'Claude 每次编辑 / 执行前询问' },
-    { value: 'acceptEdits', label: 'acceptEdits（自动接受文件编辑）', short: 'Edit automatically', icon: '✎', desc: '自动接受文件编辑' },
-    { value: 'yolo', label: 'yolo（bypassPermissions，跳过全部审批，危险）', short: 'Bypass permissions', icon: '⚠', desc: '跳过全部审批（bypassPermissions，危险）' },
+    { value: 'auto', label: 'auto（自动；CLI --enable-auto-mode）', short: '自动', icon: '⚡', desc: 'Claude 自动判断并在需要时询问' },
+    { value: 'manual', label: 'manual（默认权限 / 逐次询问）', short: '手动', icon: '✋', desc: 'Claude 每次编辑 / 执行前询问' },
+    { value: 'acceptEdits', label: 'acceptEdits（自动接受文件编辑）', short: '自动编辑', icon: '✎', desc: '自动接受文件编辑' },
+    { value: 'yolo', label: 'yolo（bypassPermissions，跳过全部审批，危险）', short: '跳过审批（危险）', icon: '⚠', desc: '跳过全部审批（bypassPermissions，危险）' },
   ],
   codex: [
-    { value: 'auto-review', label: 'auto-review（自动审查审批）', short: 'Auto review', icon: '⚡', desc: '自动审查审批' },
-    { value: 'normal', label: 'normal（常规审批）', short: 'Normal', icon: '✋', desc: '常规审批（workspace-write / read-only）' },
-    { value: 'yolo', label: 'yolo（跳过审批，危险）', short: 'Bypass permissions', icon: '⚠', desc: '跳过审批（never + danger-full-access，危险）' },
+    { value: 'auto-review', label: 'auto-review（自动审查审批）', short: '自动审查', icon: '⚡', desc: '自动审查审批' },
+    { value: 'normal', label: 'normal（常规审批）', short: '常规', icon: '✋', desc: '常规审批（workspace-write / read-only）' },
+    { value: 'yolo', label: 'yolo（跳过审批，危险）', short: '跳过审批（危险）', icon: '⚠', desc: '跳过审批（never + danger-full-access，危险）' },
   ],
   dsh: [
-    { value: 'normal', label: 'normal（workspace-write）', short: 'Normal', icon: '✋', desc: 'workspace-write' },
-    { value: 'yolo', label: 'yolo（danger-full-access，危险）', short: 'Bypass permissions', icon: '⚠', desc: 'danger-full-access（危险）' },
-    { value: 'read-only', label: 'read-only（只读）', short: 'Read only', icon: '⊘', desc: '只读' },
+    { value: 'normal', label: 'normal（workspace-write）', short: '常规', icon: '✋', desc: 'workspace-write' },
+    { value: 'yolo', label: 'yolo（danger-full-access，危险）', short: '跳过审批（危险）', icon: '⚠', desc: 'danger-full-access（危险）' },
+    { value: 'read-only', label: 'read-only（只读）', short: '只读', icon: '⊘', desc: '只读' },
+  ],
+  /* Hermes：ACP 三模式（default/accept_edits/dont_ask）+ yolo（仅子进程环境 HERMES_YOLO_MODE=1） */
+  hermes: [
+    { value: 'default', label: 'default（默认：逐次审批）', short: '默认', icon: '✋', desc: '编辑与危险命令逐次审批（ACP mode default / ask）' },
+    { value: 'accept_edits', label: 'accept_edits（自动接受工作区编辑）', short: '自动编辑', icon: '✎', desc: '自动允许工作区与临时目录编辑，敏感路径仍询问' },
+    { value: 'dont_ask', label: "dont_ask（本会话不再询问编辑）", short: '不询问', icon: '⚡', desc: '本会话自动允许文件编辑（敏感路径除外）' },
+    { value: 'yolo', label: 'yolo（HERMES_YOLO_MODE=1，跳过全部审批，危险）', short: '跳过审批（危险）', icon: '⚠', desc: '子进程环境 HERMES_YOLO_MODE=1，跳过全部审批（危险）' },
   ],
 };
 
@@ -86,6 +95,7 @@ export const DEFAULT_PERMISSION = {
   claude: 'yolo',
   codex: 'yolo',
   dsh: 'yolo',
+  hermes: 'yolo',
 };
 
 /* 仅 Native Windows（WSL 暂不支持，b-1278 口径） */
@@ -113,17 +123,19 @@ export const EFFORT_OPTIONS = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
   codex: ['minimal', 'low', 'medium', 'high', 'xhigh'],
   dsh: ['low', 'medium', 'high', 'max'],
+  /* Hermes ACP 无推理强度切口：不暴露 effort 选项（隐藏 / 不发送） */
+  hermes: [],
 };
 
 /* b-1318：dashboard EFFORT_NAMES 风格标签（空值 = 默认）。 */
 export const EFFORT_NAMES = {
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Max',
-  ultra: 'Ultra',
+  minimal: '极简',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
+  ultra: '极限',
 };
 
 export function effortLabel(value) {
@@ -134,9 +146,10 @@ export const ENV_PREFIXES = {
   claude: ['ANTHROPIC_', 'CLAUDE_'],
   codex: ['OPENAI_', 'CODEX_'],
   dsh: ['DSH_', 'DEEPSEEK_'],
+  hermes: ['HERMES_'],
 };
 
-export const ENV_SNIPPET_SCOPES = ['shared', 'claude', 'codex', 'dsh'];
+export const ENV_SNIPPET_SCOPES = ['shared', 'claude', 'codex', 'dsh', 'hermes'];
 
 /* 与 agent_config.SENSITIVE_ENV_HINTS 保持一致：敏感键名（大小写不敏感）拒绝保存 */
 export const SENSITIVE_ENV_HINTS = ['KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'CREDENTIAL', 'AUTH', 'BASE_URL'];
@@ -158,6 +171,7 @@ export const INSTALL_TARGETS = [
   { id: 'dsh', label: 'dsh', detail: `@deepseek-ai/dsh@${DSH_PIN_FALLBACK}（固定版本）` },
   { id: 'claude', label: 'Claude Code', detail: '@anthropic-ai/claude-code npm 最新' },
   { id: 'codex', label: 'Codex', detail: '@openai/codex npm 最新' },
+  { id: 'hermes', label: 'Hermes', detail: '无 npm 包：未安装时官网下载入口；已安装时可生成 hermes update --yes 升级计划（更新检查未联网）' },
 ];
 
 /* 安装页额外一行：CC Switch 本体（仅只读检测 + 官网入口，不做 npm 升级） */
@@ -167,7 +181,7 @@ export const CC_SWITCH_ROW = {
   detail: '本机是否安装检测（只读）+ 官网下载入口；插件不读写其数据库/配置',
 };
 export const INSTALL_ROW_TARGETS = INSTALL_TARGETS.concat([CC_SWITCH_ROW]);
-export const UPGRADE_ORDER = ['node', 'npm', 'dsh', 'claude', 'codex'];
+export const UPGRADE_ORDER = ['node', 'npm', 'dsh', 'claude', 'codex', 'hermes'];
 
 export const SOURCE_TRUST_LABELS = { official: '官方', mirror: '镜像' };
 export const CHECKSUM_LABELS = {
@@ -1245,6 +1259,7 @@ export function modelEnablementWarning(provider, settings, sessionModels) {
 
 /** 某模型可选推理强度：会话/发现/设置里的模型条目优先，否则退回 provider 常用列表。 */
 export function effectiveEfforts(provider, modelId, settings, sessionModels) {
+  if (provider === 'hermes') return [];
   const cfg = providerSettingsOf(settings, provider);
   const pools = [];
   (Array.isArray(sessionModels) ? sessionModels : []).forEach((item) => pools.push(item));
@@ -1352,7 +1367,7 @@ export function buildStartPayload({
       : (cfg.permissionMode || defaultPermissionFor(provider)),
   ).trim();
   if (chosenModel) payload.model = chosenModel;
-  if (chosenEffort) payload.effort = chosenEffort;
+  if (chosenEffort && provider !== 'hermes') payload.effort = chosenEffort;
   if (chosenPermission) payload.permissionMode = chosenPermission;
   if (resumeSessionId) payload.resumeSessionId = String(resumeSessionId);
   if (resumeFromSessionId) payload.resumeFromSessionId = String(resumeFromSessionId);
@@ -1360,14 +1375,51 @@ export function buildStartPayload({
   return payload;
 }
 
-export function buildMessagePayload(sessionId, text, mode, linkedContext) {
+export function buildMessagePayload(sessionId, text, mode, linkedContext, attachments) {
   const payload = {
     sessionId: String(sessionId || ''),
     text: String(text == null ? '' : text),
     mode: mode === 'steer' ? 'steer' : 'queue',
   };
   if (linkedContext && typeof linkedContext === 'object') payload.linkedContext = linkedContext;
+  const ids = Array.isArray(attachments)
+    ? attachments
+      .map((item) => String(item && typeof item === 'object' ? (item.id || '') : (item || '')))
+      .filter(Boolean)
+    : [];
+  if (ids.length) payload.attachments = ids;
   return payload;
+}
+
+/* b-1383：附件是否图片（后端 kind=image / image/* MIME / png|jpg|jpeg 扩展名任一命中）。
+ * 仅图片附件可左键预览；非图片附件左键无动作。 */
+export function isImageAttachment(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (String(entry.kind || '').toLowerCase() === 'image') return true;
+  if (/^image\//i.test(String(entry.mime || ''))) return true;
+  return /\.(png|jpe?g)$/i.test(String(entry.name || ''));
+}
+
+/** b-1380：规范化附件元数据（仅保留 id/name/size/mime/ext/kind，不含字节/base64）。 */
+export function normalizeAttachmentMeta(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  raw.forEach((entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    const id = String(entry.id || '');
+    const name = String(entry.name || id || '');
+    if (!id && !name) return;
+    const size = Number(entry.size);
+    out.push({
+      id,
+      name,
+      size: Number.isFinite(size) ? size : 0,
+      mime: String(entry.mime || ''),
+      ext: String(entry.ext || ''),
+      kind: String(entry.kind || ''),
+    });
+  });
+  return out;
 }
 
 /* 审批决策：canonical 值为 allow / allow_always / deny / cancel（三 provider 客户端均接受）。
@@ -1407,6 +1459,7 @@ export const PROVIDER_APPROVAL_DECISIONS = {
   claude: ['allow', 'allow_always', 'deny', 'cancel'],
   codex: ['allow', 'allow_always', 'deny', 'cancel'],
   dsh: ['allow', 'deny', 'cancel'],
+  hermes: ['allow', 'allow_always', 'deny'],
 };
 
 export function normalizeApprovalDecision(value) {
@@ -1494,9 +1547,10 @@ export function buildQuestionAnswers(questions, values) {
 
 /* ---------------- 生命周期判定（纯函数，供离线测试） ---------------- */
 
+/* b-1362：离开页签/窗口隐藏不再停止会话，只做前端 detach（关闭活动 SSE / 清 UI 定时器，后台保活）。 */
 export function lifecycleAction({ panelActive, hasSession }) {
   if (!hasSession) return 'none';
-  if (!panelActive) return 'stop:left-tab';
+  if (!panelActive) return 'detach';
   return 'none';
 }
 
@@ -1613,7 +1667,8 @@ export function buildProviderSettingsPatch(provider, raw) {
     const presetParsed = parsePresetPluginsYaml(presetText);
     if (presetParsed.errors.length) return { error: presetParsed.errors.join('；') };
     patch.presetPlugins = presetText.trim();
-  } else {
+  } else if (provider !== 'hermes') {
+    /* Hermes 不暴露 effort 选项（不发送 effortByModel） */
     const effortMap = cleanStrMap(input.effortByModel);
     patch.effortByModel = effortMap;
   }

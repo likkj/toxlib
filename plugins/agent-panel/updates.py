@@ -1,13 +1,15 @@
 """检查更新（agent-panel 1.6.0，b-1278）。
 
-- 目标：``node`` / ``npm`` / ``dsh`` / ``claude`` / ``codex`` / ``ccSwitch``；
+- 目标：``node`` / ``npm`` / ``dsh`` / ``claude`` / ``codex`` / ``ccSwitch`` / ``hermes``；
 - 版本口径：node/npm/dsh 与内置 pin 比较（node 额外带 ``satisfies_dsh``）；claude/codex
   通过 ``sources.resolve_npm_metadata`` 按当前来源顺序 / 手选 / 代理解析 npm ``latest``；
-  ccSwitch 只读检测是否安装（不读取其数据库/配置）；
+  ccSwitch 只读检测是否安装（不读取其数据库/配置）；hermes 不联网检查更新（``hermes update
+  --check`` 会联网），只报告已安装版本且 ``updateCheck="unknown"``；
 - 逐目标错误隔离：单个目标失败只在该目标带 ``error {code,message}``，其余目标照常返回；
 - 缓存：内存 + 磁盘 ``plugin_state_dir('agent-panel')/updates.json``（``checkedAt`` 持久化，
   刷新页面后仍显示上次检查时间）；TTL 300s，``?refresh=1`` 强制刷新；
-- 外部打开白名单：仅允许目标 id（当前只有 ``ccSwitch`` → ``https://ccswitch.io/zh/download``），
+- 外部打开白名单：仅允许目标 id（``ccSwitch`` → ``https://ccswitch.io/zh/download``、
+  ``hermes`` → ``https://hermes-assets.nousresearch.com/Hermes-Setup.exe``），
   前端只传 id，不接触 URL。
 """
 
@@ -28,12 +30,16 @@ from redact import sanitize_line
 PLUGIN_ID = "agent-panel"
 UPDATES_FILE = "updates.json"
 CACHE_TTL_SECONDS = 300.0
-TARGET_IDS = ("node", "npm", "dsh", "claude", "codex", "ccSwitch")
+TARGET_IDS = ("node", "npm", "dsh", "claude", "codex", "ccSwitch", "hermes")
 CLI_TARGET_IDS = ("node", "npm", "dsh", "claude", "codex")
 
 #: 外部打开固定 allowlist（前端只传目标 id，不接触 URL）。
 CC_SWITCH_DOWNLOAD_URL = "https://ccswitch.io/zh/download"
-OPEN_EXTERNAL_TARGETS: dict[str, str] = {"ccSwitch": CC_SWITCH_DOWNLOAD_URL}
+HERMES_DOWNLOAD_URL = "https://hermes-assets.nousresearch.com/Hermes-Setup.exe"
+OPEN_EXTERNAL_TARGETS: dict[str, str] = {
+    "ccSwitch": CC_SWITCH_DOWNLOAD_URL,
+    "hermes": HERMES_DOWNLOAD_URL,
+}
 
 _LOCK = threading.RLock()
 _MEM: dict[str, Any] = {"checkedAt": 0, "data": None}
@@ -157,7 +163,7 @@ def _cached_payload() -> Optional[dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 def _configured_cli_paths(settings: dict[str, Any]) -> dict[str, str]:
     out: dict[str, str] = {}
-    for provider in ("claude", "codex", "dsh"):
+    for provider in ("claude", "codex", "dsh", "hermes"):
         block = (settings.get("providers") or {}).get(provider) or {}
         out[provider] = str(block.get("cliPath") or "")
     return out
@@ -307,6 +313,25 @@ def _compute_targets(settings: dict[str, Any], *, refresh: bool) -> dict[str, An
         "registry": "",
         "error": None,
     }
+    # Hermes：不联网检查更新（`hermes update --check` 会联网、`hermes --version` 带被动
+    # 更新检查），只报告已安装版本；latestVersion=None / updateAvailable=False 且
+    # updateCheck="unknown" 表示「不声称可升级」。升级走 installers 的 hermes update --yes 计划。
+    hermes_cli = clis.get("hermes") if isinstance(clis.get("hermes"), dict) else {}
+    hermes_found = bool(hermes_cli.get("found"))
+    targets["hermes"] = {
+        "id": "hermes",
+        "found": hermes_found,
+        "installedVersion": str(hermes_cli.get("version") or ""),
+        "latestVersion": None,
+        "updateAvailable": False,
+        "updateCheck": "unknown",
+        "path": str(hermes_cli.get("path") or ""),
+        "openExternalTarget": "hermes",
+        "downloadUrlKey": "hermes",
+        "sourceId": "builtin",
+        "registry": "",
+        "error": None,
+    }
     return targets
 
 
@@ -354,6 +379,7 @@ __all__ = [
     "TARGET_IDS",
     "CLI_TARGET_IDS",
     "CC_SWITCH_DOWNLOAD_URL",
+    "HERMES_DOWNLOAD_URL",
     "OPEN_EXTERNAL_TARGETS",
     "semver_compare",
     "resolve_external_url",

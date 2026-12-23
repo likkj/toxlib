@@ -1,0 +1,14 @@
+{
+	"@class": "AnalysisView",
+	"uid": "FC1F1584-FC4C-4F12-955F-670250F39EB2",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "5A5A6C9F-5BDE-409C-8907-977616D385A9",
+	"name": "Estimation Plot",
+	"viewIdx": 8,
+	"graphId": 3,
+	"graphFlags": 0,
+	"tabState": "AUTO",
+	"isVisible": false,
+	"isInternal": false,
+	"isColumnLabelsVisible": true
+}

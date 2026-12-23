@@ -1,0 +1,14 @@
+{
+	"@class": "AnalysisView",
+	"uid": "EF790040-0B86-43C7-B973-FBD14651CE22",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "14725B79-8C2B-4257-AD00-8735E1464F43",
+	"name": "Multiple comparisons",
+	"viewIdx": 1,
+	"graphId": -1,
+	"graphFlags": 0,
+	"tabState": "AUTO",
+	"isVisible": true,
+	"isInternal": false,
+	"isColumnLabelsVisible": false
+}

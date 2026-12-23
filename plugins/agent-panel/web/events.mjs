@@ -10,9 +10,77 @@
  * 状态机部分为纯函数，可离线测试；DOM 部分只在传入 document 时执行。
  */
 
-import { approvalDecisionOptions, buildQuestionAnswers, planDecisionOptions, questionKey } from './shared.mjs';
+import {
+  approvalDecisionOptions,
+  buildQuestionAnswers,
+  isImageAttachment,
+  normalizeAttachmentMeta,
+  planDecisionOptions,
+  questionKey,
+} from './shared.mjs';
 
 export const MAX_TURN_ITEMS = 300;
+export const DIRECTORY_TITLE_MAX_LENGTH = 80;
+
+/** 对话目录标题：首行、去首尾空白、>80 字符截断加 `...`（与 claudian 一致）。 */
+export function formatConversationDirectoryTitle(text) {
+  const source = String(text == null ? '' : text);
+  const start = source.search(/\S/);
+  if (start === -1) return '';
+  const end = source.indexOf('\n', start);
+  const firstLine = source.slice(start, end === -1 ? source.length : end).trimEnd();
+  if (firstLine.length <= DIRECTORY_TITLE_MAX_LENGTH) return firstLine;
+  const limit = DIRECTORY_TITLE_MAX_LENGTH - 3;
+  const splitsPair = firstLine.charCodeAt(limit - 1) >= 0xd800 && firstLine.charCodeAt(limit - 1) <= 0xdbff
+    && firstLine.charCodeAt(limit) >= 0xdc00 && firstLine.charCodeAt(limit) <= 0xdfff;
+  return `${firstLine.slice(0, splitsPair ? limit - 1 : limit)}...`;
+}
+
+/**
+ * 合并「当前已加载 turn.items 的 user 条目」与后端 history-directory 条目（按 seq/身份去重）。
+ * 返回 [{seq, title, loaded, key}]，按 seq 升序；无 seq 的本地待确认条目排在末尾。
+ */
+export function buildConversationDirectory(items, remoteEntries) {
+  const loadedItems = (Array.isArray(items) ? items : []).filter((item) => item && item.kind === 'user');
+  const remote = (Array.isArray(remoteEntries) ? remoteEntries : [])
+    .filter((entry) => entry && Number.isInteger(entry.seq) && typeof entry.title === 'string' && entry.title)
+    .slice()
+    .sort((a, b) => a.seq - b.seq);
+  const bySeq = new Map();
+  remote.forEach((entry) => {
+    if (!bySeq.has(entry.seq)) bySeq.set(entry.seq, { seq: entry.seq, title: entry.title, loaded: false, key: '' });
+  });
+  const standalone = [];
+  loadedItems.forEach((item) => {
+    const title = formatConversationDirectoryTitle(item.text);
+    if (!title) return;
+    const seq = Number.isInteger(item.seq) ? item.seq : null;
+    if (seq !== null) {
+      const existing = bySeq.get(seq);
+      if (existing) {
+        existing.title = title || existing.title;
+        existing.loaded = true;
+        existing.key = item.key || '';
+      } else {
+        bySeq.set(seq, { seq, title, loaded: true, key: item.key || '' });
+      }
+      return;
+    }
+    // 本地已回显但尚未拿到 seq：若后端索引里有同题未匹配项，认领它；否则作为待确认条目末尾展示
+    let matched = null;
+    bySeq.forEach((entry) => {
+      if (!matched && !entry.loaded && entry.title === title) matched = entry;
+    });
+    if (matched) {
+      matched.loaded = true;
+      matched.key = item.key || '';
+      return;
+    }
+    standalone.push({ seq: null, title, loaded: true, key: item.key || '' });
+  });
+  const entries = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return entries.concat(standalone);
+}
 
 export function createTurnState() {
   return {
@@ -33,6 +101,10 @@ export function createTurnState() {
     lastContext: null,
     firstSeq: null,
     lastSeq: null,
+    // b-1351：双侧窗口裁剪中间条目时记录省略段 {afterKey, beforeKey, afterSeq, beforeSeq, count}
+    omittedSegments: [],
+    // b-1365/b-1371：已收敛 queueId → 终态补丁（queue_updated/interrupt/stop 先于 HTTP 响应或回声时防复活）
+    queueSettled: {},
   };
 }
 
@@ -53,6 +125,54 @@ export function resetTurnState(turn) {
   turn.lastContext = null;
   turn.firstSeq = null;
   turn.lastSeq = null;
+  turn.omittedSegments = [];
+  turn.queueSettled = {};
+}
+
+/* b-1365/b-1371：queue_updated 状态 → 条目终态补丁；未知/非终态（enqueued）返回 null。 */
+export function queueUpdatedItemPatch(state, reason) {
+  const value = String(state || '');
+  if (value === 'started') return { queued: false, steered: false };
+  if (value === 'failed') return { queued: false, queueFailed: true };
+  if (value === 'steered') return { queued: false, steered: true };
+  if (value === 'withdrawn') return { queued: false, queueCancelled: true, queueRestored: true };
+  if (value === 'discarded') return { queued: false, queueCancelled: true };
+  if (value === 'cleared') {
+    const patch = { queued: false, queueCancelled: true };
+    if (String(reason || '') === 'interrupt_restore') patch.queueRestored = true;
+    return patch;
+  }
+  return null;
+}
+
+function queueSettledMap(turn) {
+  if (!turn || typeof turn !== 'object') return null;
+  if (!turn.queueSettled || typeof turn.queueSettled !== 'object' || Array.isArray(turn.queueSettled)) {
+    turn.queueSettled = {};
+  }
+  return turn.queueSettled;
+}
+
+export function recordQueueSettled(turn, queueId, patch) {
+  const qid = String(queueId || '');
+  const map = queueSettledMap(turn);
+  if (!map || !qid || !patch || typeof patch !== 'object') return;
+  map[qid] = { ...(map[qid] && typeof map[qid] === 'object' ? map[qid] : {}), ...patch };
+}
+
+export function queueSettledPatch(turn, queueId) {
+  const map = turn && turn.queueSettled && typeof turn.queueSettled === 'object'
+    && !Array.isArray(turn.queueSettled) ? turn.queueSettled : null;
+  const qid = String(queueId || '');
+  const patch = map && qid ? map[qid] : null;
+  return patch && typeof patch === 'object' ? { ...patch } : null;
+}
+
+export function applyQueueSettled(turn, item) {
+  if (!item || !item.queueId) return item;
+  const patch = queueSettledPatch(turn, item.queueId);
+  if (patch) Object.assign(item, patch);
+  return item;
 }
 
 function recordEventSeq(turn, ev) {
@@ -116,6 +236,19 @@ export function appendUserMessage(turn, text, meta) {
   if (extra.queued) item.queued = true;
   if (extra.queueId) item.queueId = String(extra.queueId);
   if (extra.steered) item.steered = true;
+  if (extra.queueRestored) item.queueRestored = true;
+  if (extra.queueCancelled) item.queueCancelled = true;
+  if (extra.queueFailed) item.queueFailed = true;
+  if (extra.attachments) {
+    if (Array.isArray(extra.attachments) && extra.attachments.length) {
+      item.attachments = normalizeAttachmentMeta(extra.attachments);
+    }
+  }
+  if (extra.linkedContext && typeof extra.linkedContext === 'object') {
+    item.linkedContext = extra.linkedContext;
+  }
+  if (extra.contextInjected === true) item.contextInjected = true;
+  applyQueueSettled(turn, item);
   turn.items.push(item);
   truncateItems(turn);
 }
@@ -214,6 +347,7 @@ export function eventToView(event) {
         steered: Boolean(ev.steered),
         linkedContext: ev.linkedContext && typeof ev.linkedContext === 'object' ? ev.linkedContext : null,
         contextInjected: Boolean(ev.contextInjected),
+        attachments: normalizeAttachmentMeta(ev.attachments),
       };
     case 'queue_updated':
       return {
@@ -222,6 +356,7 @@ export function eventToView(event) {
         queueId: String(ev.queueId || ''),
         queueIds: Array.isArray(ev.queueIds) ? ev.queueIds.map(String) : [],
         queueLength: Number.isFinite(ev.queueLength) ? ev.queueLength : 0,
+        pendingIds: Array.isArray(ev.pendingIds) ? ev.pendingIds.map(String) : [],
         reason: String(ev.reason || ''),
       };
     case 'plan_request':
@@ -333,6 +468,7 @@ export function applyNormalizedEvent(turn, event) {
     const item = {
       key: nextKey(turn),
       kind: 'user',
+      seq: Number.isInteger(ev.seq) ? ev.seq : null,
       text: String(ev.text == null ? '' : ev.text),
       provider: String(ev.provider || ''),
       command: String(ev.command || ''),
@@ -342,7 +478,9 @@ export function applyNormalizedEvent(turn, event) {
       steered: Boolean(ev.steered),
       linkedContext: ev.linkedContext && typeof ev.linkedContext === 'object' ? ev.linkedContext : null,
       contextInjected: Boolean(ev.contextInjected),
+      attachments: normalizeAttachmentMeta(ev.attachments),
     };
+    applyQueueSettled(turn, item);
     pushTurnItem(turn, item);
     return { kind: 'user_message', item };
   }
@@ -352,20 +490,13 @@ export function applyNormalizedEvent(turn, event) {
       (Array.isArray(ev.queueIds) ? ev.queueIds : []).map((id) => String(id || '')).filter(Boolean),
     );
     if (ev.queueId) ids.add(String(ev.queueId));
+    const patch = queueUpdatedItemPatch(state, ev.reason);
+    if (patch) ids.forEach((id) => recordQueueSettled(turn, id, patch));
     let updated = null;
     turn.items.forEach((item) => {
       if (!item || item.kind !== 'user' || !item.queueId || !ids.has(String(item.queueId))) return;
       updated = item;
-      if (state === 'started') {
-        item.queued = false;
-        item.steered = false;
-      } else if (state === 'failed') {
-        item.queued = false;
-        item.queueFailed = true;
-      } else if (state === 'cleared') {
-        item.queued = false;
-        item.queueCancelled = true;
-      }
+      if (patch) Object.assign(item, patch);
     });
     return { kind: 'queue_updated', item: updated };
   }
@@ -644,8 +775,42 @@ export function applyNormalizedEvent(turn, event) {
 }
 
 /**
+ * b-1365：以快照 pendingMessages 对账队列条目（旧后端无该字段 → undefined 跳过）。
+ * a) 现有 queued item 的 queueId 不在集合中 → 标已取消（补吃漏掉的 cleared/discarded/steered/withdrawn）；
+ * b) pendingMessages 中未出现在 turn.items（按 queueId）的项 → 末尾追加 queued 条目。
+ */
+export function reconcileQueueFromSnapshot(turn, pendingMessages) {
+  if (!Array.isArray(pendingMessages) || !turn || !Array.isArray(turn.items)) return;
+  const pending = pendingMessages.filter((entry) => (
+    entry && typeof entry === 'object' && entry.queueId
+  ));
+  const ids = new Set(pending.map((entry) => String(entry.queueId)));
+  const known = new Set();
+  turn.items.forEach((item) => {
+    if (!item || item.kind !== 'user' || !item.queueId) return;
+    const qid = String(item.queueId);
+    known.add(qid);
+    if (item.queued === true && !ids.has(qid)) {
+      item.queued = false;
+      item.queueCancelled = true;
+      recordQueueSettled(turn, qid, { queued: false, queueCancelled: true });
+    }
+  });
+  pending.forEach((entry) => {
+    const qid = String(entry.queueId);
+    if (known.has(qid)) return;
+    known.add(qid);
+    appendUserMessage(turn, String(entry.text == null ? '' : entry.text), {
+      mode: String(entry.mode || ''),
+      queued: true,
+      queueId: qid,
+    });
+  });
+}
+
+/**
  * SSE snapshot：重置回合（recentEvents 回放 + pendingInteractions 补齐）。
- * snapshot 形状：{type:'snapshot', session, pendingInteractions, recentEvents}
+ * snapshot 形状：{type:'snapshot', session, pendingInteractions, recentEvents, pendingMessages}
  */
 export function applySnapshot(turn, snapshot) {
   const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
@@ -666,6 +831,7 @@ export function applySnapshot(turn, snapshot) {
     if (!interactionId || turn.pending[interactionId] || findInteractionItem(turn, interactionId)) return;
     applyNormalizedEvent(turn, event);
   });
+  reconcileQueueFromSnapshot(turn, snap.pendingMessages);
   Object.keys(preservedDrafts).forEach((interactionId) => {
     const item = findInteractionItem(turn, interactionId);
     if (item && item.kind === 'question' && item.state === 'pending'
@@ -698,16 +864,55 @@ export function applySnapshot(turn, snapshot) {
   return turn;
 }
 
-/** 把 GET history 的更早事件（seq 正序）转换成条目并前置到回合（只显示，不恢复待交互）。 */
-export function prependHistoryEvents(turn, events) {
-  const list = Array.isArray(events) ? events : [];
-  if (!list.length) return 0;
+function historySeqOf(item) {
+  if (!item) return null;
+  if (Number.isInteger(item.seq)) return item.seq;
+  if (Number.isInteger(item.historySeq)) return item.historySeq;
+  return null;
+}
+
+function lastHistorySeqOf(items) {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const seq = historySeqOf(items[i]);
+    if (seq !== null) return seq;
+  }
+  return null;
+}
+
+function firstHistorySeqOf(items) {
+  for (let i = 0; i < items.length; i += 1) {
+    const seq = historySeqOf(items[i]);
+    if (seq !== null) return seq;
+  }
+  return null;
+}
+
+function convertHistoryEvents(turn, list) {
   const temp = createTurnState();
-  list.forEach((event) => applyNormalizedEvent(temp, event));
+  const seqByItem = new Map();
+  const seqRangeByItem = new Map();
+  list.forEach((event) => {
+    const res = applyNormalizedEvent(temp, event);
+    const seq = event && Number.isInteger(event.seq) ? event.seq : null;
+    if (seq !== null && res && res.item) {
+      if (!seqByItem.has(res.item)) seqByItem.set(res.item, seq);
+      const range = seqRangeByItem.get(res.item);
+      if (!range) seqRangeByItem.set(res.item, [seq, seq]);
+      else {
+        if (seq < range[0]) range[0] = seq;
+        if (seq > range[1]) range[1] = seq;
+      }
+    }
+  });
   const added = [];
   temp.items.forEach((item) => {
     if (!item || !item.kind) return;
     const copy = { ...item, key: nextKey(turn), fromHistory: true };
+    if (seqByItem.has(item) && !Number.isInteger(copy.historySeq)) copy.historySeq = seqByItem.get(item);
+    // b-1356：记录条目实际覆盖的 seq 跨度（text_delta 合并 / 工具多事件更新同一 item），
+    // 省略段按归一化后的真实 item 精确记账（session_state 等无 item 事件不占条目）。
+    const range = seqRangeByItem.get(item);
+    if (range && range[1] > range[0]) copy.historySeqEnd = range[1];
     if (copy.kind === 'approval' || copy.kind === 'question' || copy.kind === 'plan') {
       if (copy.state === 'pending') {
         copy.state = 'resolved';
@@ -716,13 +921,439 @@ export function prependHistoryEvents(turn, events) {
     }
     added.push(copy);
   });
+  return added;
+}
+
+/**
+ * b-1351：查找目标 seq 是否落在被双侧窗口裁剪的中间省略段内（含 seq 边界）。
+ * 返回省略段 {afterKey, beforeKey, afterSeq, beforeSeq, count} 或 null。
+ */
+export function findOmittedGap(turn, targetSeq) {
+  if (!turn || !Number.isInteger(targetSeq)) return null;
+  const segments = Array.isArray(turn.omittedSegments) ? turn.omittedSegments : [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg || !Number.isInteger(seg.afterSeq) || !Number.isInteger(seg.beforeSeq)) continue;
+    if (targetSeq > seg.afterSeq && targetSeq < seg.beforeSeq) return seg;
+  }
+  return null;
+}
+
+function keptHistorySeqEntries(items) {
+  const entries = [];
+  (Array.isArray(items) ? items : []).forEach((item) => {
+    if (!item || !item.key) return;
+    const seq = historySeqOf(item);
+    if (seq !== null) entries.push({ key: item.key, seq, kind: String(item.kind || '') });
+  });
+  return entries;
+}
+
+/** b-1356：归一化省略条目的精确 seq 范围 [{start, end, kind}]（每个被省略 item 一条）。 */
+function normalizeSeqRanges(value) {
+  if (!Array.isArray(value)) return null;
+  const out = [];
+  value.forEach((entry) => {
+    let start = null;
+    let end = null;
+    let kind = '';
+    if (Array.isArray(entry)) {
+      start = entry[0];
+      end = entry[1];
+    } else if (entry && typeof entry === 'object') {
+      start = entry.start;
+      end = entry.end;
+      kind = String(entry.kind || '');
+    }
+    if (!Number.isInteger(start)) return;
+    if (!Number.isInteger(end) || end < start) end = start;
+    out.push({ start, end, kind });
+  });
+  out.sort((a, b) => a.start - b.start || a.end - b.end);
+  return out;
+}
+
+function itemSeqRangeOf(item) {
+  if (!item) return null;
+  const start = historySeqOf(item);
+  if (start === null) return null;
+  const end = Number.isInteger(item.historySeqEnd) && item.historySeqEnd > start
+    ? item.historySeqEnd
+    : start;
+  return { start, end, kind: String(item.kind || '') };
+}
+
+function mergeSeqRanges(base, extra) {
+  const baseList = normalizeSeqRanges(base) || [];
+  const extraList = normalizeSeqRanges(extra) || [];
+  return baseList.concat(extraList).sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+/**
+ * b-1353/b-1356：按当前可见条目校正省略段——省略段覆盖的条目若已被重新加载/可见
+ * （如恢复后连续目录跳转又抓回前端被裁条目），从 count 扣除精确条目并收缩对应边界；
+ * 全部可见则返回 null（失效段移除），保证可见 + 省略总数守恒且不渲染错误的「省略 N 条」。
+ * 计数与边界均基于归一化 item 的精确 seq 范围，不假设 seq 与 item 1:1（无 item 事件/合并 delta 会拉宽 seq 跨度）。
+ */
+function reconcileOmittedSegment(seg, keptSeqEntries) {
+  if (!seg) return null;
+  const count = Number(seg.count) || 0;
+  if (count <= 0) return null;
+  const entries = (Array.isArray(keptSeqEntries) ? keptSeqEntries : [])
+    .filter((entry) => entry && Number.isInteger(entry.seq));
+  const ranges = normalizeSeqRanges(seg.seqRanges);
+  if (ranges) {
+    const remainingRanges = ranges.filter((range) => {
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (range.kind && entry.kind && entry.kind !== range.kind) continue;
+        if (entry.seq >= range.start && entry.seq <= range.end) return false;
+      }
+      return true;
+    });
+    const covered = ranges.length - remainingRanges.length;
+    if (covered <= 0) return { ...seg, seqRanges: ranges };
+    const remaining = count - covered;
+    if (remaining <= 0) return null;
+    if (!remainingRanges.length) return { ...seg, count: remaining, seqRanges: [] };
+    let minSeq = remainingRanges[0].start;
+    let maxSeq = remainingRanges[0].end;
+    remainingRanges.forEach((range) => {
+      if (range.start < minSeq) minSeq = range.start;
+      if (range.end > maxSeq) maxSeq = range.end;
+    });
+    let before = null;
+    let after = null;
+    entries.forEach((entry) => {
+      if (entry.seq < minSeq && (!before || entry.seq > before.seq)) before = entry;
+      if (entry.seq > maxSeq && (!after || entry.seq < after.seq)) after = entry;
+    });
+    const next = { ...seg, count: remaining, seqRanges: remainingRanges };
+    if (before) {
+      next.afterSeq = before.seq;
+      next.afterKey = before.key;
+    }
+    if (after) {
+      next.beforeSeq = after.seq;
+      next.beforeKey = after.key;
+    }
+    return next;
+  }
+  // 旧形状省略段（无 seqRanges）兼容路径：正常路径不再产生，仅按区间内可见条目扣减。
+  const lo = Number.isInteger(seg.afterSeq) ? seg.afterSeq : null;
+  const hi = Number.isInteger(seg.beforeSeq) ? seg.beforeSeq : null;
+  const inside = [];
+  entries.forEach((entry) => {
+    if (lo !== null && !(entry.seq > lo)) return;
+    if (hi !== null && !(entry.seq < hi)) return;
+    inside.push(entry);
+  });
+  if (!inside.length) return { ...seg };
+  const remaining = count - inside.length;
+  if (remaining <= 0) return null;
+  inside.sort((a, b) => a.seq - b.seq);
+  const first = inside[0];
+  const last = inside[inside.length - 1];
+  const dense = last.seq - first.seq + 1 === inside.length;
+  const next = { ...seg, count: remaining };
+  if (dense && (lo === null || first.seq === lo + 1)) {
+    next.afterSeq = last.seq;
+    next.afterKey = last.key;
+  }
+  if (dense && (hi === null || last.seq === hi - 1)) {
+    next.beforeSeq = first.seq;
+    next.beforeKey = first.key;
+  }
+  return next;
+}
+
+/**
+ * b-1351：把定向抓回的历史页（events 为 seq 升序、覆盖到 targetSeq 附近）填回被裁剪的省略段，
+ * 保证目标 seq 重新进入 turn.items（并渲染定位），不再误报 2000 条/2MB 截断。
+ * 返回重新进入 turn.items 的目标 user 条目；无法恢复返回 null。
+ */
+export function restoreOmittedHistory(turn, events, targetSeq) {
+  const list = Array.isArray(events) ? events : [];
+  if (!turn || !list.length || !Number.isInteger(targetSeq)) return null;
+  const seg = findOmittedGap(turn, targetSeq);
+  if (!seg) return null;
+  const items = Array.isArray(turn.items) ? turn.items : [];
+  const afterIndex = seg.afterKey
+    ? items.findIndex((item) => item && item.key === seg.afterKey)
+    : -1;
+  if (seg.afterKey && afterIndex < 0) return null;
+  const insertAt = seg.afterKey ? afterIndex + 1 : 0;
+  const existingUserSeqs = new Set(
+    items
+      .filter((item) => item && item.kind === 'user' && Number.isInteger(item.seq))
+      .map((item) => item.seq),
+  );
+  const converted = convertHistoryEvents(turn, list);
+  const fresh = converted.filter((item) => {
+    const seq = historySeqOf(item);
+    if (seq === null) return false;
+    if (!(seq > seg.afterSeq && (seg.beforeSeq === null || seg.beforeSeq === undefined || seq < seg.beforeSeq))) {
+      return false;
+    }
+    if (item.kind === 'user' && Number.isInteger(item.seq) && existingUserSeqs.has(item.seq)) return false;
+    return true;
+  });
+  const freshEntries = fresh
+    .map((item) => ({
+      key: item.key,
+      seq: historySeqOf(item),
+      kind: String(item.kind || ''),
+      range: itemSeqRangeOf(item),
+    }))
+    .filter((entry) => entry.seq !== null)
+    .sort((a, b) => a.seq - b.seq);
+  if (!freshEntries.length) return null;
+  const merged = items.slice(0, insertAt).concat(fresh, items.slice(insertAt));
+  const allSegments = [];
+  (Array.isArray(turn.omittedSegments) ? turn.omittedSegments : []).forEach((other) => {
+    if (other !== seg) allSegments.push(other);
+  });
+  // b-1355/b-1356：按归一化后的真实 item 逐条精确扣除省略段（不再按 seq 跨度比例或原始事件数近似）。
+  // 每个省略段记录被省略 item 的精确 seq 范围（seqRanges）；fresh 同样经 convertHistoryEvents 归一化
+  // （session_state 等无 item 事件不产条目、text_delta 合并为同一 item），逐一认领被省略 item，
+  // 剩余条目按 seq 位置拆成 fresh 前后两段残余省略段，保证 items+sum(omitted.count) 守恒。
+  const segCount = Number(seg.count) || 0;
+  const segRanges = normalizeSeqRanges(seg.seqRanges);
+  let remainingCount = 0;
+  let remainingRanges = null;
+  if (segRanges) {
+    const claimed = new Array(segRanges.length).fill(false);
+    const freshClaimed = new Array(freshEntries.length).fill(false);
+    // 1) 精确起点匹配
+    freshEntries.forEach((entry, fi) => {
+      for (let ri = 0; ri < segRanges.length; ri += 1) {
+        if (claimed[ri]) continue;
+        if (segRanges[ri].start === entry.seq) {
+          claimed[ri] = true;
+          freshClaimed[fi] = true;
+          break;
+        }
+      }
+    });
+    // 2) 跨页截断的合并条目：fresh item 起点落在被省略 item 的 seq 跨度内，优先同类且跨度最小
+    freshEntries.forEach((entry, fi) => {
+      if (freshClaimed[fi]) return;
+      let best = -1;
+      let bestPenalty = 2;
+      let bestSpan = Infinity;
+      segRanges.forEach((range, ri) => {
+        if (claimed[ri]) return;
+        if (entry.seq < range.start || entry.seq > range.end) return;
+        const penalty = range.kind && entry.kind && range.kind !== entry.kind ? 1 : 0;
+        const span = range.end - range.start;
+        if (penalty < bestPenalty || (penalty === bestPenalty && span < bestSpan)) {
+          best = ri;
+          bestPenalty = penalty;
+          bestSpan = span;
+        }
+      });
+      if (best >= 0) {
+        claimed[best] = true;
+        freshClaimed[fi] = true;
+      }
+    });
+    // 3) 兜底：仍未认领的 fresh item 按最近 seq 认领剩余省略条目，保证一一对应不丢段
+    freshEntries.forEach((entry, fi) => {
+      if (freshClaimed[fi]) return;
+      let best = -1;
+      let bestDist = Infinity;
+      let bestPenalty = 2;
+      segRanges.forEach((range, ri) => {
+        if (claimed[ri]) return;
+        const penalty = range.kind && entry.kind && range.kind !== entry.kind ? 1 : 0;
+        const dist = entry.seq < range.start
+          ? range.start - entry.seq
+          : (entry.seq > range.end ? entry.seq - range.end : 0);
+        if (dist < bestDist || (dist === bestDist && penalty < bestPenalty)) {
+          best = ri;
+          bestDist = dist;
+          bestPenalty = penalty;
+        }
+      });
+      if (best >= 0) {
+        claimed[best] = true;
+        freshClaimed[fi] = true;
+      }
+    });
+    const claimedCount = claimed.filter(Boolean).length;
+    remainingRanges = segRanges.filter((_range, ri) => !claimed[ri]);
+    remainingCount = Math.max(0, segCount - claimedCount);
+  } else {
+    // 旧形状省略段（无 seqRanges）兼容：按归一化 fresh 条目数扣减，残余段沿用原边界。
+    remainingCount = Math.max(0, segCount - freshEntries.length);
+    remainingRanges = null;
+  }
+  if (remainingCount > 0) {
+    const firstFresh = freshEntries[0] || null;
+    const lastFresh = freshEntries[freshEntries.length - 1] || null;
+    if (remainingRanges && remainingRanges.length && firstFresh && lastFresh) {
+      const lowerRanges = remainingRanges.filter((range) => range.end < firstFresh.seq);
+      const upperRanges = remainingRanges.filter((range) => range.end >= firstFresh.seq);
+      const unseq = Math.max(0, remainingCount - remainingRanges.length);
+      let lowerUnseq = 0;
+      let upperUnseq = 0;
+      if (unseq > 0) {
+        if (upperRanges.length) upperUnseq = unseq;
+        else lowerUnseq = unseq;
+      }
+      if (lowerRanges.length) {
+        allSegments.push({
+          afterKey: seg.afterKey,
+          beforeKey: firstFresh.key,
+          afterSeq: seg.afterSeq,
+          beforeSeq: firstFresh.seq,
+          count: lowerRanges.length + lowerUnseq,
+          seqRanges: lowerRanges,
+        });
+      }
+      if (upperRanges.length) {
+        allSegments.push({
+          afterKey: lastFresh.key,
+          beforeKey: seg.beforeKey,
+          afterSeq: lastFresh.seq,
+          beforeSeq: seg.beforeSeq,
+          count: upperRanges.length + upperUnseq,
+          seqRanges: upperRanges,
+        });
+      }
+    } else {
+      allSegments.push({ ...seg, count: remainingCount, seqRanges: remainingRanges || [] });
+    }
+  }
+  let result = merged;
+  let trimmedItems = [];
+  if (result.length > MAX_TURN_ITEMS) {
+    const targetIndex = result.findIndex((item) => item && item.kind === 'user' && item.seq === targetSeq);
+    const maxTrim = targetIndex > 0 ? targetIndex : 0;
+    const trimmedFront = Math.min(result.length - MAX_TURN_ITEMS, maxTrim);
+    if (trimmedFront > 0) {
+      trimmedItems = result.slice(0, trimmedFront);
+      result = result.slice(trimmedFront);
+    }
+  }
+  const keptKeys = new Set(result.map((item) => item && item.key));
+  const keptSeqEntries = keptHistorySeqEntries(result);
+  let frontCount = trimmedItems.length;
+  let frontRanges = trimmedItems.map(itemSeqRangeOf).filter(Boolean);
+  const finalSegments = [];
+  allSegments.forEach((other) => {
+    const adjusted = reconcileOmittedSegment(other, keptSeqEntries);
+    const okAnchors = adjusted
+      && (!adjusted.afterKey || keptKeys.has(adjusted.afterKey))
+      && (!adjusted.beforeKey || keptKeys.has(adjusted.beforeKey));
+    if (okAnchors) finalSegments.push(adjusted);
+    else if (adjusted) {
+      frontCount += Number(adjusted.count) || 0;
+      const adjustedRanges = normalizeSeqRanges(adjusted.seqRanges);
+      if (adjustedRanges) frontRanges = frontRanges.concat(adjustedRanges);
+    }
+  });
+  if (frontCount > 0 && result.length) {
+    const frontKey = result[0].key;
+    const existingFront = finalSegments.find((other) => !other.afterKey && other.beforeKey === frontKey);
+    if (existingFront) {
+      existingFront.count += frontCount;
+      existingFront.seqRanges = mergeSeqRanges(existingFront.seqRanges, frontRanges);
+    } else {
+      finalSegments.push({
+        afterKey: null,
+        beforeKey: frontKey,
+        afterSeq: null,
+        beforeSeq: historySeqOf(result[0]),
+        count: frontCount,
+        seqRanges: normalizeSeqRanges(frontRanges) || [],
+      });
+    }
+  }
+  list.forEach((event) => recordEventSeq(turn, event));
+  turn.items = result;
+  turn.omittedSegments = finalSegments;
+  return result.find((item) => item && item.kind === 'user' && item.seq === targetSeq) || null;
+}
+
+/** 把 GET history 的更早事件（seq 正序）转换成条目并前置到回合（只显示，不恢复待交互）。 */
+export function prependHistoryEvents(turn, events) {
+  const list = Array.isArray(events) ? events : [];
+  if (!list.length) return 0;
+  const added = convertHistoryEvents(turn, list);
   list.forEach((event) => recordEventSeq(turn, event));
   if (!added.length) return 0;
-  // b-1290 F2：前置的是更早事件，数组头部最旧；超过 MAX_TURN_ITEMS 时截掉尾部最新项，
-  // 避免新加载的旧事件被 truncateItems（保留末尾）整批丢弃。返回实际保留的新加载条数。
-  const combined = added.concat(turn.items);
-  const kept = combined.length > MAX_TURN_ITEMS ? combined.slice(0, MAX_TURN_ITEMS) : combined;
+  // b-1348：双侧窗口——不再在超 MAX_TURN_ITEMS 时丢弃数组尾部最新项。
+  // 保留头部新加载的更早历史 + 与续接的既有历史前缀 + 数组尾部最新消息，从中间（历史与最新之间）裁掉。
+  // b-1351：裁掉的中段不得静默丢失——记录 omittedSegments 并在渲染处插入「省略 N 条」分隔；
+  // 目录点击被裁 seq 时由 restoreOmittedHistory 定向抓回并重新定位。
+  const existing = Array.isArray(turn.items) ? turn.items : [];
+  const priorSegments = Array.isArray(turn.omittedSegments) ? turn.omittedSegments : [];
+  const combined = added.concat(existing);
+  let kept;
+  let newSegment = null;
+  if (combined.length <= MAX_TURN_ITEMS) {
+    kept = combined;
+  } else {
+    const budget = Math.max(0, MAX_TURN_ITEMS - added.length);
+    let historyPrefix = 0;
+    while (historyPrefix < existing.length && existing[historyPrefix]
+      && existing[historyPrefix].fromHistory) {
+      historyPrefix += 1;
+    }
+    const tailReserve = Math.min(existing.length, Math.ceil(budget / 2));
+    const tailCount = Math.min(existing.length, Math.max(budget - Math.min(historyPrefix, budget), tailReserve));
+    const maxHead = Math.max(0, existing.length - tailCount);
+    const headCount = Math.min(
+      Math.min(historyPrefix, budget),
+      Math.max(0, budget - tailCount),
+      maxHead,
+    );
+    const head = existing.slice(0, headCount);
+    const tail = tailCount > 0 ? existing.slice(existing.length - tailCount) : [];
+    const droppedEnd = existing.length - tailCount;
+    const dropped = droppedEnd > headCount ? existing.slice(headCount, droppedEnd) : [];
+    kept = added.concat(head, tail);
+    if (kept.length > MAX_TURN_ITEMS) kept = kept.slice(0, MAX_TURN_ITEMS);
+    if (dropped.length) {
+      const beforeGap = head.length ? head[head.length - 1] : (added.length ? added[added.length - 1] : null);
+      const afterGap = tail.length ? tail[0] : null;
+      newSegment = {
+        afterKey: beforeGap ? beforeGap.key : null,
+        beforeKey: afterGap ? afterGap.key : null,
+        afterSeq: lastHistorySeqOf(added.concat(head)),
+        beforeSeq: firstHistorySeqOf(tail),
+        count: dropped.length,
+        // b-1356：记录被裁掉的真实 item 的精确 seq 范围，省略段计数/边界不再依赖 seq 跨度比例。
+        seqRanges: dropped.map(itemSeqRangeOf).filter(Boolean),
+      };
+    }
+  }
+  const keptKeys = new Set(kept.map((item) => item && item.key));
+  const keptSeqEntries = keptHistorySeqEntries(kept);
+  const segments = [];
+  priorSegments.forEach((seg) => {
+    if (!seg) return;
+    const adjusted = reconcileOmittedSegment(seg, keptSeqEntries);
+    const anchorsOk = adjusted
+      && (!adjusted.afterKey || keptKeys.has(adjusted.afterKey))
+      && (!adjusted.beforeKey || keptKeys.has(adjusted.beforeKey));
+    if (anchorsOk) segments.push(adjusted);
+    else if (newSegment && adjusted) {
+      newSegment.count += Number(adjusted.count) || 0;
+      newSegment.seqRanges = mergeSeqRanges(newSegment.seqRanges, adjusted.seqRanges);
+    }
+  });
+  if (newSegment) {
+    const same = segments.find((seg) => seg.afterKey === newSegment.afterKey
+      && seg.beforeKey === newSegment.beforeKey);
+    if (same) {
+      same.count += newSegment.count;
+      same.seqRanges = mergeSeqRanges(same.seqRanges, newSegment.seqRanges);
+    } else segments.push(newSegment);
+  }
   turn.items = kept;
+  turn.omittedSegments = segments;
   return Math.min(added.length, kept.length);
 }
 
@@ -1253,8 +1884,9 @@ function renderUserNode(doc, item) {
   const metaBits = [];
   if (item.command) metaBits.push(`命令 ${item.command}`);
   if (item.steered) metaBits.push('插话');
-  else if (item.mode === 'steer' && !item.queued) metaBits.push('steer');
+  else if (item.mode === 'steer' && !item.queued) metaBits.push('引导');
   if (item.queued) metaBits.push('排队中');
+  else if (item.queueRestored) metaBits.push('已退回输入框');
   else if (item.queueCancelled) metaBits.push('已取消排队');
   else if (item.queueFailed) metaBits.push('排队发送失败');
   if (item.provider) metaBits.push(item.provider);
@@ -1262,6 +1894,33 @@ function renderUserNode(doc, item) {
   else if (item.linkedContext) metaBits.push('附带界面上下文（未注入）');
   if (metaBits.length) {
     node.appendChild(makeEl(doc, 'div', 'agent-panel-meta agent-panel-msg-meta', metaBits.join(' · ')));
+  }
+  const attachments = normalizeAttachmentMeta(item.attachments);
+  if (attachments.length) {
+    /* b-1383：非图片附件保持纯文本行（不可点）；图片附件渲染为可左键预览的按钮。 */
+    const textAttachments = attachments.filter((entry) => !isImageAttachment(entry));
+    const imageAttachments = attachments.filter((entry) => isImageAttachment(entry));
+    if (textAttachments.length) {
+      const line = makeEl(doc, 'div', 'agent-panel-msg-attachments', `附件：${textAttachments.map((entry) => entry.name).join('、')}`);
+      line.dataset.apMsgAttachments = '';
+      node.appendChild(line);
+    }
+    if (imageAttachments.length) {
+      const row = makeEl(doc, 'div', 'agent-panel-msg-attachments agent-panel-msg-attachments-images');
+      row.dataset.apMsgAttachmentsImages = '';
+      imageAttachments.forEach((entry) => {
+        const button = makeEl(doc, 'button', 'agent-panel-msg-attachment agent-panel-msg-attachment-image');
+        button.type = 'button';
+        button.dataset.apAttachmentPreview = String(entry.id || '');
+        button.dataset.apAttachmentName = String(entry.name || '');
+        button.dataset.apAttachmentMime = String(entry.mime || '');
+        button.setAttribute('title', `点击预览图片：${entry.name}`);
+        button.setAttribute('aria-label', `预览图片：${entry.name}`);
+        button.appendChild(makeEl(doc, 'span', 'agent-panel-msg-attachment-name', entry.name));
+        row.appendChild(button);
+      });
+      node.appendChild(row);
+    }
   }
   if (item.linkedContext && typeof item.linkedContext === 'object') {
     const details = makeEl(doc, 'details', 'agent-panel-linked-context');
@@ -1382,8 +2041,9 @@ function renderCompactFailedNode(doc, item) {
   return node;
 }
 
-function renderItemNode(doc, item, drafts, draftStore) {
+function renderItemNode(doc, item, drafts, draftStore, options) {
   if (!item || !item.kind) return null;
+  const useAskDock = Boolean(options && options.useAskDock);
   let node = null;
   if (item.kind === 'user') {
     node = renderUserNode(doc, item);
@@ -1396,14 +2056,20 @@ function renderItemNode(doc, item, drafts, draftStore) {
   } else if (item.kind === 'approval') {
     node = renderApprovalCard(doc, item);
   } else if (item.kind === 'question') {
-    const itemDraft = item.draft && typeof item.draft === 'object' && Object.keys(item.draft).length
-      ? item.draft
-      : null;
-    const storedDraft = item.interactionId && draftStore ? draftStore[item.interactionId] : null;
-    if (itemDraft && draftStore && item.interactionId && !storedDraft) {
-      draftStore[item.interactionId] = itemDraft;
+    if (useAskDock && (item.state === 'pending' || item.state === 'resolving')) {
+      /* b-1380：待回答/提交中的 Ask 卡片固定渲染在输入框上方的 dock；消息流只留占位。 */
+      node = makeEl(doc, 'div', 'agent-panel-question-placeholder agent-panel-meta', '问题等待回答中，请在输入框上方作答。');
+      node.dataset.apQuestionPlaceholder = '';
+    } else {
+      const itemDraft = item.draft && typeof item.draft === 'object' && Object.keys(item.draft).length
+        ? item.draft
+        : null;
+      const storedDraft = item.interactionId && draftStore ? draftStore[item.interactionId] : null;
+      if (itemDraft && draftStore && item.interactionId && !storedDraft) {
+        draftStore[item.interactionId] = itemDraft;
+      }
+      node = renderQuestionCard(doc, item, itemDraft || storedDraft || drafts || {});
     }
-    node = renderQuestionCard(doc, item, itemDraft || storedDraft || drafts || {});
   } else if (item.kind === 'plan') {
     node = renderPlanCard(doc, item);
   } else if (item.kind === 'compact') {
@@ -1424,6 +2090,10 @@ function renderItemNode(doc, item, drafts, draftStore) {
     node.setAttribute('role', 'alert');
   } else if (item.kind === 'notice') {
     node = makeEl(doc, 'div', 'agent-panel-notice-line', item.text || '');
+  } else if (item.kind === 'omitted') {
+    node = makeEl(doc, 'div', 'agent-panel-history-omitted', item.text || `省略 ${item.count || 0} 条消息`);
+    node.setAttribute('data-ap-history-omitted', String(item.count || 0));
+    node.setAttribute('role', 'separator');
   }
   if (node && item.key) node.dataset.apItem = item.key;
   return node;
@@ -1437,8 +2107,10 @@ function itemSignature(item) {
         'user', item.text || '', item.provider || '', item.command || '', item.mode || '',
         item.queued ? 1 : 0, item.queueId || '', item.steered ? 1 : 0,
         item.queueCancelled ? 1 : 0, item.queueFailed ? 1 : 0,
+        item.queueRestored ? 1 : 0,
         item.contextInjected ? 1 : 0,
         item.linkedContext && typeof item.linkedContext === 'object' ? item.linkedContext : null,
+        normalizeAttachmentMeta(item.attachments).map((entry) => [entry.id, entry.name, entry.kind, entry.mime]),
       ]);
     case 'assistant':
       return JSON.stringify(['assistant', item.text || '']);
@@ -1476,6 +2148,8 @@ function itemSignature(item) {
       return JSON.stringify(['error', item.code || '', item.message || '']);
     case 'notice':
       return JSON.stringify(['notice', item.text || '']);
+    case 'omitted':
+      return JSON.stringify(['omitted', item.count || 0, item.text || '']);
     default:
       return JSON.stringify([item.kind, item.key || '']);
   }
@@ -1534,9 +2208,17 @@ function restoreScroll(container, saved) {
   if (saved.atBottom) {
     container.scrollTop = typeof container.scrollHeight === 'number'
       ? container.scrollHeight : saved.scrollTop;
-  } else {
-    container.scrollTop = saved.scrollTop;
+    return;
   }
+  if (saved.anchor && saved.anchor.key && typeof container.querySelector === 'function') {
+    const safeKey = String(saved.anchor.key).replace(/["\\]/g, '\\$&');
+    const node = container.querySelector(`[data-ap-item="${safeKey}"]`);
+    if (node && typeof node.offsetTop === 'number') {
+      container.scrollTop = Math.max(0, node.offsetTop - saved.anchor.offset);
+      return;
+    }
+  }
+  container.scrollTop = saved.scrollTop;
 }
 
 function captureScroll(container) {
@@ -1544,16 +2226,78 @@ function captureScroll(container) {
   const scrollTop = container.scrollTop;
   const scrollHeight = typeof container.scrollHeight === 'number' ? container.scrollHeight : 0;
   const clientHeight = typeof container.clientHeight === 'number' ? container.clientHeight : 0;
+  let anchor = null;
+  const children = container.children || container.childNodes || [];
+  for (let i = 0; i < children.length; i += 1) {
+    const node = children[i];
+    if (!node || typeof node.offsetTop !== 'number') continue;
+    const height = typeof node.offsetHeight === 'number' ? node.offsetHeight : 0;
+    if (node.offsetTop + height > scrollTop + 1) {
+      const key = node.dataset && node.dataset.apItem ? String(node.dataset.apItem) : '';
+      if (key) anchor = { key, offset: node.offsetTop - scrollTop };
+      break;
+    }
+  }
   return {
     scrollTop,
     atBottom: scrollHeight - scrollTop - clientHeight <= 4,
+    anchor,
   };
+}
+
+/** b-1351：渲染前把被裁剪省略段插入为可见分隔条目（不占 turn.items 名额，重建时 key 稳定）。 */
+function renderItemsWithOmissions(turn, items) {
+  const segments = Array.isArray(turn && turn.omittedSegments) ? turn.omittedSegments : [];
+  if (!segments.length) return items;
+  const keys = new Set(items.map((item) => item.key));
+  const byAfter = new Map();
+  const front = [];
+  segments.forEach((seg) => {
+    if (!seg) return;
+    const count = Number(seg.count) || 0;
+    if (count <= 0) return;
+    const marker = {
+      key: `omitted:${seg.afterKey || 'front'}:${seg.beforeKey || ''}`,
+      kind: 'omitted',
+      count,
+      text: `省略 ${count} 条消息（已折叠，可经对话目录重新定位）`,
+    };
+    if (seg.afterKey) {
+      if (!keys.has(seg.afterKey)) return;
+      if (!byAfter.has(seg.afterKey)) byAfter.set(seg.afterKey, []);
+      byAfter.get(seg.afterKey).push(marker);
+    } else {
+      if (!seg.beforeKey || !keys.has(seg.beforeKey)) return;
+      front.push(marker);
+    }
+  });
+  if (!front.length && !byAfter.size) return items;
+  const out = front.slice();
+  items.forEach((item) => {
+    out.push(item);
+    const markers = byAfter.get(item.key);
+    if (markers && markers.length) out.push(...markers);
+  });
+  return out;
+}
+
+function isStickyUserNode(node) {
+  return Boolean(node && node.dataset && node.dataset.apStickyUser !== undefined);
+}
+
+/** 清空消息容器但保留顶部 sticky user 条（b-1380）。 */
+function clearChildrenKeepingSticky(node) {
+  if (!node) return;
+  const keep = isStickyUserNode(node.firstChild) ? node.firstChild : null;
+  while (node.firstChild) node.removeChild(node.firstChild);
+  if (keep) node.appendChild(keep);
 }
 
 /** 渲染/增量更新回合条目：文本 delta 原地更新、保留 <details> 展开与滚动位置。 */
 export function renderEventItems(container, turn, doc, drafts) {
   if (!container || typeof doc === 'undefined' || !doc.createElement) return;
-  const items = (Array.isArray(turn && turn.items) ? turn.items : []).filter((item) => item && item.kind);
+  const rawItems = (Array.isArray(turn && turn.items) ? turn.items : []).filter((item) => item && item.kind);
+  const items = renderItemsWithOmissions(turn, rawItems);
   const draftStore = drafts && typeof drafts === 'object' ? drafts : null;
   if (draftStore) {
     items.forEach((item) => {
@@ -1566,7 +2310,7 @@ export function renderEventItems(container, turn, doc, drafts) {
   syncQuestionDraftsFromDom(container, items, draftStore);
   if (!items.length) {
     container.__apRenderCache = [];
-    clearChildren(container);
+    clearChildrenKeepingSticky(container);
     container.appendChild(makeEl(doc, 'div', 'agent-panel-empty', '还没有消息。点 ＋ 新建会话开始提问；之前聊过的会话可在 ☰ 历史会话里恢复。'));
     return;
   }
@@ -1580,9 +2324,9 @@ export function renderEventItems(container, turn, doc, drafts) {
         persistedByKey.set(entry.key, collectDetailsOpen(entry.node));
       }
     });
-    clearChildren(container);
+    clearChildrenKeepingSticky(container);
     const nextEntries = items.map((item) => {
-      const node = renderItemNode(doc, item, null, draftStore);
+      const node = renderItemNode(doc, item, null, draftStore, { useAskDock: true });
       const persisted = persistedByKey.get(item.key);
       if (node && persisted) applyDetailsOpen(node, persisted);
       if (node) container.appendChild(node);
@@ -1626,7 +2370,7 @@ export function renderEventItems(container, turn, doc, drafts) {
     const sig = itemSignature(item);
     const existing = prevByKey.get(item.key);
     if (!existing) {
-      const node = renderItemNode(doc, item, null, draftStore);
+      const node = renderItemNode(doc, item, null, draftStore, { useAskDock: true });
       if (node) container.appendChild(node);
       nextEntries.push({ key: item.key, kind: item.kind, item, node, sig });
       changed = true;
@@ -1652,7 +2396,7 @@ export function renderEventItems(container, turn, doc, drafts) {
       return;
     }
     const openStates = collectDetailsOpen(existing.node);
-    const node = renderItemNode(doc, item, null, draftStore);
+    const node = renderItemNode(doc, item, null, draftStore, { useAskDock: true });
     if (node) {
       applyDetailsOpen(node, openStates);
       if (existing.node) replaceNode(container, existing.node, node);
@@ -1665,3 +2409,69 @@ export function renderEventItems(container, turn, doc, drafts) {
   if (changed || mode === 'drop-front') restoreScroll(container, scroll);
 }
 
+
+/**
+ * b-1380：Ask 卡片固定 dock（输入框上方）。只渲染 pending / resolving 的 question，
+ * 消息流里对应位置只留占位提示；复用 renderQuestionCard 与同一 ui.questionDrafts 草稿。
+ * 返回当前待回答问题数；容器在无待回答项时 hidden。
+ */
+export function renderAskDock(container, turn, doc, drafts, options) {
+  if (!container || !doc || typeof doc.createElement !== 'function') return 0;
+  const items = (Array.isArray(turn && turn.items) ? turn.items : [])
+    .filter((item) => item && item.kind === 'question'
+      && (item.state === 'pending' || item.state === 'resolving'));
+  const draftStore = drafts && typeof drafts === 'object' ? drafts : null;
+  syncQuestionDraftsFromDom(container, items, draftStore);
+  const collapsed = Boolean(options && options.collapsed);
+  if (!items.length) {
+    clearChildren(container);
+    container.__apAskCache = null;
+    container.__apAskSig = '';
+    container.hidden = true;
+    return 0;
+  }
+  container.hidden = false;
+  const sig = JSON.stringify(items.map((item) => [
+    item.key || item.interactionId || '', String(item.state || ''), item.questions || [],
+  ]));
+  if (container.__apAskSig !== sig || !container.__apAskCache) {
+    clearChildren(container);
+    const head = makeEl(doc, 'button', 'agent-panel-chat-ask-toggle');
+    head.type = 'button';
+    head.dataset.apAction = 'toggle-ask-dock';
+    head.dataset.apAskToggle = '';
+    const arrow = makeEl(doc, 'span', 'agent-panel-chat-ask-arrow', '');
+    arrow.dataset.apAskArrow = '';
+    const title = makeEl(doc, 'span', 'agent-panel-chat-ask-title', '');
+    title.dataset.apAskTitle = '';
+    head.appendChild(arrow);
+    head.appendChild(title);
+    const list = makeEl(doc, 'div', 'agent-panel-chat-ask-list');
+    list.dataset.apAskList = '';
+    container.appendChild(head);
+    container.appendChild(list);
+    container.__apAskCache = { head, arrow, title, list };
+    container.__apAskSig = sig;
+    items.forEach((item) => {
+      const itemDraft = item.draft && typeof item.draft === 'object' && Object.keys(item.draft).length
+        ? item.draft
+        : null;
+      const storedDraft = item.interactionId && draftStore ? draftStore[item.interactionId] : null;
+      if (itemDraft && draftStore && item.interactionId && !storedDraft) {
+        draftStore[item.interactionId] = itemDraft;
+      }
+      list.appendChild(renderQuestionCard(doc, item, itemDraft || storedDraft || {}));
+    });
+  }
+  const cache = container.__apAskCache;
+  if (cache) {
+    const countText = `Questions · ${items.length} 个待回答`;
+    cache.title.textContent = countText;
+    cache.arrow.textContent = collapsed ? '▸' : '▾';
+    cache.head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    cache.head.setAttribute('aria-label', collapsed ? `展开问题（${countText}）` : `收起问题（${countText}）`);
+    cache.head.setAttribute('title', collapsed ? '展开问题' : '收起问题');
+    cache.list.hidden = collapsed;
+  }
+  return items.length;
+}

@@ -1,0 +1,46 @@
+{
+	"@class": "AnalysisSheet",
+	"uid": "DE99135C-6F9A-4B98-8113-EA25CF6792C9",
+	"fenID": 1,
+	"title": "Simple linear regression of 过氧化氢标准曲线",
+	"floatingNotes": [
+		"D203C19B-A9B2-4D08-898F-A60EAD84D534"
+	],
+	"$id": "analyses/sheet.schema.json",
+	"analysisClass": "SIMPLE_LINEAR_REGRESSION",
+	"isAllDataAnalyzed": true,
+	"isCalculated": false,
+	"currentResultSheet": "11594217-CF47-4125-916D-9E24A91AEF59",
+	"preferredResultSheet": "11594217-CF47-4125-916D-9E24A91AEF59",
+	"minRequiredVersion": {
+		"major": 0,
+		"minor": 0,
+		"subminor": 0,
+		"build": 0
+	},
+	"resultSheets": [
+		{
+			"uid": "11594217-CF47-4125-916D-9E24A91AEF59",
+			"title": "表格效果",
+			"idx": "0"
+		},
+		{
+			"uid": "92F5CD96-C91A-43E3-A287-E06FD0069C43",
+			"title": "线",
+			"idx": "1"
+		}
+	],
+	"inputDataSets": [
+		{
+			"uid": "0EAD7320-9104-46F4-AE10-EC5D863C2C8E",
+			"title": "A520",
+			"idx": "A"
+		}
+	],
+	"inputSheets": [
+		{
+			"uid": "856CA8A0-875F-4523-B69B-1511DD1D2005",
+			"title": "过氧化氢标准曲线"
+		}
+	]
+}

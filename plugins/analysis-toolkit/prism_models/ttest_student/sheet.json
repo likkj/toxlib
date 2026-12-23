@@ -1,0 +1,52 @@
+{
+	"@class": "AnalysisSheet",
+	"uid": "34F4A28B-8C7D-4927-80D6-429044DE16AD",
+	"fenID": 2,
+	"title": "Unpaired t test of 短期变化 t test",
+	"floatingNotes": [
+		"565C708B-05C9-4AA1-97B6-49E3F9AE0508"
+	],
+	"$id": "analyses/sheet.schema.json",
+	"analysisClass": "T_TESTS_AND_NONPARAMETRIC",
+	"isAllDataAnalyzed": false,
+	"isCalculated": false,
+	"currentResultSheet": "1D2C8EEC-FE0A-4795-9BBD-B875C258314B",
+	"preferredResultSheet": "1D2C8EEC-FE0A-4795-9BBD-B875C258314B",
+	"pairwiseComparisonsDataUid": "318D4846-786F-4899-8D9B-9FAADACAE69B",
+	"minRequiredVersion": {
+		"major": 9,
+		"minor": 0,
+		"subminor": 0,
+		"build": 0
+	},
+	"resultSheets": [
+		{
+			"uid": "1D2C8EEC-FE0A-4795-9BBD-B875C258314B",
+			"title": "Tabular results",
+			"idx": "0"
+		},
+		{
+			"uid": "FC1F1584-FC4C-4F12-955F-670250F39EB2",
+			"title": "Estimation Plot",
+			"idx": "8"
+		}
+	],
+	"inputDataSets": [
+		{
+			"uid": "AF0AD518-D2AC-4C8F-92A5-E7409A925026",
+			"title": "BC",
+			"idx": "A"
+		},
+		{
+			"uid": "F8C17C2D-B84A-4FE2-988D-0396D54960F3",
+			"title": "短期变化",
+			"idx": "B"
+		}
+	],
+	"inputSheets": [
+		{
+			"uid": "DEE2E442-BBAE-45FB-9E73-4877613E2BCA",
+			"title": "短期变化 t test"
+		}
+	]
+}

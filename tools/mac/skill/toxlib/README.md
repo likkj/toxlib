@@ -90,18 +90,28 @@ toxlib-installer.exe --skill-only --project "$env:USERPROFILE\projects\demo" --c
 `.cursor/skills`、`.opencode/skills`、`.continue/skills`）**只探测列出、不建链**；
 本轮只实现 Claude。
 
-### 安装根 Agent 主目录（三 provider，b-1310）
+### 安装根 Agent 主目录（四 provider，b-1310 / b-1390）
 
 侧栏 Agent 默认 cwd 是软件安装根（b-1309）。安装器（Windows `step_skill` / Mac
 `stepSkill`）与插件 ensure（`session/start`）会在安装根幂等创建/维护：
 
-- `CLAUDE.md` 与 `AGENTS.md`（内容相同；Claude / dsh 读 `CLAUDE.md`，Codex / dsh 读
-  `AGENTS.md`）；
+- `CLAUDE.md` 与 `AGENTS.md`：**两份都提供且内容相同**（b-1390）。读取矩阵（本机实测口径）：
+
+  | provider | 读哪份指令文件 |
+  |:--|:--|
+  | Claude Code | 有 `CLAUDE.md` 读 `CLAUDE.md`，没有则读 `AGENTS.md`（`CLAUDE.md` 生效已实测；仅 `AGENTS.md` 时的动态加载未单独实跑〔未核〕） |
+  | Codex | 只读 `AGENTS.md`（不读 `CLAUDE.md`） |
+  | dsh | `CLAUDE.md` 与 `AGENTS.md` 都读，去重 |
+  | Hermes | 优先 `AGENTS.md`，回退 `CLAUDE.md`（first match wins） |
+
 - `.claude/settings.json`：最小结构 `permissions`（`defaultMode: bypassPermissions` +
   `allow` 全工具名；项目级忽略 defaultMode（实测），靠 allow 生效）与
   `env`（`TOXLIB_HOME` / `TOXLIB_INSTALL_DIR` 指向安装根；**不写 `TOXLIB_PROJECT`**，不写 PATH）；
-- skill 挂载：`.claude/skills/toxlib`（Claude）与 `.agents/skills/toxlib`（Codex 与
-  dsh 实测都读 `.agents/skills`）→ 共享源。共享源仍由本目录复制/更新机制维护。
+- skill 挂载：`.claude/skills/toxlib`（Claude）与 `.agents/skills/toxlib`（Codex 与 dsh
+  实测都读 `.agents/skills`）→ 共享源；Hermes 项目级也读 `.agents/skills`，但**仅当安装根在
+  git 仓库内且已 `hermes skills trust`**；另在用户级 `<HERMES_HOME>/skills/toxlib`（默认
+  `~/.hermes/skills/toxlib`，Windows `%LOCALAPPDATA%\hermes\skills\toxlib`）幂等挂一份
+  （用户级 skill 始终加载、无需信任；Hermes 未安装时跳过）。共享源仍由本目录复制/更新机制维护。
 
 哈希清单 `.claude/toxlib-agent-home.manifest.json` 记录上次自动生成的哈希与链接目标：
 只有缺失或内容等于记录哈希才会创建/更新；用户手改过（哈希不符或无记录）一律不覆盖，
@@ -151,6 +161,7 @@ skill 装不装、装给谁，都不影响 CLI 本身。
 | `references/library.md` | 化合物 / 试剂（含**编辑**）/ **溶液发布** / 检测项 / 规则条文 |
 | `references/plugin.md` | 安装/启停/**卸载**/**重启**/**注册表**/action、pending_restart、host_api_version |
 | `references/settings.md` | 可写节、路径 copy 迁移、校验范围、**更新与重建应用** |
+| `references/agent.md` | Agent 面板安装与依赖（`agent` 组 9 动词、四 provider 含 Hermes、`plan` 落盘 `confirmToken`、需人确认边界、错误码、GUI-only 能力） |
 | `references/parity.md` | **UI 操作 ↔ CLI 对等矩阵**（6 列 6 状态；parity / partial / missing-cli / missing-skill / defer / exempt） |
 | `references/troubleshooting.md` | 信封与退出码、锁、R/drc、中文方框、更新与回滚 |
 

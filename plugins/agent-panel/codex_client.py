@@ -29,6 +29,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+import attachments as attachment_payloads
 import proc_util
 from client_base import ClientError, EventSink, bound_context_payload, error_event, normalize_payload_decision
 
@@ -1183,11 +1184,13 @@ class CodexClient:
         self._request("thread/compact/start", {"threadId": self.thread_id}, timeout=RPC_TIMEOUT_SECONDS)
         return {"accepted": True, "threadId": self.thread_id}
 
-    def send_user_message(self, text: str, mode: str = "queue") -> dict[str, Any]:
+    def send_user_message(
+        self, text: str, mode: str = "queue", attachments: Optional[list[dict[str, Any]]] = None
+    ) -> dict[str, Any]:
         if not isinstance(text, str) or not text.strip():
             raise ClientError("E_USAGE", "消息内容不能为空")
         thread_id = self._ensure_thread()
-        input_items = [{"type": "text", "text": text}]
+        input_items = attachment_payloads.codex_input_items(text, attachments)
         if mode == "steer" and self.current_turn_id:
             result = self._request(
                 "turn/steer",

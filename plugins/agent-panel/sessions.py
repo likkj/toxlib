@@ -38,16 +38,18 @@ from client_base import (
 )
 from codex_client import CodexClient
 from dsh_client import DSH_PERMISSION_PRESETS, DSH_VERSION_PIN, DshClient
+from hermes_client import HermesClient
 from redact import redact_obj
 
 import agent_config
+import attachments as attachment_store
 import env_probe
 import notify_hooks
 
 PLUGIN_ID = "agent-panel"
 SESSIONS_FILE = "sessions.json"
 SCHEMA_VERSION = 1
-PROVIDERS = ("claude", "codex", "dsh")
+PROVIDERS = ("claude", "codex", "dsh", "hermes")
 EVENT_QUEUE_SIZE = 256
 HISTORY_LIMIT = 200
 SNAPSHOT_RECENT_EVENTS = 30
@@ -58,7 +60,25 @@ HISTORY_MAX_SESSIONS = 100
 HISTORY_FILE_PREFIX = "history-"
 HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MAX = 200
+# b-1360：会话生命周期（离开页签保活；总活跃上限含前台+后台；后台空闲 TTL 30 分钟）
+MAX_LIVE_RUNTIMES = 8
+BACKGROUND_IDLE_TTL_SECONDS = 1800
+SESSION_REAPER_INTERVAL_SECONDS = 30
+# b-1348：对话目录标题与 claudian formatConversationDirectoryTitle 同口径（首行、80 UTF-16 码元）
+CONVERSATION_DIRECTORY_TITLE_MAX_LENGTH = 80
 HISTORY_LOCK_NAME = "state.lock"
+# b-1358：历史管理（会话 meta / 删除 / 只读关键词搜索 / 项目分组）
+SESSION_TITLE_MAX_LENGTH = 200
+SESSION_META_FIELDS = ("title", "archived", "isPinned")
+SEARCH_QUERY_MAX_CHARS = 200
+SEARCH_MAX_TERMS = 8
+SEARCH_RESULT_LIMIT_DEFAULT = 20
+SEARCH_RESULT_LIMIT_MAX = 50
+SEARCH_MAX_HITS_PER_SESSION = 5
+SEARCH_EXCERPT_MAX_CHARS = 160
+SEARCH_MAX_SESSIONS = HISTORY_MAX_SESSIONS
+SEARCH_SCAN_MAX_BYTES = 32 * 1024 * 1024
+GLOBAL_AGENT_PROJECT_LABEL = "全局 Agent"
 _HISTORY_TRUNCATED_MARK = "…[truncated]"
 # 单条事件本身超限时的逐级结构裁剪参数：(str_limit, list_limit, keys_limit, key_limit, depth_limit)
 _HISTORY_SHRINK_LEVELS = (
@@ -158,11 +178,14 @@ _LOCK = threading.RLock()
 _RUNTIMES: dict[str, "SessionRuntime"] = {}
 _LOADED_ROOT: Optional[str] = None
 _STATE_RECORDS: list[dict[str, Any]] = []
+# b-1360：后台空闲会话回收 daemon（首次 start_session 成功后懒启动，幂等）
+_REAPER_LOCK = threading.Lock()
+_REAPER_THREAD: Optional[threading.Thread] = None
 
 _SESSION_ID_RE = re.compile(r"^sess-[a-f0-9]{8,32}$")
 _ACTIVE_STATES = ("starting", "ready", "running", "idle")
 CONTEXT_DETAILS = ("summary", "full")
-# linkedContext（b-1280）：白名单归一/裁剪 + 首条消息注入
+# linkedContext（b-1280 / b-1395）：白名单归一/裁剪 + 每条消息注入
 LINKED_CONTEXT_MAX_BYTES = 4096
 LINKED_CONTEXT_MAX_STRING = 512
 LINKED_CONTEXT_MAX_WELLS = 96
@@ -624,6 +647,87 @@ def get_history(session_id: Any, limit: Any = None, before: Any = None) -> dict[
     }
 
 
+# 与 JS（claudian / events.mjs /\S/、trimEnd）完全一致的空白集合：ECMAScript WhiteSpace +
+# LineTerminator。注意：不含 U+0085 / U+001C-U+001F（Python str.lstrip 会误删），
+# 包含 U+FEFF（BOM，JS 视作空白而 str.lstrip/rstrip 不会删除）。
+_JS_WHITESPACE = (
+    "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def format_conversation_directory_title(text: Any) -> str:
+    """对话目录条目标题：去首空白、取第一行去尾空白、>80 码元截断加 ``...``（与 claudian 一致）。
+
+    b-1351：首尾空白按 JS ``\\S`` / ``trimEnd`` 口径（含 BOM U+FEFF），与 `events.mjs`
+    `formatConversationDirectoryTitle` 双端完全一致。
+    """
+    value = text if isinstance(text, str) else ("" if text is None else str(text))
+    start = 0
+    length = len(value)
+    while start < length and value[start] in _JS_WHITESPACE:
+        start += 1
+    if start >= length:
+        return ""
+    end = value.find("\n", start)
+    first_line = (value[start:] if end == -1 else value[start:end]).rstrip(_JS_WHITESPACE)
+    # 按 UTF-16 码元计数（与 JS String.length 一致，astral 字符占 2）
+    raw = first_line.encode("utf-16-le", "surrogatepass")
+    units = len(raw) // 2
+    if units <= CONVERSATION_DIRECTORY_TITLE_MAX_LENGTH:
+        return first_line
+    limit = CONVERSATION_DIRECTORY_TITLE_MAX_LENGTH - 3
+    def _unit(index: int) -> int:
+        return raw[index * 2] | (raw[index * 2 + 1] << 8)
+    splits_pair = (
+        0xD800 <= _unit(limit - 1) <= 0xDBFF
+        and 0xDC00 <= _unit(limit) <= 0xDFFF
+    )
+    cut = limit - 1 if splits_pair else limit
+    head = raw[: max(0, cut) * 2].decode("utf-16-le", "surrogatepass")
+    return f"{head}..."
+
+
+def get_history_directory(session_id: Any) -> dict[str, Any]:
+    """GET history-directory：只读扫描磁盘历史里的 ``user_message`` 条目（只读，不写文件）。"""
+    sid = _validate_session_id(session_id)
+    record = get_session(sid)
+    data = _read_history_file(sid)
+    stored = data["events"]
+    if record is None and not stored:
+        raise SessionError("E_SESSION_NOT_FOUND", f"未找到会话：{sid}")
+    material = _history_redaction_material()
+    entries: list[dict[str, Any]] = []
+    for item in stored:
+        if not isinstance(item, dict):
+            continue
+        seq = item.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            continue
+        if str(item.get("type") or "") != "user_message":
+            continue
+        redacted = redact_obj(copy.deepcopy(item), material)
+        title = format_conversation_directory_title(redacted.get("text"))
+        if not title:
+            continue
+        entry: dict[str, Any] = {"seq": seq, "title": title}
+        command = str(redacted.get("command") or "")
+        if command:
+            entry["command"] = command
+        entries.append(entry)
+    entries.sort(key=lambda entry: entry["seq"])
+    runtime = get_runtime(sid)
+    return {
+        "sessionId": sid,
+        "entries": entries,
+        "total": len(stored),
+        "live": runtime is not None,
+        "maxEvents": HISTORY_PERSIST_MAX_EVENTS,
+        "maxBytes": HISTORY_PERSIST_MAX_BYTES,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # 会话运行时
 # --------------------------------------------------------------------------- #
@@ -632,6 +736,10 @@ class SessionRuntime:
         self.record = record
         self.client = client
         self.subscribers: list["queue.Queue[dict[str, Any]]"] = []
+        # b-1360：后台/活动计时（subscribers 为 0 即后台；TTL 取 max(background_since_ms, last_activity_ms)）
+        _now = _now_ms()
+        self.background_since_ms: Optional[int] = _now
+        self.last_activity_ms: int = _now
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LIMIT)
         self.pending_interactions: dict[str, dict[str, Any]] = {}
         self._emit_lock = threading.RLock()
@@ -708,6 +816,7 @@ class SessionRuntime:
             seq = self._next_seq
             self._next_seq = seq + 1
             event["seq"] = seq
+            self.last_activity_ms = ts
             self.record["updatedAt"] = ts
             self.record["historySeq"] = seq
             self.history.append(event)
@@ -860,7 +969,11 @@ class SessionRuntime:
         return event
 
     def enqueue_message(
-        self, text: str, mode: str, linked_context: Optional[dict[str, Any]] = None
+        self,
+        text: str,
+        mode: str,
+        linked_context: Optional[dict[str, Any]] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         with self._dispatch_lock:
             self._queue_seq += 1
@@ -872,6 +985,8 @@ class SessionRuntime:
             }
             if linked_context is not None:
                 item["linkedContext"] = copy.deepcopy(linked_context)
+            if attachments:
+                item["attachments"] = copy.deepcopy(attachments)
             self.pending.append(item)
             return {
                 "id": item["id"],
@@ -998,10 +1113,21 @@ class SessionRuntime:
                 item = self.pending.popleft()
                 queue_id = str(item.get("id") or "")
                 text = str(item.get("text") or "")
+                # b-1395：出队投递用入队时保存的上下文快照注入
+                item_ctx = item.get("linkedContext")
+                item_ctx = item_ctx if isinstance(item_ctx, dict) else None
+                augmented = text
+                if item_ctx is not None:
+                    augmented = build_linked_context_block(item_ctx) + text
+                attachment_ids = [
+                    str(entry.get("id") or "")
+                    for entry in (item.get("attachments") or [])
+                    if isinstance(entry, dict) and entry.get("id")
+                ]
                 started_event = self._queue_updated_event("started", queue_id=queue_id)
                 self.begin_defer_events()
                 try:
-                    self.client.send_user_message(text, "queue")
+                    _deliver_user_message(self.client, augmented, "queue", attachment_ids)
                 except BaseException as exc:  # noqa: BLE001 - 单条失败不阻断后续队列
                     self.end_defer_events(commit=False)
                     code = str(getattr(exc, "code", "") or "E_SEND_FAILED")
@@ -1017,6 +1143,9 @@ class SessionRuntime:
                     )
                     self.emit(self._queue_updated_event("failed", queue_id=queue_id))
                     continue
+                if item_ctx is not None:
+                    self.record["linkedContext"] = copy.deepcopy(item_ctx)
+                    self.record["contextInjected"] = True
                 self.end_defer_events(commit=True, first_event=started_event)
                 self.record["updatedAt"] = _now_ms()
                 _persist_record(self.record)
@@ -1042,16 +1171,70 @@ class SessionRuntime:
             self._interrupt_wait = False
             self.pending.clear()
 
+    # ------------------------------------------------------------------ #
+    # b-1360：后台/活动计时与生命周期判定
+    # ------------------------------------------------------------------ #
+    def touch_activity(self, now_ms: Optional[int] = None) -> None:
+        ts = _now_ms() if now_ms is None else int(now_ms)
+        with self._emit_lock:
+            self.last_activity_ms = ts
+
+    def is_background(self) -> bool:
+        with self._emit_lock:
+            return len(self.subscribers) == 0
+
+    def _background_idle_state(self) -> tuple[bool, int]:
+        """返回 (是否空闲后台, 后台空闲起算毫秒)；先持 _emit_lock 判状态再单独判 pending，避免锁倒序。"""
+        with self._emit_lock:
+            if self.subscribers:
+                return False, 0
+            status = str(self.record.get("status") or "")
+            if status not in ("ready", "idle") or self.is_turn_running():
+                return False, 0
+            if self.pending_interactions:
+                return False, 0
+            background_since = self.background_since_ms
+            last_activity = self.last_activity_ms
+        with self._dispatch_lock:
+            if self.pending:
+                return False, 0
+        bg_ms = int(background_since) if isinstance(background_since, (int, float)) else 0
+        activity_ms = int(last_activity) if isinstance(last_activity, (int, float)) else 0
+        return True, max(bg_ms, activity_ms)
+
+    def is_idle_background(self) -> bool:
+        return self._background_idle_state()[0]
+
+    def background_idle_since_ms(self) -> int:
+        return self._background_idle_state()[1]
+
+    def should_reap(
+        self, now_ms: Optional[int] = None, ttl_seconds: Optional[float] = None
+    ) -> bool:
+        idle, idle_since = self._background_idle_state()
+        if not idle:
+            return False
+        now = _now_ms() if now_ms is None else int(now_ms)
+        ttl = BACKGROUND_IDLE_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
+        return now - idle_since >= int(ttl * 1000)
+
     def subscribe(self) -> "queue.Queue[dict[str, Any]]":
         sub: "queue.Queue[dict[str, Any]]" = queue.Queue(maxsize=EVENT_QUEUE_SIZE)
         with self._emit_lock:
             self.subscribers.append(sub)
+            if len(self.subscribers) == 1:
+                self.background_since_ms = None
+            self.last_activity_ms = _now_ms()
         return sub
 
     def unsubscribe(self, sub: "queue.Queue[dict[str, Any]]") -> None:
         with self._emit_lock:
             if sub in self.subscribers:
                 self.subscribers.remove(sub)
+                now = _now_ms()
+                if not self.subscribers:
+                    self.background_since_ms = now
+                self.last_activity_ms = now
 
     def begin_defer_events(self) -> None:
         """发送消息期间暂存 emit：成功后再先发 user_message 再冲刷，失败则丢弃。"""
@@ -1079,7 +1262,7 @@ class SessionRuntime:
 
     def snapshot(self) -> dict[str, Any]:
         with self._emit_lock:
-            return {
+            result: dict[str, Any] = {
                 "session": redact_obj(copy.deepcopy(self.record), self._secrets),
                 "pendingInteractions": redact_obj(
                     copy.deepcopy(list(self.pending_interactions.values())), self._secrets
@@ -1088,6 +1271,21 @@ class SessionRuntime:
                     copy.deepcopy(list(self.history)[-SNAPSHOT_RECENT_EVENTS:]), self._secrets
                 ),
             }
+        # b-1365：重连一致性——pending FIFO 经脱敏随快照下发（旧后端无此字段，前端跳过）
+        with self._dispatch_lock:
+            pending_messages = []
+            for item in self.pending:
+                entry: dict[str, Any] = {
+                    "queueId": str(item.get("id") or ""),
+                    "text": str(item.get("text") or ""),
+                    "mode": str(item.get("mode") or ""),
+                    "queuedAt": item.get("queuedAt"),
+                }
+                if item.get("attachments"):
+                    entry["attachments"] = copy.deepcopy(item["attachments"])
+                pending_messages.append(entry)
+        result["pendingMessages"] = redact_obj(pending_messages, self._secrets)
+        return result
 
 
 def _persist_record(record: dict[str, Any]) -> None:
@@ -1100,7 +1298,7 @@ def _persist_record(record: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- #
 # cwd 解析 / 校验（b-1309：全局 Agent 默认工作目录 = 软件安装根）
 # --------------------------------------------------------------------------- #
-PROVIDER_TITLES = {"claude": "Claude", "codex": "Codex", "dsh": "dsh"}
+PROVIDER_TITLES = {"claude": "Claude", "codex": "Codex", "dsh": "dsh", "hermes": "Hermes"}
 
 
 def resolve_agent_cwd() -> str:
@@ -1307,6 +1505,20 @@ def _build_client(
             secrets=secrets_values,
             platform=str(env_snapshot.get("platform") or ""),
         )
+    if provider == "hermes":
+        return HermesClient(
+            cli_path=cli_path,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            permission_mode=permission_mode,
+            env_extra=env_extra,
+            resume_session_id=resume_session_id,
+            fork_session_id=fork_native_session_id,
+            on_event=on_event,
+            secrets=secrets_values,
+            platform=str(env_snapshot.get("platform") or ""),
+        )
     if provider == "dsh":
         sat = env_probe.find_satisfying_node(env_snapshot, env_probe.DSH_NODE_ENGINE)
         if not sat:
@@ -1346,7 +1558,7 @@ def _build_client(
 
 
 # --------------------------------------------------------------------------- #
-# linkedContext 白名单归一 / 裁剪 / 首条消息注入（b-1280）
+# linkedContext 白名单归一 / 裁剪 / 每条消息注入（b-1280 / b-1395）
 # --------------------------------------------------------------------------- #
 def _lc_invalid(message: str) -> SessionError:
     return SessionError("E_SCHEMA_INVALID", f"linkedContext 非法：{message}")
@@ -1598,7 +1810,7 @@ def normalize_linked_context(raw: Any) -> Optional[dict[str, Any]]:
 
 
 def build_linked_context_block(ctx: dict[str, Any]) -> str:
-    """确定性 <toxlib_context> 文本块（供首条消息前置注入；绝不写入事件/历史）。"""
+    """确定性 <toxlib_context> 文本块（供每条消息前置注入；绝不写入事件/历史）。"""
     payload = json.dumps(ctx, ensure_ascii=False, separators=(",", ":"), sort_keys=False)
     payload = (
         payload.replace("<", "\\u003c")
@@ -1606,6 +1818,49 @@ def build_linked_context_block(ctx: dict[str, Any]) -> str:
         .replace("&", "\\u0026")
     )
     return _LINKED_CONTEXT_HEADER + _LINKED_CONTEXT_OPEN + payload + _LINKED_CONTEXT_CLOSE
+
+
+def _ensure_runtime_capacity() -> None:
+    """start_session 在创建 client 前确保总活跃 runtime < MAX_LIVE_RUNTIMES。
+
+    达到上限先按 last_activity_ms 升序淘汰最旧的空闲后台 runtime（锁外 stop_session），
+    仍满抛 E_SESSION_LIMIT；前台/运行中/待交互/有 pending 队列的会话绝不驱逐。
+    """
+    with _LOCK:
+        _load_locked()
+        entries = list(_RUNTIMES.items())
+    if len(entries) < MAX_LIVE_RUNTIMES:
+        return
+    candidates: list[tuple[int, str]] = []
+    for sid, runtime in entries:
+        try:
+            if runtime.is_idle_background():
+                candidates.append((int(runtime.last_activity_ms or 0), sid))
+        except Exception:  # noqa: BLE001 - 单个 runtime 状态异常不阻断容量检查
+            continue
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    for _activity, sid in candidates:
+        with _LOCK:
+            _load_locked()
+            if len(_RUNTIMES) < MAX_LIVE_RUNTIMES:
+                return
+        try:
+            stop_session(sid)
+        except Exception:  # noqa: BLE001 - 淘汰失败继续尝试下一个候选
+            continue
+    with _LOCK:
+        _load_locked()
+        remaining = len(_RUNTIMES)
+    if remaining >= MAX_LIVE_RUNTIMES:
+        raise SessionError(
+            "E_SESSION_LIMIT",
+            f"并发活跃会话已达上限 {MAX_LIVE_RUNTIMES}，请停止空闲后台会话后重试",
+            hint=(
+                f"最多同时保留 {MAX_LIVE_RUNTIMES} 个活跃会话（含前台与后台）；"
+                f"可先 POST session/stop 停止空闲会话，或等待后台空闲 {BACKGROUND_IDLE_TTL_SECONDS // 60} 分钟自动回收"
+            ),
+            details={"limit": MAX_LIVE_RUNTIMES, "live": remaining},
+        )
 
 
 def start_session(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1639,6 +1894,12 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             "E_SCHEMA_INVALID",
             f"provider {provider} 不支持 permissionMode={permission_mode!r}",
             hint=f"允许值：{', '.join(allowed_modes)}",
+        )
+    if provider == "hermes" and effort:
+        raise SessionError(
+            "E_SCHEMA_INVALID",
+            "provider hermes 不支持 effort",
+            hint="Hermes ACP 无推理强度选项（前端隐藏，不发送 effort）",
         )
     env_extra = agent_config.effective_provider_env(provider, settings)
     # 敏感 provider env（旧配置遗留）+ 代理 URL/口令：客户端/会话全链路统一脱敏材料
@@ -1711,6 +1972,9 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
                 linked_context = None
     system_prompt = str(settings.get("systemPrompt") or "")
 
+    # b-1360：在创建 client/子进程前检查总活跃容量（必要时淘汰最旧空闲后台）
+    _ensure_runtime_capacity()
+
     session_id = "sess-" + uuid.uuid4().hex[:12]
     inherited_history = False
     source_sid = str((resume_source or {}).get("id") or "").strip()
@@ -1737,7 +2001,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
         "models": [],
         "version": "",
         "linkedContext": linked_context,
-        # resume/恢复旧历史：跳过首条注入，linkedContext 仅作展示/继承
+        # b-1395：resume 仅保留 contextInjected 兼容读法，不再跳过后续每条消息的注入
         "contextInjected": bool(resuming),
     }
     with _LOCK:
@@ -1786,6 +2050,10 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             _RUNTIMES[session_id] = runtime
             _upsert_record_locked(record)
             _persist_locked()
+        try:
+            ensure_reaper_started()
+        except Exception:  # noqa: BLE001 - reaper 启动失败不阻断会话
+            pass
         return runtime.snapshot()
     except SessionError:
         _cleanup_failed_start(session_id, client, remove_history=inherited_history)
@@ -1836,31 +2104,29 @@ def _require_runtime(session_id: Any) -> SessionRuntime:
     return runtime
 
 
-def _has_normal_user_message(runtime: SessionRuntime) -> bool:
-    return any(
-        isinstance(item, dict)
-        and item.get("type") == "user_message"
-        and not item.get("command")
-        for item in runtime.history
-    )
+def _attachment_metadata(raw: Any) -> list[dict[str, Any]]:
+    """b-1379：校验 attachments id 列表并返回公开元数据（不存在/超限/类型错误映射 SessionError）。"""
+    try:
+        return attachment_store.resolve_metadata(raw)
+    except attachment_store.AttachmentError as exc:
+        raise SessionError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
 
 
-def _validate_and_freeze_linked_context(
-    runtime: SessionRuntime, normalized_new: Optional[dict[str, Any]]
-) -> Optional[dict[str, Any]]:
-    record = runtime.record
-    existing_context = record.get("linkedContext")
-    has_normal = _has_normal_user_message(runtime)
-    if normalized_new is not None:
-        if existing_context is not None or record.get("contextInjected") or has_normal:
-            raise SessionError(
-                "E_USAGE",
-                "linkedContext 已在会话启动时冻结，不能在 session/message 中更改",
-            )
-        record["linkedContext"] = normalized_new
-        existing_context = normalized_new
-        record["contextInjected"] = False
-    return existing_context
+def _deliver_user_message(
+    client: Any, text: str, mode_s: str, attachment_ids: Optional[list[str]] = None
+) -> Any:
+    """调用客户端 send_user_message：无附件保持旧两参调用（兼容既有 FakeClient/客户端）。"""
+    if attachment_ids:
+        try:
+            payload = attachment_store.load_attachments(attachment_ids)
+        except attachment_store.AttachmentError as exc:
+            raise SessionError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
+        return client.send_user_message(text, mode_s, payload)
+    return client.send_user_message(text, mode_s)
+
+
+def _attachment_ids(meta: Optional[list[dict[str, Any]]]) -> list[str]:
+    return [str(item.get("id") or "") for item in (meta or []) if isinstance(item, dict) and item.get("id")]
 
 
 def _enqueue_message_locked(
@@ -1868,11 +2134,15 @@ def _enqueue_message_locked(
     text: str,
     mode_s: str,
     *,
+    linked_context: Optional[dict[str, Any]] = None,
+    attachments_meta: Optional[list[dict[str, Any]]] = None,
     steer_failed: bool = False,
     reason: str = "",
 ) -> dict[str, Any]:
     record = runtime.record
-    qinfo = runtime.enqueue_message(text, mode_s, None)
+    meta = list(attachments_meta or [])
+    # b-1395：入队时保存按下发送时刻的界面上下文快照，出队/插话投递时用这份
+    qinfo = runtime.enqueue_message(text, mode_s, linked_context, meta or None)
     queue_id = str(qinfo["id"])
     user_event: dict[str, Any] = {
         "type": "user_message",
@@ -1884,8 +2154,13 @@ def _enqueue_message_locked(
         "queuePosition": qinfo["position"],
         "queueLength": qinfo["length"],
     }
+    if linked_context is not None:
+        user_event["linkedContext"] = copy.deepcopy(linked_context)
+        user_event["contextInjected"] = True
     if steer_failed:
         user_event["steerFailed"] = True
+    if meta:
+        user_event["attachments"] = copy.deepcopy(meta)
     runtime.emit(user_event)
     runtime.emit(runtime._queue_updated_event("enqueued", queue_id=queue_id))
     record["updatedAt"] = _now_ms()
@@ -1898,8 +2173,10 @@ def _enqueue_message_locked(
         "queueId": queue_id,
         "queuePosition": qinfo["position"],
         "queueLength": qinfo["length"],
-        "contextInjected": bool(record.get("contextInjected")),
+        "contextInjected": linked_context is not None,
     }
+    if meta:
+        response["attachments"] = copy.deepcopy(meta)
     if steer_failed:
         response["steerFailed"] = True
     if reason:
@@ -1911,57 +2188,68 @@ def _send_direct_locked(
     runtime: SessionRuntime,
     text: str,
     mode_s: str,
-    existing_context: Optional[dict[str, Any]],
+    linked_context: Optional[dict[str, Any]],
     *,
-    inject: bool,
+    attachments_meta: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     record = runtime.record
+    injected = linked_context is not None
     augmented = text
+    meta = list(attachments_meta or [])
     user_event: dict[str, Any] = {
         "type": "user_message",
         "text": text,
         "mode": mode_s,
         "provider": record.get("provider"),
     }
-    if inject and existing_context is not None:
-        block = build_linked_context_block(existing_context)
+    if meta:
+        user_event["attachments"] = copy.deepcopy(meta)
+    if injected:
+        block = build_linked_context_block(linked_context)
         augmented = block + text
-        user_event["linkedContext"] = copy.deepcopy(existing_context)
+        user_event["linkedContext"] = copy.deepcopy(linked_context)
         user_event["contextInjected"] = True
-    # b-1290 F4：客户端投递成功前不落 contextInjected=true、不 emit user_message；
+    # b-1290 F4：客户端投递成功前不落 record/不 emit user_message；
     # 客户端同步回吐的事件先暂存，成功后再按「user_message 原文 → 客户端事件」顺序冲刷；
-    # 失败则丢弃暂存事件且不消耗注入（下一条成功消息仍会注入一次）。
+    # 失败则丢弃暂存事件且不消耗本条注入（下一条成功消息仍带自己的上下文注入）。
     runtime.begin_defer_events()
     try:
-        result = runtime.client.send_user_message(augmented, mode_s)
+        result = _deliver_user_message(runtime.client, augmented, mode_s, _attachment_ids(meta))
     except ClientError as exc:
         runtime.end_defer_events(commit=False)
         raise SessionError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
     except BaseException:
         runtime.end_defer_events(commit=False)
         raise
-    if inject:
+    if injected:
+        record["linkedContext"] = copy.deepcopy(linked_context)
         record["contextInjected"] = True
-        record["updatedAt"] = _now_ms()
-        _persist_record(record)
-    runtime.end_defer_events(commit=True, first_event=user_event)
     record["updatedAt"] = _now_ms()
     _persist_record(record)
-    return {
+    runtime.end_defer_events(commit=True, first_event=user_event)
+    response = {
         "accepted": True,
         "sessionId": runtime.id,
         "mode": mode_s,
         "queued": False,
         "result": result,
-        "contextInjected": bool(record.get("contextInjected")),
+        "contextInjected": injected,
         "queueLength": len(runtime.pending),
     }
+    if meta:
+        response["attachments"] = copy.deepcopy(meta)
+    return response
 
 
 def send_message(
-    session_id: Any, text: Any, mode: Any = "queue", linked_context: Any = None
+    session_id: Any,
+    text: Any,
+    mode: Any = "queue",
+    linked_context: Any = None,
+    attachments: Any = None,
 ) -> dict[str, Any]:
     runtime = _require_runtime(session_id)
+    runtime.touch_activity()
     if not isinstance(text, str) or not text.strip():
         raise SessionError("E_USAGE", "消息内容不能为空")
     if len(text) > 200000:
@@ -1969,6 +2257,8 @@ def send_message(
     mode_s = str(mode or "queue").strip() or "queue"
     if mode_s not in ("queue", "steer"):
         raise SessionError("E_USAGE", "mode 只允许 queue / steer")
+    attachment_meta = _attachment_metadata(attachments)
+    attachment_ids = _attachment_ids(attachment_meta)
     status = str((runtime.record or {}).get("status") or "")
     if status in ("stopped", "error"):
         raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
@@ -1977,16 +2267,20 @@ def send_message(
     normalized_new = normalize_linked_context(linked_context) if linked_context is not None else None
     got_lock = runtime._dispatch_lock.acquire(blocking=False)
     if not got_lock:
-        # b-1303：已有发送在途 → 不并发调用客户端，按 FIFO 入队（不丢消息）
+        # b-1303：已有发送在途 → 不并发调用客户端，按 FIFO 入队（不丢消息）；入队保存发送时刻上下文快照
         status = str((runtime.record or {}).get("status") or "")
         if status in ("stopped", "error"):
             raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
         if not runtime.client.is_alive():
             raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
-        _validate_and_freeze_linked_context(runtime, normalized_new)
         with runtime._dispatch_lock:
             return _enqueue_message_locked(
-                runtime, text, mode_s, reason="send_in_flight"
+                runtime,
+                text,
+                mode_s,
+                linked_context=normalized_new,
+                attachments_meta=attachment_meta,
+                reason="send_in_flight",
             )
     try:
         record = runtime.record
@@ -1995,12 +2289,14 @@ def send_message(
             raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法发送消息")
         if not runtime.client.is_alive():
             raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
-        existing_context = _validate_and_freeze_linked_context(runtime, normalized_new)
-        has_normal = _has_normal_user_message(runtime)
         busy = runtime.is_turn_running() or bool(runtime.pending)
         if busy:
             if mode_s == "steer" and runtime.is_turn_running():
-                # 先尝试插话；失败/不支持则入队（原文保留，不丢消息）
+                # 先尝试插话（b-1395：插话同样注入本条消息的 linkedContext）；失败/不支持则入队
+                injected = normalized_new is not None
+                augmented = (
+                    build_linked_context_block(normalized_new) + text if injected else text
+                )
                 provider = record.get("provider")
                 user_event: dict[str, Any] = {
                     "type": "user_message",
@@ -2009,14 +2305,28 @@ def send_message(
                     "provider": provider,
                     "steered": True,
                 }
+                if injected:
+                    user_event["linkedContext"] = copy.deepcopy(normalized_new)
+                    user_event["contextInjected"] = True
+                if attachment_meta:
+                    user_event["attachments"] = copy.deepcopy(attachment_meta)
                 runtime.begin_defer_events()
                 try:
-                    result = runtime.client.send_user_message(text, "steer")
+                    result = _deliver_user_message(runtime.client, augmented, "steer", attachment_ids)
                 except BaseException:  # noqa: BLE001 - 任意插话失败降级入队
                     runtime.end_defer_events(commit=False)
                     return _enqueue_message_locked(
-                        runtime, text, mode_s, steer_failed=True, reason="steer_failed"
+                        runtime,
+                        text,
+                        mode_s,
+                        linked_context=normalized_new,
+                        attachments_meta=attachment_meta,
+                        steer_failed=True,
+                        reason="steer_failed",
                     )
+                if injected:
+                    record["linkedContext"] = copy.deepcopy(normalized_new)
+                    record["contextInjected"] = True
                 runtime.end_defer_events(commit=True, first_event=user_event)
                 record["updatedAt"] = _now_ms()
                 _persist_record(record)
@@ -2027,28 +2337,169 @@ def send_message(
                     "queued": False,
                     "steered": True,
                     "result": result,
-                    "contextInjected": bool(record.get("contextInjected")),
+                    "contextInjected": injected,
                     "queueLength": len(runtime.pending),
                 }
-            return _enqueue_message_locked(runtime, text, mode_s)
-        inject = (
-            existing_context is not None
-            and not bool(record.get("contextInjected"))
-            and not has_normal
-        )
+            return _enqueue_message_locked(
+                runtime,
+                text,
+                mode_s,
+                linked_context=normalized_new,
+                attachments_meta=attachment_meta,
+            )
         return _send_direct_locked(
-            runtime, text, mode_s, existing_context, inject=inject
+            runtime,
+            text,
+            mode_s,
+            normalized_new,
+            attachments_meta=attachment_meta,
         )
     finally:
         runtime._dispatch_lock.release()
 
 
-def interrupt_session(session_id: Any) -> dict[str, Any]:
-    """POST session/interrupt：只中断当前轮（不弹出 runtime、不改 stopped、不清理历史）。"""
+def _pending_item_payload(item: dict[str, Any]) -> dict[str, Any]:
+    """b-1365：pending 条目 → 对外结构（withdraw / interrupt restore / stop 共用）。"""
+    payload: dict[str, Any] = {
+        "queueId": str(item.get("id") or ""),
+        "text": str(item.get("text") or ""),
+        "mode": str(item.get("mode") or ""),
+        "queuedAt": item.get("queuedAt"),
+    }
+    if item.get("attachments"):
+        payload["attachments"] = copy.deepcopy(item["attachments"])
+    return payload
+
+
+def _pending_ids_locked(runtime: SessionRuntime) -> list[str]:
+    return [str(item.get("id") or "") for item in runtime.pending]
+
+
+def _find_pending_index_locked(runtime: SessionRuntime, queue_id: str) -> int:
+    for index, item in enumerate(runtime.pending):
+        if str(item.get("id") or "") == queue_id:
+            return index
+    return -1
+
+
+QUEUE_ACTIONS = ("steer", "withdraw", "discard")
+
+
+def queue_action(session_id: Any, queue_id: Any, action: Any) -> dict[str, Any]:
+    """POST session/queue（b-1365）：对一条 pending 消息执行 steer / withdraw / discard。
+
+    整个判定与移除都在 runtime._dispatch_lock 内完成，与排空定时器和并发发送原子。
+    steer 失败或无运行轮时条目原位保留；成功才移除，因此同一 queueId 二次调用返回 E_QUEUE_NOT_FOUND。
+    """
+    action_s = str(action or "").strip()
+    if action_s not in QUEUE_ACTIONS:
+        raise SessionError("E_USAGE", "action 只允许 steer / withdraw / discard")
+    qid = str(queue_id or "").strip()
+    if not qid:
+        raise SessionError("E_USAGE", "缺少 queueId")
+    runtime = _require_runtime(session_id)
+    runtime.touch_activity()
+    with runtime._dispatch_lock:
+        status = str(runtime.record.get("status") or "")
+        if status in ("stopped", "error"):
+            raise SessionError("E_SESSION_NOT_RUNNING", f"会话状态为 {status}，无法操作排队消息")
+        if not runtime.client.is_alive():
+            raise SessionError("E_SESSION_NOT_RUNNING", "会话子进程已退出")
+        index = _find_pending_index_locked(runtime, qid)
+        if index < 0:
+            raise SessionError("E_QUEUE_NOT_FOUND", f"排队消息不存在或已处理：{qid}")
+        item = runtime.pending[index]
+        base: dict[str, Any] = {
+            "accepted": True,
+            "sessionId": runtime.id,
+            "action": action_s,
+            "queueId": qid,
+        }
+        if action_s == "discard":
+            del runtime.pending[index]
+            runtime.emit(runtime._queue_updated_event("discarded", queue_id=qid))
+            runtime.record["updatedAt"] = _now_ms()
+            _persist_record(runtime.record)
+            return {
+                **base,
+                "discarded": True,
+                "queueLength": len(runtime.pending),
+                "pendingIds": _pending_ids_locked(runtime),
+            }
+        if action_s == "withdraw":
+            del runtime.pending[index]
+            message = _pending_item_payload(item)
+            runtime.emit(runtime._queue_updated_event("withdrawn", queue_id=qid))
+            runtime.record["updatedAt"] = _now_ms()
+            _persist_record(runtime.record)
+            return {
+                **base,
+                "withdrawn": True,
+                "message": message,
+                "queueLength": len(runtime.pending),
+                "pendingIds": _pending_ids_locked(runtime),
+            }
+        # steer（立即引导）
+        if not runtime.is_turn_running():
+            return {
+                **base,
+                "steered": False,
+                "steerFailed": True,
+                "queued": True,
+                "queueReason": "no_running_turn",
+                "queueLength": len(runtime.pending),
+                "pendingIds": _pending_ids_locked(runtime),
+            }
+        text = str(item.get("text") or "")
+        # b-1395：对排队条目的立即引导同样用入队时保存的上下文快照注入
+        item_ctx = item.get("linkedContext")
+        item_ctx = item_ctx if isinstance(item_ctx, dict) else None
+        augmented = build_linked_context_block(item_ctx) + text if item_ctx is not None else text
+        steer_attachment_ids = [
+            str(entry.get("id") or "")
+            for entry in (item.get("attachments") or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ]
+        try:
+            _deliver_user_message(runtime.client, augmented, "steer", steer_attachment_ids)
+        except BaseException:  # noqa: BLE001 - 任意插话失败：条目原位保留
+            return {
+                **base,
+                "steered": False,
+                "steerFailed": True,
+                "queued": True,
+                "queueReason": "steer_failed",
+                "queueLength": len(runtime.pending),
+                "pendingIds": _pending_ids_locked(runtime),
+            }
+        del runtime.pending[index]
+        if item_ctx is not None:
+            runtime.record["linkedContext"] = copy.deepcopy(item_ctx)
+            runtime.record["contextInjected"] = True
+        runtime.emit(runtime._queue_updated_event("steered", queue_id=qid))
+        runtime.record["updatedAt"] = _now_ms()
+        _persist_record(runtime.record)
+        return {
+            **base,
+            "steered": True,
+            "queued": False,
+            "queueLength": len(runtime.pending),
+            "pendingIds": _pending_ids_locked(runtime),
+        }
+
+
+def interrupt_session(session_id: Any, restore_queued: bool = False) -> dict[str, Any]:
+    """POST session/interrupt：只中断当前轮（不弹出 runtime、不改 stopped、不清理历史）。
+
+    b-1365：参数 restore_queued 对应 HTTP 字段 restoreQueued（严格布尔，缺省 False）。True（前端 Esc 传入）时，
+    客户端接受中断后清空 pending 并随响应返回 queuedMessages（FIFO），供调用窗口回填输入框；
+    默认 False 保持旧语义（轮次结束后自动排空）。
+    """
     sid = str(session_id or "").strip()
     if not sid:
         raise SessionError("E_USAGE", "缺少 sessionId")
     runtime = _require_runtime(sid)
+    runtime.touch_activity()
     provider = str(runtime.record.get("provider") or "")
     status = str(runtime.record.get("status") or "")
     if status in ("stopped", "error") or not runtime.client.is_alive():
@@ -2070,6 +2521,12 @@ def interrupt_session(session_id: Any) -> dict[str, Any]:
             raise SessionError("E_INTERRUPT_FAILED", f"中断当前轮失败：{exc}") from None
         if not accepted:
             raise SessionError("E_INTERRUPT_FAILED", f"{provider} 未接受中断当前轮的请求")
+        queued_messages: list[dict[str, Any]] = []
+        if restore_queued is True:
+            # 顺序关键：cancel_pending 会取消中断兜底定时器并清 _interrupt_wait，
+            # 因此必须在它之后调用 note_interrupt_requested 重新武装兜底。
+            removed = runtime.cancel_pending(reason="interrupt_restore")
+            queued_messages = [_pending_item_payload(item) for item in removed]
         runtime.note_interrupt_requested()
         return {
             "interrupted": True,
@@ -2077,6 +2534,9 @@ def interrupt_session(session_id: Any) -> dict[str, Any]:
             "provider": provider,
             "status": str(runtime.record.get("status") or ""),
             "queueLength": len(runtime.pending),
+            "restored": bool(queued_messages),
+            "queueIds": [str(item.get("queueId") or "") for item in queued_messages],
+            "queuedMessages": queued_messages,
         }
 
 
@@ -2096,7 +2556,8 @@ def stop_session(session_id: Any) -> dict[str, Any]:
         record["updatedAt"] = _now_ms()
         _persist_record(record)
         return {"stopped": True, "sessionId": sid, "session": copy.deepcopy(record)}
-    runtime.cancel_pending(reason="stopped")
+    removed = runtime.cancel_pending(reason="stopped")
+    queued_messages = [_pending_item_payload(item) for item in removed]
     try:
         runtime.client.stop()
     except Exception:  # noqa: BLE001 - 清理失败仍要落状态
@@ -2107,7 +2568,77 @@ def stop_session(session_id: Any) -> dict[str, Any]:
     _persist_record(runtime.record)
     # 通知 SSE 订阅者会话已停止
     runtime.emit({"type": "session_state", "state": "stopped", "provider": runtime.record.get("provider")})
-    return {"stopped": True, "sessionId": sid, "session": copy.deepcopy(runtime.record)}
+    return {
+        "stopped": True,
+        "sessionId": sid,
+        "session": copy.deepcopy(runtime.record),
+        "queueIds": [str(item.get("queueId") or "") for item in queued_messages],
+        "queuedMessages": queued_messages,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# b-1360：后台空闲会话回收（reaper）
+# --------------------------------------------------------------------------- #
+def reap_idle_sessions(now_ms: Optional[int] = None) -> list[str]:
+    """单次扫描并回收空闲 >= TTL 的后台会话（短锁收集候选、锁外 stop_session）。"""
+    now = _now_ms() if now_ms is None else int(now_ms)
+    with _LOCK:
+        _load_locked()
+        entries = list(_RUNTIMES.items())
+    stopped: list[str] = []
+    for sid, runtime in entries:
+        try:
+            if not runtime.should_reap(now):
+                continue
+            with _LOCK:
+                _load_locked()
+                current = _RUNTIMES.get(sid)
+            if current is not runtime or not current.should_reap(now):
+                continue
+            stop_session(sid)
+            stopped.append(sid)
+        except Exception:  # noqa: BLE001 - 单个会话回收失败不影响其余候选
+            continue
+    return stopped
+
+
+def _reaper_loop(stop_event: Optional[threading.Event] = None) -> None:
+    while not (stop_event is not None and stop_event.is_set()):
+        try:
+            interval = float(SESSION_REAPER_INTERVAL_SECONDS)
+            if stop_event is not None:
+                if stop_event.wait(interval):
+                    return
+            else:
+                time.sleep(interval)
+        except Exception:  # noqa: BLE001
+            if stop_event is not None:
+                if stop_event.wait(1.0):
+                    return
+            else:
+                time.sleep(1.0)
+        if stop_event is not None and stop_event.is_set():
+            return
+        try:
+            reap_idle_sessions()
+        except Exception:  # noqa: BLE001 - 单次回收异常不得杀死 reaper 线程
+            pass
+
+
+def ensure_reaper_started() -> bool:
+    """懒启动后台空闲回收 daemon 线程（幂等）；返回本次是否新建线程。"""
+    global _REAPER_THREAD
+    with _REAPER_LOCK:
+        thread = _REAPER_THREAD
+        if thread is not None and thread.is_alive():
+            return False
+        thread = threading.Thread(
+            target=_reaper_loop, name="agent-panel-session-reaper", daemon=True
+        )
+        _REAPER_THREAD = thread
+        thread.start()
+        return True
 
 
 LIVE_UPDATE_FIELDS = ("model", "effort", "permissionMode")
@@ -2161,6 +2692,7 @@ def update_session(session_id: Any, patch: dict[str, Any]) -> dict[str, Any]:
     if not sid:
         raise SessionError("E_USAGE", "缺少 sessionId")
     runtime = _require_runtime(sid)
+    runtime.touch_activity()
     record = runtime.record
     provider = str(record.get("provider") or "")
     if provider not in PROVIDERS:
@@ -2260,6 +2792,452 @@ def update_session(session_id: Any, patch: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------- #
+# b-1358：历史管理（会话 meta / 删除 / 只读搜索 / 项目分组）
+# --------------------------------------------------------------------------- #
+def _session_project_label(record: dict[str, Any], default_root: str = "") -> str:
+    """会话所属项目显示名：cwd 空或等于默认安装根 → 全局 Agent；否则 cwd 末级目录名。"""
+    cwd = str(record.get("cwd") or "").strip()
+    if not cwd:
+        return GLOBAL_AGENT_PROJECT_LABEL
+    try:
+        norm_cwd = os.path.normcase(os.path.normpath(os.path.expanduser(cwd)))
+    except Exception:  # noqa: BLE001
+        norm_cwd = cwd
+    if default_root:
+        try:
+            norm_default = os.path.normcase(
+                os.path.normpath(os.path.expanduser(default_root))
+            )
+        except Exception:  # noqa: BLE001
+            norm_default = default_root
+        if norm_cwd == norm_default:
+            return GLOBAL_AGENT_PROJECT_LABEL
+    cleaned = cwd.rstrip("/\\")
+    if not cleaned:
+        return cwd or GLOBAL_AGENT_PROJECT_LABEL
+    if re.fullmatch(r"[A-Za-z]:", cleaned):
+        return cwd
+    name = re.split(r"[\\/]", cleaned)[-1]
+    return name or cwd or GLOBAL_AGENT_PROJECT_LABEL
+
+
+def _normalized_session_copy(record: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(record)
+    out["archived"] = out.get("archived") is True
+    out["isPinned"] = out.get("isPinned") is True
+    return out
+
+
+def update_session_meta(session_id: Any, patch: Any) -> dict[str, Any]:
+    """POST session/meta：校验并持久化 title / archived / isPinned（b-1358）。
+
+    写入 sessions.json 并同步 live runtime.record；不修改 updatedAt（保持最近对话排序）。
+    """
+    sid = _validate_session_id(session_id)
+    if not isinstance(patch, dict):
+        raise SessionError("E_SCHEMA_INVALID", "请求体必须是 JSON 对象")
+    unknown = sorted(
+        key for key in patch if key not in SESSION_META_FIELDS and key != "sessionId"
+    )
+    if unknown:
+        raise SessionError(
+            "E_USAGE", f"session/meta 含未知字段：{', '.join(unknown)}"
+        )
+    if not any(key in patch for key in SESSION_META_FIELDS):
+        raise SessionError("E_USAGE", "至少提供 title / archived / isPinned 之一")
+    updates: dict[str, Any] = {}
+    if "title" in patch:
+        raw_title = patch.get("title")
+        if not isinstance(raw_title, str):
+            raise SessionError("E_SCHEMA_INVALID", "title 必须是字符串")
+        title = raw_title.strip()
+        if not title:
+            raise SessionError("E_SCHEMA_INVALID", "标题不能为空")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in title):
+            raise SessionError("E_SCHEMA_INVALID", "标题不能包含控制字符")
+        if len(title) > SESSION_TITLE_MAX_LENGTH:
+            raise SessionError(
+                "E_SCHEMA_INVALID", f"标题过长（上限 {SESSION_TITLE_MAX_LENGTH} 字符）"
+            )
+        updates["title"] = title
+    if "archived" in patch:
+        if not isinstance(patch.get("archived"), bool):
+            raise SessionError("E_SCHEMA_INVALID", "archived 必须是布尔值")
+        updates["archived"] = patch["archived"]
+    if "isPinned" in patch:
+        if not isinstance(patch.get("isPinned"), bool):
+            raise SessionError("E_SCHEMA_INVALID", "isPinned 必须是布尔值")
+        updates["isPinned"] = patch["isPinned"]
+    with _LOCK:
+        _load_locked()
+        runtime = _RUNTIMES.get(sid)
+        record = runtime.record if runtime is not None else _find_record_locked(sid)
+        if record is None:
+            raise SessionError("E_SESSION_NOT_FOUND", f"未找到会话：{sid}")
+        applied: list[str] = []
+        for field in SESSION_META_FIELDS:
+            if field in updates:
+                record[field] = updates[field]
+                applied.append(field)
+        _upsert_record_locked(record)
+        _persist_locked()
+        session = _normalized_session_copy(record)
+    return {"sessionId": sid, "session": session, "updated": applied}
+
+
+def delete_session(session_id: Any) -> dict[str, Any]:
+    """POST session/delete：仅非 live 可删；删记录与 history-<sid>.json，unlink 失败保留记录。"""
+    sid = _validate_session_id(session_id)
+    global _STATE_RECORDS
+    with _LOCK:
+        _load_locked()
+        if sid in _RUNTIMES:
+            raise SessionError(
+                "E_SESSION_BUSY",
+                "会话正在运行，无法删除",
+                hint="先停止该会话（POST session/stop）后再删除",
+            )
+        record = _find_record_locked(sid)
+        path = plugin_state.plugin_state_path(PLUGIN_ID, _history_filename(sid))
+        has_file = path.is_file()
+        if record is None and not has_file:
+            raise SessionError("E_SESSION_NOT_FOUND", f"未找到会话：{sid}")
+        removed_events = 0
+        with plugin_state.plugin_state_lock(
+            PLUGIN_ID, name=HISTORY_LOCK_NAME, timeout=10.0
+        ):
+            if has_file:
+                try:
+                    removed_events = len(_read_history_file(sid)["events"])
+                except Exception:  # noqa: BLE001 - 损坏文件按 0 计
+                    removed_events = 0
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                raise SessionError(
+                    "E_SESSION_DELETE_FAILED",
+                    "删除会话历史文件失败",
+                    hint="检查插件状态目录权限后重试",
+                ) from None
+        if record is not None:
+            _STATE_RECORDS = [
+                item for item in _STATE_RECORDS if item.get("id") != sid
+            ]
+            _persist_locked()
+    return {
+        "deleted": True,
+        "sessionId": sid,
+        "hadHistory": bool(has_file),
+        "removedEvents": int(removed_events),
+    }
+
+
+_WHITESPACE_RUN_RE = re.compile(r"[ \t\r\n\f\v]+")
+
+
+def _collect_search_blocks(events: list[Any]) -> list[dict[str, Any]]:
+    """把历史事件折叠成文本块：user_message.text 与连续 text_delta 合并后的 assistant 块。"""
+    blocks: list[dict[str, Any]] = []
+    current: Optional[dict[str, Any]] = None
+
+    def flush() -> None:
+        nonlocal current
+        if current is not None and current["text"]:
+            blocks.append(current)
+        current = None
+
+    for item in events:
+        if not isinstance(item, dict):
+            continue
+        seq = item.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            continue
+        etype = str(item.get("type") or "")
+        if etype == "user_message":
+            flush()
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                blocks.append(
+                    {"kind": "user", "seq": seq, "endSeq": seq, "text": text}
+                )
+        elif etype == "text_delta":
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                if current is None:
+                    current = {
+                        "kind": "assistant",
+                        "seq": seq,
+                        "endSeq": seq,
+                        "text": text,
+                    }
+                else:
+                    current["text"] += text
+                    current["endSeq"] = seq
+        else:
+            flush()
+    flush()
+    return blocks
+
+
+def _search_matched_terms(text: Any, terms: list[str]) -> list[str]:
+    folded = str(text or "").casefold()
+    if not folded:
+        return []
+    return [term for term in terms if term in folded]
+
+
+def _build_search_excerpt(text: str, matched_terms: list[str]) -> str:
+    normalized = _WHITESPACE_RUN_RE.sub(" ", _ensure_utf8_text(text)).strip()
+    if not normalized:
+        return ""
+    best_pos: Optional[int] = None
+    best_len = 0
+    for term in matched_terms:
+        if not term:
+            continue
+        try:
+            found = re.search(re.escape(term), normalized, flags=re.IGNORECASE)
+        except re.error:
+            found = None
+        if found is not None and (best_pos is None or found.start() < best_pos):
+            best_pos = found.start()
+            best_len = max(0, found.end() - found.start())
+    if best_pos is None:
+        best_pos = 0
+        best_len = 0
+    max_chars = max(1, int(SEARCH_EXCERPT_MAX_CHARS))
+    start = max(0, best_pos - 40)
+    end = min(len(normalized), best_pos + best_len + 40)
+    inner_budget = max(1, max_chars - 2)
+    if end - start > inner_budget:
+        end = start + inner_budget
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(normalized) else ""
+    excerpt = f"{prefix}{normalized[start:end].strip()}{suffix}"
+    return excerpt[:max_chars]
+
+
+def search_sessions(
+    query: Any,
+    *,
+    limit: Any = None,
+    archived: Any = None,
+    scope: Any = None,
+) -> dict[str, Any]:
+    """GET session-search：只读跨会话搜索（b-1358）。
+
+    匹配 user_message.text 与连续 text_delta 合并的 assistant 块；不含 thinking/tool/linkedContext；
+    不取写锁、不写文件、不建缓存索引。
+    """
+    started = time.monotonic()
+    if query is None:
+        raise SessionError("E_USAGE", "缺少搜索关键词 q")
+    if not isinstance(query, str):
+        raise SessionError("E_USAGE", "q 必须是字符串")
+    stripped = query.strip()
+    if not stripped:
+        raise SessionError("E_USAGE", "q 不能为空")
+    if len(stripped) > SEARCH_QUERY_MAX_CHARS:
+        raise SessionError(
+            "E_USAGE", f"搜索关键词过长（上限 {SEARCH_QUERY_MAX_CHARS} 字符）"
+        )
+    terms: list[str] = []
+    for part in re.split(r"\s+", stripped):
+        if not part:
+            continue
+        folded = part.casefold()
+        if folded and folded not in terms:
+            terms.append(folded)
+    if len(terms) > SEARCH_MAX_TERMS:
+        raise SessionError("E_USAGE", f"搜索关键词最多 {SEARCH_MAX_TERMS} 个词")
+
+    if limit is None or (isinstance(limit, str) and not limit.strip()):
+        limit_value = int(SEARCH_RESULT_LIMIT_DEFAULT)
+    else:
+        try:
+            limit_value = int(str(limit).strip())
+        except (TypeError, ValueError):
+            raise SessionError(
+                "E_USAGE",
+                f"limit 必须是整数（钳制到 1..{SEARCH_RESULT_LIMIT_MAX}）",
+            ) from None
+    limit_value = max(1, min(int(SEARCH_RESULT_LIMIT_MAX), limit_value))
+
+    archived_raw = "0" if archived is None else str(archived).strip()
+    if not archived_raw:
+        archived_raw = "0"
+    if archived_raw not in ("0", "1", "all"):
+        raise SessionError("E_USAGE", "archived 必须是 0 / 1 / all")
+    scope_raw = "all" if scope is None else str(scope).strip()
+    if not scope_raw:
+        scope_raw = "all"
+    if scope_raw not in ("all", "history"):
+        raise SessionError("E_USAGE", "scope 必须是 all / history")
+
+    material = _history_redaction_material()
+    all_records = list_sessions()
+
+    def _archived_match(record: dict[str, Any]) -> bool:
+        is_archived = record.get("archived") is True
+        if archived_raw == "0":
+            return not is_archived
+        if archived_raw == "1":
+            return is_archived
+        return True
+
+    filtered = [record for record in all_records if _archived_match(record)]
+    max_sessions = max(0, int(SEARCH_MAX_SESSIONS))
+    truncated = len(filtered) > max_sessions
+    candidates = filtered[:max_sessions] if max_sessions else []
+
+    max_bytes = max(0, int(SEARCH_SCAN_MAX_BYTES))
+    scan_sessions = 0
+    history_files = 0
+    events_scanned = 0
+    bytes_scanned = 0
+    skipped_history = 0
+    stop_history = False
+    results_all: list[dict[str, Any]] = []
+
+    for rec in candidates:
+        sid = str(rec.get("id") or "")
+        scan_sessions += 1
+        blocks: list[dict[str, Any]] = []
+        if not stop_history:
+            try:
+                path = plugin_state.plugin_state_path(
+                    PLUGIN_ID, _history_filename(sid)
+                )
+                is_file = path.is_file()
+                size = int(path.stat().st_size) if is_file else 0
+            except Exception:  # noqa: BLE001
+                is_file = False
+                size = 0
+            if is_file and bytes_scanned + size > max_bytes:
+                stop_history = True
+                truncated = True
+                skipped_history += 1
+            elif is_file:
+                data = _read_history_file(sid)
+                events = data["events"]
+                blocks = _collect_search_blocks(events)
+                history_files += 1
+                events_scanned += len(events)
+                bytes_scanned += size
+        else:
+            skipped_history += 1
+
+        meta_matches: dict[str, list[str]] = {}
+        if scope_raw == "all":
+            for field in ("title", "id", "cwd", "provider"):
+                matched = _search_matched_terms(rec.get(field), terms)
+                if matched:
+                    meta_matches[field] = matched
+
+        matched_blocks: list[tuple[dict[str, Any], list[str]]] = []
+        history_terms: set[str] = set()
+        for block in blocks:
+            matched_terms = _search_matched_terms(block["text"], terms)
+            if matched_terms:
+                matched_blocks.append((block, matched_terms))
+                history_terms.update(matched_terms)
+        meta_terms: set[str] = set()
+        for matched in meta_matches.values():
+            meta_terms.update(matched)
+        all_matched = history_terms | meta_terms
+        if not all(term in all_matched for term in terms):
+            continue
+
+        match_count = len(matched_blocks)
+        ordered_hits = sorted(
+            matched_blocks,
+            key=lambda pair: (pair[0]["seq"], pair[0]["endSeq"]),
+            reverse=True,
+        )
+        top_hits = ordered_hits[: max(0, int(SEARCH_MAX_HITS_PER_SESSION))]
+        hits: list[dict[str, Any]] = []
+        for block, matched_terms in top_hits:
+            excerpt = _build_search_excerpt(block["text"], matched_terms)
+            hits.append(
+                {
+                    "seq": block["seq"],
+                    "endSeq": block["endSeq"],
+                    "kind": block["kind"],
+                    "excerpt": str(redact_obj(excerpt, material)),
+                    "matchedTerms": list(matched_terms),
+                }
+            )
+        matched_in: list[str] = []
+        if match_count > 0:
+            matched_in.append("history")
+        for field in ("title", "id", "cwd", "provider"):
+            if field in meta_matches:
+                matched_in.append(field)
+        title_matched = "title" in matched_in
+        metadata_matched = any(
+            field in matched_in for field in ("title", "id", "cwd", "provider")
+        )
+        history_count = rec.get("historyCount")
+        if not isinstance(history_count, int) or isinstance(history_count, bool):
+            history_count = 0
+        results_all.append(
+            {
+                "sessionId": sid,
+                "title": str(redact_obj(str(rec.get("title") or ""), material)),
+                "provider": str(rec.get("provider") or ""),
+                "cwd": str(rec.get("cwd") or ""),
+                "project": str(
+                    rec.get("project") or _session_project_label(rec)
+                ),
+                "status": str(rec.get("status") or ""),
+                "live": bool(rec.get("live")),
+                "background": bool(rec.get("background")),
+                "archived": rec.get("archived") is True,
+                "isPinned": rec.get("isPinned") is True,
+                "createdAt": rec.get("createdAt") or 0,
+                "updatedAt": rec.get("updatedAt") or 0,
+                "historyCount": history_count,
+                "matchCount": match_count,
+                "hits": hits,
+                "hitTruncated": match_count > len(hits),
+                "titleMatched": title_matched,
+                "metadataMatched": metadata_matched,
+                "matchedIn": matched_in,
+                "metadataOnly": match_count == 0 and metadata_matched,
+            }
+        )
+
+    results_all.sort(
+        key=lambda item: (
+            0 if item["matchCount"] > 0 else 1,
+            -int(item["matchCount"]),
+            -int(item["updatedAt"] or 0),
+            str(item["sessionId"]),
+        )
+    )
+    total = len(results_all)
+    return {
+        "query": stripped,
+        "terms": terms,
+        "archived": archived_raw,
+        "scope": scope_raw,
+        "limit": limit_value,
+        "total": total,
+        "results": results_all[:limit_value],
+        "scanned": {
+            "sessions": scan_sessions,
+            "historyFiles": history_files,
+            "events": events_scanned,
+            "bytes": bytes_scanned,
+            "truncated": bool(truncated),
+            "skippedHistorySessions": skipped_history,
+            "durationMs": int((time.monotonic() - started) * 1000),
+        },
+        "scannedAt": _now_ms(),
+    }
+
+
 def client_capabilities(client: Any) -> dict[str, bool]:
     """读取客户端如实声明能力；缺失/非法一律视为不支持（不假装有能力）。"""
     raw = getattr(client, "capabilities", None)
@@ -2311,6 +3289,7 @@ def get_context_usage(session_id: Any, detail: Any = "summary") -> dict[str, Any
 def compact_session(session_id: Any) -> dict[str, Any]:
     """POST session/compact：仅空闲会话、仅声明 compact 能力；先 emit user_message。"""
     runtime = _require_runtime(session_id)
+    runtime.touch_activity()
     provider = str(runtime.record.get("provider") or "")
     caps = client_capabilities(runtime.client)
     if not caps.get("compact"):
@@ -2472,7 +3451,7 @@ def fork_session(session_id: Any) -> dict[str, Any]:
         "models": [],
         "version": "",
         "forkedFrom": runtime.id,
-        # b-1280：fork 继承旧会话 linkedContext/contextInjected（已注入不重注；未注入则新会话首条消息注入）
+        # b-1280/b-1395：fork 继承旧会话 linkedContext/contextInjected（兼容读法）；后续每条消息各自注入
         "linkedContext": copy.deepcopy(old_record.get("linkedContext"))
         if isinstance(old_record.get("linkedContext"), dict)
         else None,
@@ -2663,9 +3642,28 @@ def list_sessions() -> list[dict[str, Any]]:
     with _LOCK:
         _load_locked()
         by_id = {item["id"]: copy.deepcopy(item) for item in _STATE_RECORDS if isinstance(item.get("id"), str)}
-        for sid, runtime in _RUNTIMES.items():
+        live_entries = list(_RUNTIMES.items())
+        for sid, runtime in live_entries:
             by_id[sid] = copy.deepcopy(runtime.record)
-    return sorted(by_id.values(), key=lambda item: int(item.get("updatedAt") or 0), reverse=True)
+    # b-1360：非持久派生字段（仅随 API 返回，不写入 sessions.json）
+    background_by_id = {sid: runtime.is_background() for sid, runtime in live_entries}
+    # b-1358：项目分组名（全局 Agent / cwd 末级目录名）；archived/isPinned 缺省规范为 false
+    try:
+        default_root = resolve_agent_cwd()
+    except SessionError:
+        default_root = ""
+    items = sorted(
+        by_id.values(), key=lambda item: int(item.get("updatedAt") or 0), reverse=True
+    )
+    for item in items:
+        sid = item.get("id")
+        live = sid in background_by_id
+        item["live"] = live
+        item["background"] = bool(live and background_by_id.get(sid))
+        item["archived"] = item.get("archived") is True
+        item["isPinned"] = item.get("isPinned") is True
+        item["project"] = _session_project_label(item, default_root)
+    return items
 
 
 def get_runtime(session_id: Any) -> Optional[SessionRuntime]:
@@ -2709,13 +3707,36 @@ __all__ = [
     "HISTORY_MAX_SESSIONS",
     "HISTORY_PAGE_DEFAULT",
     "HISTORY_PAGE_MAX",
+    "SESSION_TITLE_MAX_LENGTH",
+    "SESSION_META_FIELDS",
+    "SEARCH_QUERY_MAX_CHARS",
+    "SEARCH_MAX_TERMS",
+    "SEARCH_RESULT_LIMIT_DEFAULT",
+    "SEARCH_RESULT_LIMIT_MAX",
+    "SEARCH_MAX_HITS_PER_SESSION",
+    "SEARCH_EXCERPT_MAX_CHARS",
+    "SEARCH_MAX_SESSIONS",
+    "SEARCH_SCAN_MAX_BYTES",
+    "GLOBAL_AGENT_PROJECT_LABEL",
+    "MAX_LIVE_RUNTIMES",
+    "BACKGROUND_IDLE_TTL_SECONDS",
+    "SESSION_REAPER_INTERVAL_SECONDS",
     "SessionError",
     "SessionRuntime",
+    "reap_idle_sessions",
+    "ensure_reaper_started",
     "resolve_agent_cwd",
     "validate_cwd",
     "get_history",
+    "get_history_directory",
+    "format_conversation_directory_title",
+    "update_session_meta",
+    "delete_session",
+    "search_sessions",
     "start_session",
     "send_message",
+    "queue_action",
+    "QUEUE_ACTIONS",
     "interrupt_session",
     "stop_session",
     "reply_interaction",

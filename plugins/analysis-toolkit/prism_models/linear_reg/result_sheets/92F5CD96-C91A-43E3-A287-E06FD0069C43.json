@@ -1,0 +1,14 @@
+{
+	"@class": "AnalysisView",
+	"uid": "92F5CD96-C91A-43E3-A287-E06FD0069C43",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "B63F4BEA-B221-4387-B01E-1E40366E6D3D",
+	"name": "线",
+	"viewIdx": 1,
+	"graphId": -1,
+	"graphFlags": 536891392,
+	"tabState": "AUTO",
+	"isVisible": false,
+	"isInternal": false,
+	"isColumnLabelsVisible": true
+}

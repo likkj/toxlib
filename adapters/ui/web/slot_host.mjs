@@ -67,6 +67,14 @@ declareSlotHost({
   selector: '#analysis-plugin-actions',
   empty: 'slot_host.l64_0',
 });
+declareSlotHost({
+  /* b-1376：分析结果页顶部的中性插件动作区。宿主不预设具体工具，只提供挂载点与
+   * 结果页只读上下文（context()），按钮 / 文案 / 构建全部由插件自己决定。 */
+  id: 'analysis.result.actions',
+  kind: 'static',
+  view: 'analysis-result',
+  selector: '#analysis-result-plugin-actions',
+});
 
 /* b-1203：标签页头部静态挂载点（自由 HTML 逃生口）。#tab-header-path /
  * #tab-header-mode 插件缺席时 :empty 隐藏，不显示死 UI 文案；#tab-header-start /

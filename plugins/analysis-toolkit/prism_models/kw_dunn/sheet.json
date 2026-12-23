@@ -1,0 +1,63 @@
+{
+	"@class": "AnalysisSheet",
+	"uid": "1C1F4295-A9F2-449F-896B-B0F2ECFE1D95",
+	"fenID": 0,
+	"title": "Kruskal-Wallis test of Data 1",
+	"$id": "analyses/sheet.schema.json",
+	"analysisClass": "ONE_WAY_ANOVA",
+	"isAllDataAnalyzed": true,
+	"isCalculated": true,
+	"currentResultSheet": "C237135F-65B9-4132-B623-0B9612FFF1FA",
+	"preferredResultSheet": "C237135F-65B9-4132-B623-0B9612FFF1FA",
+	"minRequiredVersion": {
+		"major": 6,
+		"minor": 0,
+		"subminor": 0,
+		"build": 0
+	},
+	"pairwiseComparisonsDataUid": "842BC7FC-796C-43DC-8CCD-85973DE80CC3",
+	"minRecommendedVersion": {
+		"major": 8,
+		"minor": 1,
+		"subminor": 0,
+		"build": 0
+	},
+	"resultSheets": [
+		{
+			"uid": "C237135F-65B9-4132-B623-0B9612FFF1FA",
+			"title": "ANOVA results"
+		},
+		{
+			"uid": "EF790040-0B86-43C7-B973-FBD14651CE22",
+			"title": "Multiple comparisons"
+		}
+	],
+	"inputDataSets": [
+		{
+			"uid": "C0586FCD-9BD9-4253-8590-F01506D4D4F1",
+			"title": "",
+			"idx": "A"
+		},
+		{
+			"uid": "2E5FB138-52D8-4379-856D-2CBA3518B06F",
+			"title": "",
+			"idx": "B"
+		},
+		{
+			"uid": "5431E8E2-ABA7-48EA-99E8-3A8AB2FFC3B4",
+			"title": "",
+			"idx": "C"
+		},
+		{
+			"uid": "4EBE06D8-62F7-4995-A09E-B603B25D1AF5",
+			"title": "",
+			"idx": "D"
+		}
+	],
+	"inputSheets": [
+		{
+			"uid": "3BF587B1-203C-483A-9F86-189B5AA8CFA0",
+			"title": "Data 1"
+		}
+	]
+}

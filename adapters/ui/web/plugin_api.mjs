@@ -11,6 +11,10 @@
  *   - 设置 → 插件页（b-1236）：registerSettingsPanel（26 → 27 个导出）——插件注册
  *     自有设置面板，宿主在「设置 → 插件」页左侧列出、右侧渲染；manifest
  *     ``contributions`` 仍 7 键（不新增 ``contributions.settings``）。
+ *   - 视图状态持久化（b-1346）：createPluginViewState（27 → 28 个导出）——在插件
+ *     入口顶层创建句柄，把本插件视图状态经宿主内建路由
+ *     ``GET/POST /api/plugin-view-state/<plugin_id>`` 存到 E4 状态目录（宿主托管
+ *     ``view-state.json``）；不改既有 /api/ui-state 白名单。
  *   - 只读：readOnlyState（深拷贝 + 深冻结的 state 快照）；
  *   - 受控：navigate（view / experiment / plate / project，复用宿主既有流程）；
  *   - 受控请求：api（宿主现成的 JSON 信封 fetch 包装，b-596 起也给 slot ctx）；
@@ -40,6 +44,7 @@
  * 归属域（<plugin_id>. 前缀）与冲突报错是误操作防护与自省，不是安全边界。
  */
 
+import { api as hostApi } from './app.js';
 import { currentFrontendSource } from './frontend_source.mjs';
 import {
   declareSlotHost as registryDeclareSlotHost,
@@ -123,4 +128,45 @@ export function registerSettingsPanel(desc, options = {}) {
     );
   }
   return registryRegisterSettingsPanel(desc, options);
+}
+
+/**
+ * 创建插件视图状态句柄（b-1346）。只能在插件前端入口顶层（加载期间）调用：
+ * ``currentFrontendSource()`` 缺失直接抛错；``pluginId`` 在调用时由加载器上下文
+ * 捕获进闭包，之后加载器清空来源（plugin_frontends.mjs 的 finally），异步回调里
+ * 句柄仍只绑定本插件 id，不会误写其它插件，也不把 pluginId 暴露成可覆盖参数。
+ *
+ * 返回 ``{ pluginId, async get(), async save(state) }``：
+ *   - ``get()`` → GET ``/api/plugin-view-state/<pluginId>``，返回信封 data
+ *     （``{schemaVersion, pluginId, updatedAt, state}``；缺失 / 损坏时 state 为 null）；
+ *   - ``save(state)`` → POST 同 URL（``Content-Type: application/json``，body
+ *     ``{schemaVersion: 1, state}``），返回 data
+ *     （``{pluginId, schemaVersion, updatedAt, bytes}``）。
+ * 宿主校验：state 必须是普通 JSON 对象、compact UTF-8 ≤ 32768 字节、嵌套 ≤16 层；
+ * 多窗口按后写覆盖（last-write-wins），以响应 updatedAt 为准。
+ */
+export function createPluginViewState() {
+  const pluginId = currentFrontendSource();
+  if (!pluginId) {
+    throw new Error(
+      'createPluginViewState 只能在插件前端加载期间（入口顶层，或有插件来源绑定的同步回调）调用：'
+      + '无法确认来源插件，拒绝创建视图状态句柄',
+    );
+  }
+  const url = `/api/plugin-view-state/${encodeURIComponent(pluginId)}`;
+  return {
+    pluginId,
+    async get() {
+      const body = await hostApi(url);
+      return body && body.data;
+    },
+    async save(state) {
+      const body = await hostApi(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schemaVersion: 1, state }),
+      });
+      return body && body.data;
+    },
+  };
 }

@@ -2,25 +2,89 @@
   "manifestVersion": 1,
   "plugin_id": "analysis-toolkit",
   "name": "内置分析：Python 统计 + R 剂量效应",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "host_api_version": "1.0.0",
-  "description": "声明内置分析后端的九个 key（描述统计 / t / 秩检验 / 方差齐性 / 正态性 / 多重比较 / 单因素 ANOVA / 线性回归与标准曲线 / R drc 剂量效应），并在分析视图的页内 slot 展示可用方法；另在分析页提供合并后的「导出」按钮：一次导出 xlsx / prism / svg（两段弹窗选格式与位置，成功后可在 Prism 里打开或定位文件）。Prism 知识只在本插件；实现与重依赖在宿主 adapters/analysis/ 与本插件后端。",
+  "description": "声明内置分析后端的全部已注册 key（描述统计 / t / 秩检验 / 方差齐性 / 正态性 / 单样本 / 多重比较 / 单因素 ANOVA / 线性回归与标准曲线 / probit / qPCR 图 / R drc 剂量效应），并在分析视图的页内 slot 展示可用方法；分析页提供合并后的「导出」按钮（xlsx / prism / svg）；分析结果页提供「进入 Prism 修改图」按钮：按当前分析生成含数据表与分析节点的 .prism，另存为后按系统文件关联打开（不支持的方法置灰并给中文原因）。Prism 知识只在本插件；实现与重依赖在宿主 adapters/analysis/ 与本插件后端。",
   "author": "toxlib",
   "entry": {
     "backend": "plugin.py",
     "frontend": "web/plugin.mjs"
   },
   "provides": [
-    { "registry": "analysis", "key": "describe", "replace": false },
-    { "registry": "analysis", "key": "t_test", "replace": false },
-    { "registry": "analysis", "key": "rank_test", "replace": false },
-    { "registry": "analysis", "key": "variance_homogeneity", "replace": false },
-    { "registry": "analysis", "key": "normality", "replace": false },
-    { "registry": "analysis", "key": "multiple_comparison", "replace": false },
-    { "registry": "analysis", "key": "anova", "replace": false },
-    { "registry": "analysis", "key": "linear_regression", "replace": false },
-    { "registry": "analysis", "key": "dose_response", "replace": false },
-    { "registry": "slot", "key": "analysis.methods", "replace": false },
-    { "registry": "slot", "key": "analysis.actions", "replace": false }
+    {
+      "registry": "analysis",
+      "key": "describe",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "t_test",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "rank_test",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "variance_homogeneity",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "normality",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "multiple_comparison",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "anova",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "linear_regression",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "dose_response",
+      "replace": false
+    },
+    {
+      "registry": "slot",
+      "key": "analysis.methods",
+      "replace": false
+    },
+    {
+      "registry": "slot",
+      "key": "analysis.actions",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "one_sample_test",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "probit",
+      "replace": false
+    },
+    {
+      "registry": "analysis",
+      "key": "qpcr_figures",
+      "replace": false
+    },
+    {
+      "registry": "slot",
+      "key": "analysis.result.actions",
+      "replace": false
+    }
   ]
 }

@@ -44,7 +44,9 @@ from core.version import TOOL_VERSION_NUMBER
 #: 插件操作 id（前端与后端共用这些字符串；宿主只按 id 分发，不解析含义）。
 EXPORT = "analysis-toolkit.export"
 OPEN_IN_PRISM = "analysis-toolkit.open-in-prism"
-ACTION_IDS = (EXPORT, OPEN_IN_PRISM)
+#: b-1376：按当前分析构建含数据表 + 分析节点的 .prism（实现见 prism_builder.py）。
+BUILD_PRISM = "analysis-toolkit.build-prism"
+ACTION_IDS = (EXPORT, OPEN_IN_PRISM, BUILD_PRISM)
 
 #: 允许的导出格式（b-757：只留 xlsx / prism / svg）。
 FORMATS = ("xlsx", "prism", "svg")
@@ -853,14 +855,46 @@ def handle_open_in_prism(payload: dict) -> dict[str, Any]:
     return open_in_prism(payload)
 
 
+def handle_build_prism(payload: dict) -> dict[str, Any]:
+    """b-1376：委托给 ``prism_builder``（延迟导入，避免模块初始化环）。
+
+    构建失败转成宿主可透传的 ``PluginActionError``：API 错误带稳定 ``code`` 与
+    ``details.reason_code``，中文原文给界面 notice。
+    """
+    from adapters.ui.plugin_actions import PluginActionError
+    from prism_builder import PrismBuildError
+    from prism_builder import handle_build_prism as _build
+
+    try:
+        return _build(payload)
+    except PrismBuildError as exc:
+        unsupported_tokens = (
+            "PENDING", "UNSUPPORTED", "PARENT_ONLY", "UNKNOWN_METHOD", "NOT_OPEN",
+            "NO_SUPPORT",
+        )
+        code = (
+            "E_PRISM_UNSUPPORTED"
+            if any(token in exc.reason_code for token in unsupported_tokens)
+            else "E_PRISM_BUILD_FAILED"
+        )
+        raise PluginActionError(
+            code,
+            exc.message,
+            action=BUILD_PRISM,
+            details={"reason_code": exc.reason_code, **exc.details},
+        ) from None
+
+
 HANDLERS = {
     EXPORT: handle_export,
     OPEN_IN_PRISM: handle_open_in_prism,
+    BUILD_PRISM: handle_build_prism,
 }
 
 
 __all__ = [
     "ACTION_IDS",
+    "BUILD_PRISM",
     "EXPORT",
     "EXPORT_DIR",
     "ExportError",
@@ -869,6 +903,7 @@ __all__ = [
     "OPEN_IN_PRISM",
     "build_table",
     "export_file",
+    "handle_build_prism",
     "handle_export",
     "handle_open_in_prism",
     "open_in_prism",

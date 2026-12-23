@@ -1,6 +1,6 @@
 ---
 name: toxlib
-description: 本机实验项目（项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 记录 / run / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / qPCR / 更新）的客户端规程，唯一入口是 toxlib CLI。凡任务落在「读取或修改本机 toxlib 项目数据」范围内就用它——建项目与多项目管理、把随包示例重置成干净样例、导出/导入项目包（zip，可逐成员勾选）、建实验与设计组、五目的（急性/抗氧化/基因定量/其他/慢性）设计写回、慢性毒性的观察时点、按目的显隐设计与两层试剂引用、建板铺孔挂板改板与板级撤销、录实验记录与长表、记录派生预处理、导酶标仪读数、导 7 列 CSV / xlsx、修订记录、发布不可变 run、删除/恢复实验与回收站、跑统计与剂量效应、跑急性 probit / LC50、解析 qPCR 仪器 .xls 算 ΔΔCt、登记环境暴露基准并换算、查化合物库 / 试剂 / 检测项 / 规则条文、发布溶液产物、装启停卸载插件与查注册表、改本机设置、检查更新。常见说法：建个项目、这个项目在哪、把示例重置一下、导出一个项目包、新建实验、把设计改成 5 个处理、慢性 28 天怎么记、这块板铺孔、生成组、板改名、导酶标仪数据、录一条记录、把这条记录关联到另一条、预处理公式、跑 t 检验 / ANOVA / 剂量效应、跑 LC50、算相对表达量、登记一条水样基准、查一下这个化合物、查急性 TG 202 判据、发布溶液、装个插件、插件注册表、检查更新。不要绕开 CLI 直接改项目里的 JSON，也不要去调 GUI 的 HTTP 端点。相邻地盘不要抢：文献检索与入库走 paperflow、Office 文档编辑走 officecli、统计绘图流水线走 tox-figure。
+description: 本机实验项目（项目 / 实验 / 化合物 / 试剂 / 溶液 / 板 / 记录 / run / 规则 / 检测项 / 插件 / 设置 / 外部命令 / 分析 / 环境暴露 / 急性 / 慢性 / qPCR / 更新 / Agent 面板安装与依赖）的客户端规程，唯一入口是 toxlib CLI。凡任务落在「读取或修改本机 toxlib 项目数据」或「查 Agent 面板装了哪些 CLI / 装升级 / 开关 provider」范围内就用它——建项目与多项目管理、把随包示例重置成干净样例、导出/导入项目包（zip，可逐成员勾选）、建实验与设计组、五目的（急性/抗氧化/基因定量/其他/慢性）设计写回、慢性毒性的观察时点、按目的显隐设计与两层试剂引用、建板铺孔挂板改板与板级撤销、录实验记录与长表、记录派生预处理、导酶标仪读数、导 7 列 CSV / xlsx、修订记录、发布不可变 run、删除/恢复实验与回收站、跑统计与剂量效应、跑急性 probit / LC50、解析 qPCR 仪器 .xls 算 ΔΔCt、登记环境暴露基准并换算、查化合物库 / 试剂 / 检测项 / 规则条文、发布溶液产物、装启停卸载插件与查注册表、改本机设置、检查更新、探测本机 Node/npm/Claude/Codex/dsh/Hermes、生成安装计划与查看任务、开关 provider 显示。常见说法：建个项目、这个项目在哪、把示例重置一下、导出一个项目包、新建实验、把设计改成 5 个处理、慢性 28 天怎么记、这块板铺孔、生成组、板改名、导酶标仪数据、录一条记录、把这条记录关联到另一条、预处理公式、跑 t 检验 / ANOVA / 剂量效应、跑 LC50、算相对表达量、登记一条水样基准、查一下这个化合物、查急性 TG 202 判据、发布溶液、装个插件、插件注册表、检查更新、面板里 Claude/Codex/dsh/Hermes 装没装。不要绕开 CLI 直接改项目里的 JSON，也不要去调 GUI 的 HTTP 端点。相邻地盘不要抢：文献检索与入库走 paperflow、Office 文档编辑走 officecli、统计绘图流水线走 tox-figure。
 allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 ---
 
@@ -41,7 +41,8 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 「登记一条环境暴露基准」「按基准换算浓度」 | `exposure …` | `references/exposure-acute.md` |
 | 「装插件」「启停插件」「卸载插件」「重启插件」「看注册表」「调插件动作」 | `plugin …` | `references/plugin.md` |
 | 「看界面状态」「截一张界面图」 | `ui state` / `ui screenshot` | `references/plugin.md` / `references/parity.md` |
-| 「改本机设置」「备份保留几天」「换端口」 | `settings set` | `references/settings.md` |
+| 「改本机设置」「备份保留几天」「换端口」 | `settings set`（白名单不含 `providers` / `ui` / `install`，写这些节静默无效） | `references/settings.md` |
+| 「面板里 Claude/Codex/dsh/Hermes 装没装」「检查更新」「装/升级/修依赖」「看安装任务」「开关 provider 显示」 | `agent …`（probe / updates / plan / start / cancel / job / upgrade-all / enable / disable） | `references/agent.md` |
 | 「提交反馈」「看反馈列表」「标记已解决」「导出反馈 zip」 | `feedback submit` / `list` / `resolve` / `export` | `references/settings.md` |
 | 「检查更新」「更新到新版」「重建应用」 | `update` | `references/settings.md` |
 | 「某个 UI 操作 CLI 能不能做」 | 查对等矩阵 | `references/parity.md` |
@@ -66,6 +67,15 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 4 | **写命令先 `--dry-run`**：只校验、返回 `written:false` / `would_write` | **dry-run 也会取写锁**（写实现先拿锁再校验）。锁被别人占着时 dry-run 一样退 2，不代表命令写坏了。个别命令没有预览实现（如 `plate undo --mode record`）会**拒绝** dry-run，不静默写盘。 |
 | 5 | **不手改项目文件**；所有写操作走 CLI | 校验、锁、备份轮转、撤销快照都在这条路上。 |
 | 6 | **撞锁不重试**：退 2 `E_PROJECT_LOCKED` 就是有人正在写 | 不要循环重试轰炸。`error.details` 里有持有者信息；改用只读命令，或等人关掉 GUI。 |
+
+**需人明确确认后才做**：安装 / 升级 / 改配置类动作（`toxlib agent start`、
+`toxlib agent upgrade-all --execute`、`toxlib agent enable|disable`、`toxlib update`、带 `--force`
+的命令、`toxlib plugin install` 等）先向用户说明并拿到明确同意，不要替用户拍板。只读查询
+（`agent probe` / `updates` / `plan` / `job`）可直接跑，但 `agent plan` 会把待确认计划落盘
+（含**明文 `confirmToken`**，TTL 900 秒），别泄露、别跨人复用，也别拿计划擅自 `start`。
+`toxlib settings set` 改不了 Agent 面板 provider 配置（白名单只有 general / paths / server /
+acute / update / network / dependencies；写 `providers` / `ui` / `install` / `systemPrompt`
+被静默忽略仍返回 ok）。
 
 ---
 
@@ -119,11 +129,25 @@ PYTHONPATH="<仓库根>" python3 -m adapters.cli project info --project "$TOXLIB
 `skill-source/.backup/`），并在新版本启动时再做一次幂等校验；项目级复制回退副本仅在
 内容未被手改时一并刷新，junction / 软链跟随共享源无需重链。详见 `references/settings.md`。
 
-**安装根 Agent 主目录（b-1310）**：侧栏 Agent 默认 cwd = 软件安装根；安装器与插件 ensure
-会在安装根维护 `CLAUDE.md`（`AGENTS.md` 内容相同）、`.claude/settings.json` 与 skill 挂载
-（Claude `.claude/skills/toxlib`；Codex / dsh `.agents/skills/toxlib`）。settings 的 `env`
+**安装根 Agent 主目录（b-1310 / b-1390）**：侧栏 Agent 默认 cwd = 软件安装根；安装器与插件
+ensure 会在安装根维护 `CLAUDE.md`（`AGENTS.md` 内容相同，两份都保留）、`.claude/settings.json`
+与 skill 挂载（Claude `.claude/skills/toxlib`；Codex / dsh `.agents/skills/toxlib`；Hermes
+项目级 `.agents/skills/toxlib` 仅当安装根在 git 仓库内且已 `hermes skills trust`，另在用户级
+`HERMES_HOME/skills/toxlib`（默认 `~/.hermes/skills/toxlib`）幂等挂一份）。settings 的 `env`
 只写 `TOXLIB_HOME` / `TOXLIB_INSTALL_DIR`（不写 `TOXLIB_PROJECT`）；手改由哈希清单
 `.claude/toxlib-agent-home.manifest.json` 保护不被覆盖。
+
+**四个 provider（面板 / 会话客户端）**：`claude` / `codex` / `dsh` / `hermes`。Hermes（第四
+provider）权限 ACL 三模式 `default` / `accept_edits` / `dont_ask` + `yolo`（yolo 经子进程环境
+`HERMES_YOLO_MODE=1` 生效，运行中不可切）、**不支持 effort**、附件支持图片（png/jpg/jpeg）与
+文本（txt/md/csv），pdf/xlsx 返回 `E_ATTACHMENT_UNSUPPORTED`。
+
+**Agent 面板安装与依赖（`toxlib agent` 组）**：管 Node / npm / Claude / Codex / dsh / Hermes /
+CC Switch 的探测、更新检查、安装计划与任务、provider 显示开关；动词 `probe` / `updates` /
+`plan` / `start` / `cancel` / `job` / `upgrade-all` / `enable` / `disable`。
+**版本守卫**：已装的当前发布版可能还没有 `agent` 组（下一发布版起才有）——先跑
+`toxlib --version` 与 `toxlib --help` 确认命令树里有 `agent` 组；没有就别用这组命令（未知组
+报 `E_USAGE`），让用户更新 toxlib 或走 GUI。细节见 `references/agent.md`。
 
 ---
 
@@ -141,6 +165,7 @@ PYTHONPATH="<仓库根>" python3 -m adapters.cli project info --project "$TOXLIB
 | 环境暴露基准与换算 / 急性 TG 202 判据 | `references/exposure-acute.md` |
 | 插件安装 / 启停 / **卸载** / **重启** / **注册表** / 调动作 / **UI 状态读取与截图** | `references/plugin.md` |
 | 本机设置（端口、路径迁移、备份保留）/ 本机反馈（提交 / 列表 / 解决 / 导出）/ **更新与重建应用** | `references/settings.md` |
+| **Agent 面板安装与依赖**（`agent` 组 9 动词 / 四 provider 含 Hermes / 计划 confirmToken / 需人确认边界 / 错误码） | `references/agent.md` |
 | **UI 操作 ↔ CLI 对等矩阵**（6 状态、豁免与 defer 理由；含 `ui state` / `ui screenshot`） | `references/parity.md` |
 | **报错、锁、R/drc、中文方框** | `references/troubleshooting.md` |
 

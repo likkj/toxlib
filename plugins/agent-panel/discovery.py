@@ -1,6 +1,6 @@
 """模型发现（agent-panel 1.6.0，b-1278，按 Claudian 语义）。
 
-- ``GET models?provider=claude|codex|dsh[&refresh=1]``：启动一次该 provider 的真实 CLI
+- ``GET models?provider=claude|codex|dsh|hermes[&refresh=1]``：启动一次该 provider 的真实 CLI
   初始化流程（Claude stream-json initialize / Codex app-server ``initialize + model/list`` /
   dsh ``models/catalog``），拿到模型目录（Claude 另取 ``available_output_styles``）后立即停止；
 - 结果写入 ``settings.json`` 的 ``providers.<p>.discoveredModels``（Claude 另写
@@ -25,6 +25,7 @@ from claude_client import ClaudeClient
 from client_base import ClientError
 from codex_client import CodexClient
 from dsh_client import DshClient
+from hermes_client import HermesClient
 from sessions import SessionError
 
 PLUGIN_ID = "agent-panel"
@@ -264,6 +265,14 @@ def _discover_via_client(
             on_event=sink,
             platform=str(snapshot.get("platform") or ""),
         )
+    elif provider == "hermes":
+        client = HermesClient(
+            cli_path=cli_path,
+            cwd=workdir,
+            permission_mode="default",
+            on_event=sink,
+            platform=str(snapshot.get("platform") or ""),
+        )
     else:
         sat = env_probe.find_satisfying_node(snapshot, env_probe.DSH_NODE_ENGINE)
         if not sat:
@@ -345,6 +354,7 @@ def discover_models(
                 "claude": "claude initialize (stream-json control_response models / available_output_styles)",
                 "codex": "codex app-server initialize + model/list",
                 "dsh": "dsh models/catalog (fallback session/modelCatalog)",
+                "hermes": "hermes ACP initialize + session/new models.availableModels",
             }[provider_s],
         }
         if provider_s == "claude":

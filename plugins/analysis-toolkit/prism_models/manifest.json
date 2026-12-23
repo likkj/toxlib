@@ -1,0 +1,117 @@
+{
+  "format": "analysis-toolkit-prism-models/1",
+  "models": {
+    "ttest_student": {
+      "template": "ttest.prism",
+      "analysis_uid": "34F4A28B-8C7D-4927-80D6-429044DE16AD",
+      "analysis_class": "T_TESTS_AND_NONPARAMETRIC",
+      "analysis_title": "Unpaired t test of 短期变化 t test",
+      "experimental_design": "UNPAIRED_T_TEST",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/1D2C8EEC-FE0A-4795-9BBD-B875C258314B.json",
+        "result_sheets/FC1F1584-FC4C-4F12-955F-670250F39EB2.json",
+        "sheet.json"
+      ]
+    },
+    "ttest_paired": {
+      "template": "paired_t.prism",
+      "analysis_uid": "34F4A28B-8C7D-4927-80D6-429044DE16AD",
+      "analysis_class": "T_TESTS_AND_NONPARAMETRIC",
+      "analysis_title": "Unpaired t test of 短期变化 t test",
+      "experimental_design": "PAIRED_T_TEST",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/1D2C8EEC-FE0A-4795-9BBD-B875C258314B.json",
+        "result_sheets/FC1F1584-FC4C-4F12-955F-670250F39EB2.json",
+        "sheet.json"
+      ]
+    },
+    "kw_dunn": {
+      "template": "Kruskal-Wallis_Dunn.prism",
+      "analysis_uid": "1C1F4295-A9F2-449F-896B-B0F2ECFE1D95",
+      "analysis_class": "ONE_WAY_ANOVA",
+      "analysis_title": "Kruskal-Wallis test of Data 1",
+      "experimental_design": "KRUSKAL_WALLIS_TEST",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/C237135F-65B9-4132-B623-0B9612FFF1FA.json",
+        "result_sheets/EF790040-0B86-43C7-B973-FBD14651CE22.json",
+        "sheet.json"
+      ]
+    },
+    "anova_ordinary_tukey": {
+      "template": "oneway_9col.prism",
+      "analysis_uid": "C005A568-84DB-4C01-84C5-DE936A7C1D20",
+      "analysis_class": "ONE_WAY_ANOVA",
+      "analysis_title": "普通单向方差分析 of 卵总数",
+      "experimental_design": "ORDINARY_ANOVA",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/7CA6C0EC-5901-434B-8F0F-56CBAB40B871.json",
+        "result_sheets/ABC8D8F5-CC51-49A3-9915-92A1FDB2EDD0.json",
+        "sheet.json"
+      ]
+    },
+    "anova_ordinary_dunnett": {
+      "template": "oneway_dunnett.prism",
+      "analysis_uid": "51FC29CF-2108-4C7F-ABDA-9EBA39DA0D20",
+      "analysis_class": "ONE_WAY_ANOVA",
+      "analysis_title": "Ordinary one-way ANOVA of 不同方法 ANOVA",
+      "experimental_design": "ORDINARY_ANOVA",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/214C3BA2-1474-4CDF-B843-929AAD5B18F5.json",
+        "result_sheets/6D4250D9-9E68-4C9E-BF0A-EAB620816AB5.json",
+        "sheet.json"
+      ]
+    },
+    "anova_welch": {
+      "template": "oneway_welch.prism",
+      "analysis_uid": "CC76F3FE-EE27-4D5E-A08F-B8351152B922",
+      "analysis_class": "ONE_WAY_ANOVA",
+      "analysis_title": "Ordinary one-way ANOVA of 摄食率 ANOVA",
+      "experimental_design": "BROWN_FORSYTHE_ANOVA",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/26360D3A-EEA8-441C-BCC6-0421D276D71F.json",
+        "result_sheets/D51F3D9C-8105-47C4-836E-42196B2955E6.json",
+        "sheet.json"
+      ]
+    },
+    "anova_rm": {
+      "template": "rm_oneway.prism",
+      "analysis_uid": "A6794C97-503E-49B0-AF63-DB14FAD249C0",
+      "analysis_class": "ONE_WAY_ANOVA",
+      "analysis_title": "RM one-way ANOVA of SOD活性-浓度影响",
+      "experimental_design": "REPEATED_MEASURES_ANOVA",
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/3AA0272F-7843-49D7-B53F-5C39C9BE008F.json",
+        "result_sheets/ED4F4F70-7A7A-4EA4-8F1A-F5E41AC2EC2D.json",
+        "sheet.json"
+      ]
+    },
+    "linear_reg": {
+      "template": "linear_reg.prism",
+      "analysis_uid": "DE99135C-6F9A-4B98-8113-EA25CF6792C9",
+      "analysis_class": "SIMPLE_LINEAR_REGRESSION",
+      "analysis_title": "Simple linear regression of 过氧化氢标准曲线",
+      "experimental_design": null,
+      "files": [
+        "constants.json",
+        "parameters.json",
+        "result_sheets/11594217-CF47-4125-916D-9E24A91AEF59.json",
+        "result_sheets/92F5CD96-C91A-43E3-A287-E06FD0069C43.json",
+        "sheet.json"
+      ]
+    }
+  }
+}

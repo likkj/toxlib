@@ -4,10 +4,10 @@
  * 注入的 api / getUiState（均来自 /plugin_api.mjs），全部请求只走同源
  * `/api/plugins/agent-panel/*`。
  *
- * 生命周期：
- *   - onActivate：ensureStyle → 绑定新 AbortController → 读取 state → 订阅 events SSE；
- *   - 离开页签 / 切换项目 / 切换 provider：停止会话（POST session/stop）、关闭 SSE、
- *     清掉重试与检查定时器；
+ * 生命周期（b-1362）：
+ *   - 每 tab 独立会话状态/事件游标（快照存于 tab.snapshot），始终仅一条活动 SSE（ui.sse + ui.sseTabKey）；
+ *   - 切换标签/关闭标签/离开页签不再停止会话，改做前端 detach（关闭活动 SSE、后台保活）；
+ *   - 退出应用由后端 atexit stop_all 收尾，后台空闲由后端 TTL 回收、总活跃上限 8 由 E_SESSION_LIMIT 提示；
  *   - 所有动态文本经 textContent / escapeHtml 写入，不使用 innerHTML。
  */
 
@@ -28,12 +28,15 @@ import {
   effectiveEfforts,
   effortLabel,
   effortSliderIndex,
+  errorInfo,
   escapeHtml,
   formatError,
+  isImageAttachment,
   lifecycleAction,
   modelEnablementWarning,
   modelOptionsFor,
   modelSupportsEffort,
+  normalizeAttachmentMeta,
   providerSettingsOf,
   providerSwitchNeedsStop,
   requestHostSettingsPanel,
@@ -44,18 +47,27 @@ import {
   appendNotice,
   appendUserMessage,
   applyNormalizedEvent,
+  applyQueueSettled,
   applySnapshot,
+  buildConversationDirectory,
   collectQuestionDraft,
   createTurnState,
+  findOmittedGap,
   prependHistoryEvents,
   questionAnswersFromForm,
+  queueSettledPatch,
+  reconcileQueueFromSnapshot,
+  recordQueueSettled,
+  renderAskDock,
   renderEventItems,
   resetTurnState,
+  restoreOmittedHistory,
 } from './events.mjs';
 
 import {
   clampLinkedContext,
   deriveLinkedContext,
+  linkedContextChipSummary,
   linkedContextSummary,
   parseSlashCommand,
 } from './context.mjs';
@@ -63,6 +75,27 @@ import {
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const CHECK_INTERVAL_MS = 1500;
 const SSE_RETRY_MS = 1200;
+/* b-1359：标签系统常量（命名与 b-1349 蓝图一致；持久化经宿主 createPluginViewState 注入的 viewState） */
+export const MAX_OPEN_TABS = 8;
+export const TAB_LABEL_MAX_LENGTH = 32;
+export const TAB_UNDO_MS = 8000;
+export const MAX_CLOSED_TABS = 10;
+export const TAB_SAVE_DEBOUNCE_MS = 300;
+export const WIDE_LAYOUT_WIDTH_RATIO = 0.5;
+export const VIEW_STATE_VERSION = 1;
+/* b-1358：历史管理（搜索防抖 / 项目分组 / 行操作） */
+export const SESSION_SEARCH_DEBOUNCE_MS = 300;
+export const SESSION_TITLE_MAX_LENGTH = 200;
+/* b-1365：队列条预览按码点截断（避免拆 surrogate） */
+export const QUEUE_PREVIEW_MAX = 40;
+const SESSION_ID_RE = /^sess-[a-f0-9]{8,32}$/;
+const PERSIST_TITLE_MAX = 60;
+/* b-1380：对话附件前端约束（与后端 attachments.py 对齐：单文件 ≤10MB、单条消息 ≤5 个） */
+export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const ATTACHMENT_ACCEPT = '.pdf,.txt,.md,.csv,.xlsx,.png,.jpg,.jpeg';
+/* b-1383：Ctrl+V 粘贴图片优先（仅 png / jpeg 进入附件上传，其余剪贴板内容保持默认粘贴） */
+export const PASTE_IMAGE_TYPES = ['image/png', 'image/jpeg'];
 export const EVENT_TYPES = [
   'snapshot',
   'session_state',
@@ -91,9 +124,18 @@ export const EVENT_TYPES = [
 let hostApi = null;
 let readUiState = null;
 
-export function configureTab({ api, getUiState }) {
+/* viewState：可选（plugin.mjs 顶层用 createPluginViewState() 创建后注入；缺省时禁用持久化）。 */
+export function configureTab({ api, getUiState, viewState } = {}) {
   hostApi = api;
   readUiState = getUiState;
+  ui.viewState = viewState && typeof viewState === 'object' ? viewState : null;
+  if (ui.saveTimer !== null) {
+    clearTimeout(ui.saveTimer);
+    ui.saveTimer = null;
+  }
+  ui.hydrateAttempted = false;
+  ui.hydrating = false;
+  ui.persistDeferred = false;
 }
 
 const ui = {
@@ -120,17 +162,27 @@ const ui = {
   interrupting: false,
   questionDrafts: {},
   sending: false,
+  /* b-1380：附件草稿（仅元数据）/ Ask dock 收起态（仅内存） */
+  attachments: [],
+  askDockCollapsed: false,
+  /* b-1383：上传在途计数 / 标签编号开关 / 标签右键菜单 / 图片预览弹窗 / 预览请求序号 */
+  uploadingAttachments: 0,
+  showTabNumbers: false,
+  tabMenu: null,
+  preview: null,
+  previewSeq: 0,
   sessionEventSeq: 0,
   abort: null,
   sse: null,
   sseSessionId: '',
+  sseTabKey: '',
   sseRetryTimer: null,
   checkTimer: null,
+  detached: false,
   lastProject: null,
-  linkedContextMode: 'auto',
   linkedContext: null,
-  seenTabIds: new Set(),
-  lastActiveTabId: '',
+  /* b-1395：本会话暂停附带界面上下文（内存态，不落盘） */
+  linkedContextPaused: false,
   contextUsage: null,
   contextDetail: 'summary',
   contextLoading: false,
@@ -146,13 +198,50 @@ const ui = {
   tabs: [],
   activeTabKey: '',
   tabSeq: 0,
+  expandedTitleTabIds: [],
+  closedTabs: [],
+  backgroundSessions: {},
+  tabUndo: null,
+  tabUndoTimer: null,
+  renamingTabKey: '',
+  dragTabKey: '',
+  viewState: null,
+  hydrateAttempted: false,
+  hydrating: false,
+  persistDeferred: false,
+  saveTimer: null,
   historyDrawerOpen: false,
+  /* b-1358：历史管理状态（搜索 / 筛选 / 项目分组 / 弹窗） */
+  sessionSearchQuery: '',
+  sessionSearchResults: [],
+  sessionSearchMeta: null,
+  sessionSearchLoading: false,
+  sessionSearchError: '',
+  sessionSearchSeq: 0,
+  sessionSearchAbort: null,
+  sessionSearchTimer: null,
+  sessionSearchComposing: false,
+  sessionSearchVersion: 0,
+  sessionListScope: 'active',
+  sessionGroupByProject: false,
+  sessionMetaTargetId: '',
+  sessionMetaError: '',
+  sessionDeleteTargetId: '',
+  sessionActionBusy: false,
+  /* b-1348：对话目录悬浮导航组状态 */
+  navTocOpen: false,
+  directoryEntries: [],
+  directoryLoading: false,
+  directoryMessage: '',
   /* b-1318：实时更新的序号防旧响应 + Effort 滑块预览档位 */
   liveSeqs: { model: 0, effort: 0, permissionMode: 0 },
   effortLevels: [],
   effortPreview: null,
   modePopOpen: false,
   modelPopOpen: false,
+  /* b-1365：队列条动作在途禁用态（防抖；随 tab 快照保留） */
+  queueBusyId: '',
+  queueBusyAction: '',
   fitObserver: null,
   inputResizeObserver: null,
 };
@@ -160,13 +249,41 @@ const ui = {
 function uiState() {
   if (!Array.isArray(ui.pendingEchoes)) ui.pendingEchoes = [];
   if (!ui.planFeedback || typeof ui.planFeedback !== 'object') ui.planFeedback = {};
-  if (!(ui.seenTabIds instanceof Set)) ui.seenTabIds = new Set();
   if (!Array.isArray(ui.tabs)) ui.tabs = [];
   if (typeof ui.activeTabKey !== 'string') ui.activeTabKey = '';
   if (!Number.isFinite(ui.tabSeq)) ui.tabSeq = 0;
+  if (!Array.isArray(ui.expandedTitleTabIds)) ui.expandedTitleTabIds = [];
+  if (!Array.isArray(ui.closedTabs)) ui.closedTabs = [];
+  if (!ui.backgroundSessions || typeof ui.backgroundSessions !== 'object') ui.backgroundSessions = {};
+  if (typeof ui.renamingTabKey !== 'string') ui.renamingTabKey = '';
+  if (typeof ui.dragTabKey !== 'string') ui.dragTabKey = '';
+  if (typeof ui.sseTabKey !== 'string') ui.sseTabKey = '';
+  if (typeof ui.detached !== 'boolean') ui.detached = false;
   if (typeof ui.historyDrawerOpen !== 'boolean') ui.historyDrawerOpen = false;
+  if (typeof ui.sessionSearchQuery !== 'string') ui.sessionSearchQuery = '';
+  if (!Array.isArray(ui.sessionSearchResults)) ui.sessionSearchResults = [];
+  if (typeof ui.sessionSearchLoading !== 'boolean') ui.sessionSearchLoading = false;
+  if (typeof ui.sessionSearchError !== 'string') ui.sessionSearchError = '';
+  if (typeof ui.sessionListScope !== 'string') ui.sessionListScope = 'active';
+  if (typeof ui.sessionGroupByProject !== 'boolean') ui.sessionGroupByProject = false;
+  if (typeof ui.sessionMetaTargetId !== 'string') ui.sessionMetaTargetId = '';
+  if (typeof ui.sessionDeleteTargetId !== 'string') ui.sessionDeleteTargetId = '';
+  if (typeof ui.sessionActionBusy !== 'boolean') ui.sessionActionBusy = false;
+  if (typeof ui.navTocOpen !== 'boolean') ui.navTocOpen = false;
+  if (!Array.isArray(ui.directoryEntries)) ui.directoryEntries = [];
+  if (typeof ui.directoryLoading !== 'boolean') ui.directoryLoading = false;
+  if (typeof ui.directoryMessage !== 'string') ui.directoryMessage = '';
   if (typeof ui.modePopOpen !== 'boolean') ui.modePopOpen = false;
   if (typeof ui.modelPopOpen !== 'boolean') ui.modelPopOpen = false;
+  if (typeof ui.queueBusyId !== 'string') ui.queueBusyId = '';
+  if (typeof ui.queueBusyAction !== 'string') ui.queueBusyAction = '';
+  if (!Array.isArray(ui.attachments)) ui.attachments = [];
+  if (typeof ui.askDockCollapsed !== 'boolean') ui.askDockCollapsed = false;
+  if (!Number.isFinite(Number(ui.uploadingAttachments)) || Number(ui.uploadingAttachments) < 0) ui.uploadingAttachments = 0;
+  if (typeof ui.showTabNumbers !== 'boolean') ui.showTabNumbers = false;
+  if (ui.tabMenu && typeof ui.tabMenu !== 'object') ui.tabMenu = null;
+  if (ui.preview === undefined) ui.preview = null;
+  if (!Number.isFinite(Number(ui.previewSeq))) ui.previewSeq = 0;
   return ui;
 }
 
@@ -231,61 +348,33 @@ function deriveChipContext() {
 
 function refreshLinkedContextFromHost() {
   const state = uiState();
-  if (state.linkedContextMode === 'locked') return;
   const snapshot = readSnapshot();
-  if (!snapshot || !snapshot.project) {
-    state.linkedContext = null;
-    state.lastActiveTabId = '';
-    return;
-  }
-  const project = String(snapshot.project || '');
-  if (!project) {
+  if (!snapshot || !snapshot.project || !snapshotHasMainTab(snapshot)) {
     state.linkedContext = null;
     return;
   }
-  const activeTabId = activeTabIdFrom(snapshot);
-  if (!snapshotHasMainTab(snapshot)) {
-    if (state.linkedContextMode === 'auto') state.linkedContext = null;
-    return;
-  }
-  if (activeTabId) {
-    const isNewTab = !state.seenTabIds.has(activeTabId);
-    if (isNewTab) {
-      state.seenTabIds.add(activeTabId);
-      state.lastActiveTabId = activeTabId;
-      if (state.linkedContextMode === 'explicit') state.linkedContextMode = 'auto';
-    }
-  }
-  if (state.linkedContextMode === 'auto') {
-    state.linkedContext = clampLinkedContext(deriveLinkedContext(snapshot));
-  } else {
-    state.linkedContext = null;
-  }
+  state.linkedContext = clampLinkedContext(deriveLinkedContext(snapshot));
 }
 
-function resetLinkedContextAuto(options = {}) {
+function resetLinkedContextPaused() {
   const state = uiState();
-  state.linkedContextMode = 'auto';
+  state.linkedContextPaused = false;
   state.linkedContext = null;
-  if (options.clearSeen) state.seenTabIds = new Set();
-  state.lastActiveTabId = '';
   refreshLinkedContextFromHost();
 }
 
-function lockLinkedContext(context) {
+function pauseLinkedContext() {
   const state = uiState();
-  state.linkedContextMode = 'locked';
-  state.linkedContext = context && typeof context === 'object'
-    ? clampLinkedContext(context)
-    : null;
+  state.linkedContextPaused = true;
+  setNotice('已暂停附带界面上下文：本会话后续消息不再带入，可点「恢复」重新附带。', false);
+  paint();
 }
 
-function clearLinkedContext() {
+function resumeLinkedContext() {
   const state = uiState();
-  if (state.linkedContextMode === 'locked') return;
-  state.linkedContextMode = 'explicit';
-  state.linkedContext = null;
-  setNotice('已取消自动关联界面上下文（后续事件不再自动重挂）。', false);
+  state.linkedContextPaused = false;
+  refreshLinkedContextFromHost();
+  setNotice('已恢复附带界面上下文。', false);
   paint();
 }
 
@@ -310,6 +399,7 @@ function clearSessionScopedState(options = {}) {
   state.session = null;
   state.models = [];
   state.status = '';
+  state.sessionEventSeq = 0;
   if (!options.keepTurn) resetTurnState(state.turn);
   clearQuestionDrafts();
   state.contextUsage = null;
@@ -320,17 +410,23 @@ function clearSessionScopedState(options = {}) {
   state.contextPanelOpen = false;
   closeContextDialog();
   state.interrupting = false;
+  state.queueBusyId = '';
+  state.queueBusyAction = '';
   state.historyLoading = false;
   state.historyNextBefore = null;
   state.historyExhausted = false;
   state.historyStatus = '';
+  state.navTocOpen = false;
+  state.directoryEntries = [];
+  state.directoryLoading = false;
+  state.directoryMessage = '';
   state.pendingEchoes = [];
   state.planFeedback = {};
 }
 
 function resetAfterSessionEnd() {
   clearSessionScopedState();
-  resetLinkedContextAuto();
+  resetLinkedContextPaused();
 }
 
 function ensureStyle() {
@@ -388,15 +484,22 @@ function syncSelectionsFromSettings() {
 
 /* ---------------- 渲染骨架 / 下拉填充 ---------------- */
 
+/* b-1348：右侧悬浮导航 5 按钮图标（claudian NavigationSidebar 同序：chevrons-up / chevron-up /
+ * list-tree / chevron-down / chevrons-down），静态内联 SVG，不依赖外部图标库。 */
+const NAV_ICONS = {
+  top: '<svg class="agent-panel-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 11-5-5-5 5"/><path d="m17 18-5-5-5 5"/></svg>',
+  prev: '<svg class="agent-panel-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>',
+  toc: '<svg class="agent-panel-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 6H8"/><path d="M21 12h-8"/><path d="M21 18h-8"/><path d="M3 6v4c0 1.1.9 2 2 2h3"/><path d="M3 10v6c0 1.1.9 2 2 2h3"/></svg>',
+  next: '<svg class="agent-panel-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
+  bottom: '<svg class="agent-panel-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 6 5 5 5-5"/><path d="m7 13 5 5 5-5"/></svg>',
+};
+
 export function renderTab() {
   const providerOptions = PROVIDERS
     .map((provider) => `<option value="${escapeHtml(provider)}">${escapeHtml(PROVIDER_LABELS[provider])}</option>`)
     .join('');
   return `<div class="agent-panel-root agent-panel-chat" data-ap-root data-tour="tour-agent-root">
   <header class="agent-panel-chat-header" data-tour="tour-agent-header">
-    <div class="agent-panel-chat-tabs" data-ap-tabs role="tablist" aria-label="会话标签" data-tour="tour-agent-tabs"></div>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建会话" aria-label="新建会话" data-tour="tour-agent-new-session">＋</button>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话" data-tour="tour-agent-history">☰</button>
     <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">↻</button>
     <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-tour" title="新手引导" aria-label="新手引导" data-tour="tour-agent-guide">?</button>
     <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-settings" title="Agent 设置" aria-label="Agent 设置" data-tour="tour-agent-settings-entry">⚙</button>
@@ -404,81 +507,152 @@ export function renderTab() {
   <section class="agent-panel-sessions agent-panel-chat-drawer" data-ap-sessions hidden aria-label="历史会话" data-tour="tour-agent-sessions">
     <div class="agent-panel-chat-drawer-head">
       <span class="agent-panel-card-title">历史会话（<span class="agent-panel-meta" data-ap-session-count>0</span>）</span>
-      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="关闭" aria-label="关闭历史会话">✕</button>
+      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="关闭" aria-label="关闭历史会话" aria-expanded="false">✕</button>
+    </div>
+    <div class="agent-panel-session-toolbar" data-ap-session-toolbar>
+      <div class="agent-panel-session-search-wrap">
+        <input type="search" class="agent-panel-input agent-panel-session-search" data-ap-session-search placeholder="搜索会话" aria-label="搜索会话" autocomplete="off">
+        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-search-clear" data-ap-session-search-clear title="清空搜索" aria-label="清空搜索">×</button>
+      </div>
+      <div class="agent-panel-session-filters" role="group" aria-label="会话筛选">
+        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-filter" data-ap-session-filter="active" aria-pressed="true">全部会话</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-filter" data-ap-session-filter="archived" aria-pressed="false">已归档</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-filter" data-ap-session-filter="pinned" aria-pressed="false">已置顶</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-group-toggle" data-ap-session-group-toggle aria-pressed="false">按项目分组</button>
+      </div>
     </div>
     <div class="agent-panel-sessions-list" data-ap-sessions-list></div>
   </section>
-  <div class="agent-panel-chat-banner" data-tour="tour-agent-banner">
+  <div class="agent-panel-chat-banner" data-ap-banner data-tour="tour-agent-banner">
     <div class="agent-panel-warn" data-ap-unconfigured hidden></div>
     <div class="agent-panel-warn agent-panel-model-warning" data-ap-model-warning hidden></div>
-    <div class="agent-panel-meta agent-panel-chat-project" data-ap-project></div>
-    <div class="agent-panel-meta agent-panel-chat-env" data-ap-env></div>
   </div>
   <main class="agent-panel-chat-main">
-    <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息" data-tour="tour-agent-events"></section>
-    <div class="agent-panel-row agent-panel-history-bar">
-      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="history-earlier" disabled>加载更早历史</button>
-      <span class="agent-panel-meta" data-ap-history-status></span>
+    <div class="agent-panel-chat-statusline">
+      <span class="agent-panel-dot" data-ap-dot data-state="idle" aria-hidden="true"></span>
+      <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
+    </div>
+    <div class="agent-panel-events-wrap" data-ap-events-wrap>
+      <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息" data-tour="tour-agent-events"><div class="agent-panel-chat-sticky-user" data-ap-sticky-user hidden></div></section>
+      <nav class="agent-panel-nav-sidebar" data-ap-nav aria-label="会话导航">
+        <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-top" title="滚动到顶部" aria-label="滚动到顶部">${NAV_ICONS.top}</button>
+        <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-prev" title="上一条提问" aria-label="上一条提问">${NAV_ICONS.prev}</button>
+        <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-toc" title="对话目录" aria-label="对话目录" aria-expanded="false">${NAV_ICONS.toc}</button>
+        <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-next" title="下一条提问" aria-label="下一条提问">${NAV_ICONS.next}</button>
+        <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-bottom" title="滚动到底部" aria-label="滚动到底部">${NAV_ICONS.bottom}</button>
+      </nav>
+      <div class="agent-panel-nav-toc-popover" data-ap-toc-popover role="dialog" aria-label="对话目录" hidden>
+        <div class="agent-panel-nav-toc-title">对话目录</div>
+        <div class="agent-panel-nav-toc-list" data-ap-toc-list></div>
+        <div class="agent-panel-nav-toc-status agent-panel-meta" data-ap-toc-status></div>
+      </div>
     </div>
   </main>
   <footer class="agent-panel-chat-footer">
-    <div class="agent-panel-chip" data-ap-chip data-ap-mode="auto" hidden data-tour="tour-agent-linked-context"></div>
-    <div class="agent-panel-chat-popover" data-ap-mode-popover data-ap-popover hidden data-tour="tour-agent-mode-popover">
-      <div class="agent-panel-chat-mode-head"><span>MODES</span><span class="agent-panel-chat-mode-hint">⇧ + Tab to switch（Shift+Tab）</span></div>
+    <div class="agent-panel-chat-popover" data-ap-mode-popover data-ap-popover role="dialog" aria-label="权限模式" hidden data-tour="tour-agent-mode-popover">
+      <div class="agent-panel-chat-mode-head"><span>权限模式</span><span class="agent-panel-chat-mode-hint">Shift+Tab 切换权限模式</span></div>
       <div class="agent-panel-chat-mode-list" data-ap-permission-list data-tour="tour-agent-permission-list"></div>
       <div class="agent-panel-chat-pop-sep"></div>
       <div class="agent-panel-chat-effort-box" data-ap-effort-box data-tour="tour-agent-effort-box">
-        <div class="agent-panel-chat-effort-head">Effort <b data-ap-effort-name>默认</b></div>
+        <div class="agent-panel-chat-effort-head">思考强度 <b data-ap-effort-name>默认</b></div>
         <div class="agent-panel-chat-effort-row">
-          <span>Faster</span>
-          <input type="range" class="agent-panel-chat-effort-range" data-ap-effort data-tour="tour-agent-effort-range" min="0" max="4" step="1" value="2" aria-label="Effort">
-          <span>Smarter</span>
+          <span>更快</span>
+          <input type="range" class="agent-panel-chat-effort-range" data-ap-effort data-tour="tour-agent-effort-range" min="0" max="4" step="1" value="2" aria-label="思考强度">
+          <span>更深</span>
         </div>
       </div>
       <div class="agent-panel-meta agent-panel-chat-effort-unsupported" data-ap-effort-unsupported hidden>该模型不支持</div>
     </div>
-    <div class="agent-panel-chat-popover" data-ap-model-popover data-ap-popover hidden data-tour="tour-agent-model-popover">
+    <div class="agent-panel-chat-popover" data-ap-model-popover data-ap-popover role="dialog" aria-label="模型选项" hidden data-tour="tour-agent-model-popover">
       <div class="agent-panel-chat-pop-title" data-ap-model-pop-title>CLAUDE CODE</div>
-      <label class="agent-panel-field">Provider
+      <label class="agent-panel-field">提供商
         <select class="agent-panel-input" data-ap-provider data-tour="tour-agent-provider">${providerOptions}</select>
       </label>
       <div class="agent-panel-chat-model-list" data-ap-model data-ap-model-list role="listbox" aria-label="模型" data-tour="tour-agent-model-list"></div>
       <div class="agent-panel-meta">选择实时应用到当前会话；无活跃会话时用于下一个新建标签。</div>
     </div>
-    <div class="agent-panel-chat-composer-bar">
-      <span class="agent-panel-dot" data-ap-dot data-state="idle" aria-hidden="true"></span>
-      <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
-      <span class="agent-panel-chat-spacer"></span>
-      <button type="button" class="agent-panel-chat-chip-btn agent-panel-context-trigger" data-ap-action="open-context" aria-haspopup="dialog" aria-label="上下文用量" title="上下文用量" data-tour="tour-agent-context-trigger">
-        <svg class="agent-panel-context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" data-ap-context-ring data-state="empty">
-          <circle class="agent-panel-context-ring-bg" cx="8" cy="8" r="7"></circle>
-          <circle class="agent-panel-context-ring-fg" cx="8" cy="8" r="7" data-ap-context-ring-fg transform="rotate(-90 8 8)"></circle>
-        </svg>
-        <span class="agent-panel-meta" data-ap-context-metric>—</span>
-      </button>
-      <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="toggle-mode-pop" data-ap-mode-chip aria-expanded="false" title="权限模式（Shift+Tab 切换）" data-tour="tour-agent-mode-chip">auto</button>
-      <button type="button" class="agent-panel-chat-chip-btn agent-panel-chat-model-btn" data-ap-action="toggle-model-pop" aria-expanded="false" title="模型与推理强度" data-tour="tour-agent-model-chip">
-        <span class="agent-panel-chat-star">✳</span>
-        <span class="agent-panel-chat-model-label" data-ap-model-label>默认模型</span>
-        <span class="agent-panel-chat-effort-chip" data-ap-effort-label hidden></span>
-      </button>
-    </div>
-    <div class="agent-panel-chat-composer-input">
-      <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input data-tour="tour-agent-input" rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）" title="问点什么…（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切模式）"></textarea>
-      <div class="agent-panel-chat-actions">
-        <button type="button" class="agent-panel-btn agent-panel-chat-stop-btn" data-ap-action="stop" hidden data-tour="tour-agent-stop">停止</button>
-        <button type="button" class="agent-panel-btn agent-panel-btn-primary agent-panel-chat-send-btn" data-ap-action="send" disabled data-tour="tour-agent-send">发送</button>
+    <div class="agent-panel-chat-tab-row" data-ap-tab-row role="toolbar" aria-label="会话导航">
+      <div class="agent-panel-chat-tabs" data-ap-tabs role="tablist" aria-label="会话标签" data-tour="tour-agent-tabs" hidden></div>
+      <div class="agent-panel-chat-tab-actions">
+        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建标签页" aria-label="新建标签页" data-tour="tour-agent-new-session">＋</button>
+        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-conversation" title="新建对话" aria-label="新建对话">✎</button>
+        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话" aria-haspopup="dialog" aria-expanded="false" data-tour="tour-agent-history">☰</button>
       </div>
     </div>
+    <div class="agent-panel-chat-queue-strip" data-ap-queue-strip role="region" aria-label="排队中的消息" hidden><div class="agent-panel-chat-queue-list" data-ap-queue-list></div></div>
+    <div class="agent-panel-chat-ask-dock" data-ap-ask-dock hidden></div>
+    <div class="agent-panel-chat-composer" data-ap-composer>
+      <div class="agent-panel-chat-attachments" data-ap-attachments hidden></div>
+      <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input data-tour="tour-agent-input" rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）" title="问点什么…（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）"></textarea>
+      <div class="agent-panel-chat-composer-bar">
+        <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="attach-file" title="添加附件" aria-label="添加附件">＋</button>
+        <button type="button" class="agent-panel-chat-chip-btn agent-panel-context-trigger" data-ap-action="open-context" aria-haspopup="dialog" aria-label="上下文用量" title="上下文用量" data-tour="tour-agent-context-trigger">
+          <svg class="agent-panel-context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" data-ap-context-ring data-state="empty">
+            <circle class="agent-panel-context-ring-bg" cx="8" cy="8" r="7"></circle>
+            <circle class="agent-panel-context-ring-fg" cx="8" cy="8" r="7" data-ap-context-ring-fg transform="rotate(-90 8 8)"></circle>
+          </svg>
+          <span class="agent-panel-meta" data-ap-context-metric>—</span>
+        </button>
+        <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="toggle-mode-pop" data-ap-mode-chip aria-haspopup="dialog" aria-expanded="false" title="权限模式（Shift+Tab 切换）" data-tour="tour-agent-mode-chip">自动</button>
+        <button type="button" class="agent-panel-chat-chip-btn agent-panel-chat-model-btn" data-ap-action="toggle-model-pop" aria-haspopup="dialog" aria-expanded="false" title="模型与思考强度" data-tour="tour-agent-model-chip">
+          <span class="agent-panel-chat-star">✳</span>
+          <span class="agent-panel-chat-model-label" data-ap-model-label>默认模型</span>
+          <span class="agent-panel-chat-effort-chip" data-ap-effort-label hidden></span>
+        </button>
+        <span class="agent-panel-chat-spacer"></span>
+        <div class="agent-panel-chat-actions">
+          <button type="button" class="agent-panel-chat-icon-btn agent-panel-chat-stop-btn" data-ap-action="stop" title="停止" aria-label="停止" hidden>■</button>
+          <button type="button" class="agent-panel-chat-icon-btn agent-panel-chat-send-btn" data-ap-action="send" title="发送" aria-label="发送" disabled><svg class="agent-panel-chat-send-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <div class="agent-panel-tab-undo" data-ap-tab-undo hidden role="status" aria-live="polite">
+      <span class="agent-panel-tab-undo-text" data-ap-tab-undo-text></span>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-tab-undo-btn" data-ap-action="undo-close-tab" title="撤销关闭" aria-label="撤销关闭">撤销关闭</button>
+    </div>
     <div class="agent-panel-notice" data-ap-notice role="status" aria-live="polite" hidden></div>
+    <div class="agent-panel-chip" data-ap-chip data-ap-mode="live" hidden data-tour="tour-agent-linked-context"></div>
+    <div class="agent-panel-tab-menu" data-ap-tab-menu role="menu" aria-label="标签操作菜单" hidden></div>
   </footer>
   <dialog class="dialog agent-panel-context-dialog" data-ap-context-panel aria-label="上下文用量" data-tour="tour-agent-context-dialog">
     <h2 class="agent-panel-context-dialog-title">上下文用量</h2>
     <div class="agent-panel-row">
-      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="summary">刷新（summary）</button>
-      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="full">刷新（full）</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="summary">刷新（摘要）</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small" data-ap-action="context-refresh" data-ap-context-detail="full">刷新（完整）</button>
     </div>
     <div class="agent-panel-context-content" data-ap-context-content></div>
+  </dialog>
+  <dialog class="dialog agent-panel-preview-dialog" data-ap-preview-dialog aria-label="图片预览" hidden>
+    <div class="agent-panel-preview-head">
+      <span class="agent-panel-preview-title" data-ap-preview-title></span>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-preview-zoom" data-ap-action="preview-zoom" data-ap-preview-zoom title="切换缩放比例" aria-label="切换缩放比例">适应窗口</button>
+      <a class="agent-panel-btn agent-panel-btn-small agent-panel-preview-download" data-ap-preview-download download aria-disabled="true" title="下载图片" aria-label="下载图片">下载</a>
+      <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-preview-close" data-ap-preview-close title="关闭预览" aria-label="关闭图片预览">关闭</button>
+    </div>
+    <div class="agent-panel-preview-body" data-ap-preview-body>
+      <div class="agent-panel-preview-status agent-panel-meta" data-ap-preview-status></div>
+      <img class="agent-panel-preview-img" data-ap-preview-img alt="" hidden>
+    </div>
+  </dialog>
+  <dialog class="dialog agent-panel-confirm" data-ap-session-meta-dialog aria-label="重命名会话">
+    <h2 class="agent-panel-title agent-panel-confirm-title">重命名会话</h2>
+    <label class="agent-panel-row agent-panel-session-meta-field">
+      <span class="agent-panel-meta">会话标题</span>
+      <input type="text" class="agent-panel-input" data-ap-session-meta-title aria-label="会话标题" autocomplete="off">
+    </label>
+    <div class="agent-panel-error agent-panel-confirm-error" data-ap-session-meta-error role="alert" hidden></div>
+    <div class="agent-panel-row agent-panel-confirm-actions">
+      <button type="button" class="agent-panel-btn" data-ap-session-meta-cancel>取消</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-session-meta-save>保存</button>
+    </div>
+  </dialog>
+  <dialog class="dialog agent-panel-confirm" data-ap-session-delete-confirm aria-label="删除会话">
+    <h2 class="agent-panel-title agent-panel-confirm-title">删除会话</h2>
+    <div class="agent-panel-session-delete-text" data-ap-session-delete-text></div>
+    <div class="agent-panel-row agent-panel-confirm-actions">
+      <button type="button" class="agent-panel-btn" data-ap-session-delete-cancel>取消</button>
+      <button type="button" class="agent-panel-btn agent-panel-btn-primary" data-ap-session-delete-confirm-ok>删除</button>
+    </div>
   </dialog>
 </div>`;
 }
@@ -501,22 +675,6 @@ function fillSelect(select, options, value) {
   select.value = current;
 }
 
-function envSummaryText() {
-  if (!ui.stateData) {
-    return ui.stateError ? `状态读取失败：${ui.stateError}` : '正在读取环境状态…';
-  }
-  const env = currentEnv();
-  const node = env.node || {};
-  const npm = env.npm || {};
-  const clis = Array.isArray(env.clis) ? env.clis : [];
-  const nodePart = `Node ${node.found ? node.version : '未检测到'}${node.found && !node.satisfies_dsh ? '（不满足 dsh 引擎要求）' : ''}`;
-  const npmPart = `npm ${npm.found ? npm.version : '未检测到'}`;
-  const cliPart = clis
-    .map((item) => `${item.id} ${item.found ? item.version : '未检测到'}${item.id === 'dsh' && item.found && !item.pinned_ok ? '（版本非固定 pin）' : ''}`)
-    .join(' · ');
-  return `${nodePart} · ${npmPart} · ${cliPart}`;
-}
-
 function unconfiguredHint(provider) {
   if (!ui.stateData) return '';
   const cfg = providerSettingsOf(currentSettings(), provider);
@@ -528,7 +686,8 @@ function unconfiguredHint(provider) {
   const clis = Array.isArray(env.clis) ? env.clis : [];
   const cli = clis.find((item) => item && item.id === provider) || {};
   if (!cli.found) {
-    hints.push(`未检测到 ${PROVIDER_LABELS[provider]} CLI：可在 设置 → 左侧栏「第三方插件」→ Agent 面板（Claude / Codex / dsh）→ ${PROVIDER_LABELS[provider]} 填写 CLI 路径，或到「安装与依赖」安装。`);
+    const providerList = PROVIDERS.map((item) => PROVIDER_LABELS[item] || item).join(' / ');
+    hints.push(`未检测到 ${PROVIDER_LABELS[provider]} CLI：可在 设置 → 左侧栏「第三方插件」→ Agent 面板（${providerList}）→ ${PROVIDER_LABELS[provider]} 填写 CLI 路径，或到「安装与依赖」安装。`);
   } else if (provider === 'dsh' && !cli.pinned_ok) {
     hints.push(`dsh 版本 ${cli.version || '未知'} 不是固定 pin 0.3.0-rc.4，请到「安装与依赖」安装固定版本。`);
   }
@@ -541,7 +700,250 @@ function unconfiguredHint(provider) {
   return hints.join(' ');
 }
 
-/* ---------------- 会话标签页（内存态：新建即会话 / 切换 / 关闭停止） ---------------- */
+/* ---------------- 会话标签页（b-1359：草稿/覆盖两新建模式 + 徽标/重命名/拖拽/关闭撤销 + viewState 持久化） ---------------- */
+
+function codePoints(value) {
+  return Array.from(String(value == null ? '' : value));
+}
+
+/** 标签自定义名：trim、按 Unicode 码点上限 32、空串清为 null（与 claudian normalizeTabLabel 同口径）。 */
+export function normalizeTabLabel(value) {
+  const label = codePoints(String(value == null ? '' : value).trim())
+    .slice(0, TAB_LABEL_MAX_LENGTH)
+    .join('')
+    .trim();
+  return label.length > 0 ? label : null;
+}
+
+/** 展开标题截断：>32 码点时前 29 码点 + "..."（claudian EXPANDED_TITLE_MAX_LENGTH 同口径）。 */
+export function truncateExpandedTitle(title) {
+  const chars = codePoints(title == null ? '' : String(title));
+  if (chars.length <= TAB_LABEL_MAX_LENGTH) return chars.join('');
+  return `${chars.slice(0, TAB_LABEL_MAX_LENGTH - 3).join('')}...`;
+}
+
+/** 宽屏判定（用户拍板）：layout.rightPanelWidth / window.innerWidth ≥ 0.5；缺省按窄屏。 */
+function isWideLayout() {
+  const snapshot = readSnapshot();
+  const layout = (snapshot && snapshot.layout) || {};
+  const panelWidth = Number(layout.rightPanelWidth);
+  if (!Number.isFinite(panelWidth) || panelWidth <= 0) return false;
+  let windowWidth = 0;
+  if (typeof window !== 'undefined' && Number.isFinite(Number(window.innerWidth))) {
+    windowWidth = Number(window.innerWidth);
+  }
+  if ((!Number.isFinite(windowWidth) || windowWidth <= 0)
+    && snapshot && snapshot.window && Number.isFinite(Number(snapshot.window.width))) {
+    windowWidth = Number(snapshot.window.width);
+  }
+  if (!Number.isFinite(windowWidth) || windowWidth <= 0) return false;
+  return (panelWidth / windowWidth) >= WIDE_LAYOUT_WIDTH_RATIO;
+}
+
+/** 标签条显隐：至少 2 个标签且非宽屏。 */
+export function isTabBarVisible() {
+  return uiState().tabs.length >= 2 && !isWideLayout();
+}
+
+function persistableTitle(title) {
+  const chars = codePoints(title || '新会话');
+  return chars.length > PERSIST_TITLE_MAX
+    ? chars.slice(0, PERSIST_TITLE_MAX).join('')
+    : chars.join('');
+}
+
+function buildPersistedViewState() {
+  const tabs = ui.tabs.slice(0, MAX_OPEN_TABS).map((tab) => ({
+    tabKey: String(tab.key || ''),
+    title: persistableTitle(tab.title),
+    label: tab.label ? normalizeTabLabel(tab.label) : null,
+    provider: PROVIDERS.includes(tab.provider) ? tab.provider : 'claude',
+    sessionId: tab.sessionId && SESSION_ID_RE.test(String(tab.sessionId)) ? String(tab.sessionId) : '',
+    draft: Boolean(tab.draft || !tab.sessionId),
+  })).filter((tab) => tab.tabKey);
+  const expanded = ui.tabs
+    .slice(0, MAX_OPEN_TABS)
+    .filter((tab) => tab.expandedTitle !== false)
+    .map((tab) => String(tab.key || ''))
+    .filter((key) => tabs.some((item) => item.tabKey === key));
+  ui.expandedTitleTabIds = expanded.slice();
+  return {
+    version: VIEW_STATE_VERSION,
+    openTabs: tabs,
+    activeTabKey: tabs.some((item) => item.tabKey === ui.activeTabKey)
+      ? ui.activeTabKey
+      : (tabs[0] ? tabs[0].tabKey : null),
+    expandedTitleTabIds: expanded,
+    showTabNumbers: Boolean(ui.showTabNumbers),
+    nextTabSeq: Number.isFinite(Number(ui.tabSeq)) ? Math.max(0, Math.floor(Number(ui.tabSeq))) : 0,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function cancelPersistTimer() {
+  if (ui.saveTimer !== null) {
+    clearTimeout(ui.saveTimer);
+    ui.saveTimer = null;
+  }
+}
+
+function schedulePersist(delay = TAB_SAVE_DEBOUNCE_MS) {
+  const state = uiState();
+  if (!state.viewState) return;
+  if (state.hydrating) {
+    /* hydrating 期间不保存；等恢复结束再补一次 debounce 保存，避免恢复期间的用户操作丢失 */
+    state.persistDeferred = true;
+    return;
+  }
+  cancelPersistTimer();
+  ui.saveTimer = setTimeout(() => {
+    ui.saveTimer = null;
+    flushPersist();
+  }, delay);
+}
+
+async function flushPersist() {
+  const state = uiState();
+  if (!state.viewState || state.hydrating) {
+    cancelPersistTimer();
+    return null;
+  }
+  cancelPersistTimer();
+  const payload = buildPersistedViewState();
+  try {
+    await state.viewState.save(payload);
+  } catch (error) {
+    setNotice(`保存标签状态失败：${formatError(error)}`, true);
+  }
+  return payload;
+}
+
+function flushPersistNow() {
+  if (!ui.viewState || ui.hydrating) return null;
+  return flushPersist();
+}
+
+function decodePersistedTabs(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.version !== VIEW_STATE_VERSION) return null;
+  if (!Array.isArray(raw.openTabs)) return null;
+  if (raw.openTabs.length > MAX_OPEN_TABS) return null;
+  const expandedIds = Array.isArray(raw.expandedTitleTabIds)
+    ? raw.expandedTitleTabIds.filter((id) => typeof id === 'string')
+    : null;
+  const expandedSet = expandedIds ? new Set(expandedIds) : null;
+  const seen = new Set();
+  const tabs = [];
+  for (const item of raw.openTabs) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const key = typeof item.tabKey === 'string' ? item.tabKey.trim() : '';
+    if (!key || key.length > 64 || seen.has(key)) continue;
+    if (!PROVIDERS.includes(item.provider)) continue;
+    const rawSid = item.sessionId == null ? '' : String(item.sessionId);
+    if (rawSid && !SESSION_ID_RE.test(rawSid)) continue;
+    const label = typeof item.label === 'string' ? normalizeTabLabel(item.label) : null;
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title : '新会话';
+    seen.add(key);
+    const hasSid = Boolean(rawSid);
+    tabs.push({
+      key,
+      title,
+      label,
+      provider: item.provider,
+      status: hasSid ? 'restored' : 'idle',
+      sessionId: hasSid ? rawSid : '',
+      draft: !hasSid,
+      expandedTitle: expandedSet ? expandedSet.has(key) : true,
+      snapshot: null,
+      restored: hasSid,
+      live: false,
+    });
+  }
+  if (!tabs.length) return null;
+  const activeRaw = typeof raw.activeTabKey === 'string' ? raw.activeTabKey : '';
+  const activeTabKey = tabs.some((tab) => tab.key === activeRaw) ? activeRaw : tabs[0].key;
+  let maxSeq = 0;
+  tabs.forEach((tab) => {
+    const match = /^ap-tab-(\d+)$/.exec(tab.key);
+    if (match) maxSeq = Math.max(maxSeq, Number(match[1]) || 0);
+  });
+  const nextSeqRaw = Number(raw.nextTabSeq);
+  const tabSeq = Number.isFinite(nextSeqRaw) ? Math.max(Math.floor(nextSeqRaw), maxSeq) : maxSeq;
+  return {
+    tabs,
+    activeTabKey,
+    tabSeq,
+    showTabNumbers: raw.showTabNumbers === true,
+    expandedTitleTabIds: tabs.filter((tab) => tab.expandedTitle).map((tab) => tab.key),
+  };
+}
+
+async function verifyRestoredSession(tab) {
+  if (!tab.sessionId) return;
+  let data = null;
+  try {
+    const body = await hostApi(`${BASE}/history?sessionId=${encodeURIComponent(tab.sessionId)}&limit=1`);
+    data = body && body.data ? body.data : null;
+  } catch (_) {
+    data = null;
+  }
+  if (data && String(data.sessionId || '') === tab.sessionId) {
+    tab.restored = true;
+    tab.live = data.live === true;
+    tab.status = tab.live ? 'inactive' : 'restored';
+  } else {
+    tab.sessionId = '';
+    tab.draft = true;
+    tab.restored = false;
+    tab.live = false;
+    tab.status = 'idle';
+  }
+}
+
+async function hydrateTabsOnce() {
+  const state = uiState();
+  if (state.hydrateAttempted) return;
+  state.hydrateAttempted = true;
+  if (!state.viewState || typeof state.viewState.get !== 'function') return;
+  if (state.tabs.length) return;
+  state.hydrating = true;
+  try {
+    let envelope = null;
+    try {
+      envelope = await state.viewState.get();
+    } catch (_) {
+      envelope = null;
+    }
+    if (state.tabs.length) return;
+    const raw = envelope && typeof envelope === 'object' && !Array.isArray(envelope)
+      && Object.prototype.hasOwnProperty.call(envelope, 'state')
+      ? envelope.state
+      : envelope;
+    const decoded = decodePersistedTabs(raw);
+    if (!decoded) return;
+    await Promise.all(decoded.tabs.map((tab) => verifyRestoredSession(tab)));
+    if (state.tabs.length) return;
+    state.tabs = decoded.tabs;
+    state.tabSeq = Math.max(Number(state.tabSeq) || 0, decoded.tabSeq);
+    state.showTabNumbers = decoded.showTabNumbers === true;
+    state.expandedTitleTabIds = decoded.tabs.filter((tab) => tab.expandedTitle).map((tab) => tab.key);
+    state.activeTabKey = decoded.activeTabKey;
+    const active = decoded.tabs.find((tab) => tab.key === decoded.activeTabKey) || decoded.tabs[0];
+    if (active) {
+      state.activeTabKey = active.key;
+      restoreTabRecord(active);
+    }
+    paint();
+    autosizeComposer(findTabRoot());
+    ensureActiveStream();
+  } finally {
+    state.hydrating = false;
+    if (state.persistDeferred) {
+      state.persistDeferred = false;
+      schedulePersist();
+    }
+  }
+}
 
 const TAB_STATE_FIELDS = [
   'sessionId',
@@ -557,21 +959,28 @@ const TAB_STATE_FIELDS = [
   'contextSeq',
   'contextPanelOpen',
   'interrupting',
+  'queueBusyId',
+  'queueBusyAction',
   'historyLoading',
   'historyNextBefore',
   'historyExhausted',
   'historyStatus',
+  'navTocOpen',
+  'directoryEntries',
+  'directoryLoading',
+  'directoryMessage',
   'pendingEchoes',
   'planFeedback',
-  'linkedContextMode',
   'linkedContext',
-  'lastActiveTabId',
+  'linkedContextPaused',
+  'sessionEventSeq',
 ];
 
 function shortProviderLabel(provider) {
   if (provider === 'claude') return 'Claude';
   if (provider === 'codex') return 'Codex';
   if (provider === 'dsh') return 'dsh';
+  if (provider === 'hermes') return 'Hermes';
   return PROVIDER_LABELS[provider] || String(provider || '');
 }
 
@@ -601,6 +1010,7 @@ const PROVIDER_POP_TITLES = {
   claude: 'CLAUDE CODE',
   codex: 'CODEX',
   dsh: 'DSH',
+  hermes: 'HERMES',
 };
 
 function clearActiveForTab() {
@@ -609,6 +1019,7 @@ function clearActiveForTab() {
   state.session = null;
   state.models = [];
   state.status = '';
+  state.sessionEventSeq = 0;
   resetTurnState(state.turn);
   clearQuestionDrafts();
   state.contextUsage = null;
@@ -619,13 +1030,19 @@ function clearActiveForTab() {
   state.contextPanelOpen = false;
   closeContextDialog();
   state.interrupting = false;
+  state.queueBusyId = '';
+  state.queueBusyAction = '';
   state.historyLoading = false;
   state.historyNextBefore = null;
   state.historyExhausted = false;
   state.historyStatus = '';
+  state.navTocOpen = false;
+  state.directoryEntries = [];
+  state.directoryLoading = false;
+  state.directoryMessage = '';
   state.pendingEchoes = [];
   state.planFeedback = {};
-  resetLinkedContextAuto();
+  resetLinkedContextPaused();
 }
 
 function snapshotActiveState() {
@@ -634,6 +1051,7 @@ function snapshotActiveState() {
   snap.questionDrafts = { ...(ui.questionDrafts || {}) };
   snap.planFeedback = { ...(ui.planFeedback || {}) };
   snap.pendingEchoes = Array.isArray(ui.pendingEchoes) ? ui.pendingEchoes.slice() : [];
+  snap.directoryEntries = Array.isArray(ui.directoryEntries) ? ui.directoryEntries.slice() : [];
   // 迁移 turn 引用，避免随后清理/重置活跃状态时改写快照里的对话记录
   ui.turn = createTurnState();
   return snap;
@@ -648,6 +1066,10 @@ function applyTabSnapshot(snap) {
   if (!ui.questionDrafts || typeof ui.questionDrafts !== 'object') ui.questionDrafts = {};
   if (!ui.planFeedback || typeof ui.planFeedback !== 'object') ui.planFeedback = {};
   if (!Array.isArray(ui.pendingEchoes)) ui.pendingEchoes = [];
+  if (!Array.isArray(ui.directoryEntries)) ui.directoryEntries = [];
+  if (typeof ui.navTocOpen !== 'boolean') ui.navTocOpen = false;
+  if (typeof ui.directoryLoading !== 'boolean') ui.directoryLoading = false;
+  if (typeof ui.directoryMessage !== 'string') ui.directoryMessage = '';
   if (!ui.contextDetail) ui.contextDetail = 'summary';
 }
 
@@ -657,21 +1079,50 @@ function createTabRecord(provider, title) {
   return {
     key: `ap-tab-${state.tabSeq}`,
     title: String(title || '新会话'),
+    label: null,
     provider: PROVIDERS.includes(provider) ? provider : 'claude',
     status: 'idle',
     sessionId: '',
+    draft: false,
+    expandedTitle: true,
     snapshot: null,
   };
+}
+
+function createDraftTabRecord(provider) {
+  const tab = createTabRecord(provider, '新会话');
+  tab.draft = true;
+  tab.sessionId = '';
+  tab.label = null;
+  tab.expandedTitle = true;
+  tab.snapshot = null;
+  return tab;
+}
+
+function syncExpandedTitleIds() {
+  const state = uiState();
+  if (!Array.isArray(state.tabs)) return;
+  state.expandedTitleTabIds = state.tabs
+    .filter((tab) => tab && tab.expandedTitle !== false)
+    .map((tab) => tab.key);
 }
 
 function syncActiveTabRecord() {
   const state = uiState();
   const tab = state.tabs.find((item) => item.key === state.activeTabKey);
   if (!tab) return;
+  const before = JSON.stringify([
+    tab.sessionId, tab.provider, tab.status, tab.title, tab.draft ? 1 : 0,
+  ]);
   tab.sessionId = state.sessionId || '';
+  if (state.sessionId) tab.draft = false;
   tab.provider = PROVIDERS.includes(state.provider) ? state.provider : tab.provider;
   tab.status = state.starting ? 'starting' : (state.status || '');
   if (state.session && state.session.title) tab.title = String(state.session.title);
+  const after = JSON.stringify([
+    tab.sessionId, tab.provider, tab.status, tab.title, tab.draft ? 1 : 0,
+  ]);
+  if (before !== after) schedulePersist();
 }
 
 function restoreTabRecord(tab) {
@@ -683,7 +1134,10 @@ function restoreTabRecord(tab) {
   } else {
     clearActiveForTab();
   }
-  if (!state.sessionId && tab.sessionId) state.sessionId = tab.sessionId;
+  if (!state.sessionId && tab.sessionId) {
+    state.sessionId = tab.sessionId;
+    if (tab.restored) state.status = tab.status || (tab.live ? 'inactive' : 'restored');
+  }
   state.starting = false;
   state.stopping = false;
   state.busy = false;
@@ -693,48 +1147,190 @@ function restoreTabRecord(tab) {
 
 function ensureActiveStream() {
   const state = uiState();
-  if (state.sessionId && !state.sse && state.status !== 'stopped' && state.status !== 'error') {
-    openEventStream(state.sessionId);
+  if (!panelActive()) return;
+  const active = state.tabs.find((item) => item.key === state.activeTabKey) || null;
+  /* 恢复出的非 live 会话只保留引用，不自动开 SSE；live===true 才允许无 start 订阅 */
+  const sseAllowed = !active || !active.restored || active.live === true;
+  if (sseAllowed && state.sessionId && !state.sse && state.status !== 'stopped'
+    && state.status !== 'error' && state.status !== 'restored') {
+    openEventStream(state.sessionId, active ? active.key : state.activeTabKey);
   }
-  if (state.sessionId && capabilityEnabled('context') && !state.contextUsage && !state.contextLoading) {
+  if (sseAllowed && state.sessionId && capabilityEnabled('context')
+    && !state.contextUsage && !state.contextLoading) {
     loadContextForSession(state.contextDetail || 'summary');
   }
 }
 
-function newSessionTab() {
+/* b-1362：关闭/覆盖标签后旧会话转入后台（不 stop）；有 sessionId 的才登记，避免无跟踪孤儿。 */
+function registerBackgroundSession(sid, tab, source = 'closed') {
   const state = uiState();
-  if (state.starting || state.stopping || state.sending) {
-    setNotice('当前会话正在启动/停止/发送，请稍候再新建会话。', false);
-    paint();
-    return;
+  const sessionId = String(sid || '');
+  if (!sessionId) return null;
+  const now = Date.now();
+  const entry = {
+    sessionId,
+    provider: PROVIDERS.includes(tab && tab.provider) ? tab.provider : (state.provider || 'claude'),
+    title: String((tab && tab.title) || '新会话'),
+    closedAt: now,
+    at: now,
+    source,
+  };
+  state.backgroundSessions[sessionId] = entry;
+  return entry;
+}
+
+function forgetBackgroundSession(sid) {
+  const sessionId = String(sid || '');
+  if (!sessionId) return;
+  if (ui.backgroundSessions && Object.prototype.hasOwnProperty.call(ui.backgroundSessions, sessionId)) {
+    delete ui.backgroundSessions[sessionId];
   }
+}
+
+function markSessionStoppedInState(sid) {
+  const state = uiState();
+  const sessionId = String(sid || '');
+  if (!sessionId) return;
+  const sessions = state.stateData && Array.isArray(state.stateData.sessions)
+    ? state.stateData.sessions : [];
+  sessions.forEach((record) => {
+    if (!record || String(record.id) !== sessionId) return;
+    record.live = false;
+    record.background = false;
+    record.status = 'stopped';
+  });
+  state.tabs.forEach((tab) => {
+    if (!tab || tabSessionId(tab) !== sessionId) return;
+    tab.live = false;
+    tab.status = 'stopped';
+    if (tab.snapshot) tab.snapshot.status = 'stopped';
+  });
+}
+
+function tabSessionId(tab) {
+  if (!tab) return '';
+  return String(tab.sessionId || (tab.snapshot && tab.snapshot.sessionId) || '');
+}
+
+async function fetchSessionLive(sid) {
+  const sessionId = String(sid || '');
+  if (!sessionId) return false;
+  try {
+    const body = await hostApi(`${BASE}/history?sessionId=${encodeURIComponent(sessionId)}&limit=1`);
+    const data = body && body.data;
+    return Boolean(data && String(data.sessionId || '') === sessionId && data.live === true);
+  } catch (_) {
+    return false;
+  }
+}
+
+function ensureProviderReadyForNewTab(verb) {
+  const state = uiState();
   if (!PROVIDERS.includes(state.provider)) {
     const def = currentSettings().ui && currentSettings().ui.defaultProvider;
     state.provider = PROVIDERS.includes(def) ? def : 'claude';
   }
   if (providerSettingsOf(currentSettings(), state.provider).enabled === false) {
-    setNotice(`${PROVIDER_LABELS[state.provider] || state.provider} 已在设置中停用，请先在「Agent 面板设置」启用后再新建会话。`, true);
+    setNotice(`${PROVIDER_LABELS[state.provider] || state.provider} 已在设置中停用，请先在「Agent 面板设置」启用后再${verb || '新建'}。`, true);
+    paint();
+    return false;
+  }
+  return true;
+}
+
+function stashActiveTabSnapshot() {
+  const state = uiState();
+  const current = state.tabs.find((item) => item.key === state.activeTabKey);
+  if (!current) return;
+  current.sessionId = state.sessionId || '';
+  if (state.sessionId) current.draft = false;
+  current.provider = state.provider || current.provider;
+  current.status = state.status || '';
+  if (state.session && state.session.title) current.title = String(state.session.title);
+  current.snapshot = snapshotActiveState();
+}
+
+/* 新建标签页（data-ap-action="new-session"）：空白草稿 tab，首条消息发送时才 start（不 POST start）。 */
+function newSessionTab() {
+  const state = uiState();
+  if (state.starting || state.stopping || state.sending) {
+    setNotice('当前会话正在启动/停止/发送，请稍候再新建标签页。', false);
     paint();
     return;
   }
-  const current = state.tabs.find((item) => item.key === state.activeTabKey);
-  if (current) {
-    current.sessionId = state.sessionId || '';
-    current.provider = state.provider || current.provider;
-    current.status = state.status || '';
-    if (state.session && state.session.title) current.title = String(state.session.title);
-    current.snapshot = snapshotActiveState();
+  if (!ensureProviderReadyForNewTab('新建标签页')) return;
+  if (state.tabs.length >= MAX_OPEN_TABS) {
+    setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+    paint();
+    return;
   }
+  stashActiveTabSnapshot();
   closeEventStream();
-  const tab = createTabRecord(state.provider, '新会话');
+  const tab = createDraftTabRecord(state.provider);
   state.tabs.push(tab);
   state.activeTabKey = tab.key;
   state.historyDrawerOpen = false;
   state.modePopOpen = false;
   state.modelPopOpen = false;
   clearActiveForTab();
+  syncExpandedTitleIds();
   paint();
-  startSession({ provider: state.provider, skipLinkedContext: true });
+  autosizeComposer(findTabRoot());
+  focusComposer(findTabRoot());
+  schedulePersist();
+}
+
+/* 新建对话（data-ap-action="new-conversation"）：当前 tab 就地 rebind 空白草稿；旧会话不 stop，登记 backgroundSessions。 */
+function newConversationInCurrentTab() {
+  const state = uiState();
+  if (state.starting || state.stopping || state.sending) {
+    setNotice('当前会话正在启动/停止/发送，请稍候再新建对话。', false);
+    paint();
+    return;
+  }
+  if (!ensureProviderReadyForNewTab('新建对话')) return;
+  let tab = state.tabs.find((item) => item.key === state.activeTabKey) || null;
+  if (!tab) {
+    if (state.tabs.length >= MAX_OPEN_TABS) {
+      setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+      paint();
+      return;
+    }
+    closeEventStream();
+    tab = createDraftTabRecord(state.provider);
+    state.tabs.push(tab);
+    state.activeTabKey = tab.key;
+    clearActiveForTab();
+    syncExpandedTitleIds();
+    paint();
+    autosizeComposer(findTabRoot());
+    focusComposer(findTabRoot());
+    schedulePersist();
+    return;
+  }
+  const oldSid = String(state.sessionId || tab.sessionId || '');
+  if (oldSid) {
+    registerBackgroundSession(oldSid, tab, 'overwritten');
+  }
+  closeEventStream();
+  tab.sessionId = '';
+  tab.draft = true;
+  tab.status = 'idle';
+  tab.title = '新会话';
+  tab.label = null;
+  tab.snapshot = null;
+  tab.restored = false;
+  tab.live = false;
+  tab.expandedTitle = true;
+  state.modePopOpen = false;
+  state.modelPopOpen = false;
+  state.historyDrawerOpen = false;
+  clearActiveForTab();
+  syncExpandedTitleIds();
+  paint();
+  autosizeComposer(findTabRoot());
+  focusComposer(findTabRoot());
+  schedulePersist();
 }
 
 function switchSessionTab(key) {
@@ -746,14 +1342,7 @@ function switchSessionTab(key) {
   }
   const target = state.tabs.find((item) => item.key === key);
   if (!target || key === state.activeTabKey) return;
-  const current = state.tabs.find((item) => item.key === state.activeTabKey);
-  if (current) {
-    current.sessionId = state.sessionId || '';
-    current.provider = state.provider || current.provider;
-    current.status = state.status || '';
-    if (state.session && state.session.title) current.title = String(state.session.title);
-    current.snapshot = snapshotActiveState();
-  }
+  stashActiveTabSnapshot();
   closeEventStream();
   state.activeTabKey = target.key;
   state.modePopOpen = false;
@@ -762,7 +1351,169 @@ function switchSessionTab(key) {
   restoreTabRecord(target);
   paint();
   autosizeComposer(findTabRoot());
+  focusComposer(findTabRoot());
   ensureActiveStream();
+  schedulePersist();
+}
+
+function pushClosedTab(tab, index, wasOnlyTab) {
+  const state = uiState();
+  state.closedTabs.push({
+    tabKey: tab.key,
+    index,
+    label: tab.label || null,
+    wasOnlyTab: Boolean(wasOnlyTab),
+    sessionId: tab.sessionId || '',
+    title: tab.title || '新会话',
+    provider: tab.provider || 'claude',
+    draft: Boolean(tab.draft),
+    tab: { ...tab, snapshot: tab.snapshot || null },
+  });
+  while (state.closedTabs.length > MAX_CLOSED_TABS) state.closedTabs.shift();
+}
+
+function clearTabUndoTimer() {
+  if (ui.tabUndoTimer !== null) {
+    clearTimeout(ui.tabUndoTimer);
+    ui.tabUndoTimer = null;
+  }
+}
+
+function startTabUndoTimer() {
+  clearTabUndoTimer();
+  if (!ui.tabUndo) return;
+  const remaining = Math.max(0, Number(ui.tabUndo.remainingMs) || 0);
+  ui.tabUndo.deadline = Date.now() + remaining;
+  ui.tabUndoTimer = setTimeout(() => {
+    ui.tabUndoTimer = null;
+    ui.tabUndo = null;
+    paint();
+  }, remaining);
+}
+
+function hideTabUndo() {
+  clearTabUndoTimer();
+  ui.tabUndo = null;
+  paint();
+}
+
+function showTabUndo() {
+  const state = uiState();
+  const pending = state.closedTabs.length ? state.closedTabs[state.closedTabs.length - 1] : null;
+  if (!pending) {
+    hideTabUndo();
+    return;
+  }
+  ui.tabUndo = {
+    tabKey: pending.tabKey,
+    remainingMs: TAB_UNDO_MS,
+    deadline: Date.now() + TAB_UNDO_MS,
+    hovered: false,
+    focused: false,
+  };
+  startTabUndoTimer();
+  paint();
+}
+
+function syncTabUndoPause() {
+  if (!ui.tabUndo) return;
+  const paused = ui.tabUndo.hovered || ui.tabUndo.focused;
+  if (paused) {
+    if (ui.tabUndoTimer !== null) {
+      ui.tabUndo.remainingMs = Math.max(0, ui.tabUndo.deadline - Date.now());
+      clearTabUndoTimer();
+    }
+  } else if (ui.tabUndoTimer === null) {
+    startTabUndoTimer();
+  }
+}
+
+function setTabUndoHover(value) {
+  if (!ui.tabUndo) return;
+  ui.tabUndo.hovered = Boolean(value);
+  syncTabUndoPause();
+}
+
+function setTabUndoFocus(value) {
+  if (!ui.tabUndo) return;
+  ui.tabUndo.focused = Boolean(value);
+  syncTabUndoPause();
+}
+
+async function undoLatestClosedTab() {
+  const state = uiState();
+  const entry = state.closedTabs.pop();
+  if (!entry) {
+    hideTabUndo();
+    return;
+  }
+  if (state.tabs.some((tab) => tab.key === entry.tabKey)) {
+    hideTabUndo();
+    return;
+  }
+  if (state.tabs.length >= MAX_OPEN_TABS) {
+    state.closedTabs.push(entry);
+    setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+    paint();
+    return;
+  }
+  const restoredTab = entry.tab && typeof entry.tab === 'object' ? { ...entry.tab } : null;
+  if (!restoredTab) {
+    hideTabUndo();
+    return;
+  }
+  /* b-1362：撤销关闭时若会话仍 live，直接绑定同 sessionId 重开 SSE（不新建会话）；
+   * 已非 live 则恢复引用/草稿并提示；草稿标签直接恢复，不发请求。 */
+  let live = false;
+  let sessionGone = false;
+  if (restoredTab.sessionId) {
+    live = await fetchSessionLive(restoredTab.sessionId);
+    if (state.tabs.some((tab) => tab.key === entry.tabKey)) {
+      hideTabUndo();
+      return;
+    }
+    if (state.tabs.length >= MAX_OPEN_TABS) {
+      state.closedTabs.push(entry);
+      setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+      paint();
+      return;
+    }
+    if (live) {
+      restoredTab.restored = true;
+      restoredTab.live = true;
+      restoredTab.status = 'inactive';
+      restoredTab.draft = false;
+      forgetBackgroundSession(restoredTab.sessionId);
+    } else {
+      sessionGone = true;
+      restoredTab.restored = true;
+      restoredTab.live = false;
+      restoredTab.status = 'restored';
+      restoredTab.draft = false;
+      forgetBackgroundSession(restoredTab.sessionId);
+    }
+  } else {
+    restoredTab.draft = true;
+    restoredTab.restored = false;
+    restoredTab.live = false;
+    restoredTab.status = 'idle';
+  }
+  const at = Math.max(0, Math.min(Number(entry.index) || 0, state.tabs.length));
+  state.tabs.splice(at, 0, restoredTab);
+  let becameActive = false;
+  if (!state.activeTabKey || !state.tabs.some((tab) => tab.key === state.activeTabKey)) {
+    state.activeTabKey = restoredTab.key;
+    restoreTabRecord(restoredTab);
+    becameActive = true;
+  }
+  syncExpandedTitleIds();
+  hideTabUndo();
+  if (becameActive) ensureActiveStream();
+  if (sessionGone) {
+    setNotice('会话已不在后台运行，已恢复标签引用。', false);
+    paint();
+  }
+  schedulePersist();
 }
 
 async function closeSessionTab(key) {
@@ -775,16 +1526,15 @@ async function closeSessionTab(key) {
   const index = state.tabs.findIndex((item) => item.key === key);
   if (index < 0) return;
   const record = state.tabs[index];
+  const wasOnlyTab = state.tabs.length === 1;
   if (key === state.activeTabKey) {
+    record.sessionId = state.sessionId || record.sessionId || '';
+    record.snapshot = snapshotActiveState();
     const sid = state.sessionId || record.sessionId || '';
+    pushClosedTab(record, index, wasOnlyTab);
+    /* b-1362：关闭标签只解绑，不 POST session/stop；旧会话留后台并登记 backgroundSessions。 */
+    if (sid) registerBackgroundSession(sid, record, 'closed');
     closeEventStream();
-    if (sid) {
-      state.stopping = true;
-      paint();
-      await postSessionStop(sid);
-      state.stopping = false;
-      state.busy = false;
-    }
     state.tabs.splice(index, 1);
     const next = state.tabs[Math.min(index, state.tabs.length - 1)] || null;
     if (next) {
@@ -792,6 +1542,7 @@ async function closeSessionTab(key) {
       restoreTabRecord(next);
       paint();
       autosizeComposer(findTabRoot());
+      focusComposer(findTabRoot());
       ensureActiveStream();
     } else {
       state.activeTabKey = '';
@@ -801,66 +1552,318 @@ async function closeSessionTab(key) {
       state.noticeError = false;
       paint();
       autosizeComposer(findTabRoot());
+      focusComposer(findTabRoot());
     }
+    syncExpandedTitleIds();
+    showTabUndo();
+    schedulePersist();
     return;
   }
-  const sid = record.sessionId || (record.snapshot && record.snapshot.sessionId) || '';
+  pushClosedTab(record, index, wasOnlyTab);
+  const sid = tabSessionId(record);
   state.tabs.splice(index, 1);
-  if (sid) await postSessionStop(sid);
+  if (sid) registerBackgroundSession(sid, record, 'closed');
+  syncExpandedTitleIds();
+  showTabUndo();
+  paint();
+  focusComposer(findTabRoot());
+  schedulePersist();
+}
+
+function beginTabRename(tabKey) {
+  const state = uiState();
+  if (!state.tabs.some((tab) => tab.key === tabKey)) return;
+  state.renamingTabKey = tabKey;
+  paint();
+  const root = findTabRoot();
+  if (root && typeof root.querySelector === 'function') {
+    const input = root.querySelector(`[data-ap-tab-label-input="${tabKey}"]`);
+    if (input && typeof input.focus === 'function') input.focus();
+    if (input && typeof input.select === 'function') input.select();
+  }
+}
+
+function commitTabRename(tabKey, value) {
+  const state = uiState();
+  const tab = state.tabs.find((item) => item.key === tabKey);
+  if (!tab) {
+    state.renamingTabKey = '';
+    paint();
+    return;
+  }
+  tab.label = normalizeTabLabel(value);
+  if (state.renamingTabKey === tabKey) state.renamingTabKey = '';
+  paint();
+  schedulePersist();
+}
+
+function cancelTabRename() {
+  ui.renamingTabKey = '';
   paint();
 }
 
-function stopInactiveTabSessions() {
+function toggleTabExpanded(tabKey) {
   const state = uiState();
-  const ids = [];
-  state.tabs.forEach((tab) => {
-    if (tab.key === state.activeTabKey) return;
-    const sid = tab.sessionId || (tab.snapshot && tab.snapshot.sessionId) || '';
-    if (sid) ids.push(sid);
-    tab.sessionId = '';
-    tab.status = 'stopped';
-    if (tab.snapshot) {
-      tab.snapshot.sessionId = '';
-      tab.snapshot.status = 'stopped';
-    }
-  });
-  ids.forEach((sid) => { postSessionStop(sid); });
+  const tab = state.tabs.find((item) => item.key === tabKey);
+  if (!tab) return;
+  tab.expandedTitle = tab.expandedTitle === false;
+  syncExpandedTitleIds();
+  paint();
+  schedulePersist();
+}
+
+export function moveTab(tabKey, beforeKey) {
+  const state = uiState();
+  const from = state.tabs.findIndex((tab) => tab.key === tabKey);
+  if (from < 0) return false;
+  if (beforeKey === tabKey) return false;
+  const item = state.tabs[from];
+  const rest = state.tabs.filter((_, index) => index !== from);
+  let insertAt = -1;
+  if (beforeKey) insertAt = rest.findIndex((tab) => tab.key === beforeKey);
+  if (insertAt < 0) insertAt = rest.length;
+  rest.splice(insertAt, 0, item);
+  state.tabs = rest;
+  paint();
+  schedulePersist();
+  return true;
+}
+
+function paintTabUndo(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const toast = root.querySelector('[data-ap-tab-undo]');
+  if (!toast) return;
+  const pending = ui.closedTabs.length ? ui.closedTabs[ui.closedTabs.length - 1] : null;
+  const show = Boolean(ui.tabUndo && pending && pending.tabKey === ui.tabUndo.tabKey);
+  toast.hidden = !show;
+  const textEl = root.querySelector('[data-ap-tab-undo-text]');
+  if (textEl) {
+    textEl.textContent = show
+      ? `已关闭标签「${pending.label || pending.title || '新会话'}」`
+      : '';
+  }
 }
 
 function paintTabs(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const box = root.querySelector('[data-ap-tabs]');
+  const visible = isTabBarVisible();
   if (!box) return;
   const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if ('hidden' in box) box.hidden = !visible;
   if (!doc) return;
   const sig = JSON.stringify([
     ui.activeTabKey,
-    ui.tabs.map((tab) => [tab.key, tab.title, tab.status, tab.sessionId ? 1 : 0, tab.provider]),
+    visible,
+    ui.renamingTabKey,
+    ui.showTabNumbers ? 1 : 0,
+    ui.tabs.map((tab, index) => [
+      tab.key, tab.title, tab.label || '', tab.status, tab.sessionId ? 1 : 0,
+      tab.provider, tab.draft ? 1 : 0, tab.expandedTitle !== false ? 1 : 0, index,
+    ]),
   ]);
   if (box.__apTabsSig === sig) return;
   box.__apTabsSig = sig;
   clearNode(box);
-  ui.tabs.forEach((tab) => {
+  ui.tabs.forEach((tab, index) => {
     const active = tab.key === ui.activeTabKey;
     const running = tab.status === 'running' || tab.status === 'starting';
-    const wrap = makeNode(doc, 'div', `agent-panel-chat-tab${active ? ' on' : ''}${running ? ' running' : ''}`);
+    const expanded = tab.expandedTitle !== false;
+    const label = tab.label || null;
+    const title = tab.title || '新会话';
+    const wrap = makeNode(
+      doc,
+      'div',
+      `agent-panel-chat-tab${active ? ' on' : ''}${running ? ' running' : ''}${tab.draft ? ' draft' : ''}`,
+    );
+    wrap.dataset.apTabWrap = tab.key;
+    if (ui.renamingTabKey === tab.key) {
+      const input = makeNode(doc, 'input', 'agent-panel-chat-tab-label-input');
+      input.type = 'text';
+      input.value = label || '';
+      input.placeholder = title;
+      input.dataset.apTabLabelInput = tab.key;
+      if (typeof input.setAttribute === 'function') {
+        input.setAttribute('aria-label', '重命名标签页');
+        input.setAttribute('title', '重命名标签页（Enter 提交，Escape 取消）');
+        input.setAttribute('maxlength', String(TAB_LABEL_MAX_LENGTH));
+      }
+      if (typeof input.addEventListener === 'function') {
+        input.addEventListener('keydown', (event) => {
+          if (!event || event.isComposing) return;
+          if (event.key === 'Enter') {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            commitTabRename(tab.key, input.value);
+          } else if (event.key === 'Escape') {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            cancelTabRename();
+          }
+        });
+        input.addEventListener('blur', () => {
+          if (ui.renamingTabKey === tab.key) commitTabRename(tab.key, input.value);
+        });
+      }
+      wrap.appendChild(input);
+      const closeBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-x', '×');
+      closeBtn.type = 'button';
+      closeBtn.dataset.apTabClose = tab.key;
+      closeBtn.title = '关闭标签';
+      closeBtn.setAttribute('aria-label', `关闭标签 ${label || title}`);
+      wrap.appendChild(closeBtn);
+      box.appendChild(wrap);
+      return;
+    }
     const mainBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-btn');
     mainBtn.type = 'button';
     mainBtn.dataset.apTab = tab.key;
     mainBtn.setAttribute('role', 'tab');
     mainBtn.setAttribute('aria-selected', active ? 'true' : 'false');
-    mainBtn.title = tab.title || '新会话';
+    mainBtn.setAttribute('draggable', 'true');
+    mainBtn.setAttribute('data-title-expanded', expanded ? 'true' : 'false');
+    mainBtn.title = label ? `${label}（${title}）` : title;
+    mainBtn.setAttribute('aria-label', `标签 ${index + 1}：${label || title}`);
     mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-dot'));
-    mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-title', tab.title || '新会话'));
+    if (ui.showTabNumbers) {
+      mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-num', `#${index + 1}`));
+    }
+    const badgeText = expanded ? (label || truncateExpandedTitle(title)) : String(index + 1);
+    mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-title', badgeText));
     const closeBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-x', '×');
     closeBtn.type = 'button';
     closeBtn.dataset.apTabClose = tab.key;
-    closeBtn.title = '关闭标签（停止并清理该会话）';
-    closeBtn.setAttribute('aria-label', `关闭标签 ${tab.title || '新会话'}`);
+    closeBtn.title = '关闭标签';
+    closeBtn.setAttribute('aria-label', `关闭标签 ${label || title}`);
     wrap.appendChild(mainBtn);
     wrap.appendChild(closeBtn);
     box.appendChild(wrap);
   });
+}
+
+/** b-1383：标签右键菜单四项（与 Claudian 一一对应：Rename tab… / Show number #N / Move left / Close tab）。
+ * 首标签 Move left 禁用；仅 1 个标签时 Close tab 置灰禁用（中键关闭同规则；× 按钮保留既有可关闭唯一标签 + 撤销栈）。 */
+function tabMenuItemsFor(index, total) {
+  return [
+    { action: 'rename', label: '重命名标签…' },
+    { action: 'toggle-number', label: `显示编号 #${index + 1}`, checked: Boolean(ui.showTabNumbers) },
+    { action: 'move-left', label: '左移', disabled: index <= 0 },
+    { action: 'close', label: '关闭标签', disabled: Number(total) <= 1 },
+  ];
+}
+
+function paintTabMenu(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const box = root.querySelector('[data-ap-tab-menu]');
+  if (!box) return;
+  const menu = ui.tabMenu;
+  const key = menu && menu.key ? String(menu.key) : '';
+  const index = key ? ui.tabs.findIndex((tab) => tab.key === key) : -1;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!menu || index < 0 || !doc) {
+    box.hidden = true;
+    box.__apTabMenuSig = '';
+    if (doc) clearNode(box);
+    return;
+  }
+  const items = tabMenuItemsFor(index, ui.tabs.length);
+  const sig = JSON.stringify([key, index, items]);
+  if (box.__apTabMenuSig !== sig) {
+    box.__apTabMenuSig = sig;
+    clearNode(box);
+    items.forEach((item) => {
+      const btn = makeNode(doc, 'button', 'agent-panel-tab-menu-item');
+      btn.type = 'button';
+      btn.dataset.apTabMenuItem = item.action;
+      btn.dataset.apTabMenuKey = key;
+      btn.setAttribute('role', 'menuitem');
+      if (item.disabled) {
+        btn.disabled = true;
+        btn.setAttribute('aria-disabled', 'true');
+      }
+      if (item.checked !== undefined) btn.setAttribute('aria-checked', item.checked ? 'true' : 'false');
+      const check = makeNode(doc, 'span', 'agent-panel-tab-menu-check', item.checked ? '✓' : '');
+      if (!item.checked) check.setAttribute('aria-hidden', 'true');
+      btn.appendChild(check);
+      btn.appendChild(makeNode(doc, 'span', 'agent-panel-tab-menu-label', item.label));
+      box.appendChild(btn);
+    });
+  }
+  box.hidden = false;
+  let vw = 1024;
+  let vh = 768;
+  if (typeof window !== 'undefined' && window) {
+    const w = Number(window.innerWidth);
+    const h = Number(window.innerHeight);
+    if (Number.isFinite(w) && w > 0) vw = w;
+    if (Number.isFinite(h) && h > 0) vh = h;
+  }
+  const mw = Number(box.offsetWidth) > 0 ? Number(box.offsetWidth) : 168;
+  const mh = Number(box.offsetHeight) > 0 ? Number(box.offsetHeight) : (items.length * 28 + 8);
+  let x = Number(menu.x) || 0;
+  let y = Number(menu.y) || 0;
+  x = Math.max(4, Math.min(x, Math.max(4, vw - mw - 4)));
+  y = Math.max(4, Math.min(y, Math.max(4, vh - mh - 4)));
+  if (box.style) {
+    box.style.left = `${x}px`;
+    box.style.top = `${y}px`;
+  }
+}
+
+function openTabMenu(key, x, y, trigger) {
+  if (!key || !ui.tabs.some((tab) => tab.key === key)) return;
+  ui.tabMenu = { key, x: Number(x) || 0, y: Number(y) || 0, trigger: trigger || null };
+  paint();
+  const root = findTabRoot();
+  const box = root && typeof root.querySelector === 'function' ? root.querySelector('[data-ap-tab-menu]') : null;
+  if (box && Array.isArray(box.children)) {
+    const first = box.children.find((node) => node && !node.disabled);
+    if (first && typeof first.focus === 'function') {
+      try { first.focus(); } catch (_) { /* ignore */ }
+    }
+  }
+}
+
+function closeTabMenu(options = {}) {
+  if (!ui.tabMenu) return false;
+  const trigger = ui.tabMenu.trigger;
+  ui.tabMenu = null;
+  paint();
+  if (options.restoreFocus && trigger && typeof trigger.focus === 'function') {
+    try { trigger.focus(); } catch (_) { /* ignore */ }
+  }
+  return true;
+}
+
+function handleTabMenuAction(action) {
+  const menu = ui.tabMenu;
+  if (!menu) return;
+  const key = String(menu.key || '');
+  ui.tabMenu = null;
+  if (action === 'rename') {
+    beginTabRename(key);
+    return;
+  }
+  if (action === 'toggle-number') {
+    ui.showTabNumbers = !ui.showTabNumbers;
+    paint();
+    schedulePersist();
+    return;
+  }
+  if (action === 'move-left') {
+    const index = ui.tabs.findIndex((tab) => tab.key === key);
+    if (index > 0) {
+      moveTab(key, ui.tabs[index - 1].key);
+      return;
+    }
+    paint();
+    return;
+  }
+  if (action === 'close') {
+    closeSessionTab(key);
+    return;
+  }
+  paint();
 }
 
 function paintPermissionList(root, provider, selection) {
@@ -1017,16 +2020,17 @@ function selectModelValue(value) {
   if (selection.model === nextModel) {
     ui.modelPopOpen = false;
     paint();
+    focusPopoverTrigger(findTabRoot(), 'model');
     return;
   }
   const cfg = providerSettingsOf(currentSettings(), provider);
   const effortMap = cfg.effortByModel && typeof cfg.effortByModel === 'object' ? cfg.effortByModel : {};
   const prev = { model: selection.model, effort: selection.effort };
-  const nextEffort = nextModel ? String(effortMap[nextModel] || '') : '';
+  const nextEffort = provider === 'hermes' ? '' : (nextModel ? String(effortMap[nextModel] || '') : '');
   const patch = { model: nextModel };
   const rollback = { model: prev.model, effort: prev.effort };
   selection.model = nextModel;
-  if (nextEffort !== prev.effort) {
+  if (provider !== 'hermes' && nextEffort !== prev.effort) {
     selection.effort = nextEffort;
     patch.effort = nextEffort;
   }
@@ -1035,10 +2039,12 @@ function selectModelValue(value) {
   ui.effortPreview = null;
   applyLivePatch(patch, rollback);
   paint();
+  focusPopoverTrigger(findTabRoot(), 'model');
 }
 
 function selectEffortValue(value) {
   const provider = ui.provider;
+  if (provider === 'hermes') return;
   const selection = selectionFor(provider);
   const nextEffort = String(value || '');
   if (selection.effort === nextEffort) {
@@ -1062,6 +2068,7 @@ function selectPermissionValue(value) {
   if (prev === value) {
     ui.modePopOpen = false;
     paint();
+    focusPopoverTrigger(findTabRoot(), 'mode');
     return;
   }
   selection.permissionMode = value;
@@ -1069,6 +2076,7 @@ function selectPermissionValue(value) {
   ui.touched[provider] = true;
   applyLivePatch({ permissionMode: value }, { permissionMode: prev });
   paint();
+  focusPopoverTrigger(findTabRoot(), 'mode');
 }
 
 function cyclePermissionMode() {
@@ -1237,48 +2245,64 @@ function paintLinkedContextChip(root) {
     ? String(snapshot.view.id || '') : String((snapshot && snapshot.activeView) || '');
   const hasMainTab = snapshotHasMainTab(snapshot);
   const baseHidden = !project || viewId === 'welcome' || viewId === 'empty' || !hasMainTab;
-  const mode = ui.linkedContextMode;
-  const context = ui.linkedContext && typeof ui.linkedContext === 'object' ? ui.linkedContext : null;
-  let hidden = baseHidden;
+  const paused = Boolean(ui.linkedContextPaused);
+  const live = snapshot ? clampLinkedContext(deriveLinkedContext(snapshot)) : null;
+  const context = live || (ui.linkedContext && typeof ui.linkedContext === 'object' ? ui.linkedContext : null);
+  let hidden = false;
   let summaryText = '';
+  let fullText = '';
   let badgeText = '';
-  let showClear = false;
-  if (mode === 'locked') {
-    if (!context) {
-      hidden = true;
-    } else {
-      summaryText = `界面上下文（已锁定）：${linkedContextSummary(context)}`;
-      badgeText = '已锁定';
-    }
-  } else if (mode === 'explicit') {
-    if (!baseHidden) {
-      summaryText = '未关联界面上下文';
-      badgeText = '已取消自动关联';
-    }
+  let showPause = false;
+  let showResume = false;
+  if (baseHidden) {
+    hidden = true;
+  } else if (paused) {
+    summaryText = context
+      ? `界面上下文（已暂停）：${linkedContextChipSummary(context)}`
+      : '界面上下文（已暂停）';
+    fullText = context
+      ? `界面上下文（已暂停）：${linkedContextSummary(context)}`
+      : '界面上下文（已暂停）';
+    badgeText = '已暂停';
+    showResume = true;
   } else if (context) {
-    summaryText = `界面上下文：${linkedContextSummary(context)}`;
-    badgeText = '自动关联';
-    showClear = true;
+    summaryText = `界面上下文：${linkedContextChipSummary(context)}`;
+    fullText = `界面上下文：${linkedContextSummary(context)}`;
+    showPause = true;
   } else {
     hidden = true;
   }
-  const sig = JSON.stringify([hidden, summaryText, badgeText, showClear, mode]);
+  const mode = paused ? 'paused' : 'live';
+  const titleText = fullText ? (paused ? `${fullText}（已暂停）` : fullText) : '';
+  const sig = JSON.stringify([hidden, summaryText, titleText, badgeText, showPause, showResume, mode]);
   if (chip.__apChipSig === sig) return;
   chip.__apChipSig = sig;
   chip.hidden = hidden;
   chip.dataset.apMode = mode;
-  chip.dataset.apState = context ? 'linked' : 'empty';
+  chip.dataset.apState = paused ? 'paused' : (context ? 'linked' : 'empty');
+  if (typeof chip.setAttribute === 'function') chip.setAttribute('title', titleText);
   if (!doc) return;
   clearNode(chip);
   if (hidden) return;
-  chip.appendChild(makeNode(doc, 'span', 'agent-panel-chip-text', summaryText));
+  const textNode = makeNode(doc, 'span', 'agent-panel-chip-text', summaryText);
+  if (titleText) textNode.setAttribute('title', titleText);
+  chip.appendChild(textNode);
   if (badgeText) chip.appendChild(makeNode(doc, 'span', 'agent-panel-badge agent-panel-chip-badge', badgeText));
-  if (showClear) {
-    const clearBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-chip-clear', '×');
-    clearBtn.type = 'button';
-    clearBtn.dataset.apChipClear = '';
-    clearBtn.setAttribute('aria-label', '取消自动关联上下文');
-    chip.appendChild(clearBtn);
+  if (showPause) {
+    const pauseBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-chip-clear', '×');
+    pauseBtn.type = 'button';
+    pauseBtn.dataset.apChipClear = '';
+    pauseBtn.setAttribute('aria-label', '本会话暂停附带界面上下文');
+    pauseBtn.setAttribute('title', '本会话暂停附带界面上下文');
+    chip.appendChild(pauseBtn);
+  }
+  if (showResume) {
+    const resumeBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-chip-clear', '恢复');
+    resumeBtn.type = 'button';
+    resumeBtn.dataset.apChipResume = '';
+    resumeBtn.setAttribute('aria-label', '恢复附带界面上下文');
+    resumeBtn.setAttribute('title', '恢复附带界面上下文');
+    chip.appendChild(resumeBtn);
   }
 }
 
@@ -1502,7 +2526,7 @@ function contextMetricInfo() {
   if (ui.contextLoading) {
     return { state: 'loading', metricText: '—', ringPct: null, message: '正在读取上下文用量…', dialogTitle: '上下文用量读取中' };
   }
-  return { state: 'empty', metricText: '—', ringPct: null, message: '点击「刷新」读取上下文用量（summary / full）。', dialogTitle: '上下文用量' };
+    return { state: 'empty', metricText: '—', ringPct: null, message: '点击「刷新」读取上下文用量（摘要 / 完整）。', dialogTitle: '上下文用量' };
 }
 
 function paintContextPanel(root) {
@@ -1612,24 +2636,23 @@ function loadContextForSession(detail) {
   refreshContext(detail || ui.contextDetail || 'summary');
 }
 
-function paintHistoryBar(root) {
-  if (!root || typeof root.querySelector !== 'function') return;
-  const button = root.querySelector('[data-ap-action="history-earlier"]');
-  const statusEl = root.querySelector('[data-ap-history-status]');
-  const hasSession = Boolean(ui.sessionId);
-  if (button) {
-    button.disabled = !hasSession || ui.historyLoading || ui.historyExhausted;
+function applyHistoryPage(state, data) {
+  const events = Array.isArray(data.events) ? data.events : [];
+  const added = prependHistoryEvents(state.turn, events);
+  let nextBefore = data.nextBefore == null ? null : data.nextBefore;
+  state.historyExhausted = data.hasMore === false;
+  if (nextBefore === null && data.hasMore === true && events.length) {
+    const minSeq = Math.min(...events.map((item) => (
+      item && Number.isInteger(item.seq) ? item.seq : Number.MAX_SAFE_INTEGER
+    )));
+    if (Number.isFinite(minSeq) && minSeq < Number.MAX_SAFE_INTEGER) nextBefore = minSeq;
   }
-  if (statusEl) {
-    let text = ui.historyStatus || '';
-    if (ui.historyLoading) text = '正在加载更早历史…';
-    else if (!hasSession) text = '';
-    else if (!text) text = '可加载更早历史（GET history 分页）';
-    statusEl.textContent = text;
-  }
+  state.historyNextBefore = nextBefore;
+  return { events, added };
 }
 
-async function loadEarlierHistory() {
+/* b-1383：去掉更早历史按钮后，保留分页加载能力供对话目录定位 / 测试直接调用（不挂任何按钮）。 */
+export async function loadEarlierHistory() {
   const state = uiState();
   if (!state.sessionId || state.historyLoading) return;
   const sid = state.sessionId;
@@ -1643,20 +2666,7 @@ async function loadEarlierHistory() {
     const body = await hostApi(url);
     if (state.sessionId !== sid) return;
     const data = (body && body.data) || {};
-    const events = Array.isArray(data.events) ? data.events : [];
-    const added = prependHistoryEvents(state.turn, events);
-    state.historyNextBefore = data.nextBefore == null ? null : data.nextBefore;
-    state.historyExhausted = data.hasMore === false;
-    if (events.length) {
-      const minSeq = Math.min(...events.map((item) => (
-        item && Number.isInteger(item.seq) ? item.seq : Number.MAX_SAFE_INTEGER
-      )));
-      if (Number.isFinite(minSeq) && minSeq < Number.MAX_SAFE_INTEGER) {
-        if (state.historyNextBefore === null && data.hasMore === true) {
-          state.historyNextBefore = minSeq;
-        }
-      }
-    }
+    const { events, added } = applyHistoryPage(state, data);
     if (added) {
       state.historyStatus = `已加载 ${added} 条更早事件${state.historyExhausted ? '（已到最早）' : ''}`;
     } else if (state.historyExhausted) {
@@ -1676,6 +2686,276 @@ async function loadEarlierHistory() {
   }
 }
 
+/* ---------------- b-1348：Conversation directory 悬浮导航组 + 对话目录 ---------------- */
+
+function updateNavVisibility(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const eventsBox = root.querySelector('[data-ap-events]');
+  const nav = root.querySelector('[data-ap-nav]');
+  if (!nav) return;
+  const scrollHeight = eventsBox ? Number(eventsBox.scrollHeight || 0) : 0;
+  const clientHeight = eventsBox ? Number(eventsBox.clientHeight || 0) : 0;
+  const visible = Boolean(eventsBox) && scrollHeight > clientHeight + 50;
+  if (nav.classList && typeof nav.classList.toggle === 'function') {
+    nav.classList.toggle('visible', visible);
+  } else {
+    nav.className = visible ? 'agent-panel-nav-sidebar visible' : 'agent-panel-nav-sidebar';
+  }
+}
+
+function paintNavSidebar(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const state = uiState();
+  updateNavVisibility(root);
+  const tocBtn = root.querySelector('[data-ap-action="nav-toc"]');
+  if (tocBtn) tocBtn.setAttribute('aria-expanded', state.navTocOpen ? 'true' : 'false');
+  const tocPopover = root.querySelector('[data-ap-toc-popover]');
+  if (tocPopover) tocPopover.hidden = !state.navTocOpen;
+  if (!state.navTocOpen) return;
+  const listEl = root.querySelector('[data-ap-toc-list]');
+  const statusEl = root.querySelector('[data-ap-toc-status]');
+  if (statusEl) {
+    statusEl.textContent = state.directoryMessage
+      || (state.directoryLoading ? '正在读取对话目录…' : '');
+  }
+  if (!listEl) return;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc) return;
+  const entries = Array.isArray(state.directoryEntries) ? state.directoryEntries : [];
+  const sig = JSON.stringify([
+    state.directoryLoading,
+    state.directoryMessage,
+    entries.map((entry) => [entry.seq, entry.title, entry.loaded, entry.key]),
+  ]);
+  if (listEl.__apTocSig === sig) return;
+  listEl.__apTocSig = sig;
+  clearNode(listEl);
+  if (!entries.length) {
+    listEl.appendChild(makeNode(
+      doc,
+      'div',
+      'agent-panel-nav-toc-empty',
+      state.directoryLoading ? '正在读取对话目录…' : '此对话中暂无用户提示词',
+    ));
+    return;
+  }
+  entries.forEach((entry, index) => {
+    const btn = makeNode(doc, 'button', 'agent-panel-nav-toc-item', `${index + 1}. ${entry.title}`);
+    btn.type = 'button';
+    btn.title = entry.title;
+    // b-1351：点击委托用 [data-ap-toc-item] 匹配，渲染必须输出该属性（DOMStringMap 同步到 attribute）
+    btn.dataset.apTocItem = '1';
+    if (typeof btn.setAttribute === 'function') btn.setAttribute('data-ap-toc-item', '1');
+    if (entry.seq !== null && entry.seq !== undefined) btn.dataset.apTocSeq = String(entry.seq);
+    if (entry.key) btn.dataset.apTocKey = String(entry.key);
+    listEl.appendChild(btn);
+  });
+}
+
+function collectLoadedDirectoryEntries() {
+  const state = uiState();
+  return buildConversationDirectory(state.turn ? state.turn.items : [], []);
+}
+
+async function toggleDirectory() {
+  const state = uiState();
+  if (state.navTocOpen) {
+    state.navTocOpen = false;
+    state.directoryMessage = '';
+    paint();
+    return;
+  }
+  state.navTocOpen = true;
+  state.directoryMessage = '';
+  state.directoryEntries = collectLoadedDirectoryEntries();
+  const sid = state.sessionId;
+  if (!sid) {
+    paint();
+    return;
+  }
+  state.directoryLoading = true;
+  paint();
+  try {
+    const body = await hostApi(`${BASE}/history-directory?sessionId=${encodeURIComponent(sid)}`);
+    if (state.sessionId !== sid) return;
+    const data = (body && body.data) || {};
+    const remote = Array.isArray(data.entries) ? data.entries : [];
+    state.directoryEntries = buildConversationDirectory(state.turn ? state.turn.items : [], remote);
+  } catch (error) {
+    if (state.sessionId !== sid) return;
+    state.directoryMessage = `读取对话目录失败：${formatError(error)}（仅显示已加载消息）`;
+  } finally {
+    if (state.sessionId === sid) {
+      state.directoryLoading = false;
+      paint();
+    }
+  }
+}
+
+async function loadHistoryUntilSeq(targetSeq) {
+  const state = uiState();
+  const sid = state.sessionId;
+  if (!sid) return null;
+  const findTarget = () => (state.turn.items || [])
+    .find((item) => item && item.kind === 'user' && item.seq === targetSeq) || null;
+  let guard = 0;
+  while (state.sessionId === sid && guard < 60) {
+    guard += 1;
+    const hit = findTarget();
+    if (hit) return hit;
+    // b-1351：目标落在双侧窗口裁剪的中间省略段内——不按 before 向后翻旧页，而是定向抓回该段（before=target+1）
+    if (findOmittedGap(state.turn, targetSeq)) {
+      let body0;
+      try {
+        body0 = await hostApi(`${BASE}/history?sessionId=${encodeURIComponent(sid)}&limit=200&before=${encodeURIComponent(String(targetSeq + 1))}`);
+      } catch (error) {
+        if (state.sessionId === sid) {
+          state.directoryMessage = `加载历史失败：${formatError(error)}`;
+        }
+        return null;
+      }
+      if (state.sessionId !== sid) return null;
+      const data0 = (body0 && body0.data) || {};
+      const events0 = Array.isArray(data0.events) ? data0.events : [];
+      const restored = restoreOmittedHistory(state.turn, events0, targetSeq);
+      const item0 = findTarget();
+      if (item0) {
+        state.historyStatus = `已加载历史（目标 seq=${targetSeq}）`;
+        paint();
+        return item0;
+      }
+      if (!restored) break;
+      paint();
+      continue;
+    }
+    const loadedSeqs = (state.turn.items || [])
+      .filter((item) => item && item.kind === 'user' && Number.isInteger(item.seq))
+      .map((item) => item.seq);
+    const minLoaded = loadedSeqs.length ? Math.min(...loadedSeqs) : null;
+    // 目标早于当前最早可见项（例如恢复定位时窗口前端被裁剪）：即使曾标记已到最早也要从当前最早项重翻
+    if (minLoaded !== null && targetSeq < minLoaded) {
+      state.historyExhausted = false;
+      state.historyNextBefore = minLoaded;
+    }
+    if (state.historyExhausted) return null;
+    const before = state.historyNextBefore || (state.turn && state.turn.firstSeq) || null;
+    let url = `${BASE}/history?sessionId=${encodeURIComponent(sid)}&limit=200`;
+    if (before !== null && before !== undefined) url += `&before=${encodeURIComponent(String(before))}`;
+    let body;
+    try {
+      body = await hostApi(url);
+    } catch (error) {
+      if (state.sessionId === sid) {
+        state.directoryMessage = `加载历史失败：${formatError(error)}`;
+      }
+      return null;
+    }
+    if (state.sessionId !== sid) return null;
+    const data = (body && body.data) || {};
+    const events = Array.isArray(data.events) ? data.events : [];
+    const page = applyHistoryPage(state, data);
+    if (!events.length) state.historyExhausted = true;
+    const item = findTarget();
+    if (item) {
+      state.historyStatus = `已加载历史（目标 seq=${targetSeq}）`;
+      paint();
+      return item;
+    }
+    paint();
+    if (!events.length || data.hasMore === false) {
+      state.historyExhausted = true;
+      return null;
+    }
+    if (page.added === 0 && state.historyNextBefore === before) return null;
+  }
+  return null;
+}
+
+async function revealDirectoryEntry(seq, key) {
+  const state = uiState();
+  state.navTocOpen = false;
+  state.directoryMessage = '';
+  const numericSeq = Number.isInteger(seq) ? seq : null;
+  let item = null;
+  if (numericSeq !== null) {
+    item = (state.turn.items || []).find((it) => it && it.kind === 'user' && it.seq === numericSeq) || null;
+  }
+  if (!item && key) {
+    item = (state.turn.items || []).find((it) => it && it.key === key) || null;
+  }
+  if (!item && numericSeq !== null) {
+    state.directoryMessage = '正在加载历史…';
+    paint();
+    item = await loadHistoryUntilSeq(numericSeq);
+    if (!item) {
+      let message = (state.directoryMessage && state.directoryMessage !== '正在加载历史…')
+        ? state.directoryMessage
+        : '';
+      if (!message) {
+        const seqs = (state.turn.items || [])
+          .filter((it) => it && it.kind === 'user' && Number.isInteger(it.seq))
+          .map((it) => it.seq);
+        const minSeq = seqs.length ? Math.min(...seqs) : null;
+        const maxSeq = seqs.length ? Math.max(...seqs) : null;
+        if (minSeq !== null && maxSeq !== null && numericSeq >= minSeq && numericSeq <= maxSeq) {
+          // 位于已加载范围内部却缺失：属于折叠/省略段，不应误报 2000 条/2MB 截断
+          message = '未找到该消息（该段历史可能已被折叠，请重新打开对话目录）';
+        } else if (minSeq !== null && numericSeq < minSeq) {
+          message = '未找到该消息（可能早于保留上限 2000 条 / 2MB，已被截断）';
+        } else {
+          message = '未找到该消息';
+        }
+      }
+      state.historyStatus = message;
+      setNotice(message, true);
+      paint();
+      return;
+    }
+  }
+  paint();
+  const root = findTabRoot();
+  const eventsBox = root ? root.querySelector('[data-ap-events]') : null;
+  if (!eventsBox) return;
+  const keyToFind = (item && item.key) || key || '';
+  const safeKey = String(keyToFind).replace(/["\\]/g, '\\$&');
+  const node = keyToFind && typeof eventsBox.querySelector === 'function'
+    ? eventsBox.querySelector(`[data-ap-item="${safeKey}"]`)
+    : null;
+  if (!node) {
+    setNotice('未找到目标消息节点。', true);
+    return;
+  }
+  const top = typeof node.offsetTop === 'number' ? Math.max(node.offsetTop - 10, 0) : 0;
+  if (typeof eventsBox.scrollTo === 'function') eventsBox.scrollTo({ top, behavior: 'smooth' });
+  else if (typeof eventsBox.scrollTop === 'number') eventsBox.scrollTop = top;
+}
+
+function scrollEventsToEdge(direction) {
+  const root = findTabRoot();
+  const eventsBox = root ? root.querySelector('[data-ap-events]') : null;
+  if (!eventsBox) return;
+  const height = Number(eventsBox.scrollHeight || 0);
+  const scrollToTop = (top) => {
+    if (typeof eventsBox.scrollTo === 'function') eventsBox.scrollTo({ top, behavior: 'smooth' });
+    else if (typeof eventsBox.scrollTop === 'number') eventsBox.scrollTop = top;
+  };
+  if (direction === 'prev' || direction === 'next') {
+    const scrollTop = Number(eventsBox.scrollTop || 0);
+    const threshold = 30;
+    const nodes = typeof eventsBox.querySelectorAll === 'function'
+      ? Array.from(eventsBox.querySelectorAll('.agent-panel-msg-user'))
+      : [];
+    const candidates = nodes.filter((node) => node && typeof node.offsetTop === 'number');
+    const target = direction === 'prev'
+      ? candidates.slice().reverse().find((node) => node.offsetTop < scrollTop - threshold)
+      : candidates.find((node) => node.offsetTop > scrollTop + threshold);
+    if (target) scrollToTop(Math.max(target.offsetTop - 10, 0));
+    else scrollToTop(direction === 'prev' ? 0 : height);
+    return;
+  }
+  scrollToTop(direction === 'top' ? 0 : height);
+}
+
 function upsertSessionRecord(record) {
   if (!record || typeof record !== 'object' || !record.id) return;
   if (!ui.stateData || typeof ui.stateData !== 'object') ui.stateData = { sessions: [] };
@@ -1685,56 +2965,727 @@ function upsertSessionRecord(record) {
   ui.stateData.sessions = list;
 }
 
+/* ---------------- b-1358：历史管理（项目分组 / 搜索 / 行操作） ---------------- */
+
+export function sessionProjectLabel(record) {
+  const raw = record && typeof record === 'object' ? String(record.project || '').trim() : '';
+  if (raw) return raw;
+  const cwd = record && typeof record === 'object' ? String(record.cwd || '').trim() : '';
+  if (!cwd) return '全局 Agent';
+  const cleaned = cwd.replace(/[\\/]+$/, '');
+  if (/^[A-Za-z]:$/.test(cleaned)) return cwd;
+  const parts = cleaned.split(/[\\/]/);
+  const name = parts[parts.length - 1] || '';
+  return name || cwd || '全局 Agent';
+}
+
+export function groupSessionsByProject(sessions) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const groups = new Map();
+  list.forEach((record) => {
+    if (!record || typeof record !== 'object') return;
+    const sid = String(record.id || record.sessionId || '');
+    if (!sid) return;
+    const project = sessionProjectLabel(record);
+    if (!groups.has(project)) groups.set(project, { project, sessions: [], updatedAt: 0 });
+    const group = groups.get(project);
+    group.sessions.push(record);
+    const ts = Number(record.updatedAt) || 0;
+    if (ts > group.updatedAt) group.updatedAt = ts;
+  });
+  const out = Array.from(groups.values());
+  out.forEach((group) => {
+    group.sessions.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+  });
+  out.sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+    if (a.project < b.project) return -1;
+    if (a.project > b.project) return 1;
+    return 0;
+  });
+  return out;
+}
+
+function makeTextNode(doc, text) {
+  if (doc && typeof doc.createTextNode === 'function') return doc.createTextNode(String(text));
+  return makeNode(doc, 'span', '', text);
+}
+
+function appendHighlightedText(doc, parent, text, terms) {
+  const source = String(text == null ? '' : text);
+  if (!source) return;
+  const list = (Array.isArray(terms) ? terms : [])
+    .map((term) => String(term || '').toLowerCase())
+    .filter(Boolean);
+  if (!list.length) {
+    parent.appendChild(makeTextNode(doc, source));
+    return;
+  }
+  const lower = source.toLowerCase();
+  let cursor = 0;
+  while (cursor < source.length) {
+    let bestIndex = -1;
+    let bestLen = 0;
+    for (const term of list) {
+      const idx = lower.indexOf(term, cursor);
+      if (idx < 0) continue;
+      if (bestIndex < 0 || idx < bestIndex || (idx === bestIndex && term.length > bestLen)) {
+        bestIndex = idx;
+        bestLen = term.length;
+      }
+    }
+    if (bestIndex < 0) {
+      parent.appendChild(makeTextNode(doc, source.slice(cursor)));
+      break;
+    }
+    if (bestIndex > cursor) {
+      parent.appendChild(makeTextNode(doc, source.slice(cursor, bestIndex)));
+    }
+    parent.appendChild(makeNode(
+      doc,
+      'mark',
+      'agent-panel-session-hit-mark',
+      source.slice(bestIndex, bestIndex + bestLen),
+    ));
+    cursor = bestIndex + bestLen;
+  }
+}
+
+function findSessionRecord(sid) {
+  const id = String(sid || '');
+  if (!id) return null;
+  const sessions = ui.stateData && Array.isArray(ui.stateData.sessions) ? ui.stateData.sessions : [];
+  const found = sessions.find((item) => item && item.id === id);
+  if (found) return found;
+  const results = Array.isArray(ui.sessionSearchResults) ? ui.sessionSearchResults : [];
+  return results.find((item) => item && String(item.sessionId || item.id || '') === id) || null;
+}
+
+function cancelSessionSearchRequest() {
+  const state = ui;
+  if (state.sessionSearchTimer !== null && state.sessionSearchTimer !== undefined) {
+    try { clearTimeout(state.sessionSearchTimer); } catch (_) { /* ignore */ }
+    state.sessionSearchTimer = null;
+  }
+  if (state.sessionSearchAbort) {
+    try { state.sessionSearchAbort.abort(); } catch (_) { /* ignore */ }
+    state.sessionSearchAbort = null;
+  }
+}
+
+function resetSessionSearchState() {
+  const state = ui;
+  state.sessionSearchSeq += 1;
+  cancelSessionSearchRequest();
+  state.sessionSearchResults = [];
+  state.sessionSearchMeta = null;
+  state.sessionSearchLoading = false;
+  state.sessionSearchError = '';
+  state.sessionSearchVersion += 1;
+}
+
+async function performSessionSearch() {
+  const state = ui;
+  const q = String(state.sessionSearchQuery || '').trim();
+  const seq = ++state.sessionSearchSeq;
+  cancelSessionSearchRequest();
+  if (!q) {
+    state.sessionSearchResults = [];
+    state.sessionSearchMeta = null;
+    state.sessionSearchLoading = false;
+    state.sessionSearchError = '';
+    state.sessionSearchVersion += 1;
+    paint();
+    return;
+  }
+  const scope = state.sessionListScope || 'active';
+  const archivedParam = scope === 'archived' ? '1' : (scope === 'pinned' ? 'all' : '0');
+  const url = `${BASE}/session-search?q=${encodeURIComponent(q)}&archived=${archivedParam}&scope=all&limit=20`;
+  let controller = null;
+  if (typeof AbortController === 'function') {
+    try {
+      controller = new AbortController();
+      state.sessionSearchAbort = controller;
+    } catch (_) {
+      controller = null;
+    }
+  }
+  state.sessionSearchLoading = true;
+  state.sessionSearchError = '';
+  state.sessionSearchVersion += 1;
+  paint();
+  try {
+    const options = { method: 'GET' };
+    if (controller) options.signal = controller.signal;
+    const body = await hostApi(url, options);
+    if (seq !== state.sessionSearchSeq) return;
+    const data = (body && body.data) || {};
+    state.sessionSearchResults = Array.isArray(data.results) ? data.results : [];
+    state.sessionSearchMeta = data;
+    state.sessionSearchLoading = false;
+    state.sessionSearchError = '';
+    state.sessionSearchAbort = null;
+    state.sessionSearchVersion += 1;
+    paint();
+  } catch (error) {
+    if (seq !== state.sessionSearchSeq) return;
+    if (error && (error.name === 'AbortError' || /abort/i.test(String(error.message || '')))) return;
+    state.sessionSearchLoading = false;
+    state.sessionSearchResults = [];
+    state.sessionSearchMeta = null;
+    state.sessionSearchError = `搜索会话失败：${formatError(error)}`;
+    state.sessionSearchAbort = null;
+    state.sessionSearchVersion += 1;
+    paint();
+  }
+}
+
+function handleSessionSearchInput(value, options = {}) {
+  const state = uiState();
+  const next = String(value == null ? '' : value);
+  state.sessionSearchQuery = next;
+  if (state.sessionSearchTimer !== null && state.sessionSearchTimer !== undefined) {
+    try { clearTimeout(state.sessionSearchTimer); } catch (_) { /* ignore */ }
+    state.sessionSearchTimer = null;
+  }
+  if (!next.trim()) {
+    resetSessionSearchState();
+    paint();
+    return;
+  }
+  if (options.immediate) {
+    performSessionSearch();
+    return;
+  }
+  state.sessionSearchTimer = setTimeout(() => {
+    state.sessionSearchTimer = null;
+    performSessionSearch();
+  }, SESSION_SEARCH_DEBOUNCE_MS);
+}
+
+function clearSessionSearch() {
+  const state = uiState();
+  state.sessionSearchQuery = '';
+  resetSessionSearchState();
+  const root = findTabRoot();
+  const input = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-session-search]')
+    : null;
+  if (input && typeof input === 'object' && 'value' in input) input.value = '';
+  paint();
+}
+
+function setSessionListScope(scope) {
+  const next = String(scope || '');
+  if (!['active', 'archived', 'pinned'].includes(next)) return;
+  const state = uiState();
+  state.sessionListScope = next;
+  if (String(state.sessionSearchQuery || '').trim()) {
+    performSessionSearch();
+  } else {
+    state.sessionSearchVersion += 1;
+    paint();
+  }
+}
+
+function updateLocalSessionMeta(sid, patch) {
+  const state = uiState();
+  const sessions = state.stateData && Array.isArray(state.stateData.sessions)
+    ? state.stateData.sessions : [];
+  sessions.forEach((record) => {
+    if (record && record.id === sid) Object.assign(record, patch);
+  });
+  const results = Array.isArray(state.sessionSearchResults) ? state.sessionSearchResults : [];
+  results.forEach((record) => {
+    if (record && String(record.sessionId || record.id || '') === sid) Object.assign(record, patch);
+  });
+  if (state.session && state.session.id === sid) Object.assign(state.session, patch);
+  state.sessionSearchVersion += 1;
+}
+
+async function postSessionMeta(sid, patch) {
+  const response = await hostApi(`${BASE}/session/meta`, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ sessionId: sid, ...patch }),
+  });
+  const data = (response && response.data) || {};
+  const session = data.session && typeof data.session === 'object' ? data.session : null;
+  const keys = Array.isArray(data.updated) && data.updated.length
+    ? data.updated
+    : Object.keys(patch || {});
+  const applied = {};
+  keys.forEach((key) => {
+    if (session && Object.prototype.hasOwnProperty.call(session, key)) {
+      applied[key] = session[key];
+    } else if (Object.prototype.hasOwnProperty.call(patch || {}, key)) {
+      applied[key] = patch[key];
+    }
+  });
+  return applied;
+}
+
+async function sessionMetaAction(sid, patch, dialogErrorEl) {
+  const state = uiState();
+  if (!sid || state.sessionActionBusy) return false;
+  state.sessionActionBusy = true;
+  paint();
+  try {
+    const applied = await postSessionMeta(sid, patch);
+    state.sessionActionBusy = false;
+    updateLocalSessionMeta(sid, applied);
+    setNotice('', false);
+    paint();
+    return true;
+  } catch (error) {
+    state.sessionActionBusy = false;
+    const message = `更新会话失败：${formatError(error)}`;
+    if (dialogErrorEl) {
+      dialogErrorEl.textContent = message;
+      dialogErrorEl.hidden = false;
+      if (typeof dialogErrorEl.setAttribute === 'function') {
+        dialogErrorEl.setAttribute('role', 'alert');
+      }
+    }
+    setNotice(message, true);
+    paint();
+    return false;
+  }
+}
+
+function sessionDialogNode(selector) {
+  if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return null;
+  const root = findTabRoot();
+  return root && typeof root.querySelector === 'function' ? root.querySelector(selector) : null;
+}
+
+function openSessionMetaDialog(sid) {
+  const state = uiState();
+  if (!sid || state.sessionActionBusy) return;
+  const record = findSessionRecord(sid);
+  if (!record) {
+    setNotice('未找到该会话记录。', true);
+    paint();
+    return;
+  }
+  state.sessionMetaTargetId = sid;
+  state.sessionMetaError = '';
+  const root = findTabRoot();
+  const input = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-session-meta-title]')
+    : null;
+  if (input) {
+    input.value = String(record.title || sid);
+    if (typeof input.focus === 'function') {
+      try { input.focus(); } catch (_) { /* ignore */ }
+    }
+  }
+  const errorEl = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-session-meta-error]')
+    : null;
+  if (errorEl) {
+    errorEl.textContent = '';
+    errorEl.hidden = true;
+  }
+  const panel = sessionDialogNode('[data-ap-session-meta-dialog]');
+  if (panel) openContextDialogNode(panel);
+}
+
+function closeSessionMetaDialog() {
+  const state = uiState();
+  state.sessionMetaTargetId = '';
+  state.sessionMetaError = '';
+  const panel = sessionDialogNode('[data-ap-session-meta-dialog]');
+  if (panel && panel.open) closeContextDialogNode(panel);
+}
+
+async function saveSessionRename() {
+  const state = uiState();
+  const sid = String(state.sessionMetaTargetId || '');
+  if (!sid || state.sessionActionBusy) return;
+  const root = findTabRoot();
+  const input = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-session-meta-title]')
+    : null;
+  const errorEl = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-session-meta-error]')
+    : null;
+  const rawTitle = input ? String(input.value == null ? '' : input.value) : '';
+  const title = rawTitle.trim();
+  const showError = (message) => {
+    if (errorEl) {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+      if (typeof errorEl.setAttribute === 'function') errorEl.setAttribute('role', 'alert');
+    }
+    setNotice(message, true);
+    paint();
+  };
+  if (!title) {
+    showError('标题不能为空');
+    return;
+  }
+  if (Array.from(title).length > SESSION_TITLE_MAX_LENGTH) {
+    showError('标题过长（上限 200 字符）');
+    return;
+  }
+  const ok = await sessionMetaAction(sid, { title }, errorEl);
+  if (ok) {
+    state.sessionMetaTargetId = '';
+    state.sessionMetaError = '';
+    const panel = sessionDialogNode('[data-ap-session-meta-dialog]');
+    if (panel && panel.open) closeContextDialogNode(panel);
+    paint();
+  }
+}
+
+function openSessionDeleteDialog(sid) {
+  const state = uiState();
+  if (!sid || state.sessionActionBusy) return;
+  const record = findSessionRecord(sid);
+  if (!record) {
+    setNotice('未找到该会话记录。', true);
+    paint();
+    return;
+  }
+  if (record.live === true) {
+    setNotice('会话正在运行，请先停止会话', true);
+    paint();
+    return;
+  }
+  state.sessionDeleteTargetId = sid;
+  const root = findTabRoot();
+  const textEl = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-session-delete-text]')
+    : null;
+  if (textEl) {
+    const title = String(record.title || sid);
+    textEl.textContent = `删除会话“${title}”？会话记录与历史消息将一并删除，无法恢复。`;
+  }
+  const panel = sessionDialogNode('[data-ap-session-delete-confirm]');
+  if (panel) openContextDialogNode(panel);
+}
+
+function closeSessionDeleteDialog() {
+  const state = uiState();
+  state.sessionDeleteTargetId = '';
+  const panel = sessionDialogNode('[data-ap-session-delete-confirm]');
+  if (panel && panel.open) closeContextDialogNode(panel);
+}
+
+function removeLocalSession(sid) {
+  const state = uiState();
+  if (state.stateData && Array.isArray(state.stateData.sessions)) {
+    state.stateData.sessions = state.stateData.sessions.filter((item) => !item || item.id !== sid);
+  }
+  if (Array.isArray(state.sessionSearchResults)) {
+    state.sessionSearchResults = state.sessionSearchResults.filter(
+      (item) => !item || String(item.sessionId || item.id || '') !== sid,
+    );
+  }
+  state.sessionSearchVersion += 1;
+}
+
+async function confirmSessionDelete() {
+  const state = uiState();
+  const sid = String(state.sessionDeleteTargetId || '');
+  if (!sid || state.sessionActionBusy) return;
+  state.sessionActionBusy = true;
+  paint();
+  try {
+    await hostApi(`${BASE}/session/delete`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sessionId: sid }),
+    });
+    state.sessionActionBusy = false;
+    state.sessionDeleteTargetId = '';
+    removeLocalSession(sid);
+    const panel = sessionDialogNode('[data-ap-session-delete-confirm]');
+    if (panel && panel.open) closeContextDialogNode(panel);
+    setNotice('', false);
+    paint();
+    if (String(state.sessionSearchQuery || '').trim()) {
+      performSessionSearch();
+    }
+  } catch (error) {
+    state.sessionActionBusy = false;
+    state.sessionDeleteTargetId = '';
+    const panel = sessionDialogNode('[data-ap-session-delete-confirm]');
+    if (panel && panel.open) closeContextDialogNode(panel);
+    setNotice(`删除会话失败：${formatError(error)}`, true);
+    paint();
+  }
+}
+
+function buildSessionRow(doc, rawRecord, searchMode) {
+  const record = rawRecord && typeof rawRecord === 'object' ? rawRecord : {};
+  const sid = String(record.id || record.sessionId || '');
+  const live = record.live === true;
+  const background = live && record.background === true;
+  const archived = record.archived === true;
+  const isPinned = record.isPinned === true;
+  const row = makeNode(doc, 'div', 'agent-panel-session-row');
+  row.dataset.apSessionId = sid;
+  const main = makeNode(doc, 'div', 'agent-panel-session-main');
+  const titleText = String(record.title || sid);
+  const titleEl = makeNode(doc, 'div', 'agent-panel-session-title');
+  if (searchMode && record.titleMatched) {
+    const searchTerms = (ui.sessionSearchMeta && Array.isArray(ui.sessionSearchMeta.terms))
+      ? ui.sessionSearchMeta.terms : [];
+    appendHighlightedText(doc, titleEl, titleText, searchTerms);
+  } else {
+    titleEl.textContent = titleText;
+  }
+  main.appendChild(titleEl);
+  const metaBits = [];
+  const provider = String(record.provider || '');
+  if (provider) metaBits.push(provider);
+  if (record.status) metaBits.push(String(record.status));
+  if (live) metaBits.push(background ? '后台运行中' : '运行中');
+  const project = sessionProjectLabel(record);
+  if (project) metaBits.push(project);
+  if (archived) metaBits.push('已归档');
+  if (isPinned) metaBits.push('已置顶');
+  if (searchMode) {
+    const matchCount = Number(record.matchCount) || 0;
+    if (matchCount > 0) metaBits.push(`匹配 ${matchCount} 处`);
+    else if (record.metadataOnly || record.metadataMatched) metaBits.push('标题/元数据匹配');
+  } else {
+    metaBits.push(`历史 ${Number.isFinite(Number(record.historyCount)) ? Number(record.historyCount) : 0} 条`);
+  }
+  if (record.linkedContext) metaBits.push('最近界面上下文');
+  if (record.contextInjected) metaBits.push('上下文已注入');
+  main.appendChild(makeNode(doc, 'div', 'agent-panel-meta', metaBits.filter(Boolean).join(' · ')));
+  if (searchMode && Array.isArray(record.hits) && record.hits.length) {
+    const fallbackTerms = (ui.sessionSearchMeta && Array.isArray(ui.sessionSearchMeta.terms))
+      ? ui.sessionSearchMeta.terms : [];
+    record.hits.forEach((hit) => {
+      if (!hit || typeof hit !== 'object') return;
+      const hitEl = makeNode(doc, 'div', 'agent-panel-session-hit');
+      hitEl.dataset.apSessionHit = `${sid}:${hit.seq}`;
+      hitEl.setAttribute('data-ap-session-hit', `${sid}:${hit.seq}`);
+      if (hit.kind) hitEl.dataset.apSessionHitKind = String(hit.kind);
+      const terms = Array.isArray(hit.matchedTerms) && hit.matchedTerms.length
+        ? hit.matchedTerms : fallbackTerms;
+      appendHighlightedText(doc, hitEl, String(hit.excerpt || ''), terms);
+      main.appendChild(hitEl);
+    });
+  }
+  if (searchMode && record.hitTruncated) {
+    main.appendChild(makeNode(doc, 'div', 'agent-panel-meta', '仅显示最新 5 处匹配'));
+  }
+  row.appendChild(main);
+
+  const actions = makeNode(doc, 'div', 'agent-panel-session-actions');
+  actions.dataset.apSessionMeta = sid;
+  actions.setAttribute('data-ap-session-meta', sid);
+  if (live) {
+    const stopBtn = makeNode(
+      doc,
+      'button',
+      'agent-panel-btn agent-panel-btn-small',
+      background ? '停止后台会话' : '停止',
+    );
+    stopBtn.type = 'button';
+    stopBtn.dataset.apSessionStop = sid;
+    stopBtn.title = background ? '停止后台会话' : '停止会话';
+    stopBtn.setAttribute('aria-label', `${background ? '停止后台会话' : '停止会话'} ${titleText}`);
+    if (ui.stopping) stopBtn.disabled = true;
+    actions.appendChild(stopBtn);
+  }
+  const resumeBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '恢复');
+  resumeBtn.type = 'button';
+  resumeBtn.dataset.apSessionResume = sid;
+  if (sid === ui.sessionId) {
+    resumeBtn.textContent = '当前';
+    resumeBtn.disabled = true;
+  } else if (ui.starting || ui.stopping) {
+    resumeBtn.disabled = true;
+  }
+  actions.appendChild(resumeBtn);
+
+  const renameBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '重命名');
+  renameBtn.type = 'button';
+  renameBtn.dataset.apSessionRename = sid;
+  renameBtn.title = '重命名';
+  if (ui.sessionActionBusy) renameBtn.disabled = true;
+  actions.appendChild(renameBtn);
+
+  const archiveBtn = makeNode(
+    doc,
+    'button',
+    'agent-panel-btn agent-panel-btn-small',
+    archived ? '恢复' : '归档',
+  );
+  archiveBtn.type = 'button';
+  archiveBtn.dataset.apSessionArchive = sid;
+  archiveBtn.dataset.apSessionArchived = archived ? '1' : '0';
+  archiveBtn.title = archived ? '取消归档' : '归档';
+  if (ui.sessionActionBusy) archiveBtn.disabled = true;
+  actions.appendChild(archiveBtn);
+
+  const pinBtn = makeNode(
+    doc,
+    'button',
+    'agent-panel-btn agent-panel-btn-small',
+    isPinned ? '取消置顶' : '置顶',
+  );
+  pinBtn.type = 'button';
+  pinBtn.dataset.apSessionPin = sid;
+  pinBtn.dataset.apSessionPinned = isPinned ? '1' : '0';
+  pinBtn.title = isPinned ? '取消置顶' : '置顶';
+  if (ui.sessionActionBusy) pinBtn.disabled = true;
+  actions.appendChild(pinBtn);
+
+  const deleteBtn = makeNode(
+    doc,
+    'button',
+    'agent-panel-btn agent-panel-btn-small agent-panel-session-delete-btn',
+    '删除',
+  );
+  deleteBtn.type = 'button';
+  deleteBtn.dataset.apSessionDelete = sid;
+  if (live) {
+    deleteBtn.disabled = true;
+    deleteBtn.title = '会话正在运行，请先停止会话';
+    deleteBtn.setAttribute('aria-label', `无法删除 ${titleText}：会话正在运行，请先停止会话`);
+  } else {
+    deleteBtn.title = '删除会话';
+    deleteBtn.setAttribute('aria-label', `删除会话 ${titleText}`);
+    if (ui.sessionActionBusy) deleteBtn.disabled = true;
+  }
+  actions.appendChild(deleteBtn);
+  row.appendChild(actions);
+  return row;
+}
+
 function paintSessions(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
   const listEl = root.querySelector('[data-ap-sessions-list]');
   const countEl = root.querySelector('[data-ap-session-count]');
-  const sessions = ui.stateData && Array.isArray(ui.stateData.sessions)
+  const allSessions = ui.stateData && Array.isArray(ui.stateData.sessions)
     ? ui.stateData.sessions : [];
-  if (countEl) countEl.textContent = String(sessions.length);
+  const searchActive = Boolean(String(ui.sessionSearchQuery || '').trim());
+  const scope = ['active', 'archived', 'pinned'].includes(ui.sessionListScope)
+    ? ui.sessionListScope : 'active';
+
+  const filterBtns = typeof root.querySelectorAll === 'function'
+    ? root.querySelectorAll('[data-ap-session-filter]') : [];
+  if (filterBtns && filterBtns.length) {
+    Array.from(filterBtns).forEach((btn) => {
+      const value = String((btn.dataset && btn.dataset.apSessionFilter) || '');
+      const on = value === scope;
+      if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (btn.classList && typeof btn.classList.toggle === 'function') btn.classList.toggle('active', on);
+    });
+  }
+  const groupBtn = root.querySelector('[data-ap-session-group-toggle]');
+  if (groupBtn && typeof groupBtn.setAttribute === 'function') {
+    groupBtn.setAttribute('aria-pressed', ui.sessionGroupByProject ? 'true' : 'false');
+    if (groupBtn.classList && typeof groupBtn.classList.toggle === 'function') {
+      groupBtn.classList.toggle('active', Boolean(ui.sessionGroupByProject));
+    }
+  }
+  const searchInput = root.querySelector('[data-ap-session-search]');
+  if (searchInput && typeof searchInput.setAttribute === 'function') {
+    const placeholder = scope === 'archived' ? '搜索已归档会话' : '搜索会话';
+    searchInput.setAttribute('placeholder', placeholder);
+    if ('placeholder' in searchInput) searchInput.placeholder = placeholder;
+  }
+
+  let displayed = [];
+  let searchMeta = null;
+  if (searchActive) {
+    const results = Array.isArray(ui.sessionSearchResults) ? ui.sessionSearchResults : [];
+    displayed = scope === 'pinned'
+      ? results.filter((item) => item && item.isPinned === true)
+      : results.slice();
+    searchMeta = ui.sessionSearchMeta;
+  } else {
+    displayed = allSessions.filter((record) => {
+      if (!record || typeof record !== 'object' || !record.id) return false;
+      const archived = record.archived === true;
+      const pinned = record.isPinned === true;
+      if (scope === 'archived') return archived;
+      if (scope === 'pinned') return pinned;
+      return !archived;
+    });
+  }
+  if (countEl) countEl.textContent = String(displayed.length);
   if (!listEl || !doc) return;
   const sig = JSON.stringify([
-    ui.sessionId, ui.starting, ui.stopping, sessions.map((item) => item && [
-      item.id, item.title, item.provider, item.status, item.historyCount, item.updatedAt,
+    ui.sessionId, ui.starting, ui.stopping, ui.sseTabKey, ui.tabs.map((tab) => [tab.key, tab.sessionId || '']),
+    ui.sessionSearchQuery.trim(), ui.sessionSearchVersion, ui.sessionSearchLoading, ui.sessionSearchError,
+    scope, ui.sessionGroupByProject ? 1 : 0, ui.sessionActionBusy ? 1 : 0,
+    searchActive ? displayed.length : 0,
+    searchMeta && searchMeta.scanned && searchMeta.scanned.truncated ? 1 : 0,
+    displayed.map((item) => item && [
+      item.id || item.sessionId, item.title, item.provider, item.status, item.historyCount, item.updatedAt,
+      item.live ? 1 : 0, item.background ? 1 : 0, item.archived ? 1 : 0, item.isPinned ? 1 : 0,
+      item.project || '', item.matchCount || 0, item.hitTruncated ? 1 : 0,
+      item.metadataOnly ? 1 : 0, item.metadataMatched ? 1 : 0, item.titleMatched ? 1 : 0,
+      (item.matchedIn || []).join(','),
+      (item.hits || []).map((hit) => [hit.seq, hit.endSeq, hit.excerpt, (hit.matchedTerms || []).join(',')]),
       item.linkedContext ? 1 : 0, item.contextInjected ? 1 : 0,
     ]),
   ]);
   if (listEl.__apSessionsSig === sig) return;
   listEl.__apSessionsSig = sig;
   clearNode(listEl);
-  if (!sessions.length) {
+  if (searchActive) {
+    if (ui.sessionSearchLoading) {
+      listEl.appendChild(makeNode(doc, 'div', 'agent-panel-empty', '搜索中…'));
+      return;
+    }
+    if (ui.sessionSearchError) {
+      const err = makeNode(
+        doc,
+        'div',
+        'agent-panel-error agent-panel-session-search-error',
+        ui.sessionSearchError,
+      );
+      err.setAttribute('role', 'alert');
+      listEl.appendChild(err);
+      return;
+    }
+    if (searchMeta && searchMeta.scanned && searchMeta.scanned.truncated) {
+      listEl.appendChild(makeNode(
+        doc,
+        'div',
+        'agent-panel-meta agent-panel-session-truncated',
+        '结果可能不完整（仅扫描最近 100 个会话 / 32MB）',
+      ));
+    }
+    if (!displayed.length) {
+      listEl.appendChild(makeNode(doc, 'div', 'agent-panel-empty', '没有匹配的会话'));
+      return;
+    }
+  } else if (!displayed.length) {
     listEl.appendChild(makeNode(doc, 'div', 'agent-panel-empty', '暂无历史会话。'));
     return;
   }
-  sessions.forEach((record) => {
-    if (!record || typeof record !== 'object' || !record.id) return;
-    const sid = String(record.id);
-    const row = makeNode(doc, 'div', 'agent-panel-session-row');
-    row.dataset.apSessionId = sid;
-    const main = makeNode(doc, 'div', 'agent-panel-session-main');
-    const title = String(record.title || sid);
-    main.appendChild(makeNode(doc, 'div', 'agent-panel-session-title', title));
-    const metaBits = [
-      String(record.provider || ''),
-      String(record.status || ''),
-      `历史 ${Number.isFinite(Number(record.historyCount)) ? Number(record.historyCount) : 0} 条`,
-    ];
-    if (record.linkedContext) metaBits.push('已冻结上下文');
-    if (record.contextInjected) metaBits.push('上下文已注入');
-    main.appendChild(makeNode(doc, 'div', 'agent-panel-meta', metaBits.filter(Boolean).join(' · ')));
-    row.appendChild(main);
-    const resumeBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '恢复');
-    resumeBtn.type = 'button';
-    resumeBtn.dataset.apSessionResume = sid;
-    if (sid === ui.sessionId) {
-      resumeBtn.textContent = '当前';
-      resumeBtn.disabled = true;
-    } else if (ui.starting || ui.stopping) {
-      resumeBtn.disabled = true;
-    }
-    row.appendChild(resumeBtn);
-    listEl.appendChild(row);
+
+  if (ui.sessionGroupByProject) {
+    groupSessionsByProject(displayed).forEach((group) => {
+      const header = makeNode(
+        doc,
+        'div',
+        'agent-panel-session-group-title',
+        `${group.project}（${group.sessions.length}）`,
+      );
+      header.dataset.apSessionGroup = group.project;
+      header.setAttribute('data-ap-session-group', group.project);
+      listEl.appendChild(header);
+      group.sessions.forEach((record) => {
+        listEl.appendChild(buildSessionRow(doc, record, searchActive));
+      });
+    });
+    return;
+  }
+  displayed.forEach((record) => {
+    listEl.appendChild(buildSessionRow(doc, record, searchActive));
   });
 }
 
@@ -1756,15 +3707,98 @@ async function resumeSession(sessionId) {
     return;
   }
   const existing = state.tabs.find((tab) => tab.key !== state.activeTabKey
-    && (tab.sessionId === sid || (tab.snapshot && tab.snapshot.sessionId === sid)));
+    && tabSessionId(tab) === sid);
   if (existing) {
     switchSessionTab(existing.key);
     return;
   }
+  const provider = PROVIDERS.includes(record.provider) ? record.provider : state.provider;
+  const backgroundEntry = state.backgroundSessions && state.backgroundSessions[sid];
+  const live = record.live === true || (Boolean(backgroundEntry) && await fetchSessionLive(sid));
+  if (live) {
+    /* b-1362：后台 live 会话重开——绑定同 sessionId 重开 SSE，不 POST session/start 也不停止当前会话。 */
+    const activeTab = state.tabs.find((item) => item.key === state.activeTabKey) || null;
+    let tab = null;
+    let reusedActive = false;
+    if (activeTab && activeTab.draft && !activeTab.sessionId && !activeTab.snapshot) {
+      tab = activeTab;
+      reusedActive = true;
+    } else {
+      const closedIndex = state.closedTabs.findIndex((entry) => entry && entry.sessionId === sid && entry.tab);
+      if (closedIndex >= 0) {
+        const entry = state.closedTabs.splice(closedIndex, 1)[0];
+        tab = { ...entry.tab };
+      } else {
+        if (state.tabs.length >= MAX_OPEN_TABS) {
+          setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+          paint();
+          return;
+        }
+        tab = createTabRecord(provider, String(record.title || '恢复的会话'));
+      }
+      if (activeTab) stashActiveTabSnapshot();
+    }
+    /* b-1371 F1：切换 live 历史会话前先关闭旧 SSE（含旧 sseTabKey/重连定时器），
+     * 否则单活动 SSE 语义下 ensureActiveStream 会因 ui.sse 非空跳过新 sessionId 的开流。 */
+    closeEventStream();
+    tab.provider = provider;
+    tab.title = tab.title || String(record.title || '恢复的会话');
+    tab.sessionId = sid;
+    tab.draft = false;
+    tab.restored = true;
+    tab.live = true;
+    tab.status = 'inactive';
+    if (!reusedActive && !state.tabs.includes(tab)) state.tabs.push(tab);
+    state.activeTabKey = tab.key;
+    state.historyDrawerOpen = false;
+    state.modePopOpen = false;
+    state.modelPopOpen = false;
+    state.provider = provider;
+    const selection = selectionFor(provider);
+    if (record.model) selection.model = String(record.model);
+    if (record.effort) selection.effort = String(record.effort);
+    if (record.permissionMode) selection.permissionMode = String(record.permissionMode);
+    state.touched[provider] = true;
+    if (tab.snapshot && typeof tab.snapshot === 'object') {
+      applyTabSnapshot(tab.snapshot);
+      state.sessionId = sid;
+      state.provider = provider;
+    } else {
+      clearActiveForTab();
+      state.sessionId = sid;
+      state.provider = provider;
+      state.session = null;
+      state.models = Array.isArray(record.models) ? record.models.slice() : [];
+      state.status = 'inactive';
+      resetTurnState(state.turn);
+      resetLinkedContextPaused();
+    }
+    if (!state.sessionId) state.sessionId = sid;
+    if (!state.status || state.status === 'stopped' || state.status === 'restored') state.status = 'inactive';
+    tab.restored = true;
+    tab.live = true;
+    tab.status = 'inactive';
+    state.starting = false;
+    state.stopping = false;
+    state.busy = false;
+    state.sending = false;
+    state.interrupting = false;
+    forgetBackgroundSession(sid);
+    record.live = true;
+    record.background = false;
+    paint();
+    autosizeComposer(findTabRoot());
+    ensureActiveStream();
+    schedulePersist();
+    return;
+  }
   const oldSid = state.sessionId;
   closeEventStream();
-  if (oldSid) await postSessionStop(oldSid);
-  closeEventStream();
+  if (oldSid) {
+    await postSessionStop(oldSid);
+    forgetBackgroundSession(oldSid);
+  }
+  forgetBackgroundSession(sid);
   const current = state.tabs.find((item) => item.key === state.activeTabKey);
   if (current) {
     current.snapshot = snapshotActiveState();
@@ -1777,7 +3811,6 @@ async function resumeSession(sessionId) {
   }
   clearSessionScopedState();
   resetTurnState(state.turn);
-  const provider = PROVIDERS.includes(record.provider) ? record.provider : state.provider;
   state.provider = provider;
   const selection = selectionFor(provider);
   if (record.model) selection.model = String(record.model);
@@ -1804,21 +3837,570 @@ async function resumeSession(sessionId) {
   });
 }
 
+function formatAttachmentSize(size) {
+  const n = Number(size);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** b-1380：输入区底部发送/停止按钮互斥显隐与禁用态；b-1383：上传在途禁用发送。 */
+function paintComposerActions(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const sendBtn = root.querySelector('[data-ap-action="send"]');
+  const stopBtn = root.querySelector('[data-ap-action="stop"]');
+  const input = root.querySelector('[data-ap-input]');
+  const showStop = Boolean(ui.starting) || sessionRunning();
+  const text = input ? String(input.value || '') : '';
+  if (sendBtn) {
+    sendBtn.hidden = showStop;
+    sendBtn.disabled = !text.trim() || Boolean(ui.sending) || Number(ui.uploadingAttachments) > 0;
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !showStop;
+    stopBtn.disabled = Boolean(ui.stopping) || Boolean(ui.interrupting);
+  }
+}
+
+function attachmentDimsText(item) {
+  const w = Number(item && item.width);
+  const h = Number(item && item.height);
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return `${Math.round(w)}×${Math.round(h)}`;
+  return '';
+}
+
+/** b-1383：输入框内顶部附件 chips（横向滚动；无附件时整行 hidden）。
+ * 图片 chip = 缩略图（本地 data URL 即时显示）+ 文件名 + W×H（可读尺寸时才显示）+ 移除 X，左键可点开预览；
+ * 非图片 chip = 名称 + 大小 + 移除 X（左键无预览动作）。 */
+function paintAttachments(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const box = root.querySelector('[data-ap-attachments]');
+  if (!box) return;
+  const list = Array.isArray(ui.attachments) ? ui.attachments : [];
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc) {
+    box.hidden = !list.length;
+    return;
+  }
+  clearNode(box);
+  box.hidden = !list.length;
+  list.forEach((item) => {
+    const id = String(item.id || '');
+    const name = String(item.name || '附件');
+    const image = isImageAttachment(item);
+    const chip = makeNode(doc, 'span', `agent-panel-attachment-chip${image ? ' agent-panel-attachment-chip-image' : ''}`);
+    chip.dataset.apAttachment = id;
+    chip.setAttribute('title', image
+      ? `${name}${attachmentDimsText(item) ? `（${attachmentDimsText(item)}）` : ''}`
+      : `${name}（${formatAttachmentSize(item.size)}）`);
+    if (image) {
+      const previewBtn = makeNode(doc, 'button', 'agent-panel-attachment-preview');
+      previewBtn.type = 'button';
+      previewBtn.dataset.apAttachmentPreview = id;
+      previewBtn.dataset.apAttachmentName = name;
+      previewBtn.dataset.apAttachmentMime = String(item.mime || '');
+      previewBtn.setAttribute('aria-label', `预览图片：${name}`);
+      previewBtn.setAttribute('title', `点击预览图片：${name}`);
+      if (item.previewDataUrl) {
+        const thumb = makeNode(doc, 'img', 'agent-panel-attachment-thumb');
+        thumb.src = String(item.previewDataUrl);
+        thumb.alt = `缩略图：${name}`;
+        previewBtn.appendChild(thumb);
+      }
+      previewBtn.appendChild(makeNode(doc, 'span', 'agent-panel-attachment-name', name));
+      const dims = attachmentDimsText(item);
+      if (dims) previewBtn.appendChild(makeNode(doc, 'span', 'agent-panel-attachment-dims', dims));
+      chip.appendChild(previewBtn);
+    } else {
+      chip.appendChild(makeNode(doc, 'span', 'agent-panel-attachment-name', name));
+      chip.appendChild(makeNode(doc, 'span', 'agent-panel-attachment-size', formatAttachmentSize(item.size)));
+    }
+    const remove = makeNode(doc, 'button', 'agent-panel-attachment-remove', '×');
+    remove.type = 'button';
+    remove.dataset.apAttachmentRemove = id;
+    remove.setAttribute('title', '移除附件');
+    remove.setAttribute('aria-label', `移除附件：${name}`);
+    chip.appendChild(remove);
+    box.appendChild(chip);
+  });
+}
+
+/** b-1380：消息区顶部 sticky 单行条（当前回答所属的最近一条 user 消息）。 */
+function paintStickyUser(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const bar = root.querySelector('[data-ap-sticky-user]');
+  if (!bar) return;
+  const items = Array.isArray(ui.turn && ui.turn.items) ? ui.turn.items : [];
+  let text = '';
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item && item.kind === 'user' && String(item.text || '').trim()) {
+      text = String(item.text);
+      break;
+    }
+  }
+  bar.hidden = !text;
+  bar.textContent = text;
+  if (typeof bar.setAttribute === 'function') bar.setAttribute('title', text);
+}
+
+function attachmentAllowedName(name) {
+  const lower = String(name || '').toLowerCase();
+  return ATTACHMENT_ACCEPT.split(',').some((ext) => lower.endsWith(ext));
+}
+
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('当前环境不支持读取文件'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+/* b-1383：读取图片原始尺寸（W×H）；读不到（无 Image / 解码失败 / 非图片）返回 null，chip 不显示尺寸。 */
+function readImageDimensions(dataUrl) {
+  return new Promise((resolve) => {
+    if (typeof Image === 'undefined' || !dataUrl) {
+      resolve(null);
+      return;
+    }
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      resolve(value);
+    };
+    try {
+      const img = new Image();
+      img.onload = () => {
+        const w = Number(img.naturalWidth || img.width) || 0;
+        const h = Number(img.naturalHeight || img.height) || 0;
+        finish(w > 0 && h > 0 ? { width: w, height: h } : null);
+      };
+      img.onerror = () => finish(null);
+      img.src = dataUrl;
+    } catch (_) {
+      finish(null);
+    }
+  });
+}
+
+async function uploadAttachmentFile(entry) {
+  const state = uiState();
+  const src = entry && entry.__apFile ? entry.__apFile : entry;
+  const name = String((entry && entry.name ? entry.name : (src && src.name)) || '');
+  const mime = String((src && src.type) || '');
+  const size = Number((src && src.size) || 0);
+  if (!name) return;
+  if (!attachmentAllowedName(name)) {
+    setNotice(`不支持的附件类型：${name}（仅允许 pdf / txt / md / csv / xlsx / png / jpg / jpeg）`, true);
+    paint();
+    return;
+  }
+  if (size > MAX_ATTACHMENT_BYTES) {
+    setNotice(`附件「${name}」超过 10MB 上限。`, true);
+    paint();
+    return;
+  }
+  if (state.attachments.length + Number(state.uploadingAttachments || 0) >= MAX_ATTACHMENTS_PER_MESSAGE) {
+    setNotice(`单条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件。`, true);
+    paint();
+    return;
+  }
+  state.uploadingAttachments = Number(state.uploadingAttachments || 0) + 1;
+  setNotice('正在上传附件…', false);
+  paint();
+  try {
+    const dataBase64 = await readFileBase64(src);
+    const isImageCandidate = isImageAttachment({ name, mime, kind: /^image\//i.test(mime) ? 'image' : '' });
+    const dataUrl = isImageCandidate ? `data:${mime || 'image/png'};base64,${dataBase64}` : '';
+    let dims = null;
+    if (isImageCandidate) dims = await readImageDimensions(dataUrl);
+    const body = await hostApi(`${BASE}/session/attachments`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ name, mime, dataBase64 }),
+    });
+    const meta = body && body.data && body.data.attachment ? body.data.attachment : null;
+    if (!meta || !meta.id) throw new Error('未返回附件元数据');
+    const normalized = normalizeAttachmentMeta([meta])[0] || meta;
+    if (isImageAttachment(normalized)) {
+      normalized.previewDataUrl = dataUrl || `data:${normalized.mime || mime || 'image/png'};base64,${dataBase64}`;
+      if (dims) {
+        normalized.width = dims.width;
+        normalized.height = dims.height;
+      }
+    }
+    state.attachments.push(normalized);
+    setNotice('', false);
+  } catch (error) {
+    setNotice(`附件上传失败：${formatError(error)}`, true);
+  } finally {
+    state.uploadingAttachments = Math.max(0, Number(state.uploadingAttachments || 0) - 1);
+    paint();
+  }
+}
+
+async function handleAttachmentFiles(files) {
+  const list = Array.isArray(files) ? files : [];
+  for (const entry of list) {
+    const state = uiState();
+    if (state.attachments.length + Number(state.uploadingAttachments || 0) >= MAX_ATTACHMENTS_PER_MESSAGE) {
+      setNotice(`单条消息最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件。`, true);
+      paint();
+      break;
+    }
+    await uploadAttachmentFile(entry);
+  }
+}
+
+function openAttachmentPicker(root) {
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.createElement !== 'function') return;
+  const input = doc.createElement('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.accept = ATTACHMENT_ACCEPT;
+  if (input.style) input.style.display = 'none';
+  if (typeof input.addEventListener === 'function') {
+    input.addEventListener('change', () => {
+      const files = input.files ? Array.from(input.files) : [];
+      if (input.parentNode && typeof input.parentNode.removeChild === 'function') {
+        input.parentNode.removeChild(input);
+      }
+      if (files.length) void handleAttachmentFiles(files);
+    });
+  }
+  root.appendChild(input);
+  if (typeof input.click === 'function') input.click();
+}
+
+/* ---------------- b-1383：Ctrl+V 粘贴图片（图片优先） ---------------- */
+
+/** 从 clipboardData 抽取 image/png、image/jpeg 文件（items 优先，files 兜底）；无则返回 []。 */
+export function extractClipboardImages(clipboardData) {
+  const out = [];
+  if (!clipboardData) return out;
+  const allow = (type) => PASTE_IMAGE_TYPES.includes(String(type || '').toLowerCase());
+  const items = clipboardData.items;
+  if (items && typeof items.length === 'number') {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item) continue;
+      if (String(item.kind || 'file') !== 'file') continue;
+      if (item.type && !allow(item.type)) continue;
+      let file = null;
+      if (typeof item.getAsFile === 'function') {
+        try { file = item.getAsFile(); } catch (_) { file = null; }
+      }
+      if (file && allow(file.type || item.type)) out.push(file);
+    }
+  }
+  if (!out.length && clipboardData.files && typeof clipboardData.files.length === 'number') {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      const file = clipboardData.files[i];
+      if (file && allow(file.type)) out.push(file);
+    }
+  }
+  return out;
+}
+
+function pastedImageEntry(file, index) {
+  const type = String((file && file.type) || '').toLowerCase();
+  const ext = type === 'image/jpeg' ? '.jpg' : '.png';
+  const rawName = String((file && file.name) || '').trim();
+  const name = rawName && attachmentAllowedName(rawName)
+    ? rawName
+    : `paste-image-${Date.now()}-${index + 1}${ext}`;
+  return { __apFile: file, name };
+}
+
+/** 在输入框 / composer 容器 paste 时：有 png/jpeg 图片就拦截默认粘贴并上传（忽略同时携带的文本）；
+ * 纯文本剪贴板返回 false 保持默认粘贴。 */
+function handleComposerPaste(event) {
+  const target = event && event.target;
+  if (!target || typeof target.closest !== 'function') return false;
+  if (!target.closest('[data-ap-input]') && !target.closest('[data-ap-composer]')) return false;
+  const files = extractClipboardImages(event.clipboardData);
+  if (!files.length) return false;
+  if (typeof event.preventDefault === 'function') event.preventDefault();
+  const entries = files.map((file, index) => pastedImageEntry(file, index));
+  void handleAttachmentFiles(entries);
+  return true;
+}
+
+/* ---------------- b-1383：图片预览弹窗（loading / ready / error，blob URL + 关闭 revoke） ---------------- */
+
+function splitDataUrl(value) {
+  const text = String(value || '');
+  const comma = text.indexOf(',');
+  if (comma < 0 || !text.startsWith('data:')) return null;
+  const header = text.slice(5, comma);
+  const mime = header.split(';')[0] || 'application/octet-stream';
+  return { mime, base64: text.slice(comma + 1) };
+}
+
+function base64ToBlob(base64, mime) {
+  if (typeof atob !== 'function' || typeof Blob === 'undefined') return null;
+  try {
+    const binary = atob(String(base64 || ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: mime || 'application/octet-stream' });
+  } catch (_) {
+    return null;
+  }
+}
+
+function makeBlobUrl(blob) {
+  if (!blob || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return '';
+  try {
+    return String(URL.createObjectURL(blob) || '');
+  } catch (_) {
+    return '';
+  }
+}
+
+function revokeBlobUrl(url) {
+  if (!url || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+}
+
+function findAttachmentMeta(id) {
+  const key = String(id || '');
+  if (!key) return null;
+  const lists = [];
+  if (Array.isArray(ui.attachments)) lists.push(ui.attachments);
+  if (ui.turn && Array.isArray(ui.turn.items)) {
+    ui.turn.items.forEach((item) => {
+      if (item && Array.isArray(item.attachments)) lists.push(item.attachments);
+    });
+  }
+  for (const list of lists) {
+    const hit = list.find((entry) => entry && String(entry.id || '') === key);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function openPreviewDialogNode(dialog) {
+  if (!dialog) return;
+  if ('hidden' in dialog) dialog.hidden = false;
+  if (dialog.open) return;
+  if (typeof dialog.showModal === 'function') {
+    try {
+      dialog.showModal();
+      return;
+    } catch (_) {
+      /* fallback to open attribute */
+    }
+  }
+  if (typeof dialog.setAttribute === 'function') dialog.setAttribute('open', '');
+  try { dialog.open = true; } catch (_) { /* ignore */ }
+}
+
+function closePreviewDialogNode(dialog) {
+  if (!dialog) return;
+  if (dialog.open) {
+    if (typeof dialog.close === 'function') {
+      try { dialog.close(); } catch (_) { /* ignore */ }
+    } else {
+      try { dialog.open = false; } catch (_) { /* ignore */ }
+    }
+  }
+  if (typeof dialog.removeAttribute === 'function') {
+    dialog.removeAttribute('open');
+    dialog.removeAttribute('hidden');
+  }
+  if ('hidden' in dialog) dialog.hidden = true;
+}
+
+function paintPreview(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const dialog = root.querySelector('[data-ap-preview-dialog]');
+  const titleEl = root.querySelector('[data-ap-preview-title]');
+  const statusEl = root.querySelector('[data-ap-preview-status]');
+  const img = root.querySelector('[data-ap-preview-img]');
+  const zoomBtn = root.querySelector('[data-ap-preview-zoom]');
+  const download = root.querySelector('[data-ap-preview-download]');
+  const preview = ui.preview;
+  if (!dialog) return;
+  if (!preview) {
+    dialog.hidden = true;
+    if (titleEl) titleEl.textContent = '';
+    if (statusEl) {
+      statusEl.textContent = '';
+      statusEl.hidden = true;
+    }
+    if (img) {
+      img.hidden = true;
+      if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+    }
+    if (zoomBtn) zoomBtn.textContent = '适应窗口';
+    if (download) {
+      download.setAttribute('aria-disabled', 'true');
+      if (typeof download.removeAttribute === 'function') download.removeAttribute('href');
+    }
+    return;
+  }
+  dialog.hidden = false;
+  if (titleEl) titleEl.textContent = preview.name || '图片预览';
+  if (statusEl) {
+    if (preview.status === 'loading') {
+      statusEl.textContent = '正在加载图片…';
+      statusEl.hidden = false;
+      statusEl.dataset.apKind = 'loading';
+    } else if (preview.status === 'error') {
+      statusEl.textContent = preview.error || '图片加载失败';
+      statusEl.hidden = false;
+      statusEl.dataset.apKind = 'error';
+    } else {
+      statusEl.textContent = '';
+      statusEl.hidden = true;
+      if (statusEl.dataset) delete statusEl.dataset.apKind;
+    }
+  }
+  if (img) {
+    img.dataset.apZoom = preview.zoom === 'actual' ? 'actual' : 'fit';
+    if (preview.status === 'ready' && preview.blobUrl) {
+      if (typeof img.getAttribute === 'function' && img.getAttribute('src') !== preview.blobUrl) img.src = preview.blobUrl;
+      else if (typeof img.getAttribute !== 'function') img.src = preview.blobUrl;
+      img.hidden = false;
+      if (typeof img.setAttribute === 'function') img.setAttribute('alt', preview.name || '图片预览');
+    } else {
+      img.hidden = true;
+      if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+    }
+  }
+  if (zoomBtn) {
+    zoomBtn.textContent = preview.zoom === 'actual' ? '适应窗口' : '1:1';
+    if (typeof zoomBtn.setAttribute === 'function') {
+      zoomBtn.setAttribute('title', preview.zoom === 'actual' ? '切换到适应窗口' : '切换到 1:1 原始尺寸');
+    }
+  }
+  if (download) {
+    if (preview.status === 'ready' && preview.blobUrl) {
+      download.setAttribute('href', preview.blobUrl);
+      download.setAttribute('download', preview.name || 'image');
+      download.setAttribute('aria-disabled', 'false');
+    } else {
+      download.setAttribute('aria-disabled', 'true');
+      if (typeof download.removeAttribute === 'function') download.removeAttribute('href');
+    }
+  }
+}
+
+async function resolvePreviewImage(seq, meta) {
+  const preview = ui.preview;
+  if (!preview) return;
+  try {
+    let base64 = '';
+    let mime = String(preview.mime || '');
+    let name = String(preview.name || '');
+    const localDataUrl = meta && meta.previewDataUrl ? String(meta.previewDataUrl) : '';
+    if (localDataUrl) {
+      const parsed = splitDataUrl(localDataUrl);
+      if (parsed) {
+        base64 = parsed.base64;
+        mime = parsed.mime;
+      }
+    }
+    if (!base64) {
+      const body = await hostApi(`${BASE}/session/attachment?id=${encodeURIComponent(preview.id)}`);
+      if (!ui.preview || ui.previewSeq !== seq) return;
+      const att = body && body.data && body.data.attachment ? body.data.attachment : null;
+      if (!att || !att.dataBase64) throw new Error('未返回图片数据');
+      base64 = String(att.dataBase64 || '');
+      mime = String(att.mime || mime || 'image/png');
+      if (att.name) name = String(att.name);
+    }
+    if (!ui.preview || ui.previewSeq !== seq) return;
+    const blob = base64ToBlob(base64, mime || 'image/png');
+    const blobUrl = makeBlobUrl(blob);
+    const finalUrl = blobUrl || `data:${mime || 'image/png'};base64,${base64}`;
+    if (!ui.preview || ui.previewSeq !== seq) {
+      revokeBlobUrl(blobUrl);
+      return;
+    }
+    ui.preview.blobUrl = finalUrl;
+    ui.preview.isBlob = Boolean(blobUrl);
+    ui.preview.mime = mime;
+    if (name) ui.preview.name = name;
+    ui.preview.status = 'ready';
+    ui.preview.error = '';
+  } catch (error) {
+    if (ui.preview && ui.previewSeq === seq) {
+      ui.preview.status = 'error';
+      ui.preview.error = `图片加载失败：${formatError(error)}`;
+    }
+  }
+  paint();
+}
+
+function openImagePreview(root, options) {
+  const opt = options && typeof options === 'object' ? options : {};
+  const id = String(opt.id || '');
+  if (!id) return;
+  const meta = findAttachmentMeta(id) || {};
+  const name = String(opt.name || meta.name || id);
+  const mime = String(opt.mime || meta.mime || '');
+  if (ui.preview && ui.preview.blobUrl && ui.preview.isBlob !== false) revokeBlobUrl(ui.preview.blobUrl);
+  const seq = Number(ui.previewSeq || 0) + 1;
+  ui.previewSeq = seq;
+  ui.preview = {
+    id,
+    name,
+    mime,
+    trigger: opt.trigger || null,
+    blobUrl: '',
+    isBlob: false,
+    zoom: 'fit',
+    status: 'loading',
+    error: '',
+  };
+  const scope = root || findTabRoot();
+  const dialog = scope && typeof scope.querySelector === 'function'
+    ? scope.querySelector('[data-ap-preview-dialog]')
+    : null;
+  openPreviewDialogNode(dialog);
+  paintPreview(scope);
+  void resolvePreviewImage(seq, meta);
+}
+
+function closeImagePreview() {
+  const preview = ui.preview;
+  if (!preview) return false;
+  ui.previewSeq = Number(ui.previewSeq || 0) + 1;
+  if (preview.blobUrl && preview.isBlob !== false) revokeBlobUrl(preview.blobUrl);
+  const trigger = preview.trigger;
+  ui.preview = null;
+  const root = findTabRoot();
+  const dialog = root && typeof root.querySelector === 'function'
+    ? root.querySelector('[data-ap-preview-dialog]')
+    : null;
+  closePreviewDialogNode(dialog);
+  paintPreview(root);
+  if (trigger && typeof trigger.focus === 'function') {
+    try { trigger.focus(); } catch (_) { /* ignore */ }
+  }
+  return true;
+}
+
 function paint() {
   if (typeof document === 'undefined') return;
   const root = findTabRoot();
   if (!root) return;
   const settings = currentSettings();
-  const project = currentProject();
-  const projectEl = root.querySelector('[data-ap-project]');
-  if (projectEl) {
-    projectEl.textContent = project
-      ? `项目根：${project}`
-      : '未打开项目（全局 Agent 仍可用，默认工作目录为软件安装根）';
-  }
-  const envEl = root.querySelector('[data-ap-env]');
-  if (envEl) envEl.textContent = envSummaryText();
-
   if (!ui.provider) {
     const def = settings && settings.ui && settings.ui.defaultProvider;
     ui.provider = PROVIDERS.includes(def) ? def : 'claude';
@@ -1876,32 +4458,27 @@ function paint() {
   }
 
   const unconfiguredEl = root.querySelector('[data-ap-unconfigured]');
+  const hint = unconfiguredHint(provider);
   if (unconfiguredEl) {
-    const hint = unconfiguredHint(provider);
     unconfiguredEl.textContent = hint;
     unconfiguredEl.hidden = !hint;
   }
   const modelWarningEl = root.querySelector('[data-ap-model-warning]');
+  const warning = modelEnablementWarning(provider, settings, ui.models);
   if (modelWarningEl) {
-    const warning = modelEnablementWarning(provider, settings, ui.models);
     modelWarningEl.textContent = warning;
     modelWarningEl.hidden = !warning;
   }
+  const bannerEl = root.querySelector('[data-ap-banner]');
+  if (bannerEl) bannerEl.hidden = !(hint || warning);
 
   const hasSession = Boolean(ui.sessionId);
   const running = sessionRunning();
   const newBtn = root.querySelector('[data-ap-action="new-session"]');
-  const stopBtn = root.querySelector('[data-ap-action="stop"]');
-  const sendBtn = root.querySelector('[data-ap-action="send"]');
+  const newConvBtn = root.querySelector('[data-ap-action="new-conversation"]');
   const providerDisabled = providerSettingsOf(settings, provider).enabled === false;
   if (newBtn) newBtn.disabled = providerDisabled || ui.busy || ui.starting || ui.stopping;
-  if (stopBtn) {
-    const showStop = ui.starting || running;
-    stopBtn.hidden = !showStop;
-    stopBtn.disabled = !showStop || ui.stopping || ui.interrupting;
-  }
-  const canSend = hasSession && !ui.sending && !ui.busy;
-  if (sendBtn) sendBtn.disabled = !canSend;
+  if (newConvBtn) newConvBtn.disabled = providerDisabled || ui.busy || ui.starting || ui.stopping;
 
   const modelLabelEl = root.querySelector('[data-ap-model-label]');
   if (modelLabelEl) {
@@ -1918,7 +4495,7 @@ function paint() {
   }
   const modeChip = root.querySelector('[data-ap-mode-chip]');
   if (modeChip) {
-    const modeText = permissionModeLabel(provider, selection.permissionMode) || 'mode';
+    const modeText = permissionModeLabel(provider, selection.permissionMode) || '自动';
     modeChip.textContent = modeText;
     modeChip.title = `权限模式：${modeText}（点击或 Shift+Tab 切换）`;
   }
@@ -1958,15 +4535,27 @@ function paint() {
 
   syncActiveTabRecord();
   paintTabs(root);
+  paintTabUndo(root);
   const historyDrawer = root.querySelector('[data-ap-sessions]');
   if (historyDrawer) historyDrawer.hidden = !ui.historyDrawerOpen;
+  paintHistoryAria(root);
 
   renderEventItems(root.querySelector('[data-ap-events]'), ui.turn, document, ui.questionDrafts);
+  const askDockEl = root.querySelector('[data-ap-ask-dock]');
+  if (askDockEl) {
+    renderAskDock(askDockEl, ui.turn, document, ui.questionDrafts, { collapsed: ui.askDockCollapsed });
+  }
 
   paintLinkedContextChip(root);
+  paintAttachments(root);
+  paintComposerActions(root);
+  paintStickyUser(root);
+  paintPreview(root);
+  paintTabMenu(root);
   paintSessions(root);
   paintContextPanel(root);
-  paintHistoryBar(root);
+  paintNavSidebar(root);
+  paintQueueStrip(root);
 
   const noticeEl = root.querySelector('[data-ap-notice]');
   if (noticeEl) {
@@ -2019,13 +4608,40 @@ async function postSessionStop(sid) {
   }
 }
 
-/** 在途 session/start 的取消判定（离开页签 / 切 provider / 显式停止 / 代次失效）。
- * b-1309：cwd 与当前项目解绑，切换项目不再取消或停止会话。 */
+/* b-1362：历史行停止后台会话（POST session/stop）；若正好是当前活跃会话则走 stopSession 清 UI 状态。 */
+async function stopBackgroundSession(sid) {
+  const sessionId = String(sid || '');
+  if (!sessionId) return;
+  const state = uiState();
+  if (state.sessionId === sessionId) {
+    await stopSession('后台停止');
+    return;
+  }
+  if (state.stopping) return;
+  state.stopping = true;
+  paint();
+  let error = '';
+  try {
+    error = await postSessionStop(sessionId);
+    if (!error) {
+      forgetBackgroundSession(sessionId);
+      markSessionStoppedInState(sessionId);
+    } else {
+      setNotice(`停止后台会话失败：${error}`, true);
+    }
+  } finally {
+    state.stopping = false;
+    paint();
+  }
+}
+
+/** 在途 session/start 的取消判定（切 provider / 显式停止 / 代次失效）。
+ * b-1309：cwd 与当前项目解绑，切换项目不再取消或停止会话。
+ * b-1362：离开右栏页签 / 窗口隐藏不再取消在途 start（仅前端 detach，启动结果仍保留）。 */
 function pendingStartCancelReason(gen, provider) {
   if (ui.startGen !== gen) return '已取消';
   if (ui.startCancelReason) return ui.startCancelReason;
   if (ui.provider !== provider) return '切换 provider';
-  if (!panelActive()) return '离开页签';
   return '';
 }
 
@@ -2054,6 +4670,8 @@ function adoptSessionData(data, options = {}) {
   state.contextPanelOpen = false;
   closeContextDialog();
   state.interrupting = false;
+  state.queueBusyId = '';
+  state.queueBusyAction = '';
   state.historyLoading = false;
   state.historyNextBefore = null;
   state.historyExhausted = false;
@@ -2061,6 +4679,7 @@ function adoptSessionData(data, options = {}) {
   (Array.isArray(payload.recentEvents) ? payload.recentEvents : []).forEach((event) => {
     applyNormalizedEvent(state.turn, event);
   });
+  reconcileQueueFromSnapshot(state.turn, payload.pendingMessages);
   (Array.isArray(payload.pendingInteractions) ? payload.pendingInteractions : []).forEach((event) => {
     applyNormalizedEvent(state.turn, event);
   });
@@ -2082,20 +4701,8 @@ function adoptSessionData(data, options = {}) {
     }
   }
   const freshSession = options.freshSession === true;
-  if (freshSession) {
-    if (session && session.linkedContext && typeof session.linkedContext === 'object') {
-      lockLinkedContext(session.linkedContext);
-    } else {
-      // b-1303：新建会话启动不锁定上下文；首条正常消息发送前随当前视图刷新
-      resetLinkedContextAuto();
-    }
-  } else if (session && Object.prototype.hasOwnProperty.call(session, 'linkedContext')) {
-    lockLinkedContext(session.linkedContext);
-  } else if (options.fallbackLinkedContext) {
-    lockLinkedContext(options.fallbackLinkedContext);
-  } else {
-    lockLinkedContext(null);
-  }
+  /* b-1395：去掉首条冻结/锁定；进入新会话恢复为实时派生、未暂停；上下文在每次发送时现算 */
+  if (freshSession || (session && session.id)) resetLinkedContextPaused();
   if (session && session.id) upsertSessionRecord(session);
   return sessionId;
 }
@@ -2113,7 +4720,7 @@ async function startSession(options = {}) {
     ? null
     : (Object.prototype.hasOwnProperty.call(opts, 'linkedContext')
       ? (opts.linkedContext || null)
-      : (ui.linkedContextMode !== 'explicit' && ui.linkedContext ? ui.linkedContext : null));
+      : (ui.linkedContextPaused ? null : ui.linkedContext));
   let payload;
   try {
     payload = buildStartPayload({
@@ -2169,13 +4776,20 @@ async function startSession(options = {}) {
       return;
     }
     adoptSessionData(data, { fallbackLinkedContext: linkedForStart, freshSession: !resuming });
+    const boundTab = ui.tabs.find((item) => item.key === ui.activeTabKey);
+    if (boundTab && ui.sessionId) {
+      boundTab.sessionId = ui.sessionId;
+      boundTab.draft = false;
+      boundTab.restored = false;
+      boundTab.live = false;
+      boundTab.status = ui.status || boundTab.status;
+    }
     appendNotice(
       ui.turn,
       `${(opts.resumeSessionId || opts.resumeFromSessionId) ? '会话已恢复' : '会话已启动'}：${PROVIDER_LABELS[provider] || provider} · ${ui.sessionId}`,
     );
     ui.lastProject = currentProject();
-    if (ui.sessionId) openEventStream(ui.sessionId);
-    if (ui.sessionId && capabilityEnabled('context')) loadContextForSession('summary');
+    if (ui.sessionId) ensureActiveStream();
   } catch (error) {
     const cancelReason = pendingStartCancelReason(gen, provider);
     if (cancelReason) {
@@ -2192,7 +4806,12 @@ async function startSession(options = {}) {
       ui.sessionId = '';
       ui.session = null;
       ui.status = '';
-      setNotice(`启动会话失败：${formatError(error)}`, true);
+      const info = errorInfo(error);
+      if (info.code === 'E_SESSION_LIMIT') {
+        setNotice(`启动会话失败：${formatError(error)}；草稿已保留，可先停止后台会话后重试`, true);
+      } else {
+        setNotice(`启动会话失败：${formatError(error)}`, true);
+      }
     }
   } finally {
     if (gen === ui.startGen) {
@@ -2320,6 +4939,323 @@ function sessionRunning() {
     || Boolean(state.session && typeof state.session === 'object' && state.session.status === 'running');
 }
 
+/* ---------------- b-1365：队列条与三动作（steer / withdraw / discard） ---------------- */
+
+/* 排队文本预览：压缩空白后按码点截断到 QUEUE_PREVIEW_MAX，超出加中文省略号。 */
+export function previewQueuedText(text) {
+  const flat = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  if (chars.length > QUEUE_PREVIEW_MAX) return `${chars.slice(0, QUEUE_PREVIEW_MAX).join('')}…`;
+  return flat;
+}
+
+function deriveQueuedItems(turn) {
+  if (!turn || !Array.isArray(turn.items)) return [];
+  const out = [];
+  turn.items.forEach((item) => {
+    if (!item || item.kind !== 'user' || item.queued !== true || !item.queueId) return;
+    out.push({
+      queueId: String(item.queueId),
+      text: String(item.text == null ? '' : item.text),
+      mode: String(item.mode || ''),
+    });
+  });
+  return out;
+}
+
+function markQueueItem(state, queueId, patch) {
+  const qid = String(queueId || '');
+  if (!qid || !state.turn || !Array.isArray(state.turn.items)) return;
+  state.turn.items.forEach((item) => {
+    if (!item || item.kind !== 'user' || String(item.queueId || '') !== qid) return;
+    Object.assign(item, patch);
+  });
+}
+
+/* b-1371 F6：中断/停止响应的 queuedMessages 标记对应在途 send 回声已退回，
+ * 使迟到的 HTTP 响应不重复回填、不清空已退回输入框。 */
+function markRestoredEchoes(state, queuedMessages) {
+  if (!state || !Array.isArray(state.pendingEchoes)) return;
+  const entries = Array.isArray(queuedMessages)
+    ? queuedMessages.filter((entry) => entry && typeof entry === 'object')
+    : [];
+  if (!entries.length) return;
+  state.pendingEchoes.forEach((echo) => {
+    if (!echo || echo.resolved) return;
+    const echoText = String(echo.text == null ? '' : echo.text);
+    const hit = entries.find((entry) => {
+      if (echo.queueId && entry.queueId && String(entry.queueId) === String(echo.queueId)) return true;
+      return String(entry.text == null ? '' : entry.text) === echoText;
+    });
+    if (!hit) return;
+    echo.restored = true;
+    if (!echo.queueId && hit.queueId) echo.queueId = String(hit.queueId);
+  });
+}
+
+function queueActionApiName(action) {
+  if (action === 'queue-steer') return 'steer';
+  if (action === 'queue-edit') return 'withdraw';
+  return 'discard';
+}
+
+function queueActionIsFocusable(btn) {
+  /* aria-disabled 仍可聚焦（就是为在途防双击又保留焦点而设）；只有 disabled/hidden 不可聚焦。 */
+  if (!btn || btn.disabled || btn.hidden) return false;
+  return true;
+}
+
+function queueRowsById(root) {
+  const scope = root || findTabRoot();
+  if (!scope || typeof scope.querySelectorAll !== 'function') return { scope, rows: [], rowById: new Map() };
+  const rows = Array.from(scope.querySelectorAll('[data-ap-queue-item]') || []);
+  const rowById = new Map(rows.map((row) => [
+    String((row.dataset && row.dataset.apQueueId) || ''), row,
+  ]));
+  return { scope, rows, rowById };
+}
+
+/* b-1371 F2：按记录的 queueId/action 把焦点归位：
+ * - 原行仍在 → 同行同动作按钮（不可用则输入框）；
+ * - 原行已消失 → 原位置之后下一行同动作可用按钮，无则回输入框（不回头绕到前面的行）。 */
+function restoreQueueFocusAfterAction(root, prevIds, queueId, action, keepSameRow) {
+  const { scope, rowById } = queueRowsById(root);
+  if (keepSameRow) {
+    const sameRow = rowById.get(String(queueId || ''));
+    const sameBtn = sameRow && typeof sameRow.querySelector === 'function'
+      ? sameRow.querySelector(`[data-ap-action="${action}"]`)
+      : null;
+    if (queueActionIsFocusable(sameBtn)) {
+      focusNode(sameBtn);
+      return;
+    }
+  }
+  const oldIdx = prevIds.indexOf(queueId);
+  const nextIds = !keepSameRow && oldIdx >= 0 ? prevIds.slice(oldIdx + 1) : [];
+  for (const candidateId of nextIds) {
+    const row = rowById.get(candidateId);
+    if (!row || typeof row.querySelector !== 'function') continue;
+    const btn = row.querySelector(`[data-ap-action="${action}"]`);
+    if (queueActionIsFocusable(btn)) {
+      focusNode(btn);
+      return;
+    }
+  }
+  focusComposer(scope);
+}
+
+function paintQueueStrip(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const strip = root.querySelector('[data-ap-queue-strip]');
+  const list = root.querySelector('[data-ap-queue-list]');
+  if (!strip || !list) return;
+  const state = uiState();
+  const items = deriveQueuedItems(state.turn);
+  strip.hidden = items.length === 0;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const active = doc && doc.activeElement ? doc.activeElement : null;
+  let focusSpec = null;
+  if (active && typeof active.closest === 'function') {
+    const activeRow = active.closest('[data-ap-queue-item]');
+    const activeStrip = activeRow && typeof activeRow.closest === 'function'
+      ? activeRow.closest('[data-ap-queue-strip]')
+      : null;
+    if (activeRow && activeStrip) {
+      focusSpec = {
+        action: String((active.dataset && active.dataset.apAction) || ''),
+        queueId: String((activeRow.dataset && activeRow.dataset.apQueueId) || ''),
+      };
+    }
+  }
+  const prevIds = Array.isArray(list.__apQueueIds) ? list.__apQueueIds.slice() : [];
+  const running = sessionRunning();
+  const sig = JSON.stringify([
+    items.map((item) => [item.queueId, item.text, item.mode]),
+    state.queueBusyId, state.queueBusyAction, running,
+    state.busy, state.starting, state.stopping, state.interrupting,
+  ]);
+  if (list.__apQueueSig === sig) return;
+  list.__apQueueSig = sig;
+  list.__apQueueIds = items.map((item) => item.queueId);
+  if (doc && typeof doc.createElement === 'function') {
+    clearNode(list);
+    items.forEach((item) => {
+      const row = makeNode(doc, 'div', 'agent-panel-chat-queue-row');
+      row.dataset.apQueueItem = '';
+      row.dataset.apQueueId = item.queueId;
+      const steering = state.queueBusyId === item.queueId && state.queueBusyAction === 'steer';
+      row.dataset.apQueueState = steering ? 'steering' : 'queued';
+      const tag = makeNode(doc, 'span', 'agent-panel-chat-queue-tag', steering ? '引导中' : '排队中');
+      tag.dataset.apQueueTag = '';
+      row.appendChild(tag);
+      const preview = makeNode(doc, 'span', 'agent-panel-chat-queue-preview', previewQueuedText(item.text));
+      preview.dataset.apQueuePreview = '';
+      preview.setAttribute('title', item.text);
+      row.appendChild(preview);
+      const actions = makeNode(doc, 'span', 'agent-panel-chat-queue-actions');
+      actions.dataset.apQueueActions = '';
+      const rowBusy = state.queueBusyId === item.queueId;
+      const steerBlocked = !running || state.starting || state.stopping;
+      const rowDisabled = rowBusy || state.busy || state.starting || state.stopping || state.interrupting;
+      const defs = [
+        ['queue-steer', '立即引导', '立即引导'],
+        ['queue-edit', '编辑', '编辑排队中的消息'],
+        ['queue-discard', '丢弃', '丢弃排队中的消息'],
+      ];
+      defs.forEach(([action, label, title]) => {
+        const btn = makeNode(doc, 'button', 'agent-panel-chat-queue-btn', label);
+        btn.type = 'button';
+        btn.dataset.apAction = action;
+        btn.dataset.apQueueId = item.queueId;
+        btn.setAttribute('title', title);
+        btn.setAttribute('aria-label', title);
+        /* b-1371 F2：在途那一颗按钮不用 disabled（disabled 不可聚焦，重绘会让焦点落回 body），
+         * 改 aria-disabled + click 守卫防双击，保证重绘后焦点仍在可控节点。 */
+        const busySelf = rowBusy && state.queueBusyAction === queueActionApiName(action);
+        if (action === 'queue-steer') {
+          btn.hidden = steerBlocked && !busySelf;
+          btn.disabled = !busySelf && (steerBlocked || rowBusy);
+        } else {
+          btn.disabled = !busySelf && rowDisabled;
+        }
+        if (busySelf) btn.setAttribute('aria-disabled', 'true');
+        actions.appendChild(btn);
+      });
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+  }
+  if (focusSpec && focusSpec.action && doc && typeof doc.createElement === 'function') {
+    const { scope, rowById } = queueRowsById(root);
+    const sameRow = rowById.get(focusSpec.queueId);
+    if (sameRow) {
+      const targetBtn = typeof sameRow.querySelector === 'function'
+        ? sameRow.querySelector(`[data-ap-action="${focusSpec.action}"]`)
+        : null;
+      if (queueActionIsFocusable(targetBtn)) focusNode(targetBtn);
+      else focusComposer(scope);
+    } else {
+      const oldIdx = prevIds.indexOf(focusSpec.queueId);
+      /* 只找原行之后的下一行；没有下一行则回到输入框（不回头绕到前面的行）。 */
+      const nextIds = oldIdx >= 0
+        ? prevIds.slice(oldIdx + 1)
+        : items.map((entry) => entry.queueId);
+      let targetBtn = null;
+      for (const candidateId of nextIds) {
+        const row = rowById.get(candidateId);
+        if (!row || typeof row.querySelector !== 'function') continue;
+        const btn = row.querySelector(`[data-ap-action="${focusSpec.action}"]`);
+        if (queueActionIsFocusable(btn)) {
+          targetBtn = btn;
+          break;
+        }
+      }
+      if (targetBtn) focusNode(targetBtn);
+      else focusComposer(scope);
+    }
+  }
+}
+
+/* 退回文本在前、已有草稿在后；已有草稿为空则只放退回文本；合并后自动调整高度并聚焦。 */
+function restoreTextToComposer(text) {
+  const value = String(text == null ? '' : text);
+  if (!value) return false;
+  const root = findTabRoot();
+  const input = root ? root.querySelector('[data-ap-input]') : null;
+  if (!input) return false;
+  const existing = String(input.value == null ? '' : input.value);
+  let merged = value;
+  if (existing.trim()) {
+    if (existing.trim() === value.trim()) {
+      /* b-1371 F6：排队消息在发送 HTTP 响应前被中断退回时，输入框仍是原文，避免重复拼接。 */
+      merged = existing;
+    } else {
+      let sep = '\n\n';
+      if (value.endsWith('\n\n')) sep = '';
+      else if (value.endsWith('\n')) sep = '\n';
+      merged = value + sep + existing;
+    }
+  }
+  input.value = merged;
+  autosizeInput(input);
+  focusNode(input);
+  return true;
+}
+
+async function handleQueueAction(action, queueId) {
+  const state = uiState();
+  const qid = String(queueId || '');
+  if (!qid || state.queueBusyId) return;
+  const sid = state.sessionId;
+  if (!sid) return;
+  const isSteer = action === 'queue-steer';
+  const apiAction = queueActionApiName(action);
+  if (isSteer) {
+    if (!sessionRunning() || state.starting || state.stopping) return;
+  } else if (state.busy || state.starting || state.stopping || state.interrupting) {
+    return;
+  }
+  /* b-1371 F2：动作前记录队列顺序/动作，成功后据此确定性归位焦点（不依赖重绘后的 activeElement）。 */
+  const prevIds = deriveQueuedItems(state.turn).map((item) => item.queueId);
+  state.queueBusyId = qid;
+  state.queueBusyAction = apiAction;
+  paint();
+  let noticeText = '';
+  let noticeIsError = false;
+  let restoreText = '';
+  let keepFocusSameRow = false;
+  try {
+    const body = await hostApi(`${BASE}/session/queue`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sessionId: sid, queueId: qid, action: apiAction }),
+    });
+    const data = (body && body.data && typeof body.data === 'object') ? body.data : {};
+    if (isSteer) {
+      if (data.steered === true) {
+        markQueueItem(state, qid, { queued: false, steered: true });
+        noticeText = '已立即引导该消息。';
+      } else {
+        noticeText = '立即引导未生效，消息仍在排队中。';
+        keepFocusSameRow = true;
+      }
+    } else if (apiAction === 'withdraw') {
+      const message = data.message && typeof data.message === 'object' ? data.message : {};
+      restoreText = String(message.text == null ? '' : message.text);
+      markQueueItem(state, qid, { queued: false, queueCancelled: true, queueRestored: true });
+      noticeText = '已将排队中的消息退回输入框，编辑后可重新发送。';
+    } else {
+      markQueueItem(state, qid, { queued: false, queueCancelled: true });
+      noticeText = '已丢弃排队中的消息。';
+    }
+  } catch (error) {
+    const code = errorInfo(error).code;
+    if (code === 'E_QUEUE_NOT_FOUND') {
+      markQueueItem(state, qid, { queued: false, queueCancelled: true });
+      noticeText = '排队消息已失效，已刷新排队状态。';
+      noticeIsError = false;
+    } else {
+      const label = isSteer
+        ? '立即引导失败'
+        : (apiAction === 'withdraw' ? '退回排队消息失败' : '丢弃排队消息失败');
+      noticeText = `${label}：${formatError(error)}`;
+      noticeIsError = true;
+      keepFocusSameRow = true;
+    }
+  } finally {
+    state.queueBusyId = '';
+    state.queueBusyAction = '';
+    if (noticeText) setNotice(noticeText, noticeIsError);
+    paint();
+    const root = findTabRoot();
+    if (restoreText && restoreTextToComposer(restoreText)) {
+      /* edit 成功固定聚焦输入框 */
+    } else {
+      restoreQueueFocusAfterAction(root, prevIds, qid, action, keepFocusSameRow);
+    }
+  }
+}
+
 async function sendMessage(modeArg) {
   const state = uiState();
   const root = findTabRoot();
@@ -2345,37 +5281,57 @@ async function sendMessage(modeArg) {
     }
     return;
   }
-  if (!state.sessionId) {
-    setNotice('请先开始会话。', true);
-    paint();
-    return;
-  }
   if (state.sending) return;
-  const running = sessionRunning();
-  const mode = (modeArg === 'steer' || modeArg === 'queue')
-    ? modeArg
-    : (running ? 'steer' : 'queue');
-  const firstUnfrozen = Boolean(
-    state.session
-    && !state.session.linkedContext
-    && !state.session.contextInjected
-    && !(state.turn && state.turn.contextInjected)
-    && !(state.turn && Array.isArray(state.turn.items)
-      && state.turn.items.some((item) => item && item.kind === 'user' && !item.command)),
-  );
-  const sendingLinkedContext = Boolean(
-    firstUnfrozen
-    && state.linkedContextMode === 'auto'
-    && state.linkedContext
-    && typeof state.linkedContext === 'object',
-  );
-  const linkedContext = sendingLinkedContext ? state.linkedContext : undefined;
+  if (!state.sessionId) {
+    if (state.starting || state.busy || state.stopping) return;
+    if (!state.tabs.length) {
+      if (!ensureProviderReadyForNewTab('新建标签页')) return;
+      if (state.tabs.length >= MAX_OPEN_TABS) {
+        setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+        paint();
+        return;
+      }
+      const tab = createDraftTabRecord(state.provider);
+      state.tabs.push(tab);
+      state.activeTabKey = tab.key;
+      clearActiveForTab();
+      syncExpandedTitleIds();
+      schedulePersist();
+    }
+    /* b-1359：草稿 tab 首条消息发送时才 start；b-1395：start 仍不带 linkedContext（上下文随每条消息走） */
+    state.sending = true;
+    paint();
+    await startSession({ provider: state.provider, skipLinkedContext: true });
+    state.sending = false;
+    if (!state.sessionId) {
+      paint();
+      return;
+    }
+  }
+  const mode = (modeArg === 'steer' || modeArg === 'queue') ? modeArg : 'queue';
+  /* b-1395：发送时按当前标签页现算界面上下文（readUiState + deriveLinkedContext），
+   * 不依赖可能过期的事件态；本会话暂停附带或无法派生时省略。 */
+  const currentSnapshot = readSnapshot();
+  const liveLinkedContext = state.linkedContextPaused || !currentSnapshot
+    ? null
+    : clampLinkedContext(deriveLinkedContext(currentSnapshot));
+  const linkedContext = liveLinkedContext && typeof liveLinkedContext === 'object'
+    ? liveLinkedContext : undefined;
+  const pendingAttachments = Array.isArray(state.attachments) ? state.attachments.slice() : [];
   state.sending = true;
-  const echo = { text, seen: false, localAppended: false, resolved: false };
+  const echo = {
+    text,
+    attachments: pendingAttachments,
+    seen: false,
+    localAppended: false,
+    resolved: false,
+    linkedContext: linkedContext || null,
+    contextInjected: linkedContext !== undefined,
+  };
   state.pendingEchoes.push(echo);
   paint();
   try {
-    const payload = buildMessagePayload(state.sessionId, text, mode, linkedContext);
+    const payload = buildMessagePayload(state.sessionId, text, mode, linkedContext, pendingAttachments);
     const body = await hostApi(`${BASE}/session/message`, {
       method: 'POST',
       headers: JSON_HEADERS,
@@ -2388,48 +5344,66 @@ async function sendMessage(modeArg) {
     echo.queued = queued;
     echo.queueId = String(data.queueId || '');
     echo.steered = data.steered === true;
-    if (sendingLinkedContext) {
-      const frozen = clampLinkedContext(linkedContext);
-      if (frozen) {
-        if (state.linkedContextMode !== 'explicit') lockLinkedContext(frozen);
-        if (state.turn) {
-          state.turn.linkedContext = frozen;
-          state.turn.contextInjected = data.contextInjected !== false;
-        }
-        if (state.session && typeof state.session === 'object') {
-          state.session.linkedContext = frozen;
-          state.session.contextInjected = data.contextInjected !== false;
-        }
+    const injectedThis = linkedContext !== undefined && data.contextInjected !== false;
+    echo.contextInjected = injectedThis;
+    if (injectedThis) {
+      const latest = clampLinkedContext(linkedContext) || linkedContext;
+      if (state.turn) {
+        state.turn.linkedContext = latest;
+        state.turn.contextInjected = true;
       }
-    } else if (firstUnfrozen && state.linkedContextMode === 'auto') {
-      // 首条正常消息未携带上下文：冻结为空，避免后续视图变化再带 linkedContext 触发 E_USAGE
-      lockLinkedContext(null);
       if (state.session && typeof state.session === 'object') {
-        state.session.contextInjected = data.contextInjected === true;
+        state.session.linkedContext = latest;
+        state.session.contextInjected = true;
       }
     }
     if (!echo.seen && !echo.resolved) {
-      appendUserMessage(state.turn, text, {
-        provider: state.session && state.session.provider,
-        mode: responseMode,
-        queued,
-        queueId: data.queueId,
-        steered: data.steered === true,
-      });
+      /* b-1365 竞态：SSE cleared / interrupt 响应可能先于排队 send 的 HTTP 响应到达，
+       * 同 queueId 条目已被标退回/取消时不得再追加/改回「排队中」。
+       * b-1371 F6：已收敛 queueId 记在 turn.queueSettled，appendUserMessage 也会套用终态补丁。 */
+      const qid = String(data.queueId || '');
+      const existing = qid && Array.isArray(state.turn && state.turn.items)
+        ? state.turn.items.find((item) => (
+          item && item.kind === 'user' && String(item.queueId || '') === qid
+        ))
+        : null;
+      if (existing) {
+        if (existing.queueRestored || existing.queueCancelled) existing.queued = false;
+        else {
+          existing.queued = queued;
+          existing.steered = data.steered === true;
+        }
+        applyQueueSettled(state.turn, existing);
+      } else {
+        appendUserMessage(state.turn, text, {
+          provider: state.session && state.session.provider,
+          mode: responseMode,
+          queued,
+          queueId: data.queueId,
+          attachments: pendingAttachments,
+          steered: data.steered === true,
+          linkedContext: echo.contextInjected ? echo.linkedContext : null,
+          contextInjected: echo.contextInjected,
+        });
+      }
       echo.localAppended = true;
     }
     if (echo.seen) removePendingEcho(echo);
-    if (input) {
+    if (input && !echo.restored) {
       input.value = '';
       autosizeInput(input, { reset: true });
     }
-    if (queued) {
-      const pos = Number.isFinite(Number(data.queuePosition)) ? `（第 ${data.queuePosition} 位）` : '';
-      setNotice(`消息已排队${pos}，当前轮结束后按顺序自动发送。`, false);
-    } else if (data.steered === true) {
-      setNotice('已尝试插话发送，等待模型响应。', false);
-    } else {
-      setNotice('', false);
+    if (!echo.restored) state.attachments = [];
+    const settledNow = queueSettledPatch(state.turn, data.queueId);
+    if (!settledNow && !echo.restored) {
+      if (queued) {
+        const pos = Number.isFinite(Number(data.queuePosition)) ? `（第 ${data.queuePosition} 位）` : '';
+        setNotice(`消息已排队${pos}，当前轮结束后按顺序自动发送。`, false);
+      } else if (data.steered === true) {
+        setNotice('已尝试插话发送，等待模型响应。', false);
+      } else {
+        setNotice('', false);
+      }
     }
   } catch (error) {
     echo.resolved = true;
@@ -2442,7 +5416,7 @@ async function sendMessage(modeArg) {
   }
 }
 
-async function interruptSession(reason) {
+async function interruptSession(reason, options = {}) {
   const state = uiState();
   if (state.interrupting || state.stopping) return;
   if (state.starting) {
@@ -2452,6 +5426,7 @@ async function interruptSession(reason) {
   }
   const sid = state.sessionId;
   if (!sid) return;
+  const restoreQueued = !(options && options.restoreQueued === false);
   const seqBefore = Number(state.sessionEventSeq) || 0;
   state.interrupting = true;
   paint();
@@ -2459,7 +5434,7 @@ async function interruptSession(reason) {
     const body = await hostApi(`${BASE}/session/interrupt`, {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ sessionId: sid }),
+      body: JSON.stringify({ sessionId: sid, restoreQueued }),
     });
     const data = (body && body.data) || {};
     if (state.sessionId === sid && data.interrupted !== false
@@ -2468,7 +5443,35 @@ async function interruptSession(reason) {
       if (state.turn && state.turn.state === 'running') state.turn.state = 'idle';
       if (state.session && typeof state.session === 'object') state.session.status = 'idle';
     }
-    setNotice(reason ? `已中断当前轮（${reason}），会话保留可继续发送。` : '已中断当前轮，会话保留可继续发送。', false);
+    const queuedMessages = Array.isArray(data.queuedMessages)
+      ? data.queuedMessages.filter((entry) => entry && typeof entry === 'object')
+      : [];
+    const restoredTexts = queuedMessages
+      .map((entry) => String(entry.text == null ? '' : entry.text))
+      .filter((text) => text !== '');
+    if (state.sessionId === sid && restoredTexts.length) {
+      const ids = new Set(queuedMessages.map((entry) => String(entry.queueId || '')).filter(Boolean));
+      queuedMessages.forEach((entry) => {
+        const qid = String(entry.queueId || '');
+        if (qid) recordQueueSettled(state.turn, qid, { queued: false, queueCancelled: true, queueRestored: true });
+      });
+      markRestoredEchoes(state, queuedMessages);
+      if (state.turn && Array.isArray(state.turn.items)) {
+        state.turn.items.forEach((item) => {
+          if (!item || item.kind !== 'user' || !item.queueId || !ids.has(String(item.queueId))) return;
+          item.queued = false;
+          item.queueCancelled = true;
+          item.queueRestored = true;
+        });
+      }
+      restoreTextToComposer(restoredTexts.join('\n\n'));
+      setNotice(
+        `已中断当前轮，已将 ${restoredTexts.length} 条排队消息退回输入框，会话保留可继续发送。`,
+        false,
+      );
+    } else {
+      setNotice(reason ? `已中断当前轮（${reason}），会话保留可继续发送。` : '已中断当前轮，会话保留可继续发送。', false);
+    }
   } catch (error) {
     setNotice(`中断当前轮失败：${formatError(error)}`, true);
   } finally {
@@ -2494,26 +5497,68 @@ async function stopSession(reason) {
   ui.stopping = true;
   ui.busy = true;
   paint();
+  let stopFailed = false;
+  let stopData = {};
   try {
-    await hostApi(`${BASE}/session/stop`, {
+    const body = await hostApi(`${BASE}/session/stop`, {
       method: 'POST',
       headers: JSON_HEADERS,
       body: JSON.stringify({ sessionId: sid }),
     });
+    stopData = (body && body.data && typeof body.data === 'object') ? body.data : {};
   } catch (error) {
+    stopFailed = true;
     setNotice(`停止会话失败：${formatError(error)}`, true);
   } finally {
-    if (ui.sessionId === sid) {
-      ui.sessionId = '';
-      ui.session = null;
-      ui.models = [];
-      ui.status = 'stopped';
-      clearQuestionDrafts();
-      applyNormalizedEvent(ui.turn, { type: 'session_state', state: 'stopped' });
-      appendNotice(ui.turn, reason ? `会话已停止（${reason}）` : '会话已停止');
-      clearSessionScopedState({ keepTurn: true });
-      resetLinkedContextAuto();
+    const stillCurrent = ui.sessionId === sid;
+    if (stillCurrent) {
+      if (!stopFailed) {
+        markSessionStoppedInState(sid);
+        ui.sessionId = '';
+        ui.session = null;
+        ui.models = [];
+        ui.status = 'stopped';
+        clearQuestionDrafts();
+        applyNormalizedEvent(ui.turn, { type: 'session_state', state: 'stopped' });
+        appendNotice(ui.turn, reason ? `会话已停止（${reason}）` : '会话已停止');
+        clearSessionScopedState({ keepTurn: true });
+        resetLinkedContextPaused();
+      }
     }
+    if (!stopFailed && stillCurrent && ui.turn && Array.isArray(ui.turn.items)) {
+      /* b-1365：停止即清空 pending；本地 queued 条目一律收敛，带退回文本的按 FIFO 合并回输入框。 */
+      const queuedMessages = Array.isArray(stopData.queuedMessages)
+        ? stopData.queuedMessages.filter((entry) => entry && typeof entry === 'object')
+        : [];
+      const restoredIds = new Set(
+        queuedMessages.map((entry) => String(entry.queueId || '')).filter(Boolean),
+      );
+      queuedMessages.forEach((entry) => {
+        const qid = String(entry.queueId || '');
+        if (qid) recordQueueSettled(ui.turn, qid, { queued: false, queueCancelled: true, queueRestored: true });
+      });
+      markRestoredEchoes(ui, queuedMessages);
+      ui.turn.items.forEach((item) => {
+        if (!item || item.kind !== 'user' || !item.queueId || item.queued !== true) return;
+        const qid = String(item.queueId);
+        item.queued = false;
+        item.queueCancelled = true;
+        if (restoredIds.has(qid)) {
+          item.queueRestored = true;
+          recordQueueSettled(ui.turn, qid, { queued: false, queueCancelled: true, queueRestored: true });
+        } else {
+          recordQueueSettled(ui.turn, qid, { queued: false, queueCancelled: true });
+        }
+      });
+      const texts = queuedMessages
+        .map((entry) => String(entry.text == null ? '' : entry.text))
+        .filter((text) => text !== '');
+      if (texts.length) {
+        restoreTextToComposer(texts.join('\n\n'));
+        setNotice(`会话已停止，已将 ${texts.length} 条排队消息退回输入框。`, false);
+      }
+    }
+    if (!stopFailed) forgetBackgroundSession(sid);
     ui.stopping = false;
     if (!ui.starting) ui.busy = false;
     paint();
@@ -2528,7 +5573,7 @@ async function switchProvider(next) {
   ui.provider = next;
   resetTurnState(ui.turn);
   clearQuestionDrafts();
-  resetLinkedContextAuto();
+  resetLinkedContextPaused();
   setNotice('', false);
   paint();
 }
@@ -2545,6 +5590,7 @@ function closeEventStream() {
     ui.sse = null;
   }
   ui.sseSessionId = '';
+  ui.sseTabKey = '';
   if (ui.sseRetryTimer !== null) {
     clearTimeout(ui.sseRetryTimer);
     ui.sseRetryTimer = null;
@@ -2553,79 +5599,314 @@ function closeEventStream() {
 
 function syncSessionLinkedContextFromEvent(event) {
   if (!event || event.type !== 'user_message' || event.command) return;
-  if (!event.linkedContext || typeof event.linkedContext !== 'object' || !event.contextInjected) return;
+  if (!event.linkedContext || typeof event.linkedContext !== 'object') return;
   const state = uiState();
-  const frozen = clampLinkedContext(event.linkedContext) || event.linkedContext;
+  /* b-1395：仅记录最近一份（record.linkedContext 语义），不再锁定 chip */
+  const latest = clampLinkedContext(event.linkedContext) || event.linkedContext;
+  const injected = event.contextInjected !== false;
   if (state.session && typeof state.session === 'object') {
-    state.session.linkedContext = frozen;
-    state.session.contextInjected = true;
+    state.session.linkedContext = latest;
+    state.session.contextInjected = injected;
   }
   if (state.turn) {
-    state.turn.linkedContext = frozen;
-    state.turn.contextInjected = true;
+    state.turn.linkedContext = latest;
+    state.turn.contextInjected = injected;
   }
-  if (state.linkedContextMode !== 'explicit') lockLinkedContext(frozen);
 }
 
-function handleStreamMessage(sessionId, message) {
-  if (!message || typeof message !== 'object') return;
-  const state = uiState();
-  if (state.sessionId !== sessionId) return;
-  const payload = message.event && typeof message.event === 'object' ? message.event : null;
-  if (message.type === 'snapshot' && payload) {
-    applySnapshot(state.turn, payload);
-    Object.keys(state.questionDrafts).forEach((interactionId) => {
-      if (!state.turn.pending[interactionId]) delete state.questionDrafts[interactionId];
-    });
-    const session = payload.session && typeof payload.session === 'object' ? payload.session : null;
-    if (session) {
-      state.session = session;
-      const hasCtx = session.linkedContext && typeof session.linkedContext === 'object';
-      const hasUserItem = state.turn.items.some((item) => item && item.kind === 'user' && !item.command);
-      if (hasCtx) {
-        lockLinkedContext(session.linkedContext);
-      } else if (Object.prototype.hasOwnProperty.call(session, 'linkedContext')
-        && (session.contextInjected === true || hasUserItem)) {
-        lockLinkedContext(session.linkedContext);
+function bumpTurnSeq(turn, seq) {
+  if (!turn || !Number.isInteger(seq) || seq < 0) return;
+  turn.lastSeq = turn.lastSeq === null || turn.lastSeq === undefined ? seq : Math.max(turn.lastSeq, seq);
+  if (turn.firstSeq === null || turn.firstSeq === undefined || seq < turn.firstSeq) turn.firstSeq = seq;
+}
+
+function interactionKnown(turn, interactionId) {
+  if (!interactionId) return true;
+  if (turn.pending && turn.pending[interactionId]) return true;
+  return (turn.items || []).some((item) => item
+    && (item.kind === 'approval' || item.kind === 'question' || item.kind === 'plan')
+    && item.interactionId === interactionId);
+}
+
+/* b-1362：snapshot 合并时只应用元数据/pending，不整段 reset 已有 turn。 */
+function mergeSnapshotSession(state, session) {
+  if (!session || typeof session !== 'object') return;
+  const turn = state.turn;
+  state.session = session;
+  if (session.status) {
+    state.status = String(session.status);
+    turn.state = String(session.status);
+  }
+  if (session.model) turn.model = String(session.model);
+  if (Array.isArray(session.models)) {
+    turn.models = session.models.slice();
+    state.models = session.models.slice();
+  }
+  if (session.version) turn.version = String(session.version);
+  if (session.provider) turn.provider = String(session.provider);
+  if (session.permissionMode) turn.permissionMode = String(session.permissionMode);
+  if (Array.isArray(session.commands)) turn.commands = session.commands.slice();
+  if (session.capabilities && typeof session.capabilities === 'object') {
+    turn.capabilities = { ...session.capabilities };
+  }
+  if (session.linkedContext && typeof session.linkedContext === 'object') {
+    turn.linkedContext = session.linkedContext;
+  } else if (session.linkedContext === null) {
+    turn.linkedContext = null;
+  }
+  if (typeof session.contextInjected === 'boolean') turn.contextInjected = session.contextInjected;
+  if (!turn.lastContext && session.lastContext && typeof session.lastContext === 'object') {
+    turn.lastContext = { ...session.lastContext };
+  }
+  if (session.lastContext && typeof session.lastContext === 'object') {
+    state.contextUsage = {
+      ...(state.contextUsage && typeof state.contextUsage === 'object' ? state.contextUsage : {}),
+      ...session.lastContext,
+      detail: state.contextDetail,
+    };
+  }
+}
+
+function reconcilePendingEchoes(state) {
+  state.pendingEchoes.slice().forEach((echo) => {
+    const replayed = state.turn.items.some((item) => (
+      item && item.kind === 'user' && !item.command && item.text === echo.text
+    ));
+    if (echo.localAppended) {
+      if (replayed) {
+        echo.resolved = true;
+        removePendingEcho(echo);
+      } else {
+        appendUserMessage(state.turn, echo.text, {
+          mode: echo.mode || '', queued: Boolean(echo.queued), queueId: echo.queueId || '',
+          attachments: echo.attachments || [],
+          linkedContext: echo.contextInjected ? echo.linkedContext : null,
+          contextInjected: echo.contextInjected === true,
+        });
       }
-      if (Array.isArray(session.commands)) state.turn.commands = session.commands.slice();
-      if (session.capabilities && typeof session.capabilities === 'object') {
-        state.turn.capabilities = { ...session.capabilities };
-      }
-      if (typeof session.contextInjected === 'boolean') {
-        state.turn.contextInjected = session.contextInjected;
-      }
+    } else if (replayed) {
+      echo.seen = true;
+      echo.resolved = true;
+      removePendingEcho(echo);
     }
-    if (state.turn.state) state.status = state.turn.state;
-    if (Array.isArray(state.turn.models) && state.turn.models.length) state.models = state.turn.models.slice();
-    if (state.turn.lastContext && typeof state.turn.lastContext === 'object') {
-      const summary = state.turn.lastContext;
-      state.contextUsage = {
-        ...(state.contextUsage && typeof state.contextUsage === 'object' ? state.contextUsage : {}),
-        ...summary,
-        detail: state.contextDetail,
-      };
-    }
-    state.pendingEchoes.slice().forEach((echo) => {
-      const replayed = state.turn.items.some((item) => (
-        item && item.kind === 'user' && !item.command && item.text === echo.text
-      ));
+  });
+}
+
+/* 补档重放单条事件（不触发 live 的关流/清状态副作用）。 */
+function applyReplayEvent(state, event) {
+  if (!event || typeof event !== 'object') return;
+  if (event.type === 'user_message' && !event.command) {
+    const text = String(event.text == null ? '' : event.text);
+    const echo = (state.pendingEchoes || []).find((entry) => !entry.resolved && entry.text === text);
+    if (echo) {
       if (echo.localAppended) {
-        if (replayed) {
+        let target = null;
+        for (let i = state.turn.items.length - 1; i >= 0; i -= 1) {
+          const item = state.turn.items[i];
+          if (item && item.kind === 'user' && !item.command && item.text === text) {
+            target = item;
+            break;
+          }
+        }
+        if (target) {
+          if (Number.isInteger(event.seq)) {
+            target.seq = event.seq;
+            bumpTurnSeq(state.turn, event.seq);
+          }
+          target.provider = String(event.provider || target.provider || '');
+          target.mode = String(event.mode || target.mode || '');
+          target.queued = Boolean(event.queued);
+          target.queueId = String(event.queueId || target.queueId || '');
+          target.steered = Boolean(event.steered);
+          target.linkedContext = event.linkedContext && typeof event.linkedContext === 'object'
+            ? event.linkedContext : null;
+          target.contextInjected = Boolean(event.contextInjected);
+          if (Array.isArray(event.attachments)) target.attachments = normalizeAttachmentMeta(event.attachments);
           echo.resolved = true;
           removePendingEcho(echo);
-        } else {
-          appendUserMessage(state.turn, echo.text, {
-            mode: echo.mode || '', queued: Boolean(echo.queued), queueId: echo.queueId || '',
-          });
+          syncSessionLinkedContextFromEvent(event);
+          return;
         }
-      } else if (replayed) {
+      } else {
         echo.seen = true;
         echo.resolved = true;
         removePendingEcho(echo);
       }
+    }
+  }
+  syncSessionLinkedContextFromEvent(event);
+  applyNormalizedEvent(state.turn, event);
+  if (event.type === 'question_resolved') {
+    delete state.questionDrafts[String(event.interactionId || '')];
+  }
+  if (event.type === 'plan_resolved') {
+    delete state.planFeedback[String(event.interactionId || '')];
+  }
+  if (event.type === 'context') {
+    state.contextError = '';
+    state.contextUsage = {
+      ...(state.contextUsage && typeof state.contextUsage === 'object' ? state.contextUsage : {}),
+      ...event,
+      detail: state.contextDetail,
+    };
+  }
+  if (event.type === 'session_updated') {
+    state.sessionEventSeq = (Number(state.sessionEventSeq) || 0) + 1;
+    if (state.session && typeof state.session === 'object') {
+      if (typeof event.model === 'string') state.session.model = event.model;
+      if (typeof event.effort === 'string') state.session.effort = event.effort;
+      if (typeof event.permissionMode === 'string') state.session.permissionMode = event.permissionMode;
+      if (event.permissionPreset != null) state.session.permissionPreset = String(event.permissionPreset || '');
+    }
+  }
+  if (event.type === 'session_state') {
+    state.sessionEventSeq = (Number(state.sessionEventSeq) || 0) + 1;
+    if (event.state) state.status = String(event.state);
+    if (Array.isArray(event.models) && event.models.length) state.models = event.models.slice();
+    if (state.session && typeof state.session === 'object') {
+      if (event.state) state.session.status = String(event.state);
+      if (Array.isArray(event.models)) state.session.models = event.models.slice();
+      if (Array.isArray(event.commands)) state.session.commands = event.commands.slice();
+      if (event.capabilities && typeof event.capabilities === 'object') {
+        state.session.capabilities = { ...event.capabilities };
+      }
+    }
+  }
+}
+
+/* b-1362：切回标签收到 snapshot 时若 recentEvents 最早 seq > lastSeq+1，循环 GET history 分页补档。 */
+async function fetchHistoryGap(sessionId, needFrom, beforeExclusive, state, tabKey) {
+  const collected = new Map();
+  let before = beforeExclusive;
+  let guard = 0;
+  while (guard < 60) {
+    guard += 1;
+    let body;
+    try {
+      body = await hostApi(
+        `${BASE}/history?sessionId=${encodeURIComponent(sessionId)}&limit=200&before=${encodeURIComponent(String(before))}`,
+      );
+    } catch (_) {
+      break;
+    }
+    if (state.sessionId !== sessionId) break;
+    if (tabKey && state.activeTabKey && state.activeTabKey !== tabKey) break;
+    const data = (body && body.data) || {};
+    const events = Array.isArray(data.events) ? data.events : [];
+    if (!events.length) break;
+    const seqs = [];
+    events.forEach((event) => {
+      const seq = event && event.seq;
+      if (!Number.isInteger(seq)) return;
+      seqs.push(seq);
+      if (seq >= needFrom && seq < beforeExclusive) collected.set(seq, event);
     });
+    if (!seqs.length) break;
+    const minSeq = Math.min(...seqs);
+    if (minSeq <= needFrom) break;
+    if (data.hasMore === false) break;
+    const nextBefore = Number.isInteger(data.nextBefore) ? data.nextBefore : minSeq;
+    if (!Number.isInteger(nextBefore) || nextBefore >= before) break;
+    before = nextBefore;
+  }
+  return Array.from(collected.values()).sort((a, b) => a.seq - b.seq);
+}
+
+async function applyStreamSnapshot(state, payload, sessionId, tabKey) {
+  if (!state.turn) state.turn = createTurnState();
+  const turn = state.turn;
+  const lastSeq = Number.isInteger(turn.lastSeq) ? turn.lastSeq : 0;
+  const session = payload.session && typeof payload.session === 'object' ? payload.session : null;
+  if (lastSeq <= 0) {
+    /* 首次/无历史 tab：仍整段 applySnapshot 回放最近事件与 pendingInteractions。 */
+    applySnapshot(turn, payload);
+    Object.keys(state.questionDrafts).forEach((interactionId) => {
+      if (!turn.pending[interactionId]) delete state.questionDrafts[interactionId];
+    });
+    if (session) {
+      state.session = session;
+      if (Array.isArray(session.commands)) turn.commands = session.commands.slice();
+      if (session.capabilities && typeof session.capabilities === 'object') {
+        turn.capabilities = { ...session.capabilities };
+      }
+      if (typeof session.contextInjected === 'boolean') {
+        turn.contextInjected = session.contextInjected;
+      }
+    }
+    if (turn.state) state.status = turn.state;
+    if (Array.isArray(turn.models) && turn.models.length) state.models = turn.models.slice();
+    if (turn.lastContext && typeof turn.lastContext === 'object') {
+      state.contextUsage = {
+        ...(state.contextUsage && typeof state.contextUsage === 'object' ? state.contextUsage : {}),
+        ...turn.lastContext,
+        detail: state.contextDetail,
+      };
+    }
+    reconcilePendingEchoes(state);
     paint();
+    return;
+  }
+  /* 已有 turn：保留状态与事件游标，只应用 seq>lastSeq 的事件（断档先经 GET history 补齐）。 */
+  const recent = Array.isArray(payload.recentEvents) ? payload.recentEvents : [];
+  const fresh = recent
+    .filter((event) => event && Number.isInteger(event.seq) && event.seq > lastSeq)
+    .slice()
+    .sort((a, b) => a.seq - b.seq);
+  let gapEvents = [];
+  const earliest = fresh.length ? fresh[0].seq : null;
+  if (earliest !== null && earliest > lastSeq + 1) {
+    gapEvents = await fetchHistoryGap(sessionId, lastSeq + 1, earliest, state, tabKey);
+    if (state.sessionId !== sessionId) return;
+    if (tabKey && state.activeTabKey && state.activeTabKey !== tabKey) return;
+  }
+  const replay = new Map();
+  const cursor = Number.isInteger(turn.lastSeq) ? turn.lastSeq : lastSeq;
+  gapEvents.concat(fresh).forEach((event) => {
+    const seq = event && event.seq;
+    if (!Number.isInteger(seq) || seq <= cursor) return;
+    replay.set(seq, event);
+  });
+  Array.from(replay.keys()).sort((a, b) => a - b).forEach((seq) => {
+    applyReplayEvent(state, replay.get(seq));
+  });
+  const pending = Array.isArray(payload.pendingInteractions) ? payload.pendingInteractions : [];
+  pending.forEach((event) => {
+    const interactionId = String((event && (event.interactionId || event.eventId)) || '');
+    if (!interactionId || interactionKnown(turn, interactionId)) return;
+    applyNormalizedEvent(turn, event);
+  });
+  if (session) mergeSnapshotSession(state, session);
+  reconcileQueueFromSnapshot(turn, payload.pendingMessages);
+  Object.keys(state.questionDrafts).forEach((interactionId) => {
+    if (!turn.pending[interactionId]) delete state.questionDrafts[interactionId];
+  });
+  if (turn.lastContext && typeof turn.lastContext === 'object') {
+    state.contextUsage = {
+      ...(state.contextUsage && typeof state.contextUsage === 'object' ? state.contextUsage : {}),
+      ...turn.lastContext,
+      detail: state.contextDetail,
+    };
+  }
+  reconcilePendingEchoes(state);
+  paint();
+}
+
+function handleStreamMessage(tabKey, sessionId, message) {
+  if (!message || typeof message !== 'object') return;
+  const state = uiState();
+  if (state.sessionId !== sessionId) return;
+  if (tabKey) {
+    const tab = state.tabs.find((item) => item.key === tabKey) || null;
+    if (state.tabs.length && !tab) return;
+    if (tab) {
+      const sid = tabSessionId(tab);
+      if (sid && sid !== sessionId) return;
+    }
+    if (state.activeTabKey && state.activeTabKey !== tabKey) return;
+  }
+  const payload = message.event && typeof message.event === 'object' ? message.event : null;
+  if (message.type === 'snapshot' && payload) {
+    void applyStreamSnapshot(state, payload, sessionId, tabKey);
     return;
   }
   const event = payload || message;
@@ -2643,6 +5924,10 @@ function handleStreamMessage(sessionId, message) {
           }
         }
         if (target) {
+          if (Number.isInteger(event.seq)) {
+            target.seq = event.seq;
+            bumpTurnSeq(state.turn, event.seq);
+          }
           target.provider = String(event.provider || target.provider || '');
           target.mode = String(event.mode || target.mode || '');
           target.queued = Boolean(event.queued);
@@ -2651,6 +5936,9 @@ function handleStreamMessage(sessionId, message) {
           target.linkedContext = event.linkedContext && typeof event.linkedContext === 'object'
             ? event.linkedContext : null;
           target.contextInjected = Boolean(event.contextInjected);
+          if (Array.isArray(event.attachments)) target.attachments = normalizeAttachmentMeta(event.attachments);
+          /* b-1371 F6：迟到的 user_message 回声不得把已 cleared/withdrawn 的 queueId 改回「排队中」。 */
+          applyQueueSettled(state.turn, target);
         } else {
           applyNormalizedEvent(state.turn, event);
         }
@@ -2715,7 +6003,7 @@ function handleStreamMessage(sessionId, message) {
       closeEventStream();
       appendNotice(state.turn, '会话已停止');
       clearSessionScopedState({ keepTurn: true });
-      resetLinkedContextAuto();
+      resetLinkedContextPaused();
       paint();
       return;
     }
@@ -2726,7 +6014,7 @@ function handleStreamMessage(sessionId, message) {
   }
 }
 
-function openEventStream(sessionId) {
+function openEventStream(sessionId, tabKey) {
   closeEventStream();
   if (!sessionId) return;
   if (typeof EventSource === 'undefined') {
@@ -2742,8 +6030,10 @@ function openEventStream(sessionId) {
     paint();
     return;
   }
+  const streamTabKey = tabKey || ui.activeTabKey || '';
   ui.sse = source;
   ui.sseSessionId = sessionId;
+  ui.sseTabKey = streamTabKey;
   const onMessage = (message) => {
     if (ui.sse !== source) return;
     let parsed;
@@ -2752,12 +6042,13 @@ function openEventStream(sessionId) {
     } catch (_) {
       return;
     }
-    handleStreamMessage(sessionId, parsed);
+    handleStreamMessage(streamTabKey, sessionId, parsed);
   };
   EVENT_TYPES.forEach((type) => source.addEventListener(type, onMessage));
   source.onerror = () => {
     if (ui.sse !== source) return;
-    if (ui.status === 'stopped' || ui.sessionId !== sessionId) {
+    if (ui.status === 'stopped' || ui.sessionId !== sessionId
+      || (streamTabKey && ui.activeTabKey !== streamTabKey)) {
       closeEventStream();
       return;
     }
@@ -2767,8 +6058,9 @@ function openEventStream(sessionId) {
       paint();
       ui.sseRetryTimer = setTimeout(() => {
         ui.sseRetryTimer = null;
-        if (ui.sessionId === sessionId && panelActive() && ui.status !== 'stopped') {
-          openEventStream(sessionId);
+        if (ui.sessionId === sessionId && ui.activeTabKey === streamTabKey
+          && panelActive() && ui.status !== 'stopped') {
+          openEventStream(sessionId, streamTabKey);
         }
       }, SSE_RETRY_MS);
     } else {
@@ -2872,19 +6164,12 @@ function startCheckTimer() {
   }, CHECK_INTERVAL_MS);
 }
 
+/* b-1362：离开页签/窗口隐藏只 detach——关活动 SSE、清 UI 定时器、标记隐藏；绝不停止任何 tab 会话。 */
 function teardownSession(reason) {
+  void reason;
   closeEventStream();
   stopCheckTimer();
-  if (ui.starting) {
-    if (!ui.startCancelReason) ui.startCancelReason = reason || '离开页签';
-  }
-  if (ui.sessionId) {
-    stopSession(reason);
-  } else {
-    ui.status = 'stopped';
-    paint();
-  }
-  stopInactiveTabSessions();
+  ui.detached = true;
 }
 
 function enforceLifecycle() {
@@ -2902,16 +6187,18 @@ function enforceLifecycle() {
     panelActive: active,
     hasSession: Boolean(ui.sessionId),
   });
-  if (action === 'stop:left-tab') {
+  /* 离开页签/窗口隐藏：即使尚无 sessionId（例如 start 在途）也先 detach，绝不停止或取消。 */
+  if (!active || action === 'detach') {
     stopCheckTimer();
     teardownSession('离开页签');
+    if (project !== ui.lastProject) {
+      ui.lastProject = project;
+      paint();
+    }
     return;
   }
-  if (!active) {
-    stopCheckTimer();
-  } else if (ui.checkTimer === null) {
-    startCheckTimer();
-  }
+  ui.detached = false;
+  if (ui.checkTimer === null) startCheckTimer();
   if (project !== ui.lastProject) {
     ui.lastProject = project;
     paint();
@@ -2923,40 +6210,267 @@ export function onHostUiEvent(event) {
   const kind = String(event.kind);
   if (kind === 'project.changed' || kind === 'view.changed'
     || kind === 'tabs.changed' || kind === 'window.changed') {
-    const beforeProject = ui.lastProject;
     enforceLifecycle();
-    if (kind === 'project.changed') {
-      const now = currentProject();
-      if (now !== beforeProject) resetLinkedContextAuto({ clearSeen: true });
-    }
   }
   if (kind === 'tabs.changed' || kind === 'view.changed' || kind === 'selection.changed'
     || kind === 'project.changed' || kind === 'window.changed') {
     refreshLinkedContextFromHost();
-    if (panelActive()) paint();
+    if (panelActive()) {
+      ui.detached = false;
+      ensureActiveStream();
+      paint();
+    }
   }
 }
 
 export function onDocumentVisibility() {
   if (typeof document !== 'undefined' && document.hidden) {
     enforceLifecycle();
+    flushPersistNow();
+    return;
   }
+  ui.detached = false;
+  enforceLifecycle();
+  if (panelActive()) ensureActiveStream();
+}
+
+export function onPageHide() {
+  flushPersistNow();
 }
 
 /* ---------------- 绑定 / 激活 ---------------- */
 
+/* b-1366：输入区键位纯函数。
+ * Enter/Shift+Enter → null（原生换行）；Ctrl/⌘+Enter → 'queue'（排队发送）；
+ * Ctrl/⌘+Shift+Enter → 'steer'（引导）；Alt/IME/其它组合 → null（不拦截）。 */
+export function resolveComposerKeyIntent(event) {
+  if (!event || event.key !== 'Enter') return null;
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (event.altKey) return null;
+  const platformChord = Boolean(event.ctrlKey) !== Boolean(event.metaKey);
+  if (!platformChord) return null;
+  return event.shiftKey ? 'steer' : 'queue';
+}
+
 function isSendKey(event) {
-  if (!event || event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return false;
-  if (event.altKey || event.shiftKey) return false;
-  return Boolean(event.ctrlKey) !== Boolean(event.metaKey);
+  return Boolean(resolveComposerKeyIntent(event));
+}
+
+function queryAllNodes(root, selector) {
+  if (!root || typeof root.querySelectorAll !== 'function') return [];
+  try {
+    const list = root.querySelectorAll(selector);
+    return list && typeof list.length === 'number' ? Array.from(list) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function closestNode(target, selector) {
+  if (!target || typeof target.closest !== 'function') return null;
+  try {
+    return target.closest(selector);
+  } catch (_) {
+    return null;
+  }
+}
+
+function focusNode(node) {
+  if (node && typeof node.focus === 'function') {
+    try {
+      node.focus();
+      return true;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
+function focusComposer(root) {
+  const scope = root || findTabRoot();
+  if (!scope || typeof scope.querySelector !== 'function') return;
+  focusNode(scope.querySelector('[data-ap-input]'));
+}
+
+function focusPopoverTrigger(root, kind) {
+  const scope = root || findTabRoot();
+  if (!scope || typeof scope.querySelector !== 'function') return;
+  const selector = kind === 'model' ? '[data-ap-action="toggle-model-pop"]' : '[data-ap-action="toggle-mode-pop"]';
+  focusNode(scope.querySelector(selector));
+}
+
+function focusHistoryToggle(root) {
+  const scope = root || findTabRoot();
+  if (!scope || typeof scope.querySelector !== 'function') return;
+  const target = scope.querySelector('.agent-panel-chat-tab-actions [data-ap-action="toggle-history"]')
+    || scope.querySelector('[data-ap-tab-row] [data-ap-action="toggle-history"]')
+    || scope.querySelector('[data-ap-action="toggle-history"]');
+  focusNode(target);
+}
+
+function focusHistoryDrawer(root) {
+  const scope = root || findTabRoot();
+  if (!scope || typeof scope.querySelector !== 'function') return;
+  if (focusNode(scope.querySelector('[data-ap-session-search]'))) return;
+  const first = scope.querySelector('[data-ap-session-resume]') || scope.querySelector('[data-ap-session-hit]');
+  if (focusNode(first)) return;
+  focusNode(scope.querySelector('[data-ap-sessions] [data-ap-action="toggle-history"]'));
+}
+
+function popoverSelector(kind) {
+  return kind === 'model' ? '[data-ap-model-popover]' : '[data-ap-mode-popover]';
+}
+
+function popoverMenuItems(pop) {
+  if (!pop || typeof pop.querySelectorAll !== 'function') return [];
+  try {
+    const list = pop.querySelectorAll('[data-ap-permission-option], [data-ap-model-option]');
+    return Array.from(list || []).filter((node) => node && !node.disabled);
+  } catch (_) {
+    return [];
+  }
+}
+
+function focusMenuItem(pop, which) {
+  const items = popoverMenuItems(pop);
+  if (!items.length) return false;
+  return focusNode(items[which === 'last' ? items.length - 1 : 0]);
+}
+
+function moveMenuFocus(pop, key) {
+  const items = popoverMenuItems(pop);
+  if (!items.length) return;
+  const doc = (pop && pop.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+  const active = doc && doc.activeElement ? doc.activeElement : null;
+  let idx = items.indexOf(active);
+  if (key === 'Home') idx = 0;
+  else if (key === 'End') idx = items.length - 1;
+  else if (key === 'ArrowDown') idx = idx < 0 ? 0 : (idx + 1) % items.length;
+  else if (key === 'ArrowUp') idx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
+  else return;
+  focusNode(items[idx]);
+}
+
+function openComposerPopover(kind, which) {
+  ui.modePopOpen = kind === 'mode';
+  ui.modelPopOpen = kind === 'model';
+  paint();
+  const root = findTabRoot();
+  const pop = root && typeof root.querySelector === 'function' ? root.querySelector(popoverSelector(kind)) : null;
+  focusMenuItem(pop, which);
+}
+
+/* 动态挂 id 供 aria-controls 引用（模板里不写静态 id）。 */
+function wirePopoverAria(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const bind = (node, attrs) => {
+    if (!node || typeof node.setAttribute !== 'function') return;
+    Object.keys(attrs).forEach((name) => node.setAttribute(name, attrs[name]));
+  };
+  bind(root.querySelector('[data-ap-mode-popover]'), { id: 'agent-panel-mode-popover' });
+  bind(root.querySelector('[data-ap-model-popover]'), { id: 'agent-panel-model-popover' });
+  bind(root.querySelector('[data-ap-sessions]'), { id: 'agent-panel-history-drawer' });
+  bind(root.querySelector('[data-ap-action="toggle-mode-pop"]'), {
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'agent-panel-mode-popover',
+    'aria-expanded': ui.modePopOpen ? 'true' : 'false',
+  });
+  bind(root.querySelector('[data-ap-action="toggle-model-pop"]'), {
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'agent-panel-model-popover',
+    'aria-expanded': ui.modelPopOpen ? 'true' : 'false',
+  });
+  const historyAttrs = {
+    'aria-haspopup': 'dialog',
+    'aria-controls': 'agent-panel-history-drawer',
+    'aria-expanded': ui.historyDrawerOpen ? 'true' : 'false',
+  };
+  const historyToggles = queryAllNodes(root, '[data-ap-action="toggle-history"]');
+  if (historyToggles.length) {
+    historyToggles.forEach((btn) => bind(btn, historyAttrs));
+  } else {
+    bind(root.querySelector('[data-ap-action="toggle-history"]'), historyAttrs);
+  }
+}
+
+function paintHistoryAria(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const open = ui.historyDrawerOpen ? 'true' : 'false';
+  const candidates = [
+    root.querySelector('.agent-panel-chat-tab-actions [data-ap-action="toggle-history"]'),
+    root.querySelector('[data-ap-sessions] [data-ap-action="toggle-history"]'),
+  ].concat(queryAllNodes(root, '[data-ap-action="toggle-history"]'));
+  candidates.forEach((btn) => {
+    if (btn && typeof btn.setAttribute === 'function') btn.setAttribute('aria-expanded', open);
+  });
+}
+
+/* Esc 统一优先级链：重命名/搜索输入（调用前已处理）→ navToc → mode/model 弹层 → 历史抽屉 → 中断/停止。
+ * b-1365：队列条按钮上的 Esc 也走此链（不依赖 isInput），运行中触发 interruptSession（带回填排队文本）。 */
+function handleComposerEscape(event) {
+  if (!event || event.key !== 'Escape') return false;
+  if (closestNode(event.target, 'dialog')) return false;
+  if (ui.navTocOpen) {
+    ui.navTocOpen = false;
+    ui.directoryMessage = '';
+    paint();
+    return true;
+  }
+  if (ui.modePopOpen || ui.modelPopOpen) {
+    const kind = ui.modePopOpen ? 'mode' : 'model';
+    ui.modePopOpen = false;
+    ui.modelPopOpen = false;
+    paint();
+    focusPopoverTrigger(findTabRoot(), kind);
+    return true;
+  }
+  if (ui.historyDrawerOpen) {
+    ui.historyDrawerOpen = false;
+    paint();
+    focusHistoryToggle(findTabRoot());
+    return true;
+  }
+  if (ui.sessionId || ui.starting) {
+    if (sessionRunning() && !ui.starting) interruptSession('手动停止');
+    else stopSession('手动停止');
+    return true;
+  }
+  return false;
 }
 
 function bindTabControls(root, signal) {
   const opts = { signal };
   bindContextPanelEvents(root);
+  wirePopoverAria(root);
   root.addEventListener('click', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const tabMenuItem = target.closest('[data-ap-tab-menu-item]');
+    if (tabMenuItem) {
+      if (tabMenuItem.disabled) return;
+      handleTabMenuAction(String((tabMenuItem.dataset && tabMenuItem.dataset.apTabMenuItem) || ''));
+      return;
+    }
+    if (ui.tabMenu && !target.closest('[data-ap-tab-menu]')) closeTabMenu();
+    const previewClose = target.closest('[data-ap-preview-close]');
+    if (previewClose) {
+      closeImagePreview();
+      return;
+    }
+    const previewTrigger = target.closest('[data-ap-attachment-preview]');
+    if (previewTrigger) {
+      const attachmentId = String((previewTrigger.dataset && previewTrigger.dataset.apAttachmentPreview) || '');
+      if (attachmentId) {
+        openImagePreview(root, {
+          id: attachmentId,
+          name: String((previewTrigger.dataset && previewTrigger.dataset.apAttachmentName) || ''),
+          mime: String((previewTrigger.dataset && previewTrigger.dataset.apAttachmentMime) || ''),
+          trigger: previewTrigger,
+        });
+      }
+      return;
+    }
     const tabClose = target.closest('[data-ap-tab-close]');
     if (tabClose) {
       closeSessionTab(String(tabClose.dataset.apTabClose || ''));
@@ -2985,13 +6499,118 @@ function bindTabControls(root, signal) {
     }
     const chipClear = target.closest('[data-ap-chip-clear]');
     if (chipClear) {
-      clearLinkedContext();
+      pauseLinkedContext();
+      return;
+    }
+    const chipResume = target.closest('[data-ap-chip-resume]');
+    if (chipResume) {
+      resumeLinkedContext();
       return;
     }
     const resumeBtn = target.closest('[data-ap-session-resume]');
     if (resumeBtn) {
       if (resumeBtn.disabled) return;
       resumeSession(String(resumeBtn.dataset.apSessionResume || ''));
+      return;
+    }
+    const sessionStopBtn = target.closest('[data-ap-session-stop]');
+    if (sessionStopBtn) {
+      if (sessionStopBtn.disabled) return;
+      stopBackgroundSession(String(sessionStopBtn.dataset.apSessionStop || ''));
+      return;
+    }
+    const searchClearBtn = target.closest('[data-ap-session-search-clear]');
+    if (searchClearBtn) {
+      if (searchClearBtn.disabled) return;
+      clearSessionSearch();
+      return;
+    }
+    const filterBtn = target.closest('[data-ap-session-filter]');
+    if (filterBtn) {
+      if (filterBtn.disabled) return;
+      setSessionListScope(String((filterBtn.dataset && filterBtn.dataset.apSessionFilter) || 'active'));
+      return;
+    }
+    const groupToggleBtn = target.closest('[data-ap-session-group-toggle]');
+    if (groupToggleBtn) {
+      if (groupToggleBtn.disabled) return;
+      ui.sessionGroupByProject = !ui.sessionGroupByProject;
+      ui.sessionSearchVersion += 1;
+      paint();
+      return;
+    }
+    const renameBtn = target.closest('[data-ap-session-rename]');
+    if (renameBtn) {
+      if (renameBtn.disabled) return;
+      openSessionMetaDialog(String((renameBtn.dataset && renameBtn.dataset.apSessionRename) || ''));
+      return;
+    }
+    const archiveBtn = target.closest('[data-ap-session-archive]');
+    if (archiveBtn) {
+      if (archiveBtn.disabled) return;
+      const sid = String((archiveBtn.dataset && archiveBtn.dataset.apSessionArchive) || '');
+      const archivedNow = String((archiveBtn.dataset && archiveBtn.dataset.apSessionArchived) || '') === '1';
+      sessionMetaAction(sid, { archived: !archivedNow }, null);
+      return;
+    }
+    const pinBtn = target.closest('[data-ap-session-pin]');
+    if (pinBtn) {
+      if (pinBtn.disabled) return;
+      const sid = String((pinBtn.dataset && pinBtn.dataset.apSessionPin) || '');
+      const pinnedNow = String((pinBtn.dataset && pinBtn.dataset.apSessionPinned) || '') === '1';
+      sessionMetaAction(sid, { isPinned: !pinnedNow }, null);
+      return;
+    }
+    const deleteBtn = target.closest('[data-ap-session-delete]');
+    if (deleteBtn) {
+      if (deleteBtn.disabled) return;
+      openSessionDeleteDialog(String((deleteBtn.dataset && deleteBtn.dataset.apSessionDelete) || ''));
+      return;
+    }
+    const metaCancelBtn = target.closest('[data-ap-session-meta-cancel]');
+    if (metaCancelBtn) {
+      closeSessionMetaDialog();
+      return;
+    }
+    const metaSaveBtn = target.closest('[data-ap-session-meta-save]');
+    if (metaSaveBtn) {
+      saveSessionRename();
+      return;
+    }
+    const deleteCancelBtn = target.closest('[data-ap-session-delete-cancel]');
+    if (deleteCancelBtn) {
+      closeSessionDeleteDialog();
+      return;
+    }
+    const deleteConfirmBtn = target.closest('[data-ap-session-delete-confirm-ok]');
+    if (deleteConfirmBtn) {
+      confirmSessionDelete();
+      return;
+    }
+    const tocItem = target.closest('[data-ap-toc-item]');
+    if (tocItem) {
+      const rawSeq = tocItem.dataset ? tocItem.dataset.apTocSeq : '';
+      const parsedSeq = rawSeq !== undefined && rawSeq !== null && String(rawSeq).trim() !== ''
+        ? Number(rawSeq)
+        : NaN;
+      const key = tocItem.dataset && tocItem.dataset.apTocKey ? String(tocItem.dataset.apTocKey) : '';
+      revealDirectoryEntry(Number.isInteger(parsedSeq) ? parsedSeq : null, key);
+      return;
+    }
+    const insideToc = target.closest('[data-ap-toc-popover]');
+    const tocToggle = target.closest('[data-ap-action="nav-toc"]');
+    if (!insideToc && !tocToggle && ui.navTocOpen) {
+      ui.navTocOpen = false;
+      ui.directoryMessage = '';
+      paint();
+    }
+    const removeAttachment = target.closest('[data-ap-attachment-remove]');
+    if (removeAttachment) {
+      const aid = String((removeAttachment.dataset && removeAttachment.dataset.apAttachmentRemove) || '');
+      if (aid) {
+        ui.attachments = (ui.attachments || []).filter((item) => String(item && item.id) !== aid);
+        paint();
+      }
       return;
     }
     const approvalBtn = target.closest('[data-ap-approval]');
@@ -3013,14 +6632,21 @@ function bindTabControls(root, signal) {
     }
     const actionBtn = target.closest('[data-ap-action]');
     if (!actionBtn || actionBtn.disabled) return;
+    if (typeof actionBtn.getAttribute === 'function'
+      && actionBtn.getAttribute('aria-disabled') === 'true') return;
     const action = String(actionBtn.dataset.apAction || '');
     if (action === 'refresh-state') refreshState(true);
     else if (action === 'new-session' || action === 'start') newSessionTab();
+    else if (action === 'new-conversation') newConversationInCurrentTab();
+    else if (action === 'undo-close-tab') undoLatestClosedTab();
     else if (action === 'open-tour') requestHostTour(AGENT_CHAT_TOUR_ID);
     else if (action === 'open-settings') requestHostSettingsPanel(SETTINGS_PANEL_ID);
     else if (action === 'toggle-history') {
-      ui.historyDrawerOpen = !ui.historyDrawerOpen;
+      const opening = !ui.historyDrawerOpen;
+      ui.historyDrawerOpen = opening;
       paint();
+      if (opening) focusHistoryDrawer(root);
+      else focusHistoryToggle(root);
     } else if (action === 'toggle-mode-pop') {
       ui.modePopOpen = !ui.modePopOpen;
       ui.modelPopOpen = false;
@@ -3029,12 +6655,19 @@ function bindTabControls(root, signal) {
       ui.modelPopOpen = !ui.modelPopOpen;
       ui.modePopOpen = false;
       paint();
+    } else if (action === 'queue-steer' || action === 'queue-edit' || action === 'queue-discard') {
+      const qid = String((actionBtn.dataset && actionBtn.dataset.apQueueId) || '');
+      if (qid) handleQueueAction(action, qid);
     } else if (action === 'stop') {
       if (ui.starting) stopSession('手动停止');
       else if (sessionRunning()) interruptSession('手动停止');
       else stopSession('手动停止');
     } else if (action === 'send') sendMessage();
-    else if (action === 'open-context') {
+    else if (action === 'attach-file') openAttachmentPicker(root);
+    else if (action === 'toggle-ask-dock') {
+      ui.askDockCollapsed = !ui.askDockCollapsed;
+      paint();
+    } else if (action === 'open-context') {
       ui.contextPanelOpen = true;
       paint();
       if (ui.sessionId && capabilityEnabled('context') && !ui.contextUsage && !ui.contextLoading) {
@@ -3045,13 +6678,195 @@ function bindTabControls(root, signal) {
         String(actionBtn.dataset.apContextDetail || ui.contextDetail || 'summary'),
         { openPanel: true },
       );
-    } else if (action === 'history-earlier') loadEarlierHistory();
+    } else if (action === 'preview-zoom') {
+      if (ui.preview) {
+        ui.preview.zoom = ui.preview.zoom === 'actual' ? 'fit' : 'actual';
+        paintPreview(root);
+      }
+    } else if (action === 'nav-top') scrollEventsToEdge('top');
+    else if (action === 'nav-prev') scrollEventsToEdge('prev');
+    else if (action === 'nav-toc') toggleDirectory();
+    else if (action === 'nav-next') scrollEventsToEdge('next');
+    else if (action === 'nav-bottom') scrollEventsToEdge('bottom');
   }, opts);
+
+  root.addEventListener('dblclick', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const tabBadge = target.closest('[data-ap-tab]');
+    if (!tabBadge) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    /* b-1383：双击标签标题进入内联改名（Enter 确认 / Esc 取消 / 失焦按提交处理）。 */
+    const key = String((tabBadge.dataset && tabBadge.dataset.apTab) || '');
+    if (key) beginTabRename(key);
+  }, opts);
+
+  root.addEventListener('auxclick', (event) => {
+    if (!event || event.button !== 1) return;
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const tabTarget = target.closest('[data-ap-tab]') || target.closest('[data-ap-tab-wrap]');
+    if (!tabTarget) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    /* 仅 1 个标签时禁止中键关闭（与右键菜单 Close tab 置灰同规则；× 按钮沿用既有撤销栈行为）。 */
+    if (ui.tabs.length <= 1) return;
+    const key = String((tabTarget.dataset && (tabTarget.dataset.apTab || tabTarget.dataset.apTabWrap)) || '');
+    if (key) closeSessionTab(key);
+  }, opts);
+
+  root.addEventListener('paste', (event) => {
+    handleComposerPaste(event);
+  }, opts);
+
+  root.addEventListener('contextmenu', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const tabTarget = target.closest('[data-ap-tab]') || target.closest('[data-ap-tab-wrap]');
+    if (!tabTarget) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    const key = String((tabTarget.dataset && (tabTarget.dataset.apTab || tabTarget.dataset.apTabWrap)) || '');
+    if (key) openTabMenu(key, event.clientX, event.clientY, tabTarget);
+  }, opts);
+
+  const setTabDragClass = (node, cls, on) => {
+    if (!node || !node.classList) return;
+    if (on) {
+      if (typeof node.classList.add === 'function') node.classList.add(cls);
+    } else if (typeof node.classList.remove === 'function') {
+      node.classList.remove(cls);
+    }
+  };
+  const tabWrapOf = (target) => (target && typeof target.closest === 'function'
+    ? (target.closest('[data-ap-tab-wrap]') || target.closest('[data-ap-tab]'))
+    : null);
+  const clearTabDropClasses = () => {
+    queryAllNodes(root, '.agent-panel-chat-tab-drop, .agent-panel-chat-tab-dragging').forEach((node) => {
+      setTabDragClass(node, 'agent-panel-chat-tab-drop', false);
+      setTabDragClass(node, 'agent-panel-chat-tab-dragging', false);
+    });
+  };
+
+  root.addEventListener('dragstart', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const tabBadge = target.closest('[data-ap-tab]');
+    if (!tabBadge) return;
+    const key = String((tabBadge.dataset && tabBadge.dataset.apTab) || '');
+    ui.dragTabKey = key;
+    setTabDragClass(tabWrapOf(target), 'agent-panel-chat-tab-dragging', true);
+    if (event.dataTransfer) {
+      try {
+        event.dataTransfer.setData('text/plain', key);
+        event.dataTransfer.effectAllowed = 'move';
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }, opts);
+
+  root.addEventListener('dragover', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (!target.closest('[data-ap-tab]') && !target.closest('[data-ap-tab-wrap]')) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    clearTabDropClasses();
+    setTabDragClass(tabWrapOf(target), 'agent-panel-chat-tab-drop', true);
+  }, opts);
+
+  root.addEventListener('drop', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const tabTarget = target.closest('[data-ap-tab]') || target.closest('[data-ap-tab-wrap]');
+    if (!tabTarget) return;
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    let dragged = ui.dragTabKey;
+    if (event.dataTransfer && typeof event.dataTransfer.getData === 'function') {
+      try {
+        const carried = String(event.dataTransfer.getData('text/plain') || '');
+        if (carried) dragged = carried;
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    const beforeKey = String((tabTarget.dataset && (tabTarget.dataset.apTab || tabTarget.dataset.apTabWrap)) || '');
+    ui.dragTabKey = '';
+    clearTabDropClasses();
+    if (dragged) moveTab(dragged, beforeKey);
+    else paint();
+  }, opts);
+
+  root.addEventListener('dragend', () => {
+    ui.dragTabKey = '';
+    clearTabDropClasses();
+  }, opts);
+
+  const previewDialog = root.querySelector('[data-ap-preview-dialog]');
+  if (previewDialog && typeof previewDialog.addEventListener === 'function') {
+    previewDialog.addEventListener('cancel', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      closeImagePreview();
+    }, opts);
+    previewDialog.addEventListener('click', (event) => {
+      if (event && event.target === previewDialog) closeImagePreview();
+    }, opts);
+  }
+
+  const ownerDoc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (ownerDoc && typeof ownerDoc.addEventListener === 'function') {
+    ownerDoc.addEventListener('click', (event) => {
+      if (!ui.tabMenu) return;
+      const target = event && event.target;
+      const inside = target && typeof target.closest === 'function' && target.closest('[data-ap-tab-menu]');
+      if (!inside) closeTabMenu();
+    }, opts);
+    ownerDoc.addEventListener('keydown', (event) => {
+      if (!ui.tabMenu || !event || event.key !== 'Escape') return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      closeTabMenu({ restoreFocus: true });
+    }, opts);
+  }
+
+  root.addEventListener('mouseover', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('[data-ap-tab-undo]')) setTabUndoHover(true);
+  }, opts);
+
+  root.addEventListener('mouseout', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('[data-ap-tab-undo]')) setTabUndoHover(false);
+  }, opts);
+
+  root.addEventListener('focusin', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('[data-ap-tab-undo]')) setTabUndoFocus(true);
+  }, opts);
+
+  root.addEventListener('focusout', (event) => {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('[data-ap-tab-undo]')) setTabUndoFocus(false);
+  }, opts);
+
+  const navEventsBox = root.querySelector('[data-ap-events]');
+  if (navEventsBox && typeof navEventsBox.addEventListener === 'function') {
+    navEventsBox.addEventListener('scroll', () => updateNavVisibility(root), opts);
+  }
 
   root.addEventListener('input', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
-    if (target.matches && target.matches('[data-ap-input]')) autosizeInput(target);
+    if (target.matches && target.matches('[data-ap-session-search]')) {
+      if (ui.sessionSearchComposing) return;
+      handleSessionSearchInput(target.value);
+      return;
+    }
+    if (target.matches && target.matches('[data-ap-input]')) {
+      autosizeInput(target);
+      paintComposerActions(root);
+    }
     if (target.matches && target.matches('[data-ap-effort]')) {
       const levels = ui.effortLevels || [];
       const idx = Number(target.value);
@@ -3075,6 +6890,29 @@ function bindTabControls(root, signal) {
     if (item) item.feedbackDraft = value;
   }, opts);
 
+  root.addEventListener('search', (event) => {
+    const target = event.target;
+    if (target && typeof target.matches === 'function' && target.matches('[data-ap-session-search]')) {
+      if (ui.sessionSearchComposing) return;
+      handleSessionSearchInput(target.value == null ? '' : target.value);
+    }
+  }, opts);
+
+  root.addEventListener('compositionstart', (event) => {
+    const target = event.target;
+    if (target && typeof target.matches === 'function' && target.matches('[data-ap-session-search]')) {
+      ui.sessionSearchComposing = true;
+    }
+  }, opts);
+
+  root.addEventListener('compositionend', (event) => {
+    const target = event.target;
+    if (target && typeof target.matches === 'function' && target.matches('[data-ap-session-search]')) {
+      ui.sessionSearchComposing = false;
+      handleSessionSearchInput(target.value == null ? '' : target.value);
+    }
+  }, opts);
+
   root.addEventListener('change', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
@@ -3093,38 +6931,115 @@ function bindTabControls(root, signal) {
 
   root.addEventListener('keydown', (event) => {
     const target = event.target;
-    const isInput = Boolean(target && target.matches && target.matches('[data-ap-input]'));
-    if (!isInput) {
-      if (event.key === 'Escape' && (ui.modePopOpen || ui.modelPopOpen)) {
-        event.preventDefault();
-        ui.modePopOpen = false;
-        ui.modelPopOpen = false;
-        paint();
-      }
+    if (ui.tabMenu && event.key === 'Escape') {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      closeTabMenu({ restoreFocus: true });
       return;
     }
+    if (target && typeof target.matches === 'function' && target.matches('[data-ap-tab-label-input]')) {
+      /* 重命名输入框自己的 keydown 已处理 Enter/Escape；不再触发发送/停止 */
+      return;
+    }
+    if (target && typeof target.matches === 'function' && target.matches('[data-ap-session-search]')) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        handleSessionSearchInput(target.value == null ? '' : target.value, { immediate: true });
+        return;
+      }
+      if (event.key === 'Escape') {
+        const query = String(ui.sessionSearchQuery || target.value || '').trim();
+        if (query) {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          clearSessionSearch();
+          return;
+        }
+        /* 搜索为空：不 return，继续走统一 Esc 链（关闭历史抽屉并还焦点） */
+      } else {
+        return;
+      }
+    }
+    if (event.key === 'F2' && target && typeof target.closest === 'function') {
+      const renameBadge = target.closest('[data-ap-tab]');
+      if (renameBadge) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        const key = String((renameBadge.dataset && renameBadge.dataset.apTab) || '');
+        if (key) beginTabRename(key);
+        return;
+      }
+    }
+    /* IME 组合输入一律不拦截（含 Shift+Tab / Esc / 发送键） */
     if (event.isComposing || event.keyCode === 229) return;
+    if (closestNode(target, 'dialog')) return;
+
+    /* 弹层芯片：ArrowDown/ArrowUp 打开并聚焦首/末项 */
+    const modeTrigger = closestNode(target, '[data-ap-action="toggle-mode-pop"]');
+    const modelTrigger = closestNode(target, '[data-ap-action="toggle-model-pop"]');
+    if ((modeTrigger || modelTrigger) && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      openComposerPopover(modeTrigger ? 'mode' : 'model', event.key === 'ArrowUp' ? 'last' : 'first');
+      return;
+    }
+
+    /* 弹层内：方向键循环 / Home / End / Enter 选择 / Esc 关闭并还焦点 */
+    const modePop = closestNode(target, '[data-ap-mode-popover]');
+    const modelPop = closestNode(target, '[data-ap-model-popover]');
+    if (modePop || modelPop) {
+      const pop = modePop || modelPop;
+      const isSelect = Boolean(target && String(target.tagName || '').toUpperCase() === 'SELECT');
+      const isRange = Boolean(
+        (target && typeof target.matches === 'function' && target.matches('[data-ap-effort]'))
+        || closestNode(target, '[data-ap-effort]'),
+      );
+      if (!isSelect && !isRange && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        moveMenuFocus(pop, event.key);
+        return;
+      }
+      if (event.key === 'Enter' && !isSelect && !isRange) {
+        const permItem = closestNode(target, '[data-ap-permission-option]');
+        const modelItem = closestNode(target, '[data-ap-model-option]');
+        if (permItem) {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          if (!permItem.disabled) {
+            selectPermissionValue(String((permItem.dataset && permItem.dataset.apPermissionOption) || ''));
+          }
+          return;
+        }
+        if (modelItem) {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          if (!modelItem.disabled) {
+            selectModelValue(String((modelItem.dataset && modelItem.dataset.apModelOption) || ''));
+          }
+          return;
+        }
+      }
+      if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        handleComposerEscape(event);
+        return;
+      }
+    }
+
+    const isInput = Boolean(target && (
+      (typeof target.matches === 'function' && target.matches('[data-ap-input]'))
+      || closestNode(target, '[data-ap-input]')
+    ));
+    if (event.key === 'Escape') {
+      if (handleComposerEscape(event) && typeof event.preventDefault === 'function') event.preventDefault();
+      return;
+    }
+    if (!isInput) return;
     if (event.key === 'Tab' && event.shiftKey) {
-      event.preventDefault();
+      if (typeof event.preventDefault === 'function') event.preventDefault();
       cyclePermissionMode();
       return;
     }
-    if (event.key === 'Escape' && (ui.modePopOpen || ui.modelPopOpen)) {
-      event.preventDefault();
-      ui.modePopOpen = false;
-      ui.modelPopOpen = false;
-      paint();
-      return;
-    }
-    if (event.key === 'Escape' && (ui.sessionId || ui.starting)) {
-      event.preventDefault();
-      if (sessionRunning() && !ui.starting) interruptSession('手动停止');
-      else stopSession('手动停止');
-      return;
-    }
-    if (isSendKey(event)) {
-      event.preventDefault();
-      sendMessage();
+    const intent = resolveComposerKeyIntent(event);
+    if (intent) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      sendMessage(intent);
     }
   }, opts);
 
@@ -3153,6 +7068,7 @@ function bindTabControls(root, signal) {
 
 export function activateTab() {
   ensureStyle();
+  ui.detached = false;
   ui.lastProject = currentProject();
   if (ui.abort) {
     try {
@@ -3174,6 +7090,7 @@ export function activateTab() {
   autosizeComposer(root);
   startCheckTimer();
   ensureActiveStream();
+  void hydrateTabsOnce();
 }
 
 /* 供离线测试读取内部状态（不参与宿主契约） */

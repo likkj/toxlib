@@ -1,0 +1,16 @@
+{
+	"@class": "AnalysisView",
+	"uid": "7CA6C0EC-5901-434B-8F0F-56CBAB40B871",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "FAAD1DCB-8A1E-4B55-A85E-6B3646E214FD",
+	"name": "多重比较",
+	"viewIdx": 1,
+	"graphId": -1,
+	"graphFlags": 0,
+	"tabState": "SHOW",
+	"isVisible": true,
+	"isInternal": false,
+	"isColumnLabelsVisible": false,
+	"isGraphData": false,
+	"useGraphData": false
+}

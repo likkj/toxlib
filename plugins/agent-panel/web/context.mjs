@@ -386,6 +386,23 @@ export function linkedContextSummary(ctx) {
   return parts.join(' · ');
 }
 
+/** b-1380：界面上下文芯片单行紧凑摘要（项目末级目录名 + 视图 + 标签）；完整摘要见 linkedContextSummary。 */
+export function linkedContextChipSummary(ctx) {
+  if (!ctx || typeof ctx !== 'object') return '';
+  const parts = [];
+  if (ctx.project) {
+    const raw = String(ctx.project).replace(/[\\/]+$/, '');
+    const seg = raw.split(/[\\/]/).filter(Boolean).pop() || raw;
+    parts.push(`项目 ${seg}`);
+  }
+  const view = ctx.view || (ctx.tab && ctx.tab.view) || '';
+  if (view) parts.push(`视图 ${view}`);
+  if (ctx.tab && (ctx.tab.title || ctx.tab.id)) {
+    parts.push(`标签 ${ctx.tab.title || ctx.tab.id}`);
+  }
+  return parts.join(' · ');
+}
+
 /** 本地精确 slash 命令解析：只识别 /context [summary|full]、/compact、/fork。 */
 export function parseSlashCommand(text) {
   const trimmed = String(text == null ? '' : text).trim();

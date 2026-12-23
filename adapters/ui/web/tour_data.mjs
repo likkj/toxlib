@@ -186,7 +186,7 @@ export const TOURS = {
       {
         title: '右栏 Agent 与新手引导入口',
         body: [
-          '这里是右栏「Agent」页签：Claude / Codex / dsh 的本地会话面板，消息、工具卡、审批与问答都在中间消息区滚动显示。',
+          '这里是右栏「Agent」页签：Claude / Codex / dsh / Hermes 的本地会话面板，消息、工具卡、审批与问答都在中间消息区滚动显示。',
           '右上「?」是永久的新手引导入口，随时可点它重播本教程；「⚙」打开 Agent 设置页。',
         ],
         targets: ['tour-agent-root', 'tour-agent-header', 'tour-agent-guide', 'tour-agent-events'],
@@ -197,8 +197,9 @@ export const TOURS = {
       {
         title: '会话标签：新建与切换',
         body: [
-          '顶部标签条切换已打开的会话标签；点「＋」新建会话标签并自动启动会话，关闭标签会停止该会话。',
-          '点「☰」展开历史会话抽屉，可恢复旧会话；「↻」刷新当前状态。',
+          '输入框上方的标签条切换已打开的会话标签（输入框上方只剩标签行）；点「＋」新建空白会话标签（发送首条消息才启动），点「✎」新建对话，关闭标签只解绑不停止后台会话。',
+          '标签交互：右键弹出菜单（重命名标签… / 显示编号 #N / 左移 / 关闭标签；首标签左移置灰，仅 1 个标签时关闭置灰），双击标签标题内联改名，拖拽排序，中键关闭该标签；「显示编号」开启后在标题前显示 #1、#2…。',
+          '点「☰」展开历史会话抽屉，可搜索、筛选并恢复旧会话；「↻」刷新当前状态。',
         ],
         targets: ['tour-agent-tabs', 'tour-agent-new-session', 'tour-agent-history', 'tour-agent-sessions'],
         rightTab: 'agent-panel',
@@ -206,10 +207,10 @@ export const TOURS = {
         missingCallout: '当前未渲染会话标签栏；确认 Agent 页签处于激活状态。',
       },
       {
-        title: 'Provider 与模型菜单',
+        title: '提供商与模型菜单',
         body: [
-          '点右下模型芯片打开菜单：Provider 下拉在 Claude / Codex / dsh 之间切换；模型列表首项是「跟随 CLI 默认」，其余是设置里已启用的可见模型。',
-          '选择会实时应用到当前会话；无活跃会话时用于下一个新建标签。',
+          '点右下模型芯片打开菜单：提供商下拉在 Claude / Codex / dsh / Hermes 之间切换；模型列表首项是「跟随 CLI 默认」，其余是设置里已启用的可见模型。',
+          '选择会实时应用到当前会话；无活跃会话时用于下一个新建标签。芯片上按方向键可打开菜单并用方向键 / Home / End 导航，Enter 选择，Esc 关闭并归还焦点。',
         ],
         targets: ['tour-agent-model-chip', 'tour-agent-model-popover', 'tour-agent-provider', 'tour-agent-model-list'],
         rightTab: 'agent-panel',
@@ -218,9 +219,9 @@ export const TOURS = {
         missingCallout: '模型菜单暂不可见；点底部模型芯片（✳ 默认模型）即可打开。',
       },
       {
-        title: '权限模式 MODES 与 Shift+Tab',
+        title: '权限模式与 Shift+Tab',
         body: [
-          '点权限芯片打开 MODES 菜单：按 provider 列出合法权限模式（Auto / Manual / Edit automatically / Bypass 等），行内显示图标、说明与当前 ✓。',
+          '点权限芯片打开权限模式菜单：按 provider 列出合法权限模式（自动 / 手动 / 自动编辑 / 跳过审批（危险） 等），行内显示图标、说明与当前 ✓。',
           '在输入框里按 Shift+Tab 快速循环切换权限模式；当前模式显示在底部芯片上。',
         ],
         targets: ['tour-agent-mode-chip', 'tour-agent-mode-popover', 'tour-agent-permission-list'],
@@ -230,44 +231,46 @@ export const TOURS = {
         missingCallout: '权限菜单暂不可见；点底部权限芯片或聚焦输入框按 Shift+Tab 即可切换。',
       },
       {
-        title: 'Effort 推理强度滑块',
+        title: '思考强度滑块',
         body: [
-          '权限弹层下半是 Effort 滑块：Faster ↔ Smarter 调节当前模型的推理强度，松手实时应用到运行中的会话。',
+          '权限弹层下半是思考强度滑块：更快 ↔ 更深 调节当前模型的思考强度，松手实时应用到运行中的会话。',
           '当前模型不支持时显示「该模型不支持」并隐藏滑块；默认档位跟随 CLI 默认。',
         ],
         targets: ['tour-agent-effort-box', 'tour-agent-effort-range', 'tour-agent-mode-chip'],
         rightTab: 'agent-panel',
         reveal: 'right-panel',
         agentPopover: 'mode',
-        missingCallout: '该模型可能不支持 Effort；切到支持的模型后打开权限弹层可见滑块。',
+        missingCallout: '该模型可能不支持思考强度；切到支持的模型后打开权限弹层可见滑块。',
       },
       {
-        title: '输入框与发送快捷键',
+        title: '输入框、底部工具行与发送快捷键',
         body: [
-          '在底部输入框写消息：Ctrl/⌘+Enter 发送，Enter 换行，Shift+Tab 切权限模式；也可点「发送」按钮发送。',
-          '还没有会话时先点顶部「＋」新建会话标签，发送按钮才会启用。',
+          '输入区是单个带边框容器：顶部附件 chips 行（横向滚动，无附件时整行隐藏；图片显示缩略图 + 文件名 + W×H + 移除 X，非图片显示名称 + 大小 + 移除 X）、中间 textarea、下方工具行。',
+          '输入框下方工具行从左到右：＋附件（pdf/txt/md/csv/xlsx/png/jpg/jpeg，单文件 ≤10MB、单条消息 ≤5 个）、上下文用量圆环、权限模式芯片、模型芯片；最右空闲显示发送箭头，运行中只显示停止方块。',
+          '在输入框 Ctrl+V 粘贴 png/jpg 图片会优先作为附件上传（忽略同时携带的文本，一次多张各成一 chip；纯文本保持默认粘贴），上传期间有中文提示并禁用发送；左键点击图片附件（输入框 chips 或消息气泡）打开预览弹窗（适应窗口 / 1:1、下载、Esc 或点遮罩关闭）。',
+          '键盘：Enter 换行，Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导当前轮，Shift+Tab 切权限模式，Esc 中断 / 停止；输入为空时发送按钮禁用，新建或切换标签后会自动聚焦输入框。',
         ],
-        targets: ['tour-agent-input', 'tour-agent-send'],
+        targets: ['tour-agent-input'],
         rightTab: 'agent-panel',
         reveal: 'right-panel',
         missingCallout: '输入框当前不可见；确认右栏 Agent 页签已渲染。',
       },
       {
-        title: '停止 / 排队 / 插话',
+        title: '引导 / 排队 / 中断',
         body: [
-          '运行中再发送会按运行态自动走插话（steer）或排队（queue）；入队消息标「排队中」，当前轮结束后按 FIFO 自动继续。',
-          '运行中显示「停止」按钮（Esc 也可停止）：只中断当前轮，保留会话与历史，可继续发送。',
+          '运行中按 Ctrl/⌘+Enter 普通发送走排队（queue）；按 Ctrl/⌘+Shift+Enter 引导（steer）插话当前轮；入队消息标「排队中」，当前轮结束后按 FIFO 自动继续。',
+          '按 Esc 中断当前轮（启动中则取消启动）：只中断当前轮，保留会话与历史，可继续发送。',
         ],
-        targets: ['tour-agent-stop', 'tour-agent-input', 'tour-agent-send'],
+        targets: ['tour-agent-input', 'tour-agent-mode-chip'],
         rightTab: 'agent-panel',
         reveal: 'right-panel',
-        missingCallout: '当前没有运行中的回合，停止按钮暂时隐藏；发送一条消息后会出现。',
+        missingCallout: '输入框当前不可见；确认右栏 Agent 页签已渲染。',
       },
       {
         title: '上下文用量圆环与弹窗',
         body: [
-          '状态栏的 16×16 圆环显示上下文占用；点圆环或百分比打开「上下文用量」弹窗。',
-          '弹窗显示模型、已用 / 上限 tokens、百分比（精确 / 估算）、进度条与分类明细；数据缺失显示 —，不伪造 0%；可刷新 summary / full。',
+          '输入框下方工具行的 16×16 圆环显示上下文占用；点圆环或百分比打开「上下文用量」弹窗。',
+          '弹窗显示模型、已用 / 上限 tokens、百分比（精确 / 估算）、进度条与分类明细；数据缺失显示 —，不伪造 0%；可刷新（摘要）/ 刷新（完整）。',
         ],
         targets: ['tour-agent-context-trigger', 'tour-agent-context-dialog'],
         rightTab: 'agent-panel',
@@ -277,8 +280,8 @@ export const TOURS = {
       {
         title: '界面上下文 linkedContext',
         body: [
-          '输入区上方的「界面上下文」芯片显示当前视图自动带入的 linkedContext（设计 / 板 / 分析 / 记录等按视图白名单派生），点 × 可取消自动关联。',
-          '首条消息发送成功后才会冻结上下文；界面无法派生时芯片隐藏。',
+          '「界面上下文」芯片位于 footer 最底部（输入框与底部工具行下方），实时显示当前标签页派生出的 linkedContext（设计 / 板 / 分析 / 记录等按视图白名单派生）。',
+          '每条消息按当前所在标签页实时带入界面上下文；点 × 可本会话暂停附带（可恢复）。界面无法派生时芯片隐藏。',
         ],
         targets: ['tour-agent-linked-context', 'tour-agent-input'],
         rightTab: 'agent-panel',
@@ -286,9 +289,9 @@ export const TOURS = {
         missingCallout: '当前没有可关联的界面上下文（如欢迎页 / 未打开项目），芯片已隐藏。',
       },
       {
-        title: '项目横幅与未配置提示',
+        title: '未配置提示横幅',
         body: [
-          '顶部横幅显示当前项目根、环境摘要，以及未配置或模型未启用等警告；点状态栏「重新探测环境」可在设置页刷新。',
+          '顶部横幅仅在未配置（未检测到 CLI / 已停用）或模型未启用等警告时显示，不再显示项目根与 Node/npm/claude 版本行；点设置页「重新探测环境」可刷新状态。',
         ],
         targets: ['tour-agent-banner', 'tour-agent-events'],
         rightTab: 'agent-panel',
@@ -320,7 +323,7 @@ export const TOURS = {
       {
         title: 'Agent 面板设置与子页签',
         body: [
-          '这里是「设置 → 插件 → 第三方插件 → Agent 面板」的 Agent 面板设置：子页签有 通用 / Claude / Codex / dsh / 安装与依赖。',
+          '这里是「设置 → 插件 → 第三方插件 → Agent 面板」的 Agent 面板设置：子页签有 通用 / Claude / Codex / dsh / Hermes / 安装与依赖。',
           '右上「新手引导」可随时重播本页引导；右栏 Agent 页签的「?」可重播右栏引导。',
         ],
         targets: ['tour-agent-settings-root', 'tour-agent-settings-tabs', 'tour-agent-settings-guide'],
@@ -331,7 +334,7 @@ export const TOURS = {
       {
         title: '通用：provider 与系统提示',
         body: [
-          '通用页设置默认 provider（打开右栏 Agent 时预选）、下载来源模式、代理 URL、允许管理员安装，以及全局系统提示 systemPrompt（对 Claude / Codex / dsh 均生效）。',
+          '通用页设置默认 provider（打开右栏 Agent 时预选）、下载来源模式、代理 URL、允许管理员安装，以及全局系统提示 systemPrompt（对 Claude / Codex / dsh / Hermes 均生效）。',
           '改完点「保存通用设置」；各子页签只保存本页字段。',
         ],
         targets: ['tour-agent-settings-general', 'tour-agent-settings-default-provider', 'tour-agent-settings-system-prompt', 'tour-agent-settings-save-general'],
@@ -419,13 +422,24 @@ export const TOURS = {
       {
         title: '安装与依赖子页签',
         body: [
-          '安装与依赖页只读检测 Node / npm / 三个 CLI 与 CC Switch；「检查更新」「全部升级」先生成只读计划，核对确认框后再执行。',
+          '安装与依赖页只读检测 Node / npm / 四个 CLI（Claude / Codex / dsh / Hermes）与 CC Switch；「检查更新」「全部升级」先生成只读计划，核对确认框后再执行。',
           '下载来源可手选并保留其余源做失败回退；本插件不自动安装，取消或过期不会执行任何命令。',
         ],
         targets: ['tour-agent-install-pane', 'tour-agent-settings-tab-install', 'tour-agent-install-check-updates', 'tour-agent-install-upgrade-all'],
         settingsPanel: 'agent-panel.settings',
         settingsSubTab: 'install',
         missingCallout: '安装与依赖子页签尚未渲染；点「安装与依赖」页签后再看本步。',
+      },
+      {
+        title: '复制提示词：交给你的 Agent 或自己配置',
+        body: [
+          '在安装与依赖页点「复制提示词」打开弹窗：里面是一段给用户自己的 agent 的配置提示词，含 skill 位置（共享源与随包目录的 SKILL.md）、CLI 入口（toxlib.exe / shim，以及 toxlib --help、toxlib agent --help），并要求涉及安装、升级、改配置前先向我确认；toxlib 不自管凭据。',
+          '可复制提示词让你的 agent 配置，也可自己逐项配置：在弹窗里点「复制提示词」后粘贴给你自己的 agent；Esc、点遮罩或「关闭」可关闭弹窗。',
+        ],
+        targets: ['tour-agent-install-copy-prompt', 'tour-agent-install-pane', 'tour-agent-settings-tab-install'],
+        settingsPanel: 'agent-panel.settings',
+        settingsSubTab: 'install',
+        missingCallout: '「复制提示词」按钮尚未渲染；点「安装与依赖」页签后再看本步。',
       },
     ],
   },

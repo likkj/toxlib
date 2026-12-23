@@ -1,4 +1,4 @@
-"""环境探测（agent-panel，1.6.0）：Node / npm / Claude / Codex / dsh。
+"""环境探测（agent-panel，1.6.0）：Node / npm / Claude / Codex / dsh / Hermes。
 
 纯标准库、只读：
 
@@ -10,6 +10,10 @@
   ``<prefix>/lib/node_modules/npm/...``），再看插件状态目录 ``tools/`` 下的独立 npm；
 - dsh：只认 npm 全局安装的 ``@deepseek-ai/dsh``（运行形态强制 0.3.0-rc.4），Desktop /
   DSH NEXT 仅报告只读存在性，不作为运行形态；**不接 cc-switch**；
+- Hermes：PATH / HERMES_HOME / 平台默认（``%LOCALAPPDATA%\\hermes``、``~/.hermes``）/
+  ``~/.local/bin`` 下的 hermes(.exe/.cmd) 与 hermes-acp(.exe/.cmd)；版本优先读
+  ``install-stamp.json``（baseVersion → displayVersion），其次 ``hermes-acp --version``；
+  **不调用 ``hermes --version``**（带被动联网更新检查）；Desktop 仅只读存在性；
 - 不读取任何真实凭据正文。
 
 测试可注入 ``runner`` / ``which`` / 路径覆盖，全部离线。
@@ -34,7 +38,7 @@ DSH_NODE_ENGINE = "^24.22.3 || >=26.13.1"
 NODE_TARGET_VERSION = "24.22.3"
 NODE_ROLLBACK_VERSION = "24.18.0"
 NPM_STANDALONE_VERSION = "11.19.1"
-CLI_IDS = ("claude", "codex", "dsh")
+CLI_IDS = ("claude", "codex", "dsh", "hermes")
 ENV_CACHE_TTL_MS = 5000
 
 _VERSION_FULL_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
@@ -48,6 +52,14 @@ _TARGET_BIN_NAMES = {
     "claude": ("claude", "claude.exe", "claude.cmd"),
     "codex": ("codex", "codex.exe", "codex.cmd"),
     "dsh": ("dsh", "dsh.exe", "dsh.cmd"),
+    "hermes": (
+        "hermes",
+        "hermes.exe",
+        "hermes.cmd",
+        "hermes-acp",
+        "hermes-acp.exe",
+        "hermes-acp.cmd",
+    ),
 }
 
 
@@ -802,6 +814,21 @@ def _cli_candidates(
             elif platform == "win32":
                 add(root.parent / "dsh.cmd", "npm_wrapper", version_hint=version, package_root=pkg_dir)
         # 不接 Desktop/DSH NEXT 作为运行形态；Desktop 仅另由 probe_desktop_dsh 报告只读信息
+    elif cli_id == "hermes":
+        # Hermes：HERMES_HOME / 平台默认安装目录（%LOCALAPPDATA%\hermes 或 ~/.hermes）+
+        # ~/.local/bin；版本优先读 install-stamp.json，其次 hermes-acp --version（不跑 hermes --version）
+        bin_names = (
+            ("hermes.exe", "hermes.cmd", "hermes-acp.exe", "hermes-acp.cmd")
+            if platform == "win32"
+            else ("hermes", "hermes-acp")
+        )
+        for base in _hermes_home_dirs(
+            platform, env=env, home=home, localappdata=localappdata
+        ):
+            for name in bin_names:
+                add(base / "bin" / name, "hermes_home")
+        for name in bin_names:
+            add(home / ".local" / "bin" / name, "local_bin")
 
     # 3) PATH 查找（dsh 的 PATH 可执行文件仍映射到 bundle 入口）
     for name in _TARGET_BIN_NAMES[cli_id]:
@@ -859,6 +886,28 @@ def _evaluate_cli_candidate(
                     "package_root": None,
                 }
         return None
+
+    if cli_id == "hermes":
+        # 版本优先读 HERMES_HOME / 安装目录 install-stamp.json；其次 hermes-acp --version。
+        # 明确不调用 `hermes --version`（会触发被动联网更新检查，可能很慢）。
+        local = Path(env.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        version, stamp_path = _hermes_stamp_version(
+            platform, env=env, home=home, localappdata=local, candidate=path
+        )
+        if not version:
+            acp = _hermes_acp_candidate(path)
+            if acp is not None:
+                code, out, err = _run(runner, _probe_argv(acp, platform), timeout=8.0)
+                version = extract_version(out) or extract_version(err)
+        if not version:
+            return None
+        return {
+            "path": str(path),
+            "version": version,
+            "source": source,
+            "kind": "hermes_acp" if path.name.lower().startswith("hermes-acp") else "executable",
+            "package_root": str(stamp_path.parent) if stamp_path else None,
+        }
 
     if cli_id == "dsh" and kind == "dsh_npm":
         if version_hint:
@@ -1262,6 +1311,118 @@ def probe_cc_switch(
     }
 
 
+def _hermes_home_dirs(
+    platform: str,
+    *,
+    env: dict[str, str],
+    home: Path,
+    localappdata: Path,
+    candidate: Optional[Path] = None,
+) -> list[Path]:
+    """Hermes 安装根候选：HERMES_HOME → 平台默认 → 候选二进制上两级（<home>/bin/x → <home>）。"""
+    dirs: list[Path] = []
+    raw = str(env.get("HERMES_HOME") or "").strip()
+    if raw:
+        dirs.append(Path(raw).expanduser())
+    if platform == "win32":
+        dirs.append(localappdata / "hermes")
+    else:
+        dirs.append(home / ".hermes")
+    if candidate is not None:
+        try:
+            if candidate.parent.name.lower() in ("bin", "scripts"):
+                dirs.append(candidate.parent.parent)
+        except Exception:  # noqa: BLE001
+            pass
+    seen: set[str] = set()
+    out: list[Path] = []
+    for path in dirs:
+        key = _norm(str(path))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(path)
+    return out
+
+
+def _hermes_stamp_version(
+    platform: str,
+    *,
+    env: dict[str, str],
+    home: Path,
+    localappdata: Path,
+    candidate: Optional[Path] = None,
+) -> tuple[Optional[str], Optional[Path]]:
+    """从 install-stamp.json 读 Hermes 版本（baseVersion 优先，其次 displayVersion）。"""
+    for base in _hermes_home_dirs(
+        platform, env=env, home=home, localappdata=localappdata, candidate=candidate
+    ):
+        for rel in (("hermes-agent", "install-stamp.json"), ("install-stamp.json",)):
+            stamp = base.joinpath(*rel)
+            data = _read_json(stamp)
+            if not data:
+                continue
+            for key in ("baseVersion", "displayVersion"):
+                raw = data.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    version = extract_version(raw) or raw.strip()
+                    if version:
+                        return version, stamp
+    return None, None
+
+
+def _hermes_acp_candidate(path: Path) -> Optional[Path]:
+    """版本兜底只允许 hermes-acp（绝不调用 `hermes --version`：带被动联网更新检查）。"""
+    name = path.name.lower()
+    if name.startswith("hermes-acp"):
+        return path
+    for cand_name in ("hermes-acp.exe", "hermes-acp.cmd", "hermes-acp"):
+        cand = path.parent / cand_name
+        if _is_file(cand):
+            return cand
+    return None
+
+
+def probe_desktop_hermes(
+    platform: str,
+    *,
+    env: dict[str, str],
+    home: Path,
+    localappdata: Path,
+) -> dict[str, Any]:
+    """只读报告 Hermes Desktop 存在性（不启动 GUI、不改其数据）。"""
+    if platform == "win32":
+        candidates = [
+            localappdata / "Programs" / "Hermes" / "Hermes.exe",
+            localappdata / "Programs" / "Hermes" / "hermes.exe",
+            localappdata / "Programs" / "Hermes Agent" / "Hermes.exe",
+            localappdata / "Hermes" / "Hermes.exe",
+        ]
+    elif platform == "darwin":
+        candidates = [
+            home / "Applications" / "Hermes.app",
+            Path("/Applications/Hermes.app"),
+        ]
+    else:
+        candidates = []
+    for path in candidates:
+        try:
+            if not path.exists():
+                continue
+            version: Optional[str] = None
+            if path.is_dir() and path.suffix.lower() == ".app":
+                version = _read_plist_version(path / "Contents" / "Info.plist")
+            return {
+                "found": True,
+                "path": str(path),
+                "version": version,
+                "note": "Hermes Desktop 仅只读检测；不启动、不改写其配置",
+            }
+        except OSError:
+            continue
+    return {"found": False, "path": None, "version": None}
+
+
 def probe_cli(
     cli_id: str,
     *,
@@ -1323,6 +1484,13 @@ def probe_cli(
         desktop = probe_desktop_dsh(
             platform, env=env_map, home=home_path, localappdata=local_path, runner=runner
         )
+    elif cli_id == "hermes":
+        try:
+            desktop = probe_desktop_hermes(
+                platform, env=env_map, home=home_path, localappdata=local_path
+            )
+        except Exception:  # noqa: BLE001 - 只读展示，失败不阻塞
+            desktop = {"found": False, "path": None, "version": None}
 
     return {
         "id": cli_id,
@@ -1451,22 +1619,41 @@ def probe_environment(
         runner=runner,
     )
     configured_map = configured_cli_paths or {}
-    clis = [
-        probe_cli(
-            cli_id,
-            platform=plat,
-            arch=arch_norm,
-            node=node,
-            npm=npm,
-            env=env_map,
-            home=home_path,
-            appdata=appdata_path,
-            localappdata=local_path,
-            runner=runner,
-            configured_path=str(configured_map.get(cli_id) or ""),
-        )
-        for cli_id in CLI_IDS
-    ]
+    clis = []
+    for cli_id in CLI_IDS:
+        try:
+            clis.append(
+                probe_cli(
+                    cli_id,
+                    platform=plat,
+                    arch=arch_norm,
+                    node=node,
+                    npm=npm,
+                    env=env_map,
+                    home=home_path,
+                    appdata=appdata_path,
+                    localappdata=local_path,
+                    runner=runner,
+                    configured_path=str(configured_map.get(cli_id) or ""),
+                )
+            )
+        except Exception:  # noqa: BLE001 - 单个 CLI 探测失败不阻塞其它目标与页面
+            clis.append(
+                {
+                    "id": cli_id,
+                    "found": False,
+                    "path": None,
+                    "version": None,
+                    "source": "error",
+                    "kind": "",
+                    "package_root": None,
+                    "required_version": None,
+                    "pinned_ok": False,
+                    "node_path": node.get("path"),
+                    "desktop": None,
+                    "candidates": [],
+                }
+            )
     cc_switch = probe_cc_switch(
         plat,
         env=env_map,
@@ -1557,6 +1744,7 @@ __all__ = [
     "probe_npm",
     "probe_cli",
     "probe_desktop_dsh",
+    "probe_desktop_hermes",
     "probe_cc_switch",
     "probe_environment",
     "probe_env",

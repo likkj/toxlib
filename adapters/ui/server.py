@@ -89,6 +89,8 @@ from adapters.storage.dir_manifest.store import PLATE_ID_RE
 from adapters.storage.task_status import TaskTracker
 from adapters.ui import event_stream
 from adapters.ui import plugin_http
+from adapters.ui import plugin_view_state
+from adapters.plugins import manager as plugin_manager
 from adapters.export.record_xlsx import XLSX_MEDIA_TYPE, build_record_workbook
 from core.plugins.manifest import PLUGIN_ID_RE
 from core.design import events as design_events
@@ -781,6 +783,8 @@ def _translate(exc: BaseException) -> ApiError:
             action=exc.action,
             details=exc.details,
         )
+    if isinstance(exc, plugin_view_state.PluginViewStateError):
+        return ApiError(exc.code, exc.message, details=exc.details)
     if isinstance(exc, RunPublishError):
         return ApiError(exc.code, exc.message, hint=exc.hint, details=exc.details)
     if isinstance(exc, ProjectLocked):
@@ -10470,6 +10474,29 @@ def _get_ui_version() -> tuple[Any, list]:
 _PLUGIN_POST_RE = re.compile(
     r"^/api/plugins/([a-z0-9][a-z0-9_-]*)/(enable|disable|uninstall)$"
 )
+#: b-1346：宿主托管的插件视图状态路由（GET / POST 共用；独立于插件 E1 命名空间）。
+_PLUGIN_VIEW_STATE_RE = re.compile(
+    r"^/api/plugin-view-state/([a-z0-9][a-z0-9_-]{0,63})$"
+)
+
+
+def _resolve_view_state_plugin_id(path: str) -> str:
+    """校验视图状态路由路径里的 plugin_id，并确认是本机已安装插件。"""
+    match = _PLUGIN_VIEW_STATE_RE.match(path)
+    if match is None:
+        raise ApiError("E_USAGE", f"非法插件视图状态路径：{path}")
+    plugin_id = match.group(1)
+    if len(plugin_id) > 64 or not PLUGIN_ID_RE.match(plugin_id):
+        raise ApiError(
+            "E_USAGE", f"非法 plugin_id：{plugin_id!r}（小写字母/数字/_/-，≤64 字符）"
+        )
+    known = {
+        str(record.get("plugin_id") or "")
+        for record in plugin_manager.plugin_records()
+    }
+    if plugin_id not in known:
+        raise ApiError("E_USAGE", f"未安装的插件：{plugin_id}")
+    return plugin_id
 #: 上传安装走**原始字节**（不是 JSON 信封）。
 _PLUGIN_INSTALL_PATH = "/api/plugins/install"
 _PLUGIN_RESTART_PATH = "/api/plugins/restart"
@@ -11650,6 +11677,10 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             query = parse_qs(parsed.query)
+            # b-1346：宿主托管的插件视图状态（插件前端 createPluginViewState 句柄）。
+            if parsed.path.startswith("/api/plugin-view-state/"):
+                self._serve_plugin_view_state_get(parsed.path)
+                return
             # b-1187：插件自有 GET 路由（含 SSE 流式路由 /api/plugins/<id>/...）。
             plugin_route = plugin_http.find_plugin_route("GET", parsed.path)
             if plugin_route is not None:
@@ -11668,6 +11699,30 @@ class _Handler(BaseHTTPRequestHandler):
             self._run(route, query)
             return
         self._serve_static(parsed.path)
+
+    def _serve_plugin_view_state_get(self, path: str) -> None:
+        """b-1346：GET /api/plugin-view-state/<plugin_id>（缺失 / 损坏回落 null）。"""
+        try:
+            plugin_id = _resolve_view_state_plugin_id(path)
+        except ApiError as exc:
+            self._send_json(_failure(exc))
+            return
+        self._execute(lambda: (plugin_view_state.get_view_state(plugin_id), []))
+
+    def _serve_plugin_view_state_post(self, path: str) -> None:
+        """b-1346：POST /api/plugin-view-state/<plugin_id>（校验后原子写入）。"""
+        try:
+            plugin_id = _resolve_view_state_plugin_id(path)
+        except ApiError as exc:
+            self._drain_request_body()
+            self._send_json(_failure(exc))
+            return
+        try:
+            payload = self._read_json(plugin_view_state.VIEW_STATE_MAX_REQUEST_BYTES)
+        except ApiError as exc:
+            self._send_json(_failure(exc))
+            return
+        self._execute(lambda: (plugin_view_state.save_view_state(plugin_id, payload), []))
 
     def _plugin_headers(self) -> dict[str, str]:
         try:
@@ -11785,6 +11840,9 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if not parsed.path.startswith("/api/"):
             self._send_json(_failure(ApiError("E_USAGE", "只有 /api/ 接受 POST")))
+            return
+        if parsed.path.startswith("/api/plugin-view-state/"):
+            self._serve_plugin_view_state_post(parsed.path)
             return
         if parsed.path == _PLUGIN_INSTALL_PATH:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()

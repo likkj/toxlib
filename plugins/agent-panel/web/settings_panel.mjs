@@ -2,7 +2,7 @@
  *
  * 注册在 设置 → 插件 →「Agent 面板设置」（id 'agent-panel.settings'），遵循
  * registerSettingsPanel 的 mounted(el, ctx) / cleanup(ctx) 生命周期。
- * 内部子页签：通用 / Claude / Codex / dsh / 安装与依赖（纯 DOM 切换，不重渲染，
+ * 内部子页签：通用 / Claude / Codex / dsh / Hermes / 安装与依赖（纯 DOM 切换，不重渲染，
  * 不丢用户未保存输入；修改时显示「有未保存修改」）。
  *
  * 保存只走同源 E1 路由：POST settings；来源 GET sources；模型发现 GET models；检查更新
@@ -79,12 +79,13 @@ import {
 export { SETTINGS_PANEL_ID, SETTINGS_PANEL_TITLE };
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
-const TABS = ['general', 'claude', 'codex', 'dsh', 'install'];
+const TABS = ['general', 'claude', 'codex', 'dsh', 'hermes', 'install'];
 const TAB_LABELS = {
   general: '通用',
   claude: 'Claude',
   codex: 'Codex',
   dsh: 'dsh',
+  hermes: 'Hermes',
   install: '安装与依赖',
 };
 /* b-1320：子页签引导锚点（每个名字在源文件里只定义一次）。 */
@@ -92,6 +93,7 @@ const TAB_TOUR_ANCHORS = {
   claude: 'tour-agent-settings-tab-claude',
   codex: 'tour-agent-settings-tab-codex',
   dsh: 'tour-agent-settings-tab-dsh',
+  hermes: 'tour-agent-settings-tab-hermes',
   install: 'tour-agent-settings-tab-install',
 };
 const SCOPE_LABELS = {
@@ -99,6 +101,7 @@ const SCOPE_LABELS = {
   claude: 'Claude',
   codex: 'Codex',
   dsh: 'dsh',
+  hermes: 'Hermes',
 };
 
 function newDiscoveryState() {
@@ -106,11 +109,11 @@ function newDiscoveryState() {
 }
 
 function newModelDraft() {
-  return { claude: null, codex: null, dsh: null };
+  return { claude: null, codex: null, dsh: null, hermes: null };
 }
 
 function newDiscoveryMap() {
-  return { claude: newDiscoveryState(), codex: newDiscoveryState(), dsh: newDiscoveryState() };
+  return { claude: newDiscoveryState(), codex: newDiscoveryState(), dsh: newDiscoveryState(), hermes: newDiscoveryState() };
 }
 
 const settingsUi = {
@@ -138,6 +141,7 @@ const settingsUi = {
   batch: null,
   installBusy: false,
   confirmEl: null,
+  promptDialogEl: null,
   confirmError: '',
   lastPlanRequest: null,
   expiredPlan: null,
@@ -236,6 +240,12 @@ export function releaseSettingsUi() {
   const confirmEl = settingsUi.confirmEl;
   settingsUi.confirmEl = null;
   closeConfirmDialogNode(confirmEl);
+  const promptDialogEl = settingsUi.promptDialogEl;
+  settingsUi.promptDialogEl = null;
+  if (promptDialogEl) {
+    clearNode(promptDialogEl);
+    closeConfirmDialogNode(promptDialogEl);
+  }
   settingsUi.job = null;
   settingsUi.jobId = '';
   settingsUi.jobWaiters = {};
@@ -336,6 +346,18 @@ function providerPaneHtml(provider) {
         <div class="agent-panel-meta" data-ap-preset-preview></div>
       </div>`;
   }
+  if (provider === 'hermes') {
+    extras = `
+      <div class="agent-panel-section" data-ap-hermes-notes>
+        <div class="agent-panel-section-title">Hermes ACP 说明（必读）</div>
+        <div class="agent-panel-meta">协议：ACP over stdio（hermes-acp / hermes acp），CLI 路径见上方探测卡片，可用环境变量 HERMES_HOME 指定安装根；环境变量仅允许 HERMES_ 前缀。</div>
+        <div class="agent-panel-meta">权限：ACP 三模式 default（逐次审批）/ accept_edits（自动接受工作区编辑）/ dont_ask（本会话不再询问编辑）；yolo 经子进程环境 HERMES_YOLO_MODE=1 生效（运行中不可切换，需新建会话）。</div>
+        <div class="agent-panel-meta">模型：来自 session/new 的 models（可点「发现模型」）；运行中切换走 ACP set_session_model，仅会话空闲时可用。</div>
+        <div class="agent-panel-meta">推理强度（effort）：Hermes ACP 无该切口，本页隐藏且不发送 effort。</div>
+        <div class="agent-panel-meta">上下文 / 压缩 / 分叉：usage_update 驱动上下文环；手动压缩经 /compress（仅空闲）；整会话分叉经 session/fork（需 initialize 声明 fork 能力）。</div>
+        <div class="agent-panel-meta">附件：支持图片（png / jpg / jpeg）与文本（txt / md / csv）；pdf / xlsx 明确返回 E_ATTACHMENT_UNSUPPORTED。</div>
+      </div>`;
+  }
   return `<div class="agent-panel-settings-pane" data-ap-settings-pane="${escapeHtml(provider)}" data-ap-provider="${escapeHtml(provider)}" role="tabpanel" hidden>
     <section class="agent-panel-card agent-panel-cli-card">
       <details class="agent-panel-cli-details" data-ap-cli-details${claudeTour('tour-agent-claude-cli')}>
@@ -414,10 +436,10 @@ function providerPaneHtml(provider) {
         <span class="agent-panel-field-desc">留空时自动使用首个可用已选模型（Claudian 语义）；显式选择优先作为默认模型（defaultModel）。</span>
         <select class="agent-panel-input" data-ap-field="defaultModel"${claudeTour('tour-agent-claude-default-model')}></select>
       </label>
-      <div class="agent-panel-field" data-ap-efforts-label${claudeTour('tour-agent-claude-efforts')}>
+      ${provider === 'hermes' ? '' : `<div class="agent-panel-field" data-ap-efforts-label${claudeTour('tour-agent-claude-efforts')}>
         <span class="agent-panel-field-title">每模型推理强度</span>
         <div class="agent-panel-efforts" data-ap-efforts></div>
-      </div>
+      </div>`}
     </section>
     <section class="agent-panel-card">
       <h4 class="agent-panel-title">权限模式 / 专属项</h4>
@@ -454,6 +476,10 @@ export function renderSettingsPanel() {
   const scopeOptions = ENV_SNIPPET_SCOPES
     .map((scope) => `<option value="${escapeHtml(scope)}">${escapeHtml(SCOPE_LABELS[scope] || scope)}</option>`)
     .join('');
+  // 文案中的目标 / provider 名称按列表映射，避免硬编码 Claude / Codex / dsh
+  const providerNameList = PROVIDERS.map((provider) => PROVIDER_LABELS[provider] || provider).join(' / ');
+  const installTargetNames = INSTALL_ROW_TARGETS.map((item) => item.label).join(' / ');
+  const npmTargetNames = ['claude', 'codex'].map((id) => targetLabel(id)).join(' / ');
   return `<div class="agent-panel-settings" data-ap-settings-root data-tour="tour-agent-settings-root">
   <div class="agent-panel-tabs" role="tablist" aria-label="Agent 面板设置子页签" data-tour="tour-agent-settings-tabs">${tabButtons}</div>
   <div class="agent-panel-settings-bar">
@@ -496,7 +522,7 @@ export function renderSettingsPanel() {
       </label>
       <label class="agent-panel-field">
         <span class="agent-panel-field-title">全局系统提示</span>
-        <span class="agent-panel-field-desc">对 Claude / Codex / dsh 三个 provider 均生效；追加为 CLI 系统提示，不污染用户消息正文（systemPrompt）。</span>
+        <span class="agent-panel-field-desc">对 ${escapeHtml(providerNameList)} 共 ${PROVIDERS.length} 个 provider 均生效；追加为 CLI 系统提示，不污染用户消息正文（systemPrompt）。</span>
         <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="systemPrompt" data-tour="tour-agent-settings-system-prompt" rows="3" placeholder="可留空"></textarea>
       </label>
       <div class="agent-panel-row">
@@ -546,14 +572,16 @@ export function renderSettingsPanel() {
   ${providerPaneHtml('claude')}
   ${providerPaneHtml('codex')}
   ${providerPaneHtml('dsh')}
+  ${providerPaneHtml('hermes')}
 
   <div class="agent-panel-settings-pane" data-tour="tour-agent-install-pane" data-ap-settings-pane="install" role="tabpanel"${activeTab === 'install' ? '' : ' hidden'}>
     <section class="agent-panel-card">
       <div class="agent-panel-card-head">
         <div>
           <h4 class="agent-panel-title">安装与依赖</h4>
-          <div class="agent-panel-card-desc">只读检测本机 Node / npm / 三个 CLI 与 CC Switch；安装与升级先生成只读计划，核对确认框后再执行。</div>
+          <div class="agent-panel-card-desc">只读检测本机 ${escapeHtml(installTargetNames)}；安装与升级先生成只读计划，核对确认框后再执行。</div>
         </div>
+        <button type="button" class="agent-panel-btn" data-ap-action="copy-prompt" data-tour="tour-agent-install-copy-prompt">复制提示词</button>
       </div>
       <div class="agent-panel-row agent-panel-row-between agent-panel-updates-bar">
         <div class="agent-panel-meta" data-ap-updates-last>尚未检查更新</div>
@@ -565,7 +593,7 @@ export function renderSettingsPanel() {
       </div>
       <div class="agent-panel-meta" data-ap-updates-status></div>
       <div data-ap-install-groups></div>
-      <div class="agent-panel-meta">dsh 强制 npm @deepseek-ai/dsh@0.3.0-rc.4 且 Node ^24.22.3 || >=26.13.1；Claude / Codex 使用 npm 最新。本插件不自动安装：所有安装/升级都先生成只读计划、核对确认框后再开始；「显示」开关复用 providers.&lt;p&gt;.enabled（Node/npm/CC Switch 无开关）；CC Switch 仅只读检测 / 官网下载入口。</div>
+      <div class="agent-panel-meta">dsh 强制 npm @deepseek-ai/dsh@0.3.0-rc.4 且 Node ^24.22.3 || >=26.13.1；${escapeHtml(npmTargetNames)} 使用 npm 最新。Hermes 无 npm 包：未安装时仅提供官网下载入口（插件不自动静默安装 Hermes-Setup.exe），已安装时升级会先生成只读计划、确认后执行 hermes update --yes；更新可用性未联网检查（未知）。本插件不自动安装：所有安装/升级都先生成只读计划、核对确认框后再开始；「显示」开关复用 providers.&lt;p&gt;.enabled（Node/npm/CC Switch 暂无开关；Claude/Codex/dsh/Hermes 可用）；CC Switch 仅只读检测 / 官网下载入口。</div>
     </section>
     <section class="agent-panel-card">
       <h4 class="agent-panel-title">下载来源</h4>
@@ -584,6 +612,7 @@ export function renderSettingsPanel() {
     <section class="agent-panel-card agent-panel-progress-card" data-ap-install-progress hidden></section>
   </div>
   <dialog class="dialog agent-panel-confirm" data-ap-install-confirm aria-label="安装计划确认"></dialog>
+  <dialog class="dialog agent-panel-confirm agent-panel-prompt-dialog" data-ap-copy-prompt-dialog aria-label="复制提示词"></dialog>
 </div>`;
 }
 
@@ -681,6 +710,120 @@ export function bindSettingsPanel(el, ctx) {
     }
   };
 
+  const closeCopyPromptDialog = () => {
+    const host = find('[data-ap-copy-prompt-dialog]');
+    if (!host) return;
+    clearNode(host);
+    closeConfirmDialogNode(host);
+  };
+
+  const updateCopyPromptNotice = (msg, isError) => {
+    const host = find('[data-ap-copy-prompt-dialog]');
+    const node = host && typeof host.querySelector === 'function'
+      ? host.querySelector('[data-ap-copy-prompt-notice]')
+      : null;
+    if (node) {
+      node.textContent = msg;
+      node.dataset.kind = isError ? 'error' : 'info';
+    }
+    setNotice(msg, isError);
+  };
+
+  const copyPromptToClipboard = () => {
+    const host = find('[data-ap-copy-prompt-dialog]');
+    const area = host && typeof host.querySelector === 'function'
+      ? host.querySelector('[data-ap-copy-prompt-text]')
+      : null;
+    const text = area ? String(area.value || area.textContent || '') : '';
+    if (!text) {
+      updateCopyPromptNotice('没有可复制的提示词内容。', true);
+      return;
+    }
+    const finishOk = () => updateCopyPromptNotice('已复制提示词到剪贴板，可以粘贴给你自己的 agent。', false);
+    const selectArea = () => {
+      try {
+        if (area && typeof area.focus === 'function') area.focus();
+        if (area && typeof area.select === 'function') area.select();
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    const legacyCopy = () => {
+      selectArea();
+      try {
+        if (typeof doc.execCommand === 'function') return Boolean(doc.execCommand('copy'));
+      } catch (_) {
+        /* ignore */
+      }
+      return false;
+    };
+    const fail = () => {
+      selectArea();
+      updateCopyPromptNotice('复制失败：请手动选中上方文本区内容并按 Ctrl+C（⌘+C）复制。', true);
+    };
+    let pending = null;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        pending = navigator.clipboard.writeText(text);
+      }
+    } catch (_) {
+      pending = null;
+    }
+    if (pending && typeof pending.then === 'function') {
+      pending.then(finishOk).catch(() => {
+        if (legacyCopy()) finishOk();
+        else fail();
+      });
+      return;
+    }
+    if (legacyCopy()) finishOk();
+    else fail();
+  };
+
+  const openCopyPromptDialog = () => {
+    const host = find('[data-ap-copy-prompt-dialog]');
+    if (!host) return;
+    settingsUi.promptDialogEl = host;
+    const prompt = settingsUi.state && settingsUi.state.copyPrompt;
+    const text = prompt && typeof prompt.text === 'string' ? prompt.text : '';
+    if (!text) {
+      setNotice('尚未取到提示词（状态未加载或后端未返回 copyPrompt）；请先点「重新探测」后再试。', true);
+      return;
+    }
+    clearNode(host);
+    host.appendChild(makeNode(doc, 'h2', 'agent-panel-title agent-panel-confirm-title', '复制提示词'));
+    host.appendChild(makeNode(
+      doc,
+      'p',
+      'agent-panel-meta',
+      '把下面的提示词复制给你自己的 agent（如 Claude Code / Codex），让它帮你配置或使用 toxlib；也可以自己按需配置（在设置页各子项逐项修改）。',
+    ));
+    const area = makeNode(doc, 'textarea', 'agent-panel-input agent-panel-textarea agent-panel-prompt-text');
+    area.dataset.apCopyPromptText = '';
+    area.rows = 12;
+    area.readOnly = true;
+    area.setAttribute('aria-label', 'toxlib 配置提示词（可选中复制）');
+    area.value = text;
+    area.textContent = text;
+    host.appendChild(area);
+    const noticeEl = makeNode(doc, 'div', 'agent-panel-meta agent-panel-prompt-notice');
+    noticeEl.dataset.apCopyPromptNotice = '';
+    noticeEl.setAttribute('role', 'status');
+    noticeEl.setAttribute('aria-live', 'polite');
+    host.appendChild(noticeEl);
+    const row = makeNode(doc, 'div', 'agent-panel-row agent-panel-confirm-actions');
+    const copyBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-primary', '复制提示词');
+    copyBtn.type = 'button';
+    copyBtn.dataset.apCopyPromptCopy = '';
+    row.appendChild(copyBtn);
+    const closeBtn = makeNode(doc, 'button', 'agent-panel-btn', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.dataset.apCopyPromptClose = '';
+    row.appendChild(closeBtn);
+    host.appendChild(row);
+    openConfirmDialogNode(host);
+  };
+
   const fillSelect = (select, options, value) => {
     if (!select) return;
     clearNode(select);
@@ -697,6 +840,7 @@ export function bindSettingsPanel(el, ctx) {
 
   const switchSettingsTab = (name) => {
     const active = TABS.includes(name) ? name : 'general';
+    if (settingsUi.activeTab !== active) closeCopyPromptDialog();
     if (settingsUi.activeTab !== active && (settingsUi.plan || settingsUi.batch || settingsUi.confirmError || settingsUi.expiredPlan)) {
       cancelConfirmState(true);
     }
@@ -1156,6 +1300,7 @@ export function bindSettingsPanel(el, ctx) {
   };
 
   const renderEfforts = (provider) => {
+    if (provider === 'hermes') return;
     const pane = find(`[data-ap-provider="${provider}"]`);
     if (!pane) return;
     const draft = draftFor(provider);
@@ -2203,7 +2348,7 @@ export function bindSettingsPanel(el, ctx) {
       const data = (body && body.data) || {};
       setNotice(
         data.opened
-          ? `已打开 ${target === 'ccSwitch' ? 'CC Switch 官网下载页' : target}（系统浏览器）。`
+          ? `已打开 ${target === 'ccSwitch' ? 'CC Switch 官网下载页' : (target === 'hermes' ? 'Hermes 官网下载页（Hermes-Setup.exe）' : target)}（系统浏览器）。`
           : '无法打开系统浏览器，请检查系统默认浏览器设置。',
         !data.opened,
       );
@@ -2738,7 +2883,7 @@ export function bindSettingsPanel(el, ctx) {
       raw.codeMode = checked('codeMode');
       raw.presetPlugins = val('presetPlugins');
       raw.preferredReasoningByModel = { ...draft.preferredReasoningByModel };
-    } else {
+    } else if (provider !== 'hermes') {
       raw.effortByModel = { ...draft.effortByModel };
     }
     if (provider === 'claude') {
@@ -3004,6 +3149,20 @@ export function bindSettingsPanel(el, ctx) {
   /* ---------------- 事件绑定（el 内委托；AbortController 统一清理） ---------------- */
 
   const opts = { signal };
+  const promptDialogEl = find('[data-ap-copy-prompt-dialog]');
+  if (promptDialogEl) {
+    settingsUi.promptDialogEl = promptDialogEl;
+    if (typeof promptDialogEl.addEventListener === 'function') {
+      promptDialogEl.addEventListener('close', () => {
+        if (promptDialogEl && typeof promptDialogEl.removeAttribute === 'function') {
+          promptDialogEl.removeAttribute('open');
+        }
+      }, opts);
+      promptDialogEl.addEventListener('click', (event) => {
+        if (event && event.target === promptDialogEl) closeCopyPromptDialog();
+      }, opts);
+    }
+  }
   const confirmEl = find('[data-ap-install-confirm]');
   if (confirmEl) {
     settingsUi.confirmEl = confirmEl;
@@ -3048,10 +3207,20 @@ export function bindSettingsPanel(el, ctx) {
       else saveProvider(who);
       return;
     }
+    if (target.closest('[data-ap-copy-prompt-copy]')) {
+      copyPromptToClipboard();
+      return;
+    }
+    if (target.closest('[data-ap-copy-prompt-close]')) {
+      closeCopyPromptDialog();
+      return;
+    }
     const actionBtn = target.closest('[data-ap-action]');
     if (actionBtn && !actionBtn.disabled) {
       const action = String(actionBtn.dataset.apAction || '');
-      if (action === 'reprobe') {
+      if (action === 'copy-prompt') {
+        openCopyPromptDialog();
+      } else if (action === 'reprobe') {
         setNotice('正在重新探测环境…', false);
         loadSettingsState(true);
       } else if (action === 'load-sources') {

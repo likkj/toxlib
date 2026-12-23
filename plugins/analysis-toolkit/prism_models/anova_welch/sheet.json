@@ -1,0 +1,64 @@
+{
+	"@class": "AnalysisSheet",
+	"uid": "CC76F3FE-EE27-4D5E-A08F-B8351152B922",
+	"fenID": 1,
+	"title": "Ordinary one-way ANOVA of 摄食率 ANOVA",
+	"$id": "analyses/sheet.schema.json",
+	"analysisClass": "ONE_WAY_ANOVA",
+	"isAllDataAnalyzed": true,
+	"isCalculated": true,
+	"currentResultSheet": "26360D3A-EEA8-441C-BCC6-0421D276D71F",
+	"preferredResultSheet": "D51F3D9C-8105-47C4-836E-42196B2955E6",
+	"pairwiseComparisonsDataUid": "51B5BA7A-7945-45B9-91B6-6E64BF6AB2E6",
+	"minRequiredVersion": {
+		"major": 8,
+		"minor": 0,
+		"subminor": 0,
+		"build": 0
+	},
+	"resultSheets": [
+		{
+			"uid": "D51F3D9C-8105-47C4-836E-42196B2955E6",
+			"title": "ANOVA results",
+			"idx": "0"
+		},
+		{
+			"uid": "26360D3A-EEA8-441C-BCC6-0421D276D71F",
+			"title": "Multiple comparisons",
+			"idx": "1"
+		}
+	],
+	"inputDataSets": [
+		{
+			"uid": "D6533A6C-00EE-453C-B807-D50C85169778",
+			"title": "BC",
+			"idx": "A"
+		},
+		{
+			"uid": "75AB2693-47FF-4215-AEA9-65DA4F751BB7",
+			"title": "VC",
+			"idx": "B"
+		},
+		{
+			"uid": "82B5F89E-AE1D-4E08-8231-833323495109",
+			"title": "A",
+			"idx": "C"
+		},
+		{
+			"uid": "EBCC777C-F702-4A0A-B1E3-79281F905302",
+			"title": "B",
+			"idx": "D"
+		},
+		{
+			"uid": "50518535-687F-48DC-A1F5-5F260CF33408",
+			"title": "C",
+			"idx": "E"
+		}
+	],
+	"inputSheets": [
+		{
+			"uid": "BA1A4376-E091-48C3-8F1A-3219AB42B4F8",
+			"title": "摄食率 ANOVA"
+		}
+	]
+}

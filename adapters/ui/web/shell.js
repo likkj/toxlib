@@ -147,6 +147,8 @@ const AGENT_CHAT_TOUR_ID = 'agent-panel-chat';
 const AGENT_SETTINGS_TOUR_ID = 'agent-panel-settings';
 const AGENT_SETTINGS_PANEL_ID = 'agent-panel.settings';
 const AGENT_ONBOARDING_KEY_PREFIX = 'agent-panel:';
+/* b-1389：右栏 Agent 引导完成后「去设置页配置」一次性提示的已读键前缀。 */
+const AGENT_SETTINGS_PROMPT_KEY_PREFIX = 'agent-panel-settings-prompt:';
 const HOST_EVENT_OPEN_TOUR = 'toxlib:open-tour';
 const HOST_EVENT_OPEN_SETTINGS_PANEL = 'toxlib:open-settings-panel';
 /* b-1326：启动/引导状态必须声明在任何顶层调用之前——模块求值时
@@ -7441,6 +7443,90 @@ function hostEventDetail(event) {
   return event && event.detail && typeof event.detail === 'object' ? event.detail : {};
 }
 
+/** b-1389：一次性标记仍写入 tutorial_seen_versions（与版本键成对，只走 viewState 持久化）。 */
+function agentSettingsPromptAlreadySeen() {
+  const version = shell.uiVersionNumber || '';
+  if (!version) return true;
+  return tutorialSeenVersions().includes(`${AGENT_SETTINGS_PROMPT_KEY_PREFIX}${version}`);
+}
+
+function markAgentSettingsPromptSeen() {
+  const version = shell.uiVersionNumber || '';
+  if (!version) return;
+  const key = `${AGENT_SETTINGS_PROMPT_KEY_PREFIX}${version}`;
+  const seen = tutorialSeenVersions().slice();
+  if (!seen.includes(key)) {
+    seen.push(key);
+    while (seen.length > TUTORIAL_SEEN_VERSION_LIMIT) seen.shift();
+  }
+  shell.uiState.tutorial_seen = true;
+  shell.uiState.tutorial_seen_versions = seen;
+  persistNow({ tutorial_seen: true, tutorial_seen_versions: seen });
+}
+
+/** b-1389：右栏 Agent 引导完成（非跳过）后弹一次「去设置页配置」对话框。
+ *  确认后打开 Agent 面板设置并启动 agent-panel-settings 引导；重播不重复弹。 */
+function openAgentSettingsPromptDialog() {
+  if (!bootUiStateLoaded || agentSettingsPromptAlreadySeen()) return false;
+  if (anyOpenDialog()) return false;
+  markAgentSettingsPromptSeen();
+  const dialog = document.createElement('dialog');
+  dialog.className = 'dialog';
+  dialog.setAttribute('aria-label', '去设置页配置');
+  const title = document.createElement('h2');
+  title.textContent = '去设置页配置';
+  dialog.appendChild(title);
+  const desc = document.createElement('p');
+  desc.textContent = '右栏 Agent 引导已完成。可到「Agent 面板设置 → 安装与依赖」复制提示词让你的 agent 配置，也可以自己逐项配置；现在去设置页继续引导吗？';
+  dialog.appendChild(desc);
+  const row = document.createElement('div');
+  row.className = 'row';
+  const go = document.createElement('button');
+  go.type = 'button';
+  go.className = 'primary';
+  go.textContent = '去设置页配置';
+  const later = document.createElement('button');
+  later.type = 'button';
+  later.className = 'secondary';
+  later.textContent = '稍后再说';
+  row.appendChild(go);
+  row.appendChild(later);
+  dialog.appendChild(row);
+  const closeDialog = () => {
+    try {
+      if (typeof dialog.close === 'function' && dialog.open) dialog.close();
+    } catch (err) {
+      /* ignore */
+    }
+    if (typeof dialog.remove === 'function') dialog.remove();
+  };
+  go.addEventListener('click', () => {
+    closeDialog();
+    settingsPanel.panel.pluginSettingsSelected = AGENT_SETTINGS_PANEL_ID;
+    openSettings(`plugin:${AGENT_SETTINGS_PANEL_ID}`);
+    openTour(AGENT_SETTINGS_TOUR_ID, { markSeen: false });
+  });
+  later.addEventListener('click', closeDialog);
+  dialog.addEventListener('close', () => {
+    if (typeof dialog.remove === 'function') dialog.remove();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event && event.target === dialog) closeDialog();
+  });
+  document.body.appendChild(dialog);
+  if (typeof dialog.showModal === 'function') {
+    try {
+      dialog.showModal();
+    } catch (err) {
+      /* 回退：保持非模态打开（DOM 桩 / 不支持 showModal 的环境） */
+      if (typeof dialog.setAttribute === 'function') dialog.setAttribute('open', '');
+    }
+  } else if (typeof dialog.setAttribute === 'function') {
+    dialog.setAttribute('open', '');
+  }
+  return true;
+}
+
 /** b-1320：插件「新手引导」按钮经 document 自定义事件请求宿主打开对应引导（不扩 plugin_api 导出面）。 */
 function onHostTourEvent(event) {
   const detail = hostEventDetail(event);
@@ -7794,6 +7880,11 @@ async function boot() {
       shell.uiState.tutorial_seen_versions = seen;
       persistNow({ tutorial_seen: true, tutorial_seen_versions: seen });
       maybeAutoShowAgentOnboarding();
+    },
+    /* b-1389：只对右栏 Agent 引导完成（非跳过）触发；跳过 / Esc 不回调。 */
+    onComplete: (tourId) => {
+      if (tourId !== AGENT_CHAT_TOUR_ID) return;
+      openAgentSettingsPromptDialog();
     },
   });
   document.addEventListener(HOST_EVENT_OPEN_TOUR, onHostTourEvent);

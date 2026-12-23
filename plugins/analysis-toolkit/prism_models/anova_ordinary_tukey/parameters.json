@@ -1,0 +1,91 @@
+{
+	"@class": "AnalysisParameters",
+	"$id": "analyses/one_way_anova/parameters.schema.json",
+	"version": "0.0.1",
+	"analysisClass": "ONE_WAY_ANOVA",
+	"content": {
+		"experimentalDesign": "ORDINARY_ANOVA",
+		"calc": {
+			"modelComparisonAIC": false
+		},
+		"repeatedMeasures": {
+			"method": "OPTIONAL",
+			"assumeSphericity": false,
+			"removeNonPositiveRandomEffects": true,
+			"useInitialValuesFromGLM": true
+		},
+		"postTests": {
+			"type": "PAIRWISE_TESTS",
+			"pairwiseTests": {
+				"pairwiseDesign": {
+					"type": "ALL_VS_ALL",
+					"controlID": {
+						"col": {
+							"idx": 0,
+							"title": "BC",
+							"uid": "4C1D8CB3-388F-4F5E-A449-694B6B4683DE"
+						}
+					},
+					"selectedPairIDList": []
+				},
+				"multipleComparisons": {
+					"type": "STATISTICAL",
+					"statistical": {
+						"test": "TUKEY",
+						"report": {
+							"adjustedPValues": true
+						},
+						"options": {
+							"significanceLevel": 0.05
+						}
+					},
+					"fdr": {
+						"test": "BENJAMINI_KRIEGER_YEKUTIELI",
+						"options": {
+							"discoveryLevel": 0.05
+						}
+					},
+					"noCorrection": {
+						"options": {
+							"significanceLevel": 0.05
+						}
+					}
+				},
+				"graph": {
+					"differences": false,
+					"confidenceIntervals": false
+				},
+				"options": {
+					"swapDirection": false
+				}
+			}
+		},
+		"residuals": {
+			"diagnostics": {
+				"normalityTests": false,
+				"heteroscedasticityTests": true
+			},
+			"graphs": {
+				"residualsPlot": false,
+				"homoscedasticityPlot": false,
+				"qqPlot": false,
+				"heatMapPlot": false
+			}
+		},
+		"report": {
+			"descriptiveStatistics": false,
+			"goodnessOfFit": false,
+			"effectSizes": false
+		},
+		"graph": {
+			"ranks": false
+		},
+		"output": {
+			"significantDigitCount": 4,
+			"pValueStyle": {
+				"type": "P_VALUE_STYLE_GP",
+				"decimalDigitCount": 6
+			}
+		}
+	}
+}

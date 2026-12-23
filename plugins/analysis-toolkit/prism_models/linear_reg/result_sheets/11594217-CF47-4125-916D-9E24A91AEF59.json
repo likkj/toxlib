@@ -1,0 +1,14 @@
+{
+	"@class": "AnalysisView",
+	"uid": "11594217-CF47-4125-916D-9E24A91AEF59",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "5411026B-3C75-4B8F-8E91-5FDE5B3138CC",
+	"name": "表格效果",
+	"viewIdx": 0,
+	"graphId": -1,
+	"graphFlags": 0,
+	"tabState": "AUTO",
+	"isVisible": true,
+	"isInternal": false,
+	"isColumnLabelsVisible": true
+}

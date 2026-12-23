@@ -1,6 +1,7 @@
 """一键安装 / 更新计划与执行器（agent-panel，1.6.0）。
 
-目标：``node`` / ``npm`` / ``dsh`` / ``claude`` / ``codex``；动作：``install`` / ``update`` / ``repair``。
+目标：``node`` / ``npm`` / ``dsh`` / ``claude`` / ``codex`` / ``hermes``；动作：``install`` / ``update`` / ``repair``
+（Hermes 仅支持 ``update``：已安装时生成 ``hermes update --yes`` 命令步骤；未安装时计划 blocked 并只给官网入口）。
 
 流程严格两段：
 
@@ -54,7 +55,7 @@ from redact import redact_text, sanitize_line
 from sources import SourceError
 
 PLUGIN_ID = "agent-panel"
-TARGETS = ("node", "npm", "dsh", "claude", "codex")
+TARGETS = ("node", "npm", "dsh", "claude", "codex", "hermes")
 ACTIONS = ("install", "update", "repair")
 PLAN_TTL_SECONDS = 900
 MAX_PLANS = 32
@@ -146,7 +147,7 @@ def _probe(deps: Optional[dict[str, Any]], settings: Optional[dict[str, Any]] = 
     fn = (deps or {}).get("probe") or env_probe.probe_environment
     configured: dict[str, str] = {}
     if isinstance(settings, dict):
-        for provider in ("claude", "codex", "dsh"):
+        for provider in ("claude", "codex", "dsh", "hermes"):
             block = (settings.get("providers") or {}).get(provider) or {}
             configured[provider] = str(block.get("cliPath") or "")
     try:
@@ -308,7 +309,7 @@ def _node_plan(
     old_version = node.get("version")
     configured_paths = {
         provider: str(((settings.get("providers") or {}).get(provider) or {}).get("cliPath") or "")
-        for provider in ("claude", "codex", "dsh")
+        for provider in ("claude", "codex", "dsh", "hermes")
     }
     order = sources.order_sources(
         "node",
@@ -816,7 +817,7 @@ def _dsh_plan(
         },
         "_cliPaths": {
             provider: str(((settings.get("providers") or {}).get(provider) or {}).get("cliPath") or "")
-            for provider in ("claude", "codex", "dsh")
+            for provider in ("claude", "codex", "dsh", "hermes")
         },
     }
 
@@ -953,8 +954,125 @@ def _cli_plan(
         },
         "_cliPaths": {
             provider: str(((settings.get("providers") or {}).get(provider) or {}).get("cliPath") or "")
-            for provider in ("claude", "codex", "dsh")
+            for provider in ("claude", "codex", "dsh", "hermes")
         },
+    }
+
+
+def _hermes_update_bin(cli_path: Any, platform: str) -> str:
+    """Hermes 升级命令入口：hermes(.exe/.cmd)；若探测到的是 hermes-acp 则用同目录 hermes。"""
+    if cli_path:
+        path = Path(str(cli_path))
+        name = path.name.lower()
+        if name in ("hermes", "hermes.exe", "hermes.cmd"):
+            return str(path)
+        for cand_name in (("hermes.exe", "hermes.cmd") if platform == "win32" else ("hermes",)):
+            cand = path.parent / cand_name
+            if cand.is_file():
+                return str(cand)
+    return "hermes"
+
+
+def _hermes_plan(
+    target: str,
+    action: str,
+    env: dict[str, Any],
+    settings: dict[str, Any],
+    deps: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Hermes：仅已安装时生成 `hermes update --yes` 命令步骤；未安装只给官网入口（不静默安装）。"""
+    platform = str(env.get("platform") or "win32")
+    arch = str(env.get("arch") or "x64")
+    if action != "update":
+        raise InstallError(
+            "E_USAGE",
+            "Hermes 只支持 update 动作（安装请通过官网下载入口 Hermes-Setup.exe，插件不自动静默安装）",
+            hint="toxlib agent plan --target hermes --action update",
+        )
+    cli = _cli_info(env, "hermes")
+    found = bool(cli.get("found"))
+    old_version = cli.get("version") if found else None
+    hermes_bin = _hermes_update_bin(cli.get("path"), platform) if found else ""
+    prechecks = [
+        _precheck("installed", found, str(cli.get("path") or "未检测到 Hermes")),
+        _precheck("version", bool(old_version), str(old_version or "版本未知")),
+    ]
+    steps: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    blocked = not found
+    blocked_code: Optional[str] = None
+    blocked_message = ""
+    manual: dict[str, Any] = {}
+    if found:
+        if platform == "win32" and hermes_bin.lower().endswith((".cmd", ".bat")):
+            update_cmd = [env_probe.env_comspec(), "/d", "/s", "/c", f'"{hermes_bin}" update --yes']
+        else:
+            update_cmd = [hermes_bin, "update", "--yes"]
+        warnings.append("将运行 hermes update --yes 更新 Hermes（联网，沿用 Hermes 官方自更新通道）。")
+        warnings.append("更新可用性未联网检查（未知）；本计划不判断是否真有新版本，由 Hermes 更新命令自行决定。")
+        warnings.append("不自动静默安装 Hermes；未安装时仅提供官网下载入口。")
+        steps = [
+            {
+                "id": "hermes_update",
+                "type": "command",
+                "title": "将运行 hermes update --yes 更新 Hermes",
+                "cmd": update_cmd,
+                "shell": "direct",
+                "requires_admin": False,
+                "timeout_s": 1800,
+            },
+            {
+                "id": "verify_hermes",
+                "type": "verify",
+                "title": "复核 Hermes 版本（重新探测 install-stamp.json / hermes-acp --version）",
+                "cmd": ["hermes-acp", "--version"],
+                "shell": "direct",
+                "requires_admin": False,
+                "timeout_s": 30,
+            },
+        ]
+    else:
+        from updates import HERMES_DOWNLOAD_URL
+
+        blocked_code = "E_HERMES_NOT_FOUND"
+        blocked_message = (
+            "未检测到 Hermes：不提供自动安装（静默安装参数未核），请通过官网入口下载 Hermes-Setup.exe"
+        )
+        manual = {"url": HERMES_DOWNLOAD_URL, "commands": []}
+        warnings.append(
+            "未安装 Hermes：插件不自动下载 / 静默安装 Hermes-Setup.exe（静默参数未核），仅提供官网入口。"
+        )
+    return {
+        "target": target,
+        "action": action,
+        "platform": platform,
+        "arch": arch,
+        "resolvedVersion": "latest",
+        "packageSpec": "hermes update --yes",
+        "prechecks": prechecks,
+        "steps": steps,
+        "source_order": ["official"],
+        "registries": [],
+        "expected_paths": [str(cli.get("path"))] if found and cli.get("path") else [],
+        "rollback": {
+            "strategy": "none",
+            "commands": [],
+            "oldVersion": old_version,
+        },
+        "warnings": warnings,
+        "requires_admin": False,
+        "blocked": blocked,
+        "blockedCode": blocked_code,
+        "blockedMessage": blocked_message,
+        "manual": manual,
+        "updateCheck": "unknown",
+        "_opts": {
+            "sourceMode": "auto",
+            "sourceId": {},
+            "sourceOrder": {},
+            "proxyUrl": "",
+        },
+        "_cliPaths": {},
     }
 
 
@@ -1001,6 +1119,8 @@ def build_plan(
         plan = _npm_plan(action_s, env, opts, settings, deps, version=version)
     elif target_s == "dsh":
         plan = _dsh_plan(action_s, env, opts, settings, deps)
+    elif target_s == "hermes":
+        plan = _hermes_plan(target_s, action_s, env, settings, deps)
     else:
         plan = _cli_plan(target_s, action_s, env, opts, settings, deps)
     now = _now()
@@ -1015,19 +1135,71 @@ def build_plan(
     with _PLANS_LOCK:
         _prune_plans_locked()
         _PLANS[plan["planId"]] = plan
+        _persist_plan(plan["planId"], plan)
     return copy.deepcopy(plan)
+
+
+def _plans_dir() -> Path:
+    return plugin_state.plugin_state_dir(PLUGIN_ID) / "plans"
+
+
+def _persist_plan(plan_id: str, plan: dict[str, Any]) -> None:
+    """把待确认计划写盘，供跨进程 CLI（agent plan → agent start）读取；失败不影响内存计划。"""
+    try:
+        directory = _plans_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{plan_id}.json"
+        tmp = directory / f".{plan_id}.tmp"
+        tmp.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp), str(target))
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _read_persisted_plan(plan_id: str) -> Optional[dict[str, Any]]:
+    path = _plans_dir() / f"{plan_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict) or not data.get("planId") or data.get("_started"):
+        return None
+    if int(data.get("expiresAt") or 0) <= _now():
+        _remove_persisted_plan(plan_id)
+        return None
+    return data
+
+
+def _remove_persisted_plan(plan_id: str) -> None:
+    try:
+        (_plans_dir() / f"{plan_id}.json").unlink()
+    except OSError:
+        pass
 
 
 def get_plan(plan_id: str) -> Optional[dict[str, Any]]:
     with _PLANS_LOCK:
         _prune_plans_locked()
-        plan = _PLANS.get(str(plan_id))
+        pid = str(plan_id)
+        plan = _PLANS.get(pid)
+        if plan is None:
+            plan = _read_persisted_plan(pid)
+            if plan is not None:
+                _PLANS[pid] = plan
         return copy.deepcopy(plan) if plan is not None else None
 
 
 def cleanup_plans_for_tests() -> None:
     with _PLANS_LOCK:
         _PLANS.clear()
+        try:
+            for entry in _plans_dir().glob("*.json"):
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -1532,6 +1704,10 @@ def _blocked_exception(plan: dict[str, Any]) -> InstallError:
         hint = "先安装 Node 24.22.3"
     elif code == "E_NVM_NOT_FOUND":
         hint = "先安装 nvm，或手动安装 Node 24.22.3"
+    elif code == "E_HERMES_NOT_FOUND":
+        manual = plan.get("manual") or {}
+        details = {"url": manual.get("url") or ""}
+        hint = "通过官网入口下载 Hermes-Setup.exe（插件不自动静默安装）"
     return InstallError(code, message, hint=hint, details=details)
 
 
@@ -1562,6 +1738,10 @@ def start_plan(
         with _PLANS_LOCK:
             _prune_plans_locked()
             plan = _PLANS.get(pid)
+            if plan is None:
+                plan = _read_persisted_plan(pid)
+                if plan is not None:
+                    _PLANS[pid] = plan
             if plan is None or plan.get("_started"):
                 raise InstallError("E_PLAN_EXPIRED", "安装计划不存在、已使用或已过期，请重新生成计划")
             if not _confirm_tokens_match(plan.get("confirmToken"), confirm_token):
@@ -1576,6 +1756,7 @@ def start_plan(
                 )
             plan["_started"] = True
             _PLANS.pop(pid, None)
+            _remove_persisted_plan(pid)
         job = jobs.create_job(plan)
         job_id = job["id"]
         cancel_event = jobs.cancel_event_for(job_id)
@@ -1929,6 +2110,43 @@ def execute_plan(
                 "registry": install_info.get("registry"),
                 "oldVersion": (plan.get("rollback") or {}).get("oldVersion"),
                 "prefix": runtime["prefix"],
+            }
+        elif target == "hermes":
+            if not steps:
+                raise InstallError("E_HERMES_NOT_FOUND", "未检测到 Hermes，无法执行更新")
+            step = begin_step(0)
+            cmd_result = _run_step_cmd(
+                list(step.get("cmd") or []),
+                job_id=job_id,
+                deps=deps,
+                timeout=float(step.get("timeout_s") or 1800),
+                cancel_event=cancel_event,
+            )
+            code = int(cmd_result.get("exit_code") or 0)
+            if code != 0:
+                raise InstallError(
+                    "E_INSTALL_FAILED",
+                    f"hermes update 失败（退出码 {code}）",
+                    hint="查看日志或手动运行 hermes update --yes",
+                    exit_code=code,
+                )
+            end_step(0)
+            begin_step(1)
+            env_now = _probe(deps)
+            cli_now = _cli_info(env_now, "hermes")
+            new_version = str(cli_now.get("version") or "")
+            if not cli_now.get("found") or not new_version:
+                raise InstallError(
+                    "E_VERIFY_FAILED",
+                    "Hermes 更新后未检测到可读版本（install-stamp.json / hermes-acp --version）",
+                )
+            end_step(1)
+            result = {
+                "target": "hermes",
+                "resolvedVersion": new_version,
+                "installedPath": str(cli_now.get("path") or ""),
+                "oldVersion": (plan.get("rollback") or {}).get("oldVersion"),
+                "updateCheck": "unknown",
             }
         else:
             raise InstallError("E_USAGE", f"未知安装目标：{target!r}")

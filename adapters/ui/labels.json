@@ -14854,5 +14854,12 @@
     "definition": "标签页常用操作菜单",
     "help": "打开标签页操作菜单",
     "unit": null
+  },
+  {
+    "code": "analysis.result.plugin_actions",
+    "zh": "插件操作",
+    "definition": "分析结果页顶部的中性插件动作挂载点：宿主只提供位置与结果页只读上下文，具体按钮与文案由插件渲染。",
+    "help": "结果页顶部插件动作区",
+    "unit": null
   }
 ]

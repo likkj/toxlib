@@ -43,7 +43,7 @@ LEGACY_DEFAULT_PERMISSION = {
     "dsh": "normal",
 }
 
-PROVIDERS = ("claude", "codex", "dsh")
+PROVIDERS = ("claude", "codex", "dsh", "hermes")
 NODE_SOURCE_IDS = ("nodejs", "npmmirror", "tuna", "ustc", "huaweicloud")
 NPM_SOURCE_IDS = ("npmjs", "npmmirror", "tencent", "huaweicloud")
 SOURCE_MODES = ("auto", "official", "mirror", "custom")
@@ -54,12 +54,16 @@ PERMISSION_MODES: dict[str, tuple[str, ...]] = {
     "claude": ("auto", "manual", "acceptEdits", "yolo"),
     "codex": ("auto-review", "normal", "yolo"),
     "dsh": ("normal", "yolo", "read-only"),
+    # Hermes：ACP default / accept_edits / dont_ask 三模式 + yolo（仅子进程环境 HERMES_YOLO_MODE=1）
+    "hermes": ("default", "accept_edits", "dont_ask", "yolo"),
 }
 #: 各 provider 合法 Effort 档位（与 web/shared.mjs EFFORT_OPTIONS 镜像；codex ultra 另受 enableUltraEffort 门控）。
 EFFORT_OPTIONS: dict[str, tuple[str, ...]] = {
     "claude": ("low", "medium", "high", "xhigh", "max"),
     "codex": ("minimal", "low", "medium", "high", "xhigh"),
     "dsh": ("low", "medium", "high", "max"),
+    # Hermes ACP 无推理强度切口：不暴露 effort 选项（隐藏 / 不发送）
+    "hermes": (),
 }
 
 
@@ -77,12 +81,13 @@ DSH_CODE_MODES = ("native", "both")
 CODEX_RESPONSE_STYLES = ("pragmatic", "friendly", "none")
 CODEX_RESPONSE_VERBOSITIES = ("default", "low", "medium", "high")
 CODEX_REASONING_SUMMARIES = ("auto", "concise", "detailed", "none")
-ENV_SNIPPET_SCOPES = ("shared", "claude", "codex", "dsh")
+ENV_SNIPPET_SCOPES = ("shared", "claude", "codex", "dsh", "hermes")
 
 ENV_PREFIXES: dict[str, tuple[str, ...]] = {
     "claude": ("ANTHROPIC_", "CLAUDE_"),
     "codex": ("OPENAI_", "CODEX_"),
     "dsh": ("DSH_", "DEEPSEEK_"),
+    "hermes": ("HERMES_",),
 }
 
 #: 环境变量键名（大小写不敏感）含以下任一子串即视为敏感键：拒绝写入/生效。
@@ -183,6 +188,13 @@ def default_provider_settings(provider: str) -> dict[str, Any]:
                 "codeMode": False,
                 "presetPlugins": "",
                 "preferredReasoningByModel": {},
+            }
+        )
+    elif provider == "hermes":
+        base.update(
+            {
+                # 默认与其它 provider 一致放开；yolo 经子进程环境 HERMES_YOLO_MODE=1 生效
+                "permissionMode": "yolo",
             }
         )
     return base
@@ -1279,7 +1291,13 @@ def _validate_provider_patch(provider: str, patch: Any) -> dict[str, Any]:
         elif key == "visibleModels":
             out[key] = _validate_visible_models(value, f"{path}.visibleModels")
         elif key in ("modelAliases", "effortByModel", "preferredReasoningByModel"):
-            out[key] = _need_str_map(value, f"{path}.{key}", limit=200, value_limit=128)
+            cleaned_map = _need_str_map(value, f"{path}.{key}", limit=200, value_limit=128)
+            if provider == "hermes" and key == "effortByModel" and cleaned_map:
+                raise ConfigError(
+                    "E_SCHEMA_INVALID",
+                    f"{path}.effortByModel 不支持：Hermes ACP 无推理强度选项",
+                )
+            out[key] = cleaned_map
         elif key == "defaultModel":
             out[key] = _need_text(value, f"{path}.defaultModel", limit=256).strip()
         elif key == "permissionMode":

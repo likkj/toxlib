@@ -479,6 +479,17 @@
   font-size: 11px;
 }
 
+/* b-1351：双侧窗口中间裁剪处的「省略 N 条」分隔 */
+.agent-panel-history-omitted {
+  align-self: stretch;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 4px 8px;
+  border-top: 1px dashed var(--line);
+  border-bottom: 1px dashed var(--line);
+}
+
 .agent-panel-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -931,6 +942,7 @@
 .agent-panel-chat-header {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
   padding: 5px 6px;
   border-bottom: 1px solid var(--line);
@@ -1036,6 +1048,18 @@
   color: var(--fg);
 }
 
+.agent-panel-chat-icon-btn:focus-visible {
+  color: var(--fg);
+  background: var(--line);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.agent-panel-chat-icon-btn:active:not(:disabled) {
+  color: var(--accent-strong);
+  background: var(--line);
+}
+
 .agent-panel-chat-icon-btn:disabled {
   color: var(--muted);
   opacity: 0.45;
@@ -1110,7 +1134,98 @@
   white-space: nowrap;
 }
 
-/* 提示条（项目 / 环境 / provider 未启用 / CLI 缺失） */
+/* b-1358：历史管理工具条 / 搜索 / 筛选 / 项目分组 / 命中摘录 / 行操作 */
+.agent-panel-session-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.agent-panel-session-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.agent-panel-session-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.agent-panel-session-search-clear {
+  flex: 0 0 auto;
+  padding: 0 6px;
+}
+
+.agent-panel-session-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.agent-panel-session-filter.active,
+.agent-panel-session-group-toggle.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.agent-panel-session-group-title {
+  margin: 6px 4px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-panel-session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.agent-panel-session-hit {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.agent-panel-session-hit-mark {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.agent-panel-session-search-error {
+  margin: 4px 6px;
+}
+
+.agent-panel-session-meta-field {
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-panel-session-meta-field .agent-panel-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-panel-session-delete-text {
+  font-size: 12px;
+  color: var(--fg);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+/* 提示条（provider 未启用 / CLI 缺失 / 模型未启用；无提示时整条 hidden） */
 .agent-panel-chat-banner {
   flex: 0 0 auto;
   display: flex;
@@ -1121,29 +1236,12 @@
   background: var(--bg);
 }
 
-.agent-panel-chat-project,
-.agent-panel-chat-env {
-  margin-top: 0;
-  font-size: 10.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* 消息主区 */
 .agent-panel-chat-main {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-}
-
-.agent-panel-history-bar {
-  flex: 0 0 auto;
-  margin-top: 0;
-  padding: 4px 10px 6px;
-  border-top: 1px solid var(--line);
-  align-items: center;
 }
 
 /* 底部输入区（dashboard footer） */
@@ -1156,39 +1254,45 @@
 
 .agent-panel-chip {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
-  margin: 5px 8px 0;
+  margin: 0 8px 6px;
   padding: 4px 6px;
   border: 1px solid var(--line);
   border-radius: 5px;
   background: var(--bg);
   color: var(--fg);
   font-size: 11px;
-  word-break: break-word;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .agent-panel-chip[hidden] {
   display: none;
 }
 
-.agent-panel-chip[data-ap-mode='locked'] {
-  border-color: var(--accent);
-}
-
-.agent-panel-chip[data-ap-mode='explicit'] {
+.agent-panel-chip[data-ap-mode='paused'] {
   border-color: var(--line);
   color: var(--muted);
 }
 
 .agent-panel-chip-text {
-  flex: 1 1 160px;
+  flex: 1 1 auto;
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-panel-chip-badge {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .agent-panel-chip-clear {
   flex: 0 0 auto;
+  white-space: nowrap;
   padding: 0 6px;
   line-height: 1.4;
 }
@@ -1240,7 +1344,8 @@
   cursor: pointer;
 }
 
-.agent-panel-chat-mode-row:hover {
+.agent-panel-chat-mode-row:hover,
+.agent-panel-chat-mode-row:focus-visible {
   background: var(--line);
 }
 
@@ -1331,7 +1436,8 @@
   cursor: pointer;
 }
 
-.agent-panel-chat-model-row:hover {
+.agent-panel-chat-model-row:hover,
+.agent-panel-chat-model-row:focus-visible {
   background: var(--line);
 }
 
@@ -1409,12 +1515,46 @@
   margin: 2px;
 }
 
-/* composer bar */
+/* composer bar（b-1380：输入框下方底部工具行：＋附件 / 上下文圆圈 / 权限 / 模型 / spacer / 发送·停止） */
 .agent-panel-chat-composer-bar {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 8px 0;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 2px 6px 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.agent-panel-chat-composer-bar .agent-panel-chat-chip-btn {
+  max-width: 140px;
+  padding: 2px 6px;
+}
+
+.agent-panel-chat-composer-bar .agent-panel-chat-model-btn {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.agent-panel-chat-composer-bar .agent-panel-chat-spacer {
+  min-width: 0;
+}
+
+/* 消息主区顶部状态行（原 composer-bar 状态点/就绪 moved） */
+.agent-panel-chat-statusline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.agent-panel-chat-statusline .agent-panel-chat-meta {
+  max-width: none;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .agent-panel-dot {
@@ -1467,6 +1607,18 @@
   color: var(--fg);
 }
 
+.agent-panel-chat-chip-btn:focus-visible {
+  border-color: var(--focus);
+  color: var(--fg);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.agent-panel-chat-chip-btn:active {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
 .agent-panel-chat-chip-btn[aria-expanded='true'] {
   border-color: var(--accent);
 }
@@ -1493,12 +1645,227 @@
   display: none;
 }
 
-.agent-panel-chat-composer-input {
+/* b-1383：composer 单个带边框容器（附件 chips 行 / textarea / 底部工具行自上而下） */
+.agent-panel-chat-composer {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  min-width: 0;
+  margin: 4px 8px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.agent-panel-chat-composer .agent-panel-chat-textarea {
+  flex: 1 1 auto;
+  border: 0;
+  border-radius: 0;
+  outline-offset: -2px;
+}
+
+.agent-panel-chat-composer .agent-panel-chat-textarea:focus-visible {
+  border: 0;
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.agent-panel-chat-attachments {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 6px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.agent-panel-chat-attachments[hidden] {
+  display: none;
+}
+
+.agent-panel-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  max-width: 220px;
+  padding: 1px 4px 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.agent-panel-attachment-chip-image {
+  padding-left: 2px;
+}
+
+.agent-panel-attachment-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 11px/1.3 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.agent-panel-attachment-preview:hover {
+  color: var(--accent-strong);
+}
+
+.agent-panel-attachment-preview:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
+.agent-panel-attachment-thumb {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  object-fit: cover;
+}
+
+.agent-panel-attachment-dims {
+  flex: 0 0 auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.agent-panel-attachment-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-panel-attachment-size {
+  flex: 0 0 auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.agent-panel-attachment-remove {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  line-height: 1.2;
+}
+
+.agent-panel-attachment-remove:hover {
+  background: var(--line);
+  color: var(--danger);
+}
+
+.agent-panel-attachment-remove:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* Ask 卡片固定 dock（b-1380：位于 queue-strip 与输入框之间，可收起） */
+.agent-panel-chat-ask-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 8px 0;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  max-height: 45vh;
+  overflow-y: auto;
+}
+
+.agent-panel-chat-ask-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-panel-chat-ask-toggle:hover {
+  background: var(--line);
+}
+
+.agent-panel-chat-ask-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.agent-panel-chat-ask-arrow {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.agent-panel-chat-ask-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-panel-chat-ask-list {
+  display: flex;
+  flex-direction: column;
   gap: 6px;
-  align-items: flex-end;
-  padding: 6px 8px 8px;
+  min-width: 0;
+}
+
+.agent-panel-chat-ask-list[hidden] {
+  display: none;
+}
+
+.agent-panel-question-placeholder {
+  padding: 4px 8px;
+  border: 1px dashed var(--line);
+  border-radius: 5px;
+}
+
+/* 消息区顶部 sticky 单行条（b-1380：当前回答所属 user 消息） */
+.agent-panel-chat-sticky-user {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  flex: 0 0 auto;
+  margin: -12px -10px 0;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-panel-chat-sticky-user[hidden] {
+  display: none;
 }
 
 .agent-panel-chat-textarea {
@@ -1545,7 +1912,102 @@
 }
 
 .agent-panel-chat-send-btn {
-  padding: 5px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 7px;
+  color: var(--accent);
+}
+
+.agent-panel-chat-send-icon {
+  display: block;
+}
+
+.agent-panel-chat-actions .agent-panel-chat-icon-btn[hidden] {
+  display: none;
+}
+
+/* b-1365：队列条（排队中的消息；仅用宿主变量与 .agent-panel-* 前缀） */
+.agent-panel-chat-queue-strip {
+  padding: 0 8px 4px;
+}
+
+.agent-panel-chat-queue-strip[hidden] {
+  display: none;
+}
+
+.agent-panel-chat-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-panel-chat-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--fg);
+}
+
+.agent-panel-chat-queue-tag {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.agent-panel-chat-queue-row[data-ap-queue-state='steering'] .agent-panel-chat-queue-tag {
+  color: var(--accent);
+}
+
+.agent-panel-chat-queue-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+
+.agent-panel-chat-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.agent-panel-chat-queue-btn {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.agent-panel-chat-queue-btn:hover:not(:disabled):not([aria-disabled='true']),
+.agent-panel-chat-queue-btn:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.agent-panel-chat-queue-btn:active:not(:disabled):not([aria-disabled='true']) {
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.agent-panel-chat-queue-btn:disabled,
+.agent-panel-chat-queue-btn[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.agent-panel-chat-queue-btn[hidden] {
+  display: none;
 }
 
 /* 上下文用量：状态栏用量环 + 原生 dialog 弹窗 */
@@ -2107,4 +2569,453 @@
 
 .agent-panel-updates-bar {
   justify-content: space-between;
+}
+
+/* ---------------- b-1348：对话目录悬浮导航组（claudian NavigationSidebar 对齐） ---------------- */
+
+.agent-panel-events-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-panel-nav-sidebar {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  z-index: 5;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 0.2s ease, visibility 0.2s;
+}
+
+.agent-panel-nav-sidebar.visible {
+  opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
+}
+
+.agent-panel-nav-btn {
+  width: 32px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.15;
+  transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.agent-panel-nav-btn:hover {
+  color: var(--fg);
+  background: var(--line);
+}
+
+.agent-panel-nav-sidebar:hover .agent-panel-nav-btn,
+.agent-panel-nav-sidebar:focus-within .agent-panel-nav-btn {
+  opacity: 1;
+}
+
+.agent-panel-nav-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--focus);
+}
+
+.agent-panel-nav-icon {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.agent-panel-nav-toc-popover {
+  position: absolute;
+  right: 42px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 260px;
+  max-width: calc(100% - 56px);
+  max-height: min(420px, calc(100% - 24px));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  z-index: 6;
+}
+
+.agent-panel-nav-toc-popover[hidden] {
+  display: none;
+}
+
+.agent-panel-nav-toc-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  flex: 0 0 auto;
+}
+
+.agent-panel-nav-toc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.agent-panel-nav-toc-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 0 auto;
+}
+
+.agent-panel-nav-toc-item:hover {
+  background: var(--line);
+}
+
+.agent-panel-nav-toc-empty {
+  color: var(--muted);
+  font-size: 11px;
+  padding: 8px 4px;
+}
+
+.agent-panel-nav-toc-status {
+  flex: 0 0 auto;
+}
+
+/* ---------------- b-1359：输入框上方标签条 / 重命名 / 撤销关闭 toast ---------------- */
+.agent-panel-chat-tab-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 0;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.agent-panel-chat-tab-row .agent-panel-chat-tabs {
+  flex: 1 1 auto;
+}
+
+.agent-panel-chat-tabs[hidden] {
+  display: none;
+}
+
+.agent-panel-chat-tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.agent-panel-chat-tab.draft .agent-panel-chat-tab-title {
+  color: var(--muted);
+}
+
+.agent-panel-chat-tab-label-input {
+  width: 110px;
+  padding: 2px 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 11px/1.3 system-ui, sans-serif;
+}
+
+.agent-panel-chat-tab-label-input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.agent-panel-tab-undo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.agent-panel-tab-undo[hidden] {
+  display: none;
+}
+
+.agent-panel-tab-undo-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.agent-panel-tab-undo-btn {
+  flex: 0 0 auto;
+}
+
+/* ---------------- b-1383：标签编号 / 右键菜单 / 拖拽反馈 / 消息图片附件 / 图片预览弹窗 ---------------- */
+
+.agent-panel-chat-tab-num {
+  flex: 0 0 auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.agent-panel-chat-tab.wrap-dragging {
+  opacity: 0.5;
+}
+
+.agent-panel-chat-tab-drop .agent-panel-chat-tab,
+.agent-panel-chat-tab-dragging .agent-panel-chat-tab {
+  border-color: var(--accent);
+}
+
+.agent-panel-chat-tab-drop {
+  border-left: 2px solid var(--accent-strong);
+}
+
+.agent-panel-tab-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 168px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  box-shadow: 0 8px 24px var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.agent-panel-tab-menu[hidden] {
+  display: none;
+}
+
+.agent-panel-tab-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg);
+  font: 11px/1.4 system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-panel-tab-menu-item:hover:not(:disabled),
+.agent-panel-tab-menu-item:focus-visible {
+  background: var(--line);
+  outline: none;
+}
+
+.agent-panel-tab-menu-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.agent-panel-tab-menu-item:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.agent-panel-tab-menu-check {
+  flex: 0 0 auto;
+  width: 12px;
+  color: var(--accent-strong);
+}
+
+.agent-panel-tab-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.agent-panel-msg-attachments-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.agent-panel-msg-attachment-image {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 11px/1.3 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.agent-panel-msg-attachment-image:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.agent-panel-msg-attachment-image:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.agent-panel-msg-attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 图片预览弹窗（b-1383） */
+.agent-panel-preview-dialog {
+  width: min(92vw, 860px);
+  max-width: 92vw;
+  max-height: 88vh;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--fg);
+  overflow: hidden;
+}
+
+.agent-panel-preview-dialog:not([open]) {
+  display: none;
+}
+
+.agent-panel-preview-dialog[hidden] {
+  display: none;
+}
+
+.agent-panel-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.agent-panel-preview-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--fg);
+}
+
+.agent-panel-preview-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+  max-height: 72vh;
+  overflow: auto;
+  padding: 10px;
+  background: var(--bg);
+}
+
+.agent-panel-preview-status {
+  padding: 20px 10px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.agent-panel-preview-status[hidden] {
+  display: none;
+}
+
+.agent-panel-preview-status[data-ap-kind='error'] {
+  color: var(--danger);
+}
+
+.agent-panel-preview-img {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  width: auto;
+  height: auto;
+}
+
+.agent-panel-preview-img[hidden] {
+  display: none;
+}
+
+.agent-panel-preview-img[data-ap-zoom='actual'] {
+  max-width: none;
+  max-height: none;
+}
+
+.agent-panel-preview-download[aria-disabled='true'] {
+  color: var(--muted);
+  pointer-events: none;
+}
+
+/* 复制提示词弹窗（b-1389） */
+.agent-panel-prompt-dialog {
+  width: min(720px, calc(100vw - 32px));
+  max-width: min(720px, calc(100vw - 32px));
+}
+
+.agent-panel-prompt-dialog:not([open]) {
+  display: none;
+}
+
+.agent-panel-prompt-dialog[hidden] {
+  display: none;
+}
+
+.agent-panel-prompt-text {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 220px;
+  white-space: pre-wrap;
+}
+
+.agent-panel-prompt-notice {
+  margin-top: 2px;
+}
+
+.agent-panel-prompt-notice[data-kind='error'] {
+  color: var(--danger);
 }

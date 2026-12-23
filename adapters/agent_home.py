@@ -1,9 +1,11 @@
 """安装根 Agent 主目录 ensure（b-1310）。
 
-在默认 cwd = 软件安装根（b-1309 ``resolve_agent_cwd``）下幂等维护面向三 provider 的
+在默认 cwd = 软件安装根（b-1309 ``resolve_agent_cwd``）下幂等维护面向四 provider 的
 Agent 主目录：``CLAUDE.md`` / ``AGENTS.md``、``.claude/settings.json``（全放开权限 +
 toxlib 环境变量）与 toxlib CLI skill 挂载（``.claude/skills/toxlib`` 给 Claude、
-``.agents/skills/toxlib`` 给 Codex 与 dsh）。
+``.agents/skills/toxlib`` 给 Codex 与 dsh；b-1390 起 Hermes 0.21.5 项目级也读
+``.agents/skills``（仅限 git 根且已信任），并在用户级 ``HERMES_HOME/skills/toxlib``
+幂等挂一份）。
 
 本模块**纯标准库**：Windows 安装器（从安装根动态加载）、Mac 安装器（Swift 镜像同一
 模板/契约）与插件 ensure 共用这一份逻辑与模板源。
@@ -38,17 +40,25 @@ CLAUDE_MD_NAME = "CLAUDE.md"
 AGENTS_MD_NAME = "AGENTS.md"
 SETTINGS_REL = ".claude/settings.json"
 
-#: 三 provider 的 skill 挂载路径（实测：Claude Code 2.1.354 读 .claude/skills；
-#: Codex 0.179.0 与 dsh 0.3.0-rc.4 都读 .agents/skills）。
+#: provider 的 skill 挂载路径（实测：Claude Code 2.1.354 读 .claude/skills；
+#: Codex 0.179.0 与 dsh 0.3.0-rc.4 都读 .agents/skills；b-1390 核实 Hermes 0.21.5
+#: 项目级读 <git 根>/.hermes/skills 与 <git 根>/.agents/skills，但仅当根在
+#: skills.trusted_project_dirs 白名单内（hermes skills trust）；用户级
+#: HERMES_HOME/skills 始终加载，见 hermes_skills_dir）。
 CLAUDE_SKILL_REL = ".claude/skills/toxlib"
 CODEX_SKILL_REL = ".agents/skills/toxlib"
 DSH_SKILL_REL = ".agents/skills/toxlib"
+HERMES_SKILL_REL = ".agents/skills/toxlib"
 PROVIDER_SKILL_MOUNTS: dict[str, tuple[str, ...]] = {
     "claude": (CLAUDE_SKILL_REL,),
     "codex": (CODEX_SKILL_REL,),
     "dsh": (DSH_SKILL_REL,),
+    "hermes": (HERMES_SKILL_REL,),
 }
 SKILL_MOUNT_RELS: tuple[str, ...] = (CLAUDE_SKILL_REL, CODEX_SKILL_REL)
+#: 安装根 manifest.links 里 Hermes 用户级链接的键（链接位于 HERMES_HOME/skills/toxlib，
+#: 不在安装根内，故用命名空间键；Swift 安装器同字面）。
+HERMES_USER_LINK_KEY = "hermes-user:skills/toxlib"
 
 #: 写入 .claude/settings.json 的真实受支持环境变量（不写 TOXLIB_PROJECT）。
 AGENT_HOME_ENV_KEYS: tuple[str, ...] = ("TOXLIB_HOME", "TOXLIB_INSTALL_DIR")
@@ -89,14 +99,19 @@ CLAUDE_MD_TEMPLATE = """# toxlib Agent 主目录（软件安装根）
 本目录是 toxlib 的安装根，也是右侧栏 Agent 的默认工作目录。本文件（同目录 `AGENTS.md`
 内容相同）与 `.claude/settings.json`、`.claude/skills/toxlib`、`.agents/skills/toxlib`
 由 toxlib 安装器/插件自动维护（哈希清单 `.claude/toxlib-agent-home.manifest.json`）；
-你手动改过后 toxlib 不会覆盖。
+你手动改过后 toxlib 不会覆盖，只报冲突。
 
 ## 能用什么
 
 - 唯一入口是 **toxlib CLI**。项目数据只经 CLI 读写；不要手改项目里的 `study.toxproj`、
   实验 / 板 / 记录 JSON，也不要调 GUI 的 `/api/...` 端点。
-- toxlib skill：Claude 从 `.claude/skills/toxlib` 加载；Codex 与 dsh 从
-  `.agents/skills/toxlib` 加载。按需读其中的 `SKILL.md` 与 `references/`。
+- toxlib skill：先读 `SKILL.md` 与其中的 `references/`。挂载指向共享源
+  `~/.toxlib/skill-source/toxlib`（数据根 `skill-source/toxlib`）：
+  Claude 读 `.claude/skills/toxlib`；Codex 与 dsh 读 `.agents/skills/toxlib`；
+  Hermes 读项目级 `.agents/skills/toxlib`（仅当安装根在 git 仓库内且已
+  `hermes skills trust`），或用户级 `HERMES_HOME/skills/toxlib`（默认
+  `~/.hermes/skills/toxlib`，Windows `%LOCALAPPDATA%\\hermes\\skills\\toxlib`）；
+  用户级挂载由 toxlib 幂等维护。
 - 环境变量 `TOXLIB_HOME` / `TOXLIB_INSTALL_DIR` 已指向本安装根。CLI 定位：
   - Windows：`"%TOXLIB_HOME%\\.venv\\Scripts\\toxlib.exe"`（或 PATH 里的 `toxlib.cmd`）；
   - Mac：`"$TOXLIB_HOME/.venv/bin/toxlib"` 或 `~/.local/bin/toxlib`。
@@ -104,6 +119,26 @@ CLAUDE_MD_TEMPLATE = """# toxlib Agent 主目录（软件安装根）
 - **没有默认项目**：`TOXLIB_PROJECT` 未设置。项目命令一律显式 `--project <项目根>`；
   不要从本目录或 cwd 猜项目。不知道项目在哪就 `toxlib project list --json` 或问用户。
 - 机器读一律加 `--json`；写命令先 `--dry-run`（详见 skill 的硬规则）。
+
+## toxlib agent（安装与依赖）
+
+- `toxlib agent` 管 Agent 面板的安装与依赖，provider 有 `claude` / `codex` / `dsh` /
+  `hermes` 四个。动词：`probe`、`updates`、`plan`、`start`、`cancel`、`job`、
+  `upgrade-all`、`enable`、`disable`。
+- **版本守卫**：先跑 `toxlib --version` 和 `toxlib --help`，确认命令树里有 `agent` 组
+  （1.6.2 发布版没有，1.7.0 起才有）。没有这个组就别用这些命令，改按 skill 或问用户。
+
+## 需人明确确认后才能做
+
+- 会安装 / 升级 / 改配置的动作，执行前先向用户说明并拿到明确同意：
+  `toxlib agent start`、`toxlib agent upgrade-all --execute`、`toxlib agent enable|disable`、
+  `toxlib update`、带 `--force` 的命令、`toxlib plugin install` 等。
+- `toxlib agent plan` 只生成计划，不执行；但计划会落盘到数据根
+  `plugin-state/agent-panel/plans/<planId>.json`，含**明文 `confirmToken`**（TTL 900 秒）。
+  别泄露 token，别跨人复用计划，过期就重新 `plan`。
+- `toxlib settings set` 改不了 Agent 面板配置：其白名单只有 general / paths / server /
+  acute / update / network / dependencies，写 `providers` / `ui` / `install` /
+  `systemPrompt` 会被静默忽略（仍返回 ok）。模型、权限、env 等只能走 GUI 设置页或请用户操作。
 
 ## 项目进度与记忆
 
@@ -151,6 +186,25 @@ def render_settings_json(install_root: Path | str) -> str:
         "env": {key: root for key in AGENT_HOME_ENV_KEYS},
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def hermes_home_dir(env: Any = None) -> Path:
+    """Hermes 0.21.5 的 HERMES_HOME（与 ``hermes_constants.get_hermes_home`` 同口径）：
+    ``HERMES_HOME`` 环境变量 → Windows ``%LOCALAPPDATA%\\hermes`` / 其它 ``~/.hermes``。"""
+    source = os.environ if env is None else env
+    raw = str(source.get("HERMES_HOME") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    if sys.platform == "win32":
+        local = str(source.get("LOCALAPPDATA") or "").strip()
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+        return base / "hermes"
+    return Path.home() / ".hermes"
+
+
+def hermes_skills_dir(env: Any = None) -> Path:
+    """Hermes 用户级 skill 目录（始终被加载，无需信任）：``<HERMES_HOME>/skills``。"""
+    return hermes_home_dir(env) / "skills"
 
 
 def expected_files(install_root: Path | str) -> dict[str, str]:
@@ -316,20 +370,19 @@ def _ensure_file(
     result["conflicts"].append({"path": rel, "reason": reason})
 
 
-def _ensure_link(
-    root: Path,
-    rel: str,
+def _ensure_link_at(
+    link: Path,
+    key: str,
     target: Path,
     links_rec: dict[str, Any],
     result: dict[str, Any],
 ) -> None:
-    link = root / rel
     desired = Path(target).expanduser()
     try:
         desired_text = str(desired.resolve())
     except OSError:
         desired_text = str(desired)
-    record = links_rec.get(rel)
+    record = links_rec.get(key)
     recorded_target = ""
     if isinstance(record, dict):
         recorded_target = str(record.get("target") or "")
@@ -338,15 +391,15 @@ def _ensure_link(
         try:
             _create_dir_link(link, desired)
         except OSError as exc:
-            result["errors"].append({"path": rel, "reason": str(exc)})
+            result["errors"].append({"path": key, "reason": str(exc)})
             return
-        links_rec[rel] = {"target": desired_text}
-        result["created"].append(rel)
+        links_rec[key] = {"target": desired_text}
+        result["created"].append(key)
         return
 
     if _same_realpath(link, desired):
-        links_rec[rel] = {"target": desired_text}
-        result["unchanged"].append(rel)
+        links_rec[key] = {"target": desired_text}
+        result["unchanged"].append(key)
         return
 
     # 链接存在但指向别处：仅当它是清单记录过的 toxlib 自有链接（共享源搬迁）才重指。
@@ -355,13 +408,23 @@ def _ensure_link(
             _remove_link(link)
             _create_dir_link(link, desired)
         except OSError as exc:
-            result["errors"].append({"path": rel, "reason": str(exc)})
+            result["errors"].append({"path": key, "reason": str(exc)})
             return
-        links_rec[rel] = {"target": desired_text}
-        result["updated"].append(rel)
+        links_rec[key] = {"target": desired_text}
+        result["updated"].append(key)
         return
 
-    result["conflicts"].append({"path": rel, "reason": "link-points-elsewhere"})
+    result["conflicts"].append({"path": key, "reason": "link-points-elsewhere"})
+
+
+def _ensure_link(
+    root: Path,
+    rel: str,
+    target: Path,
+    links_rec: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    _ensure_link_at(root / rel, rel, target, links_rec, result)
 
 
 def ensure_agent_home(
@@ -427,9 +490,23 @@ def ensure_agent_home(
     if source is not None:
         for rel in SKILL_MOUNT_RELS:
             _ensure_link(root, rel, source, links_rec, result)
+        # b-1390：Hermes 用户级 skills 始终加载（项目级 .agents/skills 需 git 根 + 信任）；
+        # 只在 Hermes home 目录已存在（已安装）时幂等挂一份，不新建 Hermes home。
+        hermes_skills = hermes_skills_dir()
+        if hermes_skills.parent.is_dir():
+            _ensure_link_at(
+                hermes_skills / "toxlib",
+                HERMES_USER_LINK_KEY,
+                source,
+                links_rec,
+                result,
+            )
+        else:
+            result["skipped"].append("hermes-home-missing")
     else:
         for rel in SKILL_MOUNT_RELS:
             result["skipped"].append(f"link:{rel}")
+        result["skipped"].append(f"link:{HERMES_USER_LINK_KEY}")
 
     manifest["files"] = files_rec
     manifest["links"] = links_rec
@@ -453,6 +530,8 @@ __all__ = [
     "CLAUDE_SKILL_REL",
     "CODEX_SKILL_REL",
     "DSH_SKILL_REL",
+    "HERMES_SKILL_REL",
+    "HERMES_USER_LINK_KEY",
     "MANIFEST_OWNER",
     "MANIFEST_REL",
     "MANIFEST_SCHEMA",
@@ -461,6 +540,8 @@ __all__ = [
     "SKILL_MOUNT_RELS",
     "ensure_agent_home",
     "expected_files",
+    "hermes_home_dir",
+    "hermes_skills_dir",
     "manifest_path_for",
     "render_claude_md",
     "render_settings_json",

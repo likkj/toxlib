@@ -1,8 +1,8 @@
 """toxlib CLI 主体（11 §1–§8）。
 
-21 组命令：``project / experiment / trash / compound / reagent / solution / plate /
+22 组命令：``project / experiment / trash / compound / reagent / solution / plate /
 run / rules / assay / plugin / settings / external / analysis / exposure / acute /
-record / qpcr / update / feedback / ui``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
+record / qpcr / update / feedback / ui / agent``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
 stdout 只输出这一个 JSON），退出码 0/1/2/3。计算、板投影、序列化一律调用
 ``core/`` 与 ``adapters/storage/``。
 
@@ -2654,6 +2654,90 @@ def cmd_ui_screenshot(args: argparse.Namespace) -> tuple[Any, list]:
     )
 
 
+def _agent_action(action_id: str, payload: dict[str, Any], what: str) -> tuple[Any, list]:
+    """``agent`` 组薄包装：经 agent-panel 插件动作（不起 HTTP、不直接 import 插件内部）。"""
+    _require_loaded_plugin("agent-panel", what)
+    from adapters.ui.server import _post_plugin_action
+
+    return _shared_write(
+        _post_plugin_action, {"action": action_id, "payload": payload}
+    )
+
+
+def cmd_agent_probe(args: argparse.Namespace) -> tuple[Any, list]:
+    """重新探测本机环境（等价 GET state?fresh=1 的环境部分，经 agent-panel.env.probe）。"""
+    payload = {"fresh": bool(getattr(args, "fresh", True))}
+    return _agent_action("agent-panel.env.probe", payload, "agent probe")
+
+
+def cmd_agent_updates(args: argparse.Namespace) -> tuple[Any, list]:
+    """检查更新（等价 GET updates，经 agent-panel.env.updates）。"""
+    payload = {"refresh": bool(getattr(args, "refresh", False))}
+    return _agent_action("agent-panel.env.updates", payload, "agent updates")
+
+
+def cmd_agent_plan(args: argparse.Namespace) -> tuple[Any, list]:
+    """生成安装 / 升级计划（等价 POST install/plan，经 agent-panel.env.plan）。"""
+    payload: dict[str, Any] = {
+        "target": str(args.target),
+        "action": str(getattr(args, "action", None) or "install"),
+    }
+    source_id = getattr(args, "source_id", None)
+    if source_id:
+        payload["sourceId"] = str(source_id)
+    version = getattr(args, "version", None)
+    if version:
+        payload["version"] = str(version)
+    return _agent_action("agent-panel.env.plan", payload, "agent plan")
+
+
+def cmd_agent_start(args: argparse.Namespace) -> tuple[Any, list]:
+    """按已生成计划确认并启动任务（同步执行到终态，经 agent-panel.env.start）。"""
+    payload = {
+        "planId": str(args.plan_id),
+        "confirmToken": str(args.confirm_token),
+    }
+    return _agent_action("agent-panel.env.start", payload, "agent start")
+
+
+def cmd_agent_cancel(args: argparse.Namespace) -> tuple[Any, list]:
+    """请求取消安装任务（等价 POST install/cancel，经 agent-panel.env.cancel）。"""
+    return _agent_action(
+        "agent-panel.env.cancel", {"jobId": str(args.job_id)}, "agent cancel"
+    )
+
+
+def cmd_agent_job(args: argparse.Namespace) -> tuple[Any, list]:
+    """查看安装任务状态（等价 GET install/job，经 agent-panel.env.job）。"""
+    return _agent_action(
+        "agent-panel.env.job", {"jobId": str(args.job_id)}, "agent job"
+    )
+
+
+def cmd_agent_upgrade_all(args: argparse.Namespace) -> tuple[Any, list]:
+    """全部升级：按依赖顺序为可升级目标生成计划；--execute 串行同步执行。"""
+    payload: dict[str, Any] = {
+        "refresh": bool(getattr(args, "refresh", True)),
+        "execute": bool(getattr(args, "execute", False)),
+    }
+    targets = getattr(args, "targets", None)
+    if targets:
+        payload["targets"] = [str(item) for item in targets]
+    return _agent_action("agent-panel.env.upgrade-all", payload, "agent upgrade-all")
+
+
+def cmd_agent_enable(args: argparse.Namespace) -> tuple[Any, list]:
+    """打开 provider 显示开关（等价 POST settings providers.<p>.enabled=true）。"""
+    payload = {"provider": str(args.provider), "enabled": True}
+    return _agent_action("agent-panel.env.set-enabled", payload, "agent enable")
+
+
+def cmd_agent_disable(args: argparse.Namespace) -> tuple[Any, list]:
+    """关闭 provider 显示开关（等价 POST settings providers.<p>.enabled=false）。"""
+    payload = {"provider": str(args.provider), "enabled": False}
+    return _agent_action("agent-panel.env.set-enabled", payload, "agent disable")
+
+
 # --------------------------------------------------------------------------- #
 # b-969：UI→CLI 对等补齐
 #
@@ -4204,6 +4288,97 @@ def build_parser() -> argparse.ArgumentParser:
     ushot.add_argument(
         "--url", default=None, metavar="URL",
         help="--method render 打开的页面 URL（省略用本机服务地址）",
+    )
+
+    agent = groups.add_parser(
+        "agent",
+        help="Agent 面板安装与依赖：探测 / 检查更新 / 计划与任务 / 显示开关（经 agent-panel 插件动作）",
+    )
+    _add_common(agent)
+    asub = agent.add_subparsers(dest="verb", required=True)
+    aprobe = asub.add_parser(
+        "probe", help="重新探测本机环境（Node / npm / Claude / Codex / dsh / Hermes / CC Switch）"
+    )
+    _add_common(aprobe)
+    aprobe.add_argument(
+        "--no-fresh", dest="fresh", action="store_false", default=True,
+        help="允许使用短 TTL 缓存（缺省强制重新探测）",
+    )
+    aupdates = asub.add_parser(
+        "updates", help="检查更新（node/npm/dsh/claude/codex + Hermes / CC Switch 只读）"
+    )
+    _add_common(aupdates)
+    aupdates.add_argument(
+        "--refresh", action="store_true", help="忽略 300s 缓存强制重新检查"
+    )
+    aplan = asub.add_parser(
+        "plan", help="生成安装 / 升级计划（只读预检，返回 planId + confirmToken）"
+    )
+    _add_common(aplan)
+    aplan.add_argument(
+        "--target", required=True, metavar="TARGET",
+        help="目标：node / npm / dsh / claude / codex / hermes",
+    )
+    aplan.add_argument(
+        "--action", default="install", metavar="ACTION",
+        help="动作：install / update / repair（hermes 仅支持 update）",
+    )
+    aplan.add_argument(
+        "--source-id", dest="source_id", default=None, metavar="ID",
+        help="手选下载来源 id（可选）",
+    )
+    aplan.add_argument(
+        "--version", default=None, metavar="VERSION",
+        help="目标版本覆盖（可选）",
+    )
+    astart = asub.add_parser(
+        "start", help="按已生成计划确认并启动安装 / 升级任务（同步执行到终态）"
+    )
+    _add_common(astart)
+    astart.add_argument("--plan-id", dest="plan_id", required=True, metavar="ID")
+    astart.add_argument(
+        "--confirm-token", dest="confirm_token", required=True, metavar="TOKEN"
+    )
+    acancel = asub.add_parser("cancel", help="请求取消运行中的安装任务")
+    _add_common(acancel)
+    acancel.add_argument("--job-id", dest="job_id", required=True, metavar="ID")
+    ajob = asub.add_parser("job", help="查看安装任务状态")
+    _add_common(ajob)
+    ajob.add_argument("--job-id", dest="job_id", required=True, metavar="ID")
+    aall = asub.add_parser(
+        "upgrade-all",
+        help="全部升级：按依赖顺序为可升级目标生成计划（--execute 串行同步执行）",
+    )
+    _add_common(aall)
+    aall.add_argument(
+        "--execute", action="store_true",
+        help="生成计划并用确认令牌串行同步执行（缺省只生成计划供核对）",
+    )
+    aall.add_argument(
+        "--refresh", dest="refresh", action="store_true", default=True,
+        help="检查前强制刷新更新缓存（默认开启）",
+    )
+    aall.add_argument(
+        "--no-refresh", dest="refresh", action="store_false",
+        help="复用 300s 更新缓存",
+    )
+    aall.add_argument(
+        "--target", dest="targets", action="append", default=None, metavar="TARGET",
+        help="只处理指定目标（可重复；缺省全部可升级目标）",
+    )
+    aenable = asub.add_parser(
+        "enable", help="打开 provider 显示开关（等价 providers.<p>.enabled=true）"
+    )
+    _add_common(aenable)
+    aenable.add_argument(
+        "provider", metavar="PROVIDER", help="provider：claude / codex / dsh / hermes"
+    )
+    adisable = asub.add_parser(
+        "disable", help="关闭 provider 显示开关（等价 providers.<p>.enabled=false）"
+    )
+    _add_common(adisable)
+    adisable.add_argument(
+        "provider", metavar="PROVIDER", help="provider：claude / codex / dsh / hermes"
     )
 
     settings = groups.add_parser("settings", help="本机设置（写入生效；路径类改动要迁移用 --value '{\"migrate\":true}'）")
@@ -6590,6 +6765,15 @@ _HANDLERS = {
     ("plugin", "action"): cmd_plugin_action,
     ("ui", "state"): cmd_ui_state,
     ("ui", "screenshot"): cmd_ui_screenshot,
+    ("agent", "probe"): cmd_agent_probe,
+    ("agent", "updates"): cmd_agent_updates,
+    ("agent", "plan"): cmd_agent_plan,
+    ("agent", "start"): cmd_agent_start,
+    ("agent", "cancel"): cmd_agent_cancel,
+    ("agent", "job"): cmd_agent_job,
+    ("agent", "upgrade-all"): cmd_agent_upgrade_all,
+    ("agent", "enable"): cmd_agent_enable,
+    ("agent", "disable"): cmd_agent_disable,
     ("settings", "set"): cmd_settings_set,
     ("external", "run"): cmd_external_run,
     ("analysis", "run"): cmd_analysis_run,
@@ -6706,3 +6890,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 __all__ = ["main", "build_parser", "CliError", "TOOL_VERSION"]
+
+
+if __name__ == "__main__":  # 兼容 `python -m adapters.cli.app ...`（正式入口仍是 adapters.cli）
+    raise SystemExit(main())

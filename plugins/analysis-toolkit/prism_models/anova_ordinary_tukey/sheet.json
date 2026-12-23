@@ -1,0 +1,88 @@
+{
+	"@class": "AnalysisSheet",
+	"uid": "C005A568-84DB-4C01-84C5-DE936A7C1D20",
+	"fenID": 0,
+	"title": "普通单向方差分析 of 卵总数",
+	"isCustomTitle": true,
+	"floatingNotes": [
+		"FA8D0200-99D2-4A9E-BDB9-341BAB0F0FA9"
+	],
+	"$id": "analyses/sheet.schema.json",
+	"analysisClass": "ONE_WAY_ANOVA",
+	"isAllDataAnalyzed": true,
+	"isCalculated": false,
+	"currentResultSheet": "7CA6C0EC-5901-434B-8F0F-56CBAB40B871",
+	"preferredResultSheet": "ABC8D8F5-CC51-49A3-9915-92A1FDB2EDD0",
+	"pairwiseComparisonsDataUid": "535BFC27-07CD-492F-9A8A-F4BFB39C76B6",
+	"minRequiredVersion": {
+		"major": 6,
+		"minor": 0,
+		"subminor": 0,
+		"build": 0
+	},
+	"resultSheets": [
+		{
+			"uid": "ABC8D8F5-CC51-49A3-9915-92A1FDB2EDD0",
+			"title": "ANOVA",
+			"idx": "0"
+		},
+		{
+			"uid": "7CA6C0EC-5901-434B-8F0F-56CBAB40B871",
+			"title": "多重比较",
+			"idx": "1"
+		}
+	],
+	"inputDataSets": [
+		{
+			"uid": "4C1D8CB3-388F-4F5E-A449-694B6B4683DE",
+			"title": "BC",
+			"idx": "A"
+		},
+		{
+			"uid": "8D4248C0-1F05-4155-8AE5-1F789F9794B2",
+			"title": "EEG-NC",
+			"idx": "B"
+		},
+		{
+			"uid": "0381F01A-7674-404B-9403-5B49102D246D",
+			"title": "MVG-NC",
+			"idx": "C"
+		},
+		{
+			"uid": "3F0D8CB5-3FDA-4C1B-BE6C-0435936E7685",
+			"title": "EEG-1",
+			"idx": "D"
+		},
+		{
+			"uid": "F0E5A3EA-45EC-44A3-BE87-BB79900FB204",
+			"title": "EEG-2",
+			"idx": "E"
+		},
+		{
+			"uid": "7275E1CC-65BD-4F14-B50B-4060A6CBA5D7",
+			"title": "EEG-3",
+			"idx": "F"
+		},
+		{
+			"uid": "BB736512-7E42-4731-914A-FC14203E431E",
+			"title": "MVG-1",
+			"idx": "G"
+		},
+		{
+			"uid": "B4889A2A-6C37-4517-AFF3-454F57F72C71",
+			"title": "MVG-2",
+			"idx": "H"
+		},
+		{
+			"uid": "0126BFFE-755A-4322-A935-AD8F72A10326",
+			"title": "MVG-3",
+			"idx": "I"
+		}
+	],
+	"inputSheets": [
+		{
+			"uid": "90FB6328-8EA7-4638-8B73-F715472D481B",
+			"title": "卵总数"
+		}
+	]
+}

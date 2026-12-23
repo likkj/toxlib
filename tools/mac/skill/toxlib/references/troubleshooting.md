@@ -42,6 +42,11 @@ stdout 只有一个对象：
 | `E_STALE_REVISION` | `record revise` 的目标不是当前版本；先 `record show` 拿当前 id 再修订 |
 | `E_RUN_IMMUTABLE` | run 发布后不能改；要改结果发新 run 或修订 record |
 | `E_NOT_FOUND`（plugin action） | 动作 id 未注册；看 `details.registered` |
+| `E_JOB_NOT_FOUND` | `agent job` / `agent cancel` 的 `--job-id` 不存在；用 `agent start` / `agent upgrade-all` 返回的 jobId |
+| `E_PLAN_EXPIRED` | `agent start` 的计划不存在 / 已消费 / 过期（TTL 900 秒）；重新 `agent plan` |
+| `E_CONFIRM_INVALID` | `agent start` 的 `--confirm-token` 与计划不匹配；重新 `agent plan` 取新的 planId + confirmToken |
+| `E_INSTALL_BUSY` | 已有安装 / 升级任务在跑（单任务互斥）；先 `agent job` 看状态，必要时 `agent cancel` |
+| `E_HERMES_NOT_FOUND` | 未检测到 Hermes（Hermes 更新计划 blocked / `agent start`）；按面板官网入口安装后再试，不自动安装 |
 
 ## 锁（E_PROJECT_LOCKED）
 
@@ -50,6 +55,25 @@ stdout 只有一个对象：
 - 锁信息在 `error.details.holder`（哪个进程 / 主机 / 时间）。先确认是不是自己之前的
   GUI 或后台进程；对方释放后重跑即可。**不要写重试循环**。
 - 只读命令（`list` / `show` / `info` / `export`）不取写锁，可用来继续调查。
+
+## Agent 面板 / `toxlib agent`（b-1391）
+
+- `toxlib agent` 报 `E_USAGE: argument group: invalid choice: 'agent'`：已装 toxlib 版本旧，
+  还没有 `agent` 组。先 `toxlib --version` / `toxlib --help` 确认；别继续试，也别改去调 GUI
+  的 `/api/...` 端点——让用户 `toxlib update` 或升级到带 `agent` 组的版本，或走 GUI。
+- `toxlib settings set` 写 `providers` / `ui` / `install` / `systemPrompt` **静默无效**
+  （返回 ok 但值被忽略）：白名单只有 general / paths / server / acute / update / network /
+  dependencies。provider 配置（模型 / 权限 / env / 默认模型等）目前只能走 GUI 设置页，或让
+  用户按复制提示词路径操作。
+- `agent plan` 过期 / 被消费：TTL 900 秒，过期后 `agent start` 报 `E_PLAN_EXPIRED` → 重新
+  plan；计划落盘 `plugin_state_dir('agent-panel')/plans/<planId>.json`，含明文 `confirmToken`，
+  别泄露、别跨人复用、别不经用户同意就 start。
+- `agent updates` 缓存 300 秒，缓存过期可能联网（`--refresh` 强制重查）；`targets.hermes`
+  只读不联网（`updateCheck: "unknown"`、无 `latestVersion`），不是失败。
+- `agent start` 与 `agent upgrade-all --execute` 是**同步执行到终态**（CLI 进程退出会杀后台
+  线程），跑得久是正常，不要当卡死反复重试。
+- `agent plan --target hermes --action install` → `E_USAGE`：Hermes 只支持 update 计划；
+  未安装时计划 `blocked: true` + `blockedCode: "E_HERMES_NOT_FOUND"`，`manual.url` 为官网。
 
 ## R 与目标 R 包（剂量效应 + 混合模型）
 

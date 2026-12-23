@@ -9,7 +9,7 @@
  *     的字符串实参（`designAcuteInput/Select`、`field`、`selectControl` 等）；
  *     另扫描 `core/rules/*.yaml|yml` 的显式 `anchor:` / `id:` 及其 slug 形式
  *     （`app.js` 以 `section.anchor` / `item.id` 动态设置 DOM id，属数据驱动来源）。
- *     当前共 1487 个 id（含下方模板字面量静态展开的 5 个；b-1203 新增标签页头部 6 个容器 id）。
+ *     当前共 1488 个 id（含下方模板字面量静态展开的 5 个；b-1203 新增标签页头部 6 个容器 id）。
  *   - 模板字面量 id 来源（b-1102 attempt-3）：扫描器另行提取全部
  *     `id: \`...\`` / `*Id: \`...\`` / `.id = \`...\`` 与模板字符串内联 HTML
  *     `id="...${...}..."`；插值可静态解析的模板（常量数组 forEach 解构、同文件
@@ -82,7 +82,8 @@ export const HOST_BUILTIN_DOM_IDS = Object.freeze([
   'analysis-residual-heteroscedastic', 'analysis-residual-normality', 'analysis-residuals', 'analysis-result',
   'analysis-result-auto-apply', 'analysis-result-auto-graphs', 'analysis-result-body', 'analysis-result-change-graph-type',
   'analysis-result-create-new-graph', 'analysis-result-format-axes', 'analysis-result-format-cld', 'analysis-result-format-graph',
-  'analysis-result-format-pairwise', 'analysis-result-status', 'analysis-result-title', 'analysis-result-toolbar',
+  'analysis-result-format-pairwise', 'analysis-result-plugin-actions', 'analysis-result-status',
+  'analysis-result-title', 'analysis-result-toolbar',
   'analysis-result-toolbar-hint', 'analysis-rm-df', 'analysis-rm-initial', 'analysis-rm-method',
   'analysis-rm-post-hoc', 'analysis-rm-post-hoc-adjust', 'analysis-rm-variance', 'analysis-show-outliers',
   'analysis-sphericity-correction', 'analysis-table-host', 'analysis-table-message', 'analysis-table-switch',

@@ -38,6 +38,7 @@ PROVIDER_DECISION_KEYS = {
     "claude": ("decision", "action"),
     "codex": ("decision", "action"),
     "dsh": ("decision", "value", "action"),
+    "hermes": ("decision", "action"),
 }
 
 

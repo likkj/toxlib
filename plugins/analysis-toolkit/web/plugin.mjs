@@ -9,7 +9,7 @@
  * 处理。宿主只提供通用挂载点与分发通道，不认识 Prism 或任何具体格式。
  * 不 import 宿主内部模块，也不碰 document / 全局 fetch。
  */
-import { registerSlot } from '/plugin_api.mjs';
+import { registerSlot, subscribeUiEvents } from '/plugin_api.mjs';
 import {
   ACTION_IDS,
   EXPORT_DIRECTORY,
@@ -20,6 +20,17 @@ import {
   resultMessage,
   svgBlockReason,
 } from './prism_export.mjs';
+import {
+  PRISM_BUILD_ACTION,
+  PRISM_BUTTON_LABEL,
+  PRISM_FILE_FILETYPE,
+  buildRequestPayload,
+  errorNotice,
+  errorText,
+  resultNotice,
+  suggestedPrismName,
+  supportForContext,
+} from './prism_build.mjs';
 
 //: 最近一次导出结果：`file` 是项目内相对路径（可交给 /api/reveal 定位）。
 let lastExport = null;
@@ -348,5 +359,103 @@ registerSlot({
     on('[data-export-confirm]', () => { confirmExport(el, ctx); });
     on('[data-export-open-prism]', () => { openInPrism(el, ctx); });
     on('[data-export-reveal]', () => { revealExport(el, ctx); });
+  },
+});
+
+/* ------------------------------------------------------------------ */
+/* b-1376：分析结果页顶部「进入 Prism 修改图」按钮（slot analysis.result.actions）。 */
+function resultActionsHtml() {
+  return `<button type="button" class="secondary" data-prism-build>${PRISM_BUTTON_LABEL}</button>`
+    + '<span class="hint analysis-prism-reason" data-prism-build-reason role="note"></span>'
+    + '<span class="hint analysis-prism-notice" data-prism-build-notice role="status" aria-live="polite"></span>';
+}
+
+function postJsonRequest(payload) {
+  return {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  };
+}
+
+registerSlot({
+  id: 'analysis.result.actions',
+  host: 'analysis.result.actions',
+  render: () => resultActionsHtml(),
+  mounted(el, ctx) {
+    const button = el.querySelector('[data-prism-build]');
+    const reasonEl = el.querySelector('[data-prism-build-reason]');
+    const noticeEl = el.querySelector('[data-prism-build-notice]');
+    let busy = false;
+
+    const setNotice = (text) => {
+      if (noticeEl) noticeEl.textContent = text || '';
+    };
+
+    const refresh = (keepNotice = false) => {
+      if (!button) return;
+      const context = typeof ctx.context === 'function' ? ctx.context() : null;
+      const support = supportForContext(context);
+      button.disabled = busy || !support.open;
+      button.title = support.open
+        ? '按当前分析方法与已有参数生成 .prism（数据表 + 分析节点），另存后按系统文件关联打开'
+        : support.reason;
+      if (support.open) {
+        delete button.dataset.reason;
+      } else {
+        button.dataset.reason = support.reason;
+      }
+      if (reasonEl) reasonEl.textContent = support.open ? '' : support.reason;
+      if (!keepNotice && !busy) setNotice('');
+    };
+
+    const build = async () => {
+      if (busy) return;
+      const context = typeof ctx.context === 'function' ? ctx.context() : null;
+      const support = supportForContext(context);
+      if (!support.open) {
+        setNotice(support.reason);
+        return;
+      }
+      let chosen;
+      try {
+        chosen = await ctx.api('/api/dialog/save', postJsonRequest({
+          suggested_name: suggestedPrismName(context),
+          filetypes: [PRISM_FILE_FILETYPE],
+        }));
+      } catch (error) {
+        setNotice(`选择保存位置失败：${errorText(error)}`);
+        return;
+      }
+      const picked = (chosen && chosen.data) || {};
+      if (picked.cancelled || !picked.token) return;  // 用户取消：静默无报错
+      const token = String(picked.token);
+      busy = true;
+      refresh(true);
+      setNotice('正在生成…');
+      try {
+        const rows = await loadRows(ctx.api, context);
+        if (!rows.length) throw new Error('该分析记录没有数据行');
+        const body = await ctx.api('/api/plugin-action', postJsonRequest({
+          action: PRISM_BUILD_ACTION,
+          payload: buildRequestPayload(context, rows),
+          save_token: token,  // 一次性令牌：路径由宿主按令牌查回并注入
+        }));
+        const data = (body && body.data) || {};
+        setNotice(resultNotice(data));
+      } catch (error) {
+        setNotice(errorNotice(error));
+      } finally {
+        busy = false;
+        refresh(true);
+      }
+    };
+
+    if (button) button.addEventListener('click', () => { build(); });
+    subscribeUiEvents((event) => {
+      if (!event) return;
+      if (event.kind === 'analysis.result' || event.kind === 'view.changed') refresh();
+    });
+    refresh();
   },
 });

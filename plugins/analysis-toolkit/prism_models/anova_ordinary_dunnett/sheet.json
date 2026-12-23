@@ -1,0 +1,57 @@
+{
+	"@class": "AnalysisSheet",
+	"uid": "51FC29CF-2108-4C7F-ABDA-9EBA39DA0D20",
+	"fenID": 3,
+	"title": "Ordinary one-way ANOVA of 不同方法 ANOVA",
+	"floatingNotes": [
+		"9B7FC956-17C7-41AE-B465-644B75522C1C"
+	],
+	"$id": "analyses/sheet.schema.json",
+	"analysisClass": "ONE_WAY_ANOVA",
+	"isAllDataAnalyzed": true,
+	"isCalculated": false,
+	"currentResultSheet": "214C3BA2-1474-4CDF-B843-929AAD5B18F5",
+	"preferredResultSheet": "214C3BA2-1474-4CDF-B843-929AAD5B18F5",
+	"pairwiseComparisonsDataUid": "7F5B2B6A-0A52-4864-8732-CCCBF65BAEB7",
+	"minRequiredVersion": {
+		"major": 8,
+		"minor": 0,
+		"subminor": 0,
+		"build": 0
+	},
+	"resultSheets": [
+		{
+			"uid": "214C3BA2-1474-4CDF-B843-929AAD5B18F5",
+			"title": "ANOVA results",
+			"idx": "0"
+		},
+		{
+			"uid": "6D4250D9-9E68-4C9E-BF0A-EAB620816AB5",
+			"title": "Multiple comparisons",
+			"idx": "1"
+		}
+	],
+	"inputDataSets": [
+		{
+			"uid": "49F42FB4-FA50-43BC-8327-620283D963FF",
+			"title": "空白对照",
+			"idx": "A"
+		},
+		{
+			"uid": "67CEA42D-D59B-4DA5-9BF8-AA20B421428B",
+			"title": "方法1",
+			"idx": "B"
+		},
+		{
+			"uid": "BE64B8D4-73AA-4CFB-8DA8-4FC4737EBF46",
+			"title": "方法2",
+			"idx": "C"
+		}
+	],
+	"inputSheets": [
+		{
+			"uid": "E49C20A3-1C5D-4F9F-8966-71223841AACF",
+			"title": "不同方法 ANOVA"
+		}
+	]
+}

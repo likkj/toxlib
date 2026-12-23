@@ -27,6 +27,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+import attachments as attachment_payloads
 import proc_util
 from client_base import (
     ClientError,
@@ -1123,9 +1124,12 @@ class ClaudeClient:
             return False
         return True
 
-    def send_user_message(self, text: str, mode: str = "queue") -> dict[str, Any]:
+    def send_user_message(
+        self, text: str, mode: str = "queue", attachments: Optional[list[dict[str, Any]]] = None
+    ) -> dict[str, Any]:
         if not isinstance(text, str) or not text.strip():
             raise ClientError("E_USAGE", "消息内容不能为空")
+        content = attachment_payloads.claude_user_content(text, attachments)
         if mode == "steer":
             try:
                 self._send_control_request("interrupt")
@@ -1133,7 +1137,7 @@ class ClaudeClient:
                 pass
         frame = {
             "type": "user",
-            "message": {"role": "user", "content": text},
+            "message": {"role": "user", "content": content},
             "parent_tool_use_id": None,
             "session_id": self.native_session_id or "default",
         }

@@ -35,6 +35,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
+import attachments as attachment_payloads
 import proc_util
 from client_base import (
     ClientError,
@@ -1733,7 +1734,9 @@ class DshClient:
             return False
         return True
 
-    def send_user_message(self, text: str, mode: str = "queue") -> dict[str, Any]:
+    def send_user_message(
+        self, text: str, mode: str = "queue", attachments: Optional[list[dict[str, Any]]] = None
+    ) -> dict[str, Any]:
         if not isinstance(text, str) or not text.strip():
             raise ClientError("E_USAGE", "消息内容不能为空")
         if mode not in ("queue", "steer"):
@@ -1746,7 +1749,7 @@ class DshClient:
                 "sessionId": self.native_session_id,
                 "requestId": request_id,
                 "mode": mode,
-                "content": [{"type": "text", "text": text}],
+                "content": attachment_payloads.dsh_prompt_content(text, attachments),
             }
         }
         try:

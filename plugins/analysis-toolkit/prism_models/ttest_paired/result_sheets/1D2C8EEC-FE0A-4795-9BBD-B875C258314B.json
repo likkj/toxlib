@@ -1,0 +1,14 @@
+{
+	"@class": "AnalysisView",
+	"uid": "1D2C8EEC-FE0A-4795-9BBD-B875C258314B",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "FFD7C622-3A27-4C0F-8E10-7E7B5D68F3CB",
+	"name": "Tabular results",
+	"viewIdx": 0,
+	"graphId": -1,
+	"graphFlags": 0,
+	"tabState": "AUTO",
+	"isVisible": true,
+	"isInternal": false,
+	"isColumnLabelsVisible": false
+}

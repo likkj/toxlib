@@ -33,7 +33,7 @@ import Foundation
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.6.2"
+let kInstallerVersion = "1.7.0"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -57,8 +57,12 @@ let kAgentHomeManifestOwner = "toxlib"
 let kAgentHomeClaudeMdName = "CLAUDE.md"
 let kAgentHomeAgentsMdName = "AGENTS.md"
 let kAgentHomeSettingsRel = ".claude/settings.json"
-// Claude 读 .claude/skills；Codex 与 dsh 都读 .agents/skills（b-1310 本机实测）。
+// Claude 读 .claude/skills；Codex 与 dsh 都读 .agents/skills（b-1310 本机实测）；
+// b-1390：Hermes 0.21.5 项目级也读 .agents/skills（仅限 git 根且已 hermes skills trust），
+// 用户级 HERMES_HOME/skills/toxlib 始终加载，由 ensureAgentHome 幂等挂上。
 let kAgentHomeSkillMountRels = [".claude/skills/toxlib", ".agents/skills/toxlib"]
+// 安装根 manifest.links 里 Hermes 用户级链接的键（与 adapters/agent_home.py 同字面）。
+let kAgentHomeHermesUserLinkKey = "hermes-user:skills/toxlib"
 // 真实受支持的 toxlib 环境变量（不写 TOXLIB_PROJECT）。
 let kAgentHomeEnvKeys = ["TOXLIB_HOME", "TOXLIB_INSTALL_DIR"]
 let kAgentHomePermissionMode = "bypassPermissions"
@@ -75,14 +79,19 @@ let kAgentHomeClaudeMdTemplate = """
 本目录是 toxlib 的安装根，也是右侧栏 Agent 的默认工作目录。本文件（同目录 `AGENTS.md`
 内容相同）与 `.claude/settings.json`、`.claude/skills/toxlib`、`.agents/skills/toxlib`
 由 toxlib 安装器/插件自动维护（哈希清单 `.claude/toxlib-agent-home.manifest.json`）；
-你手动改过后 toxlib 不会覆盖。
+你手动改过后 toxlib 不会覆盖，只报冲突。
 
 ## 能用什么
 
 - 唯一入口是 **toxlib CLI**。项目数据只经 CLI 读写；不要手改项目里的 `study.toxproj`、
   实验 / 板 / 记录 JSON，也不要调 GUI 的 `/api/...` 端点。
-- toxlib skill：Claude 从 `.claude/skills/toxlib` 加载；Codex 与 dsh 从
-  `.agents/skills/toxlib` 加载。按需读其中的 `SKILL.md` 与 `references/`。
+- toxlib skill：先读 `SKILL.md` 与其中的 `references/`。挂载指向共享源
+  `~/.toxlib/skill-source/toxlib`（数据根 `skill-source/toxlib`）：
+  Claude 读 `.claude/skills/toxlib`；Codex 与 dsh 读 `.agents/skills/toxlib`；
+  Hermes 读项目级 `.agents/skills/toxlib`（仅当安装根在 git 仓库内且已
+  `hermes skills trust`），或用户级 `HERMES_HOME/skills/toxlib`（默认
+  `~/.hermes/skills/toxlib`，Windows `%LOCALAPPDATA%\\hermes\\skills\\toxlib`）；
+  用户级挂载由 toxlib 幂等维护。
 - 环境变量 `TOXLIB_HOME` / `TOXLIB_INSTALL_DIR` 已指向本安装根。CLI 定位：
   - Windows：`"%TOXLIB_HOME%\\.venv\\Scripts\\toxlib.exe"`（或 PATH 里的 `toxlib.cmd`）；
   - Mac：`"$TOXLIB_HOME/.venv/bin/toxlib"` 或 `~/.local/bin/toxlib`。
@@ -90,6 +99,26 @@ let kAgentHomeClaudeMdTemplate = """
 - **没有默认项目**：`TOXLIB_PROJECT` 未设置。项目命令一律显式 `--project <项目根>`；
   不要从本目录或 cwd 猜项目。不知道项目在哪就 `toxlib project list --json` 或问用户。
 - 机器读一律加 `--json`；写命令先 `--dry-run`（详见 skill 的硬规则）。
+
+## toxlib agent（安装与依赖）
+
+- `toxlib agent` 管 Agent 面板的安装与依赖，provider 有 `claude` / `codex` / `dsh` /
+  `hermes` 四个。动词：`probe`、`updates`、`plan`、`start`、`cancel`、`job`、
+  `upgrade-all`、`enable`、`disable`。
+- **版本守卫**：先跑 `toxlib --version` 和 `toxlib --help`，确认命令树里有 `agent` 组
+  （1.6.2 发布版没有，1.7.0 起才有）。没有这个组就别用这些命令，改按 skill 或问用户。
+
+## 需人明确确认后才能做
+
+- 会安装 / 升级 / 改配置的动作，执行前先向用户说明并拿到明确同意：
+  `toxlib agent start`、`toxlib agent upgrade-all --execute`、`toxlib agent enable|disable`、
+  `toxlib update`、带 `--force` 的命令、`toxlib plugin install` 等。
+- `toxlib agent plan` 只生成计划，不执行；但计划会落盘到数据根
+  `plugin-state/agent-panel/plans/<planId>.json`，含**明文 `confirmToken`**（TTL 900 秒）。
+  别泄露 token，别跨人复用计划，过期就重新 `plan`。
+- `toxlib settings set` 改不了 Agent 面板配置：其白名单只有 general / paths / server /
+  acute / update / network / dependencies，写 `providers` / `ui` / `install` /
+  `systemPrompt` 会被静默忽略（仍返回 ok）。模型、权限、env 等只能走 GUI 设置页或请用户操作。
 
 ## 项目进度与记忆
 
@@ -2465,7 +2494,7 @@ final class Installer {
     }
 
     /// 安装根 Agent 主目录 ensure（b-1310）：CLAUDE.md / AGENTS.md / .claude/settings.json
-    /// 与三 provider skill 挂载；哈希清单保护用户手改（冲突只 WARN，不覆盖、不记失败）。
+    /// 与四 provider skill 挂载（b-1390 起含 Hermes 用户级）；哈希清单保护用户手改（冲突只 WARN，不覆盖、不记失败）。
     func ensureAgentHome(shared: String) {
         let root = installDir
         guard isDirectory(root) else {
@@ -2591,6 +2620,45 @@ final class Installer {
                     continue
                 }
                 print("[WARN] Agent 主目录冲突（保留用户内容，不覆盖）：\(rel)（link-points-elsewhere）")
+            }
+            // b-1390：Hermes 用户级 skills（HERMES_HOME 或 ~/.hermes）始终加载；仅在
+            // Hermes home 已存在时幂等挂一份，不新建 Hermes home。
+            let hermesEnv = (ProcessInfo.processInfo.environment["HERMES_HOME"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let hermesHome = canonicalPath(hermesEnv.isEmpty ? "~/.hermes" : hermesEnv)
+            if isDirectory(hermesHome) {
+                let skillsDir = hermesHome + "/skills"
+                let link = skillsDir + "/toxlib"
+                let key = kAgentHomeHermesUserLinkKey
+                let rec = linksRec[key] as? [String: Any]
+                let recTarget = (rec?["target"] as? String) ?? ""
+                let exists = fileExists(link) || isSymlink(link)
+                if exists && canonicalPath(link) == sharedCanon {
+                    linksRec[key] = ["target": sharedCanon]
+                    print("[ OK ] Agent 主目录已就绪：\(link)")
+                } else if !exists {
+                    do {
+                        try FileManager.default.createDirectory(atPath: skillsDir, withIntermediateDirectories: true)
+                        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: shared)
+                        linksRec[key] = ["target": sharedCanon]
+                        print("[ OK ] Agent 主目录创建：\(link) → \(shared)")
+                    } catch {
+                        print("[WARN] Agent 主目录 link 失败：\(link)（\(error)）")
+                    }
+                } else if !recTarget.isEmpty && canonicalPath(link) == canonicalPath(recTarget) {
+                    do {
+                        try FileManager.default.removeItem(atPath: link)
+                        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: shared)
+                        linksRec[key] = ["target": sharedCanon]
+                        print("[ OK ] Agent 主目录更新：\(link) → \(shared)")
+                    } catch {
+                        print("[WARN] Agent 主目录 link 更新失败：\(link)（\(error)）")
+                    }
+                } else {
+                    print("[WARN] Agent 主目录冲突（保留用户内容，不覆盖）：\(link)（link-points-elsewhere）")
+                }
+            } else {
+                print("[WARN] Hermes home 不存在，跳过 Hermes 用户级 skill 挂载：\(hermesHome)")
             }
         } else {
             print("[WARN] skill 共享源缺 SKILL.md，跳过 Agent 主目录 skill 挂载：\(shared)")

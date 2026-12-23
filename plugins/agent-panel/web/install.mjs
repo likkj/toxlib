@@ -422,6 +422,7 @@ export function describeRequirements(env) {
     ['claude', 'Claude Code', '@anthropic-ai/claude-code（npm 最新）', false],
     ['codex', 'Codex', '@openai/codex（npm 最新）', false],
     ['dsh', 'dsh', `${DSH_PACKAGE}@${dshPin}（固定版本，且需 Node ${engine}）`, true],
+    ['hermes', 'Hermes', '无 npm 包：未安装时官网下载入口；已安装时 hermes update --yes 升级（更新检查未联网）', false],
   ];
   cliRows.forEach(([id, label, requirement, pinned]) => {
     const item = cliOf(id);
@@ -492,6 +493,7 @@ export const SOURCE_LABELS = {
   cli: 'CLI',
   app: '应用',
   native: '系统',
+  hermes_home: 'Hermes 安装目录',
 };
 
 /** 来源 token → 展示标签；not_found / 空返回空串（不把原始 token 当徽标显示）。 */
@@ -504,7 +506,7 @@ export function sourceLabelText(source) {
 const ROW_BY_ID = {};
 INSTALL_ROW_TARGETS.forEach((item) => { ROW_BY_ID[item.id] = item; });
 
-const PROVIDER_ROW_IDS = ['claude', 'codex', 'dsh'];
+const PROVIDER_ROW_IDS = ['claude', 'codex', 'dsh', 'hermes'];
 
 function _cliOf(env, id) {
   const clis = Array.isArray(env && env.clis) ? env.clis : [];
@@ -550,8 +552,12 @@ export function describeUpdates(data) {
 
 /**
  * 组合 state.env + GET updates + settings，生成 CC Switch 风格分组行模型。
- * 5 个安装目标（node/npm/dsh/claude/codex）+ CC Switch 本体检测行；
- * 已安装 / 未检测到 分组；显示开关只对 claude/codex/dsh 复用 providers.<p>.enabled。
+ * 6 个安装目标（node/npm/dsh/claude/codex/hermes）+ CC Switch 本体检测行；
+ * 已安装 / 未检测到 分组；显示开关对 claude/codex/dsh/hermes 复用 providers.<p>.enabled
+ * （b-1386 接入第四 provider hermes 后 hasDisplaySwitch=true）。
+ * Hermes：未检测到 → 安装=官网入口（external，目标 id 'hermes'）；已安装 → 显示版本 + 升级
+ * （plan update，执行 hermes update --yes）；更新可用性未联网检查（unknown），不声称可升级、
+ * 不计入「全部升级」自动目标。
  */
 export function installRowGroups(env, updates, settings) {
   const e = env && typeof env === 'object' ? env : {};
@@ -587,6 +593,11 @@ export function installRowGroups(env, updates, settings) {
       found = Boolean(cli.found);
       version = String(cli.version || '');
       path = String(cli.path || '');
+      if (id === 'hermes') {
+        if (!found && upd.found) found = true;
+        if (!version) version = String(upd.installedVersion || '');
+        if (!path) path = String(upd.path || '');
+      }
       if (id === 'dsh') {
         pinnedOk = Boolean(cli.pinned_ok);
         desktop = cli.desktop && typeof cli.desktop === 'object' ? cli.desktop : null;
@@ -607,26 +618,44 @@ export function installRowGroups(env, updates, settings) {
     const isProvider = PROVIDER_ROW_IDS.includes(id);
     const providerEnabled = isProvider ? (providers[id] || {}).enabled !== false : null;
     let primaryAction = null;
-    if (!found) {
+    if (id === 'hermes') {
+      primaryAction = found
+        ? { kind: 'plan', action: 'update', label: '升级' }
+        : { kind: 'external', target: 'hermes', action: 'open-external', label: '安装（打开官网）' };
+    } else if (!found) {
       primaryAction = id === 'ccSwitch'
         ? { kind: 'external', target: 'ccSwitch', action: 'open-external', label: '安装（打开官网）' }
         : { kind: 'plan', action: 'install', label: '安装' };
     } else if (needsUpgrade) {
       primaryAction = { kind: 'plan', action: 'update', label: '升级' };
     }
-    const moreActions = id === 'ccSwitch'
-      ? [{ kind: 'external', target: 'ccSwitch', action: 'open-external', label: '打开官网（下载）' }]
-      : [
+    let moreActions;
+    if (id === 'ccSwitch') {
+      moreActions = [{ kind: 'external', target: 'ccSwitch', action: 'open-external', label: '打开官网（下载）' }];
+    } else if (id === 'hermes') {
+      moreActions = found
+        ? [
+          { kind: 'plan', action: 'update', label: '更新（hermes update --yes）' },
+          { kind: 'external', target: 'hermes', action: 'open-external', label: '打开官网（下载）' },
+        ]
+        : [{ kind: 'external', target: 'hermes', action: 'open-external', label: '打开官网（下载）' }];
+    } else {
+      moreActions = [
         { kind: 'plan', action: 'repair', label: '修复重装' },
         { kind: 'plan', action: 'update', label: '更新' },
         { kind: 'plan', action: 'install', label: '重新安装' },
       ];
+    }
     const notes = [];
     if (id === 'node' && found && satisfiesDsh === false) {
       notes.push(`不满足 dsh 引擎要求（需要 ${DSH_NODE_ENGINE_FALLBACK}）`);
     }
     if (id === 'dsh' && found && pinnedOk === false) {
       notes.push(`版本不符合固定 pin ${DSH_PIN_FALLBACK}`);
+    }
+    if (id === 'hermes') {
+      notes.push('更新可用性未联网检查（未知）；已安装时可点「升级」生成 hermes update --yes 计划');
+      if (!found) notes.push('插件不自动静默安装（Hermes-Setup.exe 静默参数未核），请通过官网入口下载');
     }
     if (isProvider && providerEnabled === false) notes.push('已在设置中停用（显示开关关闭）');
     const error = upd.error && typeof upd.error === 'object' ? upd.error : null;
@@ -636,7 +665,7 @@ export function installRowGroups(env, updates, settings) {
       detail: meta.detail,
       found,
       version,
-      versionText: _versionText(found, version, id === 'ccSwitch' ? '未检测到' : '未安装'),
+      versionText: _versionText(found, version, id === 'ccSwitch' || id === 'hermes' ? '未检测到' : '未安装'),
       path,
       sourceLabel: _sourceLabel(id, e),
       latestVersion,
@@ -654,7 +683,7 @@ export function installRowGroups(env, updates, settings) {
       isProvider,
       providerEnabled,
       hasDisplaySwitch: isProvider,
-      isExternal: id === 'ccSwitch',
+      isExternal: id === 'ccSwitch' || id === 'hermes',
       primaryAction,
       moreActions,
     };

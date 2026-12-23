@@ -1,0 +1,20 @@
+{
+	"@class": "AnalysisView",
+	"uid": "D51F3D9C-8105-47C4-836E-42196B2955E6",
+	"$id": "analyses/view.schema.json",
+	"dataSheet": "53CC2FB8-667E-4A3A-B8FC-E3A3DA64D583",
+	"textBlocks": [
+		{
+			"block": "",
+			"fenID": 10
+		}
+	],
+	"name": "ANOVA results",
+	"viewIdx": 0,
+	"graphId": -1,
+	"graphFlags": 0,
+	"tabState": "AUTO",
+	"isVisible": true,
+	"isInternal": false,
+	"isColumnLabelsVisible": false
+}

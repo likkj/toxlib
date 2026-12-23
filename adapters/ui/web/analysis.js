@@ -3605,6 +3605,12 @@ function paintResultView(data, method, labels, tab, host) {
   const body = byId('analysis-result-body');
   if (!body) return;
   body.innerHTML = resultHtml(data, method, labels);
+  const manifest = (data && data.manifest && typeof data.manifest === 'object')
+    ? data.manifest : {};
+  const recordIds = Array.isArray(manifest.record_ids)
+    ? manifest.record_ids.map((item) => String(item)) : [];
+  const params = manifest.params && typeof manifest.params === 'object'
+    ? Object.freeze(cloneData(manifest.params)) : Object.freeze({});
   resultContext = {
     tab: tab || null,
     host: host || null,
@@ -3613,19 +3619,38 @@ function paintResultView(data, method, labels, tab, host) {
     analysisId: (data && data.analysis_id) || (tab && tab.analysisId) || state.analysisId || null,
     project: host && host.app && host.app.state && host.app.state.project
       ? host.app.state.project : '',
+    recordIds: recordIds.slice(),
   };
+  /* b-1376：结果页只读上下文（宿主不认识任何具体工具；插件经 slot ctx.context() 读）。
+     插件据此判断按钮可用性与构建参数；不含任何可写宿主状态的引用。 */
+  setViewContext('analysis-result', Object.freeze({
+    project: resultContext.project || '',
+    exp: manifest.experiment
+      || (host && host.app && host.app.state && host.app.state.exp) || null,
+    analysisId: resultContext.analysisId || null,
+    method: resultContext.method || '',
+    params,
+    recordIds: recordIds.slice(),
+    analysisRecordIds: recordIds.slice(),
+  }));
   ensureResultDialogs();
   updateResultToolbar();
   emitUiEvent('analysis.result', {
     analysisId: resultContext.analysisId || null,
     method: resultContext.method || '',
-    recordIds: Array.isArray(resultContext.recordIds) ? resultContext.recordIds : null,
+    recordIds: Array.isArray(resultContext.recordIds) ? resultContext.recordIds.slice() : null,
   });
 }
 
 function clearResultContext() {
   resultContext = null;
+  setViewContext('analysis-result', null);
   updateResultToolbar();
+  emitUiEvent('analysis.result', {
+    analysisId: null,
+    method: '',
+    recordIds: null,
+  });
 }
 
 function renderAutoGraphControls(data) {
