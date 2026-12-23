@@ -55,6 +55,7 @@ import {
   findOmittedGap,
   prependHistoryEvents,
   questionAnswersFromForm,
+  questionDraftComplete,
   queueSettledPatch,
   reconcileQueueFromSnapshot,
   recordQueueSettled,
@@ -62,6 +63,8 @@ import {
   renderEventItems,
   resetTurnState,
   restoreOmittedHistory,
+  settlePendingQuestions,
+  syncQuestionFormState,
 } from './events.mjs';
 
 import {
@@ -75,6 +78,8 @@ import {
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const CHECK_INTERVAL_MS = 1500;
 const SSE_RETRY_MS = 1200;
+/* b-1401 093011：turn_completed 后紧邻 session_state idle 只触发一次刷新 */
+let lastTurnCompletedAt = 0;
 /* b-1359：标签系统常量（命名与 b-1349 蓝图一致；持久化经宿主 createPluginViewState 注入的 viewState） */
 export const MAX_OPEN_TABS = 8;
 export const TAB_LABEL_MAX_LENGTH = 32;
@@ -533,7 +538,7 @@ export function renderTab() {
       <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
     </div>
     <div class="agent-panel-events-wrap" data-ap-events-wrap>
-      <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息" data-tour="tour-agent-events"><div class="agent-panel-chat-sticky-user" data-ap-sticky-user hidden></div></section>
+      <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息" data-tour="tour-agent-events"><div class="agent-panel-chat-sticky-user" data-ap-sticky-user aria-hidden="true" hidden></div></section>
       <nav class="agent-panel-nav-sidebar" data-ap-nav aria-label="会话导航">
         <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-top" title="滚动到顶部" aria-label="滚动到顶部">${NAV_ICONS.top}</button>
         <button type="button" class="agent-panel-nav-btn" data-ap-action="nav-prev" title="上一条提问" aria-label="上一条提问">${NAV_ICONS.prev}</button>
@@ -2636,6 +2641,12 @@ function loadContextForSession(detail) {
   refreshContext(detail || ui.contextDetail || 'summary');
 }
 
+/* b-1401 093011：一轮结束后刷新上下文用量（contextSeq 防旧响应覆盖新值）。 */
+function refreshContextAfterTurn(state) {
+  if (!state || !state.sessionId || !capabilityEnabled('context')) return;
+  refreshContext(state.contextDetail || 'summary');
+}
+
 function applyHistoryPage(state, data) {
   const events = Array.isArray(data.events) ? data.events : [];
   const added = prependHistoryEvents(state.turn, events);
@@ -3926,23 +3937,81 @@ function paintAttachments(root) {
   });
 }
 
-/** b-1380：消息区顶部 sticky 单行条（当前回答所属的最近一条 user 消息）。 */
+/* b-1402：sticky 条展示文本。特殊 user 消息（slash 命令 / 仅附件 / steer / 排队）不跳过：
+ * 正文为空时回退命令或附件名，再退插话/排队占位。 */
+function stickyUserText(item) {
+  if (!item || item.kind !== 'user') return '';
+  const text = String(item.text == null ? '' : item.text);
+  if (text.trim()) return text;
+  const command = String(item.command || '').trim();
+  if (command) return command.startsWith('/') ? command : `/${command}`;
+  const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+  const names = attachments.map((entry) => String((entry && entry.name) || '').trim()).filter(Boolean);
+  if (names.length) return `附件：${names.join('、')}`;
+  if (item.steered) return '插话消息';
+  if (item.queued) return '排队消息';
+  return '（用户消息）';
+}
+
+const STICKY_USER_TOP_THRESHOLD = 30;
+
+/** b-1402：按视口顶部（scrollTop + 阈值）向前找最近一条 .agent-panel-msg-user 节点，映射回 ui.turn.items 的 user 条目；
+ *  无 DOM 节点 / offsetTop（离线 stub、未布局）时回退最近一条 user 条目。 */
+function resolveStickyUserItem(items, root) {
+  const userItems = (Array.isArray(items) ? items : []).filter((item) => item && item.kind === 'user');
+  if (!userItems.length) return null;
+  const eventsBox = root && typeof root.querySelector === 'function' ? root.querySelector('[data-ap-events]') : null;
+  const nodes = eventsBox && typeof eventsBox.querySelectorAll === 'function'
+    ? Array.from(eventsBox.querySelectorAll('.agent-panel-msg-user'))
+      .filter((node) => node && typeof node.offsetTop === 'number' && node.dataset && node.dataset.apItem !== undefined)
+    : [];
+  if (nodes.length) {
+    const top = Number(eventsBox.scrollTop || 0) + STICKY_USER_TOP_THRESHOLD;
+    let target = null;
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      if (nodes[i].offsetTop <= top) { target = nodes[i]; break; }
+    }
+    if (!target) target = nodes[0];
+    const key = String(target.dataset.apItem || '');
+    const matched = userItems.find((item) => String(item.key || '') === key);
+    if (matched) return matched;
+  }
+  return userItems[userItems.length - 1];
+}
+
+/** b-1380 / b-1402：消息区顶部 sticky 单行条（视口顶部聚焦的 user 消息；始终显示，仅无 user 消息时 hidden）。 */
 function paintStickyUser(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const bar = root.querySelector('[data-ap-sticky-user]');
   if (!bar) return;
   const items = Array.isArray(ui.turn && ui.turn.items) ? ui.turn.items : [];
-  let text = '';
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    if (item && item.kind === 'user' && String(item.text || '').trim()) {
-      text = String(item.text);
-      break;
-    }
-  }
+  const item = resolveStickyUserItem(items, root);
+  const text = item ? stickyUserText(item) : '';
+  if (bar.dataset) bar.dataset.apStickyUserKey = item ? String(item.key || '') : '';
   bar.hidden = !text;
-  bar.textContent = text;
-  if (typeof bar.setAttribute === 'function') bar.setAttribute('title', text);
+  if (bar.textContent !== text) bar.textContent = text;
+  if (typeof bar.setAttribute === 'function') {
+    bar.setAttribute('aria-hidden', 'true');
+    bar.setAttribute('title', text);
+  }
+}
+
+/** b-1402：点击 sticky 条 → 平滑滚动到当前所属 user 消息（offsetTop - 10 与目录定位同口径）。 */
+function scrollToStickyUserMessage(root) {
+  if (!root || typeof root.querySelector !== 'function') return;
+  const eventsBox = root.querySelector('[data-ap-events]');
+  const bar = root.querySelector('[data-ap-sticky-user]');
+  if (!eventsBox) return;
+  const key = String((bar && bar.dataset && bar.dataset.apStickyUserKey) || '');
+  if (!key) return;
+  const safeKey = key.replace(/["\\]/g, '\\$&');
+  const node = typeof eventsBox.querySelector === 'function'
+    ? eventsBox.querySelector(`[data-ap-item="${safeKey}"]`)
+    : null;
+  if (!node) return;
+  const top = typeof node.offsetTop === 'number' ? Math.max(node.offsetTop - 10, 0) : 0;
+  if (typeof eventsBox.scrollTo === 'function') eventsBox.scrollTo({ top, behavior: 'smooth' });
+  else if (typeof eventsBox.scrollTop === 'number') eventsBox.scrollTop = top;
 }
 
 function attachmentAllowedName(name) {
@@ -5519,6 +5588,7 @@ async function stopSession(reason) {
         ui.models = [];
         ui.status = 'stopped';
         clearQuestionDrafts();
+        settlePendingQuestions(ui.turn, '已随会话停止');
         applyNormalizedEvent(ui.turn, { type: 'session_state', state: 'stopped' });
         appendNotice(ui.turn, reason ? `会话已停止（${reason}）` : '会话已停止');
         clearSessionScopedState({ keepTurn: true });
@@ -6002,6 +6072,7 @@ function handleStreamMessage(tabKey, sessionId, message) {
     if (state.status === 'stopped') {
       closeEventStream();
       appendNotice(state.turn, '会话已停止');
+      settlePendingQuestions(state.turn, '已随会话停止');
       clearSessionScopedState({ keepTurn: true });
       resetLinkedContextPaused();
       paint();
@@ -6011,6 +6082,14 @@ function handleStreamMessage(tabKey, sessionId, message) {
   paint();
   if (event.type === 'compact_boundary' && state.sessionId && capabilityEnabled('context')) {
     refreshContext(state.contextDetail || 'summary');
+  }
+  if (event.type === 'turn_completed' && state.sessionId && capabilityEnabled('context')) {
+    lastTurnCompletedAt = Date.now();
+    refreshContextAfterTurn(state);
+  } else if (event.type === 'session_state' && String(event.state || '') === 'idle'
+    && state.sessionId && capabilityEnabled('context')
+    && Date.now() - lastTurnCompletedAt > 600) {
+    refreshContextAfterTurn(state);
   }
 }
 
@@ -6125,7 +6204,13 @@ async function handleQuestionSubmit(form) {
   if (!ui.sessionId || !interactionId || !item || item.state !== 'pending') return;
   item.draft = collectQuestionDraft(form, item.questions);
   ui.questionDrafts[interactionId] = item.draft;
-  const answers = questionAnswersFromForm(form, item.questions);
+  if (!questionDraftComplete(item.questions, item.draft)) {
+    syncQuestionFormState(form);
+    setNotice('请先回答全部问题再提交。', true);
+    paint();
+    return;
+  }
+  const answers = questionAnswersFromForm(form, item.questions, item.provider || ui.provider);
   item.state = 'resolving';
   paint();
   try {
@@ -6446,6 +6531,11 @@ function bindTabControls(root, signal) {
   root.addEventListener('click', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const stickyUserBar = target.closest('[data-ap-sticky-user]');
+    if (stickyUserBar) {
+      scrollToStickyUserMessage(root);
+      return;
+    }
     const tabMenuItem = target.closest('[data-ap-tab-menu-item]');
     if (tabMenuItem) {
       if (tabMenuItem.disabled) return;
@@ -6670,7 +6760,7 @@ function bindTabControls(root, signal) {
     } else if (action === 'open-context') {
       ui.contextPanelOpen = true;
       paint();
-      if (ui.sessionId && capabilityEnabled('context') && !ui.contextUsage && !ui.contextLoading) {
+      if (ui.sessionId && capabilityEnabled('context')) {
         refreshContext(ui.contextDetail || 'summary', { openPanel: true });
       }
     } else if (action === 'context-refresh') {
@@ -6852,12 +6942,31 @@ function bindTabControls(root, signal) {
 
   const navEventsBox = root.querySelector('[data-ap-events]');
   if (navEventsBox && typeof navEventsBox.addEventListener === 'function') {
-    navEventsBox.addEventListener('scroll', () => updateNavVisibility(root), opts);
+    let scrollFrame = 0;
+    const syncOnScroll = () => {
+      scrollFrame = 0;
+      updateNavVisibility(root);
+      paintStickyUser(root);
+    };
+    navEventsBox.addEventListener('scroll', () => {
+      if (signal && signal.aborted) return;
+      if (typeof requestAnimationFrame !== 'function') {
+        syncOnScroll();
+        return;
+      }
+      if (scrollFrame) return;
+      scrollFrame = requestAnimationFrame(syncOnScroll);
+    }, opts);
   }
 
   root.addEventListener('input', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const questionForm = target.closest('[data-ap-question-form]');
+    if (questionForm) {
+      syncQuestionFormState(questionForm);
+      return;
+    }
     if (target.matches && target.matches('[data-ap-session-search]')) {
       if (ui.sessionSearchComposing) return;
       handleSessionSearchInput(target.value);
@@ -6916,6 +7025,11 @@ function bindTabControls(root, signal) {
   root.addEventListener('change', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const questionForm = target.closest('[data-ap-question-form]');
+    if (questionForm) {
+      syncQuestionFormState(questionForm);
+      return;
+    }
     if (target.matches('[data-ap-provider]')) {
       switchProvider(String(target.value || ''));
       return;

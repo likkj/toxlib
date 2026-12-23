@@ -506,6 +506,14 @@ body.right-panel-resizing { user-select: none; cursor: col-resize; }
   white-space: nowrap;
 }
 .editor-tab.active { background: #fff; color: var(--fg); border-top: 2px solid var(--accent); }
+/* b-1403：顶部标签只截断显示，不截断标题文本（悬停看 button.title 全文）。 */
+.editor-tab-label {
+  min-width: 0;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tab-close { border: none; background: transparent; color: inherit; padding: 0 4px; min-width: 20px; min-height: 20px; }
 .tab-close:hover { background: #eaeef2; }
 

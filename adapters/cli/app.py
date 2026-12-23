@@ -5365,6 +5365,7 @@ def _record_photos(
 ) -> tuple[list[dict[str, str]], bool]:
     """把 ``--photo`` 指向的文件复制进 ``assets/records/`` 并返回记录里的引用列表。"""
     photos: list[dict[str, str]] = []
+    seen_photos: set[tuple[str, str]] = set()
     asset_added = False
     sample = next(iter(getattr(args, "sample", None) or []), "record")
     measured = str(meta.get("date") or date.today().isoformat())
@@ -5382,6 +5383,12 @@ def _record_photos(
             max_bytes=MAX_PHOTO_BYTES,
             allowed_suffixes=PHOTO_SUFFIXES,
         )
+        # b-1405（C2）：同一条记录重复 --photo 同一张（path + sha256 相同）只记一条。
+        key = (str(photo.get("path") or ""), str(photo.get("sha256") or ""))
+        if key in seen_photos:
+            asset_added = asset_added or added
+            continue
+        seen_photos.add(key)
         photos.append(photo)
         asset_added = asset_added or added
     return photos, asset_added

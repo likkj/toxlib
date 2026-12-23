@@ -3,7 +3,7 @@
   "plugin_id": "agent-panel",
   "name": "Agent 面板（Claude / Codex / dsh）",
   "version": "1.0.0",
-  "host_api_version": "1.7.0",
+  "host_api_version": "1.7.1",
   "description": "1.6.0 纯插件：右栏 Agent 页签与设置面板「Agent 面板设置」（通用 / Claude / Codex / dsh / Hermes / 安装与依赖子页签）；CC Switch 风格安装与依赖页（6 目标含 Hermes 只读检测/官网入口与 hermes update --yes 升级计划 + CC Switch 本体检测/官网入口、已安装/未检测到分组、显示开关复用 providers.enabled、检查更新 GET updates 缓存与上次检查持久化、全部升级一次合并确认后串行 plan→confirm→start）；插件动作 agent-panel.env.*（probe / updates / plan / start / cancel / job / set-enabled / upgrade-all，CLI `toxlib agent` 薄包装）；Claudian 对齐设置（CLI 安装卡片 auto/custom 徽标与保存校验、Native Windows Installation method、模型发现 GET models / 启用排序别名默认/不可用标记/未启用警告、Claude promptSuggestions/outputStyle/loadUserSettings/enableChrome、Codex safeMode/enableUltraEffort/枚举严格化、dsh bool codeMode/presetPlugins YAML/Desktop 路径、全局 systemPrompt 与 env 片段，敏感 env 键继续拒绝）；环境探测与来源排序/下载校验/一键安装任务、Claude stream-json / Codex app-server / dsh npm 0.3.0-rc.4 / Hermes ACP stdio 四协议客户端、会话生命周期、有界脱敏磁盘历史分页、plan 事件、P2 统一上下文用量 / 手动压缩 / 整会话分叉与 SSE 事件流、会话附件上传（base64 白名单校验与状态目录落盘）与按 id 读取附件元数据/base64 字节（b-1379/b-1382）与四客户端附件发送（b-1379/b-1386）；不自管凭据（不读写旧 secrets.json）。",
   "author": "toxlib",
   "entry": {

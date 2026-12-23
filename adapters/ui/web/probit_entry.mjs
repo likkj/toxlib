@@ -34,7 +34,17 @@ export function positiveDoseGroups(groups) {
 }
 
 /**
- * 按设计组造默认宽表：列 = 正数剂量组；行数默认取组内受试数（可改）。
+ * b-1403（092250）：LC50 两块宽表默认行数。设计里有 ``replicates.biological`` (>0)
+ * 时取它；否则默认 **1 行**（每列按列求和，1 行即可；加行按钮供分重复填）。
+ */
+export function defaultLc50RowCount(biological) {
+  const bio = Number(biological);
+  if (Number.isFinite(bio) && bio >= 1) return Math.floor(bio);
+  return 1;
+}
+
+/**
+ * 按设计组造默认宽表：列 = 正数剂量组；行数由调用方给（默认 1，见 defaultLc50RowCount）。
  * 单元格一律留空，UI 用「按列求和预览」消除歧义（每个剂量组的总受试数 / 总死亡数）。
  */
 export function defaultWideTable(groups, options = {}) {

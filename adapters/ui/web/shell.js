@@ -320,7 +320,11 @@ function renderTabs() {
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', tab.id === shell.activeTabId ? 'true' : 'false');
     button.dataset.tabId = tab.id;
+    button.title = tab.title || '';
+    /* b-1403：标签标题过长（方法名 + 记录摘要）时只在展示层截断；tab.title 保留原文
+       供 h2 / 状态栏 / 关闭 aria-label 复用，悬停看完整标题。 */
     const label = document.createElement('span');
+    label.className = 'editor-tab-label';
     label.textContent = tab.title;
     button.appendChild(label);
     if (tab.closable) {
@@ -7300,6 +7304,21 @@ function tabSnapshot(tab) {
   };
 }
 
+/* b-1405（C3 092253）：已登记 study.assets → ui state 顶层 assets 路径字符串（只读）。
+   /api/project 的 assets 投影是路径字符串数组，也兼容 {path} 对象。 */
+export function uiStateAssets(projectData) {
+  const raw = projectData && Array.isArray(projectData.assets) ? projectData.assets : [];
+  const paths = [];
+  raw.forEach((item) => {
+    if (typeof item === 'string') {
+      if (item) paths.push(item);
+    } else if (item && typeof item.path === 'string' && item.path) {
+      paths.push(item.path);
+    }
+  });
+  return paths;
+}
+
 registerUiStateProvider('shell', () => {
   const panel = typeof document !== 'undefined' ? $('panel') : null;
   const explorer = typeof document !== 'undefined' ? $('explorer') : null;
@@ -7309,6 +7328,8 @@ registerUiStateProvider('shell', () => {
     project: app.state.project || null,
     exp: app.state.exp || null,
     plate: app.state.plate || null,
+    /* b-1405（C3 092253）：真实宿主暴露已登记素材路径（仅路径，不含内容）。 */
+    assets: uiStateAssets(shell.projectData),
     activeView: shell.activeView,
     view: { id: shell.activeView, title: viewTitle(shell.activeView) },
     activeTabId: shell.activeTabId || null,

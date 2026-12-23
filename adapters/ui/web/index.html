@@ -1246,7 +1246,7 @@
           <div class="editor-header">
             <h2 data-tour="tour-analysis-result-title" id="analysis-result-title">分析结果</h2>
             <!-- b-1153：结果页图格式/轴/标注/图型工具栏（Apply 走 /api/analysis/rerender）。 -->
-            <div id="analysis-result-toolbar" class="analysis-result-toolbar" role="toolbar" aria-label="图表格式与图型">
+            <div id="analysis-result-toolbar" class="analysis-result-toolbar" role="toolbar" aria-label="图表格式与图型" data-tour="tour-analysis-result-toolbar">
               <button type="button" id="analysis-result-format-graph"></button>
               <button type="button" id="analysis-result-format-axes"></button>
               <button type="button" id="analysis-result-format-pairwise"></button>
@@ -1255,11 +1255,11 @@
               <button type="button" id="analysis-result-create-new-graph"></button>
             </div>
             <!-- 结果页插件动作区（b-1376）：宿主只留中性挂载点，按钮与文案由插件渲染。 -->
-            <div id="analysis-result-plugin-actions" class="analysis-result-plugin-actions"></div>
+            <div id="analysis-result-plugin-actions" class="analysis-result-plugin-actions" data-tour="tour-analysis-result-plugin"></div>
             <span id="analysis-result-status" class="muted" role="status" aria-live="polite"></span>
           </div>
           <p id="analysis-result-toolbar-hint" class="hint analysis-result-toolbar-hint" role="note"></p>
-          <div class="analysis-result-auto-bar">
+          <div class="analysis-result-auto-bar" data-tour="tour-analysis-result-auto">
             <div id="analysis-result-auto-graphs" class="analysis-result-auto-graphs"></div>
             <button type="button" id="analysis-result-auto-apply" class="secondary"></button>
           </div>

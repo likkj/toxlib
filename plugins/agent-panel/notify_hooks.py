@@ -199,12 +199,16 @@ def _done_payload(
     session_title: str,
 ) -> dict[str, Any]:
     is_error = bool(event.get("isError"))
-    label = "Agent 任务失败" if is_error else "Agent 任务完成"
+    status = _text(event.get("status")) or _text(event.get("subtype"))
+    interrupted = bool(event.get("interrupted")) or status == "interrupted"
+    if interrupted:
+        label = "Agent 任务已中断"
+    else:
+        label = "Agent 任务失败" if is_error else "Agent 任务完成"
     label_title = session_title or provider or session_id
     title = _clip(f"{label} · {label_title}", TITLE_LIMIT)
-    status = _text(event.get("status")) or _text(event.get("subtype"))
     body_parts = [part for part in (provider, status) if part]
-    if is_error:
+    if is_error and not interrupted:
         body_parts.append("isError=true")
     body = _clip(" · ".join(body_parts), BODY_LIMIT)
     dedupe_key = done_dedupe_key(

@@ -305,6 +305,7 @@ export function eventToView(event) {
       return {
         kind: 'turn_completed',
         isError: Boolean(ev.isError),
+        interrupted: Boolean(ev.interrupted),
         status: String(ev.status || ev.subtype || ''),
         result: String(ev.result || ''),
       };
@@ -437,11 +438,26 @@ function planDecisionLabel(decision) {
   return value ? value : '已处理';
 }
 
+/** b-1401 G：非 thinking 事件到达即视为当前思考段结束（收敛 summary/耗时）。 */
+function finalizeStreamingThinking(turn) {
+  if (!turn || !Array.isArray(turn.items)) return;
+  const now = Date.now();
+  turn.items.forEach((item) => {
+    if (item && item.kind === 'thinking' && item.streaming === true) {
+      item.streaming = false;
+      item.final = true;
+      const started = Number(item.startedAt) || 0;
+      item.durationMs = started ? Math.max(0, now - started) : (Number(item.durationMs) || 0);
+    }
+  });
+}
+
 export function applyNormalizedEvent(turn, event) {
   const ev = event && typeof event === 'object' ? event : {};
   const type = String(ev.type || '');
   if (!type) return { kind: 'ignored', item: null };
   recordEventSeq(turn, ev);
+  if (type !== 'thinking_delta') finalizeStreamingThinking(turn);
   if (type === 'session_updated') {
     if (typeof ev.model === 'string' && ev.model) turn.model = ev.model;
     if (typeof ev.effort === 'string') turn.effort = ev.effort;
@@ -502,9 +518,14 @@ export function applyNormalizedEvent(turn, event) {
   }
   if (type === 'text_delta') {
     const text = String(ev.text == null ? '' : ev.text);
-    if (!text) return { kind: 'assistant_text', item: null };
+    const isFinal = ev.final === true;
+    if (!text && !isFinal) return { kind: 'assistant_text', item: null };
     const last = turn.items[turn.items.length - 1];
-    if (last && last.kind === 'assistant') {
+    if (isFinal && last && last.kind === 'assistant') {
+      last.text = text;
+      return { kind: 'assistant_text', item: last };
+    }
+    if (!isFinal && last && last.kind === 'assistant') {
       last.text += text;
       return { kind: 'assistant_text', item: last };
     }
@@ -514,10 +535,22 @@ export function applyNormalizedEvent(turn, event) {
   }
   if (type === 'thinking_delta') {
     const text = String(ev.text == null ? '' : ev.text);
-    if (!text) return { kind: 'thinking', item: null };
+    const isFinal = ev.final === true;
+    const now = Date.now();
+    if (!text && !isFinal) return { kind: 'thinking', item: null };
     const last = turn.items[turn.items.length - 1];
     if (last && last.kind === 'thinking') {
-      last.text += text;
+      if (isFinal) {
+        last.text = text;
+        last.streaming = false;
+        last.final = true;
+        const started = Number(last.startedAt) || 0;
+        last.durationMs = started ? Math.max(0, now - started) : (Number(last.durationMs) || 0);
+      } else {
+        last.text += text;
+        last.streaming = true;
+        if (!last.startedAt) last.startedAt = now;
+      }
       return { kind: 'thinking', item: last };
     }
     const item = {
@@ -525,6 +558,10 @@ export function applyNormalizedEvent(turn, event) {
       kind: 'thinking',
       text,
       channel: String(ev.channel || ''),
+      streaming: !isFinal,
+      final: isFinal,
+      startedAt: isFinal ? null : now,
+      durationMs: 0,
     };
     pushTurnItem(turn, item);
     return { kind: 'thinking', item };
@@ -540,7 +577,7 @@ export function applyNormalizedEvent(turn, event) {
         toolId,
         name,
         status: 'running',
-        inputText: stringifyValue(ev.input),
+        inputText: ev.input && Object.keys(ev.input).length ? stringifyValue(ev.input) : '',
         output: '',
       };
       pushTurnItem(turn, item);
@@ -567,7 +604,8 @@ export function applyNormalizedEvent(turn, event) {
       };
       pushTurnItem(turn, item);
     }
-    if (ev.partial) item.inputText = (item.inputText || '') + text;
+    /* b-1405（C1）：partial 首片不得拼在占位 "{}" 后面（否则成 "{}{...}"）；空 input 不写占位。 */
+    if (ev.partial) item.inputText = (item.inputText === '{}' ? '' : (item.inputText || '')) + text;
     else if (!item.inputText || item.inputText !== text) item.inputText = text;
     if (ev.channel === 'output' || ev.channel === 'patch') {
       item.output = ev.partial ? (item.output || '') + text : text;
@@ -743,8 +781,19 @@ export function applyNormalizedEvent(turn, event) {
     const item = findInteractionItem(turn, interactionId);
     if (item) {
       item.state = 'resolved';
-      if (!item.resolvedDecision) item.resolvedDecision = type === 'approval_resolved' ? '已处理' : '已回答';
-      if (type === 'question_resolved') delete item.draft;
+      if (type === 'question_resolved') {
+        const reason = String(ev.reason || '');
+        const rawDecision = String(ev.decision || '');
+        if (reason === 'stopped') item.resolvedDecision = '已随会话停止';
+        else if (rawDecision === 'deny') item.resolvedDecision = '已拒绝';
+        else if (rawDecision === 'cancel') item.resolvedDecision = '已取消';
+        else if (rawDecision === 'answered' || rawDecision === 'allow') {
+          item.resolvedDecision = '已回答';
+        } else if (!item.resolvedDecision) item.resolvedDecision = '已回答';
+        delete item.draft;
+      } else if (!item.resolvedDecision) {
+        item.resolvedDecision = '已处理';
+      }
     }
     return { kind: 'interaction_resolved', item };
   }
@@ -753,6 +802,7 @@ export function applyNormalizedEvent(turn, event) {
       key: nextKey(turn),
       kind: 'turn',
       isError: Boolean(ev.isError),
+      interrupted: Boolean(ev.interrupted || String(ev.status || '') === 'interrupted'),
       status: String(ev.status || ev.subtype || ''),
       result: String(ev.result || ''),
       durationMs: typeof ev.durationMs === 'number' ? ev.durationMs : null,
@@ -1451,8 +1501,24 @@ function syncQuestionDraftsFromDom(container, items, draftStore) {
   });
 }
 
-export function questionAnswersFromForm(form, questions) {
-  return buildQuestionAnswers(questions, collectQuestionValues(form, questions));
+/** b-1401 E：会话停止/关闭时把待回答/提交中的问题结算为已解决（前端置灰历史卡）。 */
+export function settlePendingQuestions(turn, label = '已随会话停止') {
+  if (!turn || !Array.isArray(turn.items)) return 0;
+  let count = 0;
+  turn.items.forEach((item) => {
+    if (!item || item.kind !== 'question') return;
+    if (item.state !== 'pending' && item.state !== 'resolving') return;
+    item.state = 'resolved';
+    if (!item.resolvedDecision) item.resolvedDecision = String(label || '已随会话停止');
+    delete item.draft;
+    if (turn.pending && item.interactionId) delete turn.pending[item.interactionId];
+    count += 1;
+  });
+  return count;
+}
+
+export function questionAnswersFromForm(form, questions, provider) {
+  return buildQuestionAnswers(questions, collectQuestionValues(form, questions), provider);
 }
 
 /* ---------------- DOM 渲染（全部 textContent / createElement） ---------------- */
@@ -1485,7 +1551,7 @@ function renderToolCard(doc, item) {
   const status = item.status || 'running';
   const details = makeEl(doc, 'details', `agent-panel-tool agent-panel-tool-${status}`);
   details.dataset.apStatus = status;
-  if (status === 'running') details.setAttribute('open', '');
+  /* b-1401 C：工具卡默认折叠，不再在 running 时自动展开；手点展开由 collectDetailsOpen/applyDetailsOpen 保留 */
   const summary = makeEl(doc, 'summary', 'agent-panel-tool-head');
   summary.appendChild(makeEl(doc, 'span', 'agent-panel-tool-icon', toolIcon(item.name)));
   summary.appendChild(makeEl(doc, 'span', 'agent-panel-tool-name', item.name || 'tool'));
@@ -1550,6 +1616,50 @@ function renderApprovalCard(doc, item) {
   return card;
 }
 
+/** b-1401 E：必答校验——每题至少选一项或填自定义回答。 */
+export function questionDraftComplete(questions, draft) {
+  const list = Array.isArray(questions) ? questions : [];
+  const saved = draft && typeof draft === 'object' ? draft : {};
+  if (!list.length) return false;
+  return list.every((question, index) => {
+    const key = questionKey(question, index);
+    const entry = saved[key] && typeof saved[key] === 'object' ? saved[key] : {};
+    const selected = Array.isArray(entry.selected) ? entry.selected : [];
+    const custom = String(entry.custom == null ? '' : entry.custom).trim();
+    return selected.some((item) => String(item || '').trim() !== '') || custom !== '';
+  });
+}
+
+/** b-1401 E：问答表单 DOM 状态同步（必答禁提交 + 选项预览仅选中显示）。返回是否可提交。 */
+export function syncQuestionFormState(form) {
+  if (!form || typeof form !== 'object') return false;
+  const blocks = [];
+  let submit = null;
+  walkNodes(form, (node) => {
+    if (!node || !node.dataset) return;
+    if (node.dataset.apQuestion !== undefined) blocks.push(node);
+    if (node.dataset.apQuestionSubmit !== undefined) submit = node;
+  });
+  let complete = blocks.length > 0;
+  blocks.forEach((block) => {
+    let answered = false;
+    walkNodes(block, (node) => {
+      if (!node || !node.dataset) return;
+      if (node.dataset.apOption !== undefined) {
+        if (node.__apPreview) node.__apPreview.hidden = !node.checked;
+        if (node.checked) answered = true;
+      }
+      if (node.dataset.apQCustom !== undefined && String(node.value || '').trim() !== '') {
+        answered = true;
+      }
+    });
+    if (!answered) complete = false;
+  });
+  if (submit) submit.disabled = !complete;
+  if (form.dataset) form.dataset.apComplete = complete ? '1' : '0';
+  return complete;
+}
+
 function renderQuestionCard(doc, item, draft) {
   const form = makeEl(doc, 'form', 'agent-panel-card agent-panel-question');
   form.dataset.apQuestionForm = '';
@@ -1584,6 +1694,8 @@ function renderQuestionCard(doc, item, draft) {
         : String((option && (option.label || option.value || option.text)) || '');
       if (!label) return;
       const desc = option && typeof option === 'object' && option.description ? String(option.description) : '';
+      const previewText = option && typeof option === 'object' && option.preview != null
+        ? String(option.preview) : '';
       const optLabel = makeEl(doc, 'label', 'agent-panel-check');
       const input = makeEl(doc, 'input', '');
       input.type = q.multiSelect ? 'checkbox' : 'radio';
@@ -1594,6 +1706,13 @@ function renderQuestionCard(doc, item, draft) {
       if (!pending) input.disabled = true;
       optLabel.appendChild(input);
       optLabel.appendChild(makeEl(doc, 'span', 'agent-panel-option-text', desc ? `${label} — ${desc}` : label));
+      if (previewText) {
+        const preview = makeEl(doc, 'pre', 'agent-panel-question-preview', previewText);
+        preview.dataset.apQuestionPreview = '';
+        preview.hidden = !input.checked;
+        input.__apPreview = preview;
+        optLabel.appendChild(preview);
+      }
       block.appendChild(optLabel);
     });
     const customLabel = makeEl(doc, 'label', 'agent-panel-field', '自定义回答（可选）');
@@ -1613,12 +1732,13 @@ function renderQuestionCard(doc, item, draft) {
     const submit = makeEl(doc, 'button', 'agent-panel-btn agent-panel-btn-primary', '提交答案');
     submit.type = 'submit';
     submit.dataset.apQuestionSubmit = '';
+    submit.disabled = !questionDraftComplete(questions, savedDraft);
     row.appendChild(submit);
     form.appendChild(row);
   } else if (item.state === 'resolving') {
     form.appendChild(makeEl(doc, 'div', 'agent-panel-meta', '状态：提交中…'));
   } else {
-    form.appendChild(makeEl(doc, 'div', 'agent-panel-meta', '状态：已回答'));
+    form.appendChild(makeEl(doc, 'div', 'agent-panel-meta', `状态：${item.resolvedDecision || '已回答'}`));
   }
   return form;
 }
@@ -1946,13 +2066,30 @@ function renderAssistantNode(doc, item) {
   return node;
 }
 
+function thinkingSummaryText(item) {
+  const text = String((item && item.text) || '');
+  const chars = Array.from(text).length;
+  const base = item && item.channel === 'plan' ? '计划过程' : '思考过程';
+  if (item && item.streaming === true) {
+    const started = Number(item.startedAt) || 0;
+    const seconds = started ? Math.max(0, Math.floor((Date.now() - started) / 1000)) : 0;
+    const lead = item.channel === 'plan' ? '计划生成中…' : '思考中…';
+    return `${lead} ${seconds}s · ${chars} 字`;
+  }
+  const durationMs = Number(item && item.durationMs) || 0;
+  const dur = durationMs > 0 ? ` · ${Math.max(1, Math.round(durationMs / 1000))}s` : '';
+  return `${base}${dur} · ${chars} 字`;
+}
+
 function renderThinkingNode(doc, item) {
   const details = makeEl(doc, 'details', 'agent-panel-thinking');
-  const summaryText = item.channel === 'plan' ? '计划过程（点击展开）' : '思考过程（点击展开）';
-  details.appendChild(makeEl(doc, 'summary', 'agent-panel-thinking-head', summaryText));
+  details.dataset.apStreaming = item && item.streaming === true ? '1' : '0';
+  const summary = makeEl(doc, 'summary', 'agent-panel-thinking-head', thinkingSummaryText(item));
+  details.appendChild(summary);
   const body = makeEl(doc, 'div', 'agent-panel-thinking-body', item.text || '');
   details.appendChild(body);
   details.__apPre = body;
+  details.__apSummary = summary;
   return details;
 }
 
@@ -2077,12 +2214,17 @@ function renderItemNode(doc, item, drafts, draftStore, options) {
   } else if (item.kind === 'compact_failed') {
     node = renderCompactFailedNode(doc, item);
   } else if (item.kind === 'turn') {
-    const cls = item.isError ? 'agent-panel-turn agent-panel-turn-error' : 'agent-panel-turn';
-    const label = item.isError
-      ? `回合结束（出错${item.status ? `：${item.status}` : ''}）`
-      : '回合完成';
+    const interrupted = item.interrupted === true || item.status === 'interrupted';
+    const cls = interrupted
+      ? 'agent-panel-turn agent-panel-turn-interrupted'
+      : (item.isError ? 'agent-panel-turn agent-panel-turn-error' : 'agent-panel-turn');
+    const label = interrupted
+      ? '回合已中断'
+      : (item.isError
+        ? `回合结束（出错${item.status ? `：${item.status}` : ''}）`
+        : '回合完成');
     node = makeEl(doc, 'div', cls, label);
-    if (item.isError && item.result) {
+    if (item.isError && !interrupted && item.result) {
       node.appendChild(makeEl(doc, 'pre', 'agent-panel-pre', item.result));
     }
   } else if (item.kind === 'error') {
@@ -2115,7 +2257,11 @@ function itemSignature(item) {
     case 'assistant':
       return JSON.stringify(['assistant', item.text || '']);
     case 'thinking':
-      return JSON.stringify(['thinking', item.text || '', item.channel || '']);
+      return JSON.stringify([
+        'thinking', item.text || '', item.channel || '',
+        item.streaming ? 1 : 0, item.final ? 1 : 0,
+        item.startedAt || 0, item.durationMs || 0,
+      ]);
     case 'tool':
       return JSON.stringify([
         'tool', item.toolId || '', item.name || '', item.status || '',
@@ -2128,6 +2274,7 @@ function itemSignature(item) {
     case 'question':
       return JSON.stringify([
         'question', item.interactionId || '', item.state || '', item.questions || [],
+        item.resolvedDecision || '',
       ]);
     case 'plan':
       return JSON.stringify([
@@ -2143,7 +2290,10 @@ function itemSignature(item) {
     case 'compact_failed':
       return JSON.stringify(['compact_failed', item.provider || '', item.code || '', item.message || '']);
     case 'turn':
-      return JSON.stringify(['turn', item.isError ? 1 : 0, item.status || '', item.result || '']);
+      return JSON.stringify([
+        'turn', item.isError ? 1 : 0, item.status || '', item.result || '',
+        item.interrupted ? 1 : 0,
+      ]);
     case 'error':
       return JSON.stringify(['error', item.code || '', item.message || '']);
     case 'notice':
@@ -2389,7 +2539,15 @@ export function renderEventItems(container, turn, doc, drafts) {
     }
     if (existing.kind === 'thinking' && item.kind === 'thinking' && existing.node) {
       const pre = existing.node.__apPre;
-      if (pre) pre.textContent = item.text || '';
+      if (pre) {
+        pre.textContent = item.text || '';
+        if (typeof pre.scrollHeight === 'number') pre.scrollTop = pre.scrollHeight;
+      }
+      const summary = existing.node.__apSummary;
+      if (summary) summary.textContent = thinkingSummaryText(item);
+      if (existing.node.dataset) {
+        existing.node.dataset.apStreaming = item.streaming === true ? '1' : '0';
+      }
       existing.sig = sig;
       existing.item = item;
       nextEntries.push(existing);

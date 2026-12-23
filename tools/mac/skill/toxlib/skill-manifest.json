@@ -1,19 +1,19 @@
 {
-  "version": "1.7.0",
+  "version": "1.7.1",
   "files": {
     "README.md": "ac2e10bdd78f1b95eff43083e1c6c0a7e88f1731c33f9b883bcad3ed53f2dd23",
-    "SKILL.md": "8104aa756302f6ba3a5b6f9dc2f6e06f02588ab8dcef5a0861ca94f944ac173d",
+    "SKILL.md": "3cba3531331d38bcbda6565dc0ab0206311d1f7d7159e03fa2e4ee67535a16b3",
     "references/agent.md": "52f0a326481f10c1035d3047e6bdb6f2f70c8dcd662ac2a1ed11eec42f689c91",
-    "references/analysis.md": "99162d862b055875533a39a172e2b4e2e1d13698020573945d391abe5fb691de",
+    "references/analysis.md": "a6f42f998652c55381beac8daed151580de0c7f5ce3e5edf998aa0d5db690d30",
     "references/experiment.md": "721e7602ee6e8ef706a69252fb0d6d03429c7b4b10c6c1f6e7936ca00fa25667",
     "references/exposure-acute.md": "7faf3fd570d34f11c49e6465e7c8cebfadec4252b0b21aa917e7ac492206ef54",
     "references/library.md": "a59e2607a2dfc80bc0ee4a6d1ef2c3425da7290c11088e4e5f868129a3b12579",
-    "references/parity.md": "1b7a309bcfec0e1f765ad3d51961ada333d56635e4e30fec04505a2eec25156d",
+    "references/parity.md": "54c043ad1247b08a5f81aba32f246149b69a4bdef0bb204ab380711a94bba80e",
     "references/plate.md": "546ff9e1a20c8f0089cc26ecde2259e3db7fba47eec095482a1ca5ead04120d1",
-    "references/plugin.md": "ec1e25e429e651769b758ab4c7d40ae2127bd8cd648aae9cb46adc44b8b703dc",
+    "references/plugin.md": "5d45e276effc1537f2bbb48b95d0ce0df01f8e942606362c1373fef5aba7d73d",
     "references/project.md": "bdcf4a1bff2a0e6c4fa4ef2218cb4d84014f866f78a026cda5811ca7bd37c790",
     "references/qpcr.md": "2cb0f4592146c36e7b0cde73df517ce3f5a3503ebbabbaee8663e06604584bb0",
-    "references/records.md": "9ba4a53b930e4b5190c643462f1bbd9d69b505698efd3dcb06c35de9b9687bd7",
+    "references/records.md": "79248d6bae404c2ddf513b397c8da8d138573d88409e3a4e02d6b9d1e5166457",
     "references/settings.md": "7bce354354e5d68b4d4e8049fa3d248f81d5d6ffc8f306edd8210b4a2148a644",
     "references/troubleshooting.md": "7dbdbf52831eebbf098dde8a9323a831fd4f346463683b6645d801555dc7d8b5"
   }

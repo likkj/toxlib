@@ -4,7 +4,7 @@
 
 96 孔板与 7 列 CSV · 试剂与溶液 · 仪器读数与 qPCR · 统计、剂量反应与作图 · CLI 与 AI 助手协作 · 插件扩展
 
-当前版本 1.7.0 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
+当前版本 1.7.1 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
 
 [核心流程](#核心流程) · [核心能力](#核心能力) · [插件生态](#插件生态) · [快速开始](#快速开始) · [进阶使用](#进阶使用) · [技术栈](#技术栈) · [数据与限制](#数据与限制) · [文档与许可](#文档与许可)
 
@@ -83,7 +83,7 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 
 **实验记录、读数、qPCR 与运行**
 
-- 记录 = 过程信息 + tidy 长表七列 `group,series,value,unit,replicate,sample,note`；宽表网格录入、剪贴板粘贴、逐格单位与百分比换算、照片附件、变量与公式预处理（`record preprocess`）、关联记录 / 试剂 / 板 / 化合物。
+- 记录 = 过程信息 + tidy 长表七列 `group,series,value,unit,replicate,sample,note`；宽表网格录入、剪贴板粘贴、逐格单位与百分比换算、照片附件、变量与公式预处理（`record preprocess`）、关联记录 / 试剂 / 板 / 化合物。LC50 宽表默认 1 行（设计有生物重复数时取该值），同列多行按列求和，提示与术语帮助同步说明；CLI `record add` / `revise --photo` 对同一张照片（同 path + sha256）去重。
 - 修订只增不改，并发冲突报 `E_STALE_REVISION`；可按指标分 sheet 导 xlsx（`record export`）。
 - `record import-instrument` 只读解析酶标仪 xlsx / 原生 JSON（parse → 预览 → commit），不改仪器原始文件 → 孔位映射到已绑定板 → 写记录长表；BCA / SOD / GPx / CAT / MDA 五项由 `core/calculators/assays/` 纯函数计算。
 - qPCR：`.xls` 解析 → 与板设计 join 并报 QC 差异 → ΔCt / ΔΔCt / 相对表达量 → 三份 CSV 与三图（相对表达量、熔解曲线、扩增曲线）+ RNA 测量记录与准备阶段计算（RNA 稀释 / 引物工作液 / Master Mix）。
@@ -99,7 +99,7 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 - 线性回归 / 标准曲线（斜率、截距与置信区间、R²、按 Y 反推 X 及 95% CI）；内置 probit LC50（35 档概率、拟合优度、置信区间；`analysis crosscheck-probit` 与 R 交叉复核）；R `drc` 剂量反应（LL.4 / LL.3 / W1.4 / BC.5，ED10/50/90、平行性与相对毒力）。
 - 作图：分组柱图、剂量反应曲线、qPCR 三图、箱线图、折线图（误差线 SD / SEM 与原始点叠加）；自动图（残差图 / QQ 图 / 差异 CI 图 / 回归残差图，默认关）；受控重绘只改格式 / 坐标轴 / 标注 / 字母分组，不重算统计、不覆盖旧结果（写新 `analysis_id`）。
 - `analysis export` 一次导出 xlsx 数据表、`.prism` 数据表 zip 与 SVG 图；`analysis methods` 列当前可用方法。
-- 分析结果页「进入 Prism 修改图」：按当前分析生成含数据表与分析节点（不含图、不预写计算结果）的 `.prism` 与同名 `.json` 旁注，另存后按系统文件关联打开，打开后需在 Prism 中点开分析表触发重算；尚未支持的统计方法按钮置灰并给出中文原因（宿主不含 Prism 知识，能力由 `analysis-toolkit` 插件提供）。
+- 分析结果页「进入 Prism 修改图」：按当前分析生成含数据表与分析节点（不含图、不预写计算结果）的 `.prism` 与同名 `.json` 旁注，另存后按系统文件关联打开，打开后需在 Prism 中点开分析表触发重算；尚未支持的统计方法按钮置灰并给出中文原因（宿主不含 Prism 知识，能力由 `analysis-toolkit` 插件提供）。结果页顶部标签超长时在展示层单行省略（悬停看全文，页内 h2 与状态栏保留完整标题）；结果页新手教程 5 步覆盖结果标签 / 内容 / 工具栏 / 自动建图与应用 / 进入 Prism 修改图。
 
 </td>
 </tr>
@@ -120,7 +120,7 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 
 - `live-follow`（内置默认启用、可停用）：经只读 SSE `GET /api/plugins/live-follow/events` 亚秒级跟随同项目其他进程（CLI / AI）写入，自动刷新树 / 实验列表 / 右栏运行记录 / 当前视图；编辑态不被静默覆盖，只提示「外部有修改，点击重新载入」。
 - 任务进度：写命令与 `analysis run` 写 `.toxlocal/task-status/<task_id>.json`，右下角任务浮层显示运行中与最近完成 / 失败。
-- `ui-inspector`（内置默认启用、可停用）：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿实际值（`--window ID` / `--all`）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`），只落本机状态目录、显式触发、不自动上传。
+- `ui-inspector`（内置默认启用、可停用）：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿实际值（`--window ID` / `--all`；`records.draft` 只读字段含 `lc50.model` 宽表与 `photos{name,path,sha256}`，无草稿写回通道）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`），只落本机状态目录、显式触发、不自动上传。
 - 7 个内置插件：`demo-overview`（示例：概览附注与注册表示例）、`analysis-toolkit`（内置分析与 xlsx / prism / svg 导出）、`plot-toolkit`（箱线图 / 折线图）、`live-follow`、`ui-inspector`、`agent-panel`（右侧栏 Agent 面板）、`notify-hub`（通知中心）。
 
 </td>
@@ -235,11 +235,11 @@ python -m adapters.cli analysis run --project demo --method describe --record re
 
 ### 界面状态与截图
 
-`ui-inspector` 插件默认启用：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿的实际值（支持 `--window ID` / `--all`）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`；Windows OS 窗口实测、无头 Chrome / Edge render；macOS `screencapture` 路径已实现但未实机核验）。状态与截图只落本机状态目录、显式触发、不自动上传。
+`ui-inspector` 插件默认启用：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿的实际值（支持 `--window ID` / `--all`；`records.draft` 含只读 `lc50.model` 宽表与完整 `photos{name,path,sha256}` 对象，无写回通道；skill 文档同步 LC50 录入、照片落点与去重、写前先读 ui state 草稿）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`；Windows OS 窗口实测、无头 Chrome / Edge render；macOS `screencapture` 路径已实现但未实机核验）。状态与截图只落本机状态目录、显式触发、不自动上传。
 
 ### Agent 面板与 `toxlib agent`
 
-右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
+右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。1.7.1 起工具调用卡与思考过程默认折叠（思考过程流式输出并在折叠标题显示进展），插话不再误报回合出错且手动中断显示「已中断」，AskUserQuestion 对齐 dashboard（显式工具清单、选项预览、必答校验、多选字符串回传、停止结算 pending），上下文用量在回合结束与打开弹窗时刷新，置顶 user 条随视口聚焦消息切换并可点击跳转，界面上下文带入当前记录照片路径与项目素材。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
 
 ### 外部命令与反馈
 
@@ -302,7 +302,7 @@ toxlib 以 Python 实现、界面为原生前端，运行期第三方依赖只�
 | 实时跟随 | 单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突为 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。 |
 | UI 状态与截图 | 草稿值与截图可能含敏感信息，只落本地且必须显式命令触发；多窗口 front 是启发式，状态 TTL 15s；Windows 窗口匹配依赖标题含 `toxlib` 且窗口可见非最小化，DPI / 多屏 / 缩放组合未穷举；无头 render 只能还原磁盘态（不含未保存草稿与打开中的对话框）；macOS `screencapture` 路径未实机核验。 |
 | 安装与平台 | 重建应用仅 macOS GUI 提供；Mac 原生文件选择面板 / 安装流程 / R 包实机运行未手测；首次安装的安装器下载、DOI 校验与插件自身网络请求不读取「设置 → 网络」里的代理。 |
-| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh / Hermes CLI（真实 CLI 登录会话、附件发送与 Hermes 真实模型会话未纳入自动化验证；真实浏览器剪贴板粘贴 / 拖拽 / 预览弹窗观感未人工实测）。 |
+| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh / Hermes CLI（真实 CLI 登录会话、附件发送、Hermes 真实模型会话、真实 Claude 2.1.354 的插话 / 思考流式 / AskUserQuestion / 上下文用量增长与真实浏览器剪贴板粘贴 / 拖拽 / 预览弹窗 / 置顶条滚动观感与读屏播报未纳入自动化验证或未人工实测）。 |
 
 > [!TIP]
 > 换机或备份时可用 `project export` / `import` 迁出 / 迁入项目包（可挑成员、映射 ID、处理冲突）；项目数据与私有状态都留在本机，不会自动上传。

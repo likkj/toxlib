@@ -87,6 +87,7 @@ import {
   addWideRow,
   buildProbitParams,
   collectWideTable,
+  defaultLc50RowCount,
   defaultWideTable,
   expandToLongRows,
   lc50ParamsOf,
@@ -296,7 +297,7 @@ function applyExperimentGrid(host, expId, info) {
   if (state.lc50) {
     /* b-1109：换实验按新设计组重建宽表列；保留 series 名 / 对数底 / LC 水平偏好。 */
     state.lc50 = Object.assign({}, state.lc50, {
-      model: defaultWideTable(info.groups, { rowCount: lc50RowCount(info.groups) }),
+      model: defaultWideTable(info.groups, { rowCount: defaultLc50RowCount(info.biological) }),
     });
   }
   syncGridControls(host);
@@ -543,19 +544,10 @@ function lc50IssueText(issue) {
   return base;
 }
 
-/* 行数默认取组内受试数（animals_per_group）；取不到回落到 1。 */
-function lc50RowCount(groups) {
-  for (const group of groups || []) {
-    const dose = Number(group && group.dose);
-    const count = parseInt(group && group.animals_per_group, 10);
-    if (Number.isFinite(dose) && dose > 0 && Number.isInteger(count) && count > 0) return count;
-  }
-  return 1;
-}
-
-function createLc50State(groups) {
+/* b-1403（092250）：默认行数见 probit_entry.defaultLc50RowCount（replicates.biological 或 1）。 */
+function createLc50State(groups, biological) {
   return {
-    model: defaultWideTable(groups || [], { rowCount: lc50RowCount(groups) }),
+    model: defaultWideTable(groups || [], { rowCount: defaultLc50RowCount(biological) }),
     ntestedSeries: term('acute.probit_ntested', '受试数'),
     ndeadSeries: term('acute.probit_ndead', '死亡数'),
     logBase: 10,
@@ -2325,7 +2317,7 @@ async function openForm(host, detail, preferredKind) {
   /* b-1109：LC50 面板状态。编辑 kind=lc50 记录时从已存长表还原两块宽表，
      并从记录顶层 lc50 对象回填对数底 / LC 水平（b-1109 attempt-2；旧记录缺字段
      回落默认 10 / 0.5）；新建 / 其他 kind 按实验设计组造空表。 */
-  state.lc50 = createLc50State(designInfo.groups);
+  state.lc50 = createLc50State(designInfo.groups, designInfo.biological);
   if (editing && (editing.record.kind || '') === 'lc50') {
     const savedParams = lc50ParamsOf(editing.record.lc50);
     const restored = wideTableFromRows(editing.rows || []);
@@ -4361,7 +4353,7 @@ function resetFormAfterSave(host) {
     );
     state.lc50 = Object.assign({}, state.lc50, {
       model: defaultWideTable((groupsInfo && groupsInfo.groups) || [], {
-        rowCount: lc50RowCount((groupsInfo && groupsInfo.groups) || []),
+        rowCount: defaultLc50RowCount(groupsInfo && groupsInfo.biological),
       }),
     });
     renderLc50Panel(host);
@@ -5224,7 +5216,27 @@ function recordDraftInput(id) {
   return el ? el.value : null;
 }
 
-registerUiStateProvider('records', () => {
+/* b-1405（C3 092253）：当前记录/编辑中表单关联的照片 → 只读 {name, path, sha256} 列表。
+   表单打开取 state.formPhotos（编辑旧记录时为原 photos + 本次增删），否则取详情里的已保存记录。 */
+export function currentRecordPhotos(formOpen, formPhotos, detailRecord) {
+  const source = formOpen
+    ? (Array.isArray(formPhotos) ? formPhotos : [])
+    : (detailRecord && Array.isArray(detailRecord.photos) ? detailRecord.photos : []);
+  return source.map((photo) => {
+    if (!photo) return null;
+    const photoPath = photo.path ? String(photo.path) : '';
+    const slash = Math.max(photoPath.lastIndexOf('/'), photoPath.lastIndexOf('\\'));
+    const name = photo.name
+      ? String(photo.name)
+      : (slash >= 0 ? photoPath.slice(slash + 1) : photoPath);
+    return { name, path: photoPath, sha256: photo.sha256 ? String(photo.sha256) : '' };
+  }).filter(Boolean);
+}
+
+registerUiStateProvider('records', () => buildRecordsUiState(state));
+
+/* b-1405（C3）：provider 实体抽成可导出纯函数，真实宿主 getUiState 与测试共用同一产出。 */
+export function buildRecordsUiState(state) {
   let draft = null;
   if (state.formOpen) {
     const gridRows = state.grid && state.grid.value ? gridToRows(state.grid.value) : [];
@@ -5247,8 +5259,16 @@ registerUiStateProvider('records', () => {
       rows: gridRows,
       tables,
       activeTable: state.activeTable || 0,
-      photos: (state.formPhotos || []).map((photo) =>
-        (photo && (photo.path || photo.name)) || String(photo || '')),
+      /* b-1403（093727 只读增强）：照片带完整 {name, path, sha256}；只读，不可写回 GUI。 */
+      photos: (state.formPhotos || []).map((photo) => {
+        if (!photo) return null;
+        const photoPath = photo.path ? String(photo.path) : '';
+        const slash = Math.max(photoPath.lastIndexOf('/'), photoPath.lastIndexOf('\\'));
+        const name = photo.name
+          ? String(photo.name)
+          : (slash >= 0 ? photoPath.slice(slash + 1) : photoPath);
+        return { name, path: photoPath, sha256: photo.sha256 ? String(photo.sha256) : '' };
+      }).filter(Boolean),
       variables: Array.isArray(state.formVariables) ? state.formVariables.slice() : [],
       formulas: Array.isArray(state.formFormulas) ? state.formFormulas.slice() : [],
       rnaRows: state.rnaGrid && Array.isArray(state.rnaGrid.rows)
@@ -5259,10 +5279,24 @@ registerUiStateProvider('records', () => {
             level: state.lc50.level,
             ntestedSeries: state.lc50.ntestedSeries,
             ndeadSeries: state.lc50.ndeadSeries,
+            /* b-1403（093727）：两块宽表快照（列 = 剂量组，行 = 每档计数），只读。 */
+            model: {
+              columns: ((state.lc50.model && state.lc50.model.columns) || []).map((column) => ({
+                dose: column && column.dose,
+                unit: (column && column.unit) || '',
+                label: (column && column.label) || '',
+              })),
+              rows: ((state.lc50.model && state.lc50.model.rows) || []).map((row) => ({
+                ntested: row && Array.isArray(row.ntested) ? row.ntested.slice() : [],
+                ndead: row && Array.isArray(row.ndead) ? row.ndead.slice() : [],
+              })),
+            },
           }
         : null,
     };
   }
+  const detailRecord = state.detail && state.detail.record ? state.detail.record : null;
+  const currentPhotos = currentRecordPhotos(state.formOpen, state.formPhotos, detailRecord);
   return {
     records: {
       kindFilter: state.kind || '',
@@ -5271,12 +5305,12 @@ registerUiStateProvider('records', () => {
       query: state.q || '',
       itemCount: state.items ? state.items.length : null,
       detailOpen: Boolean(state.detail),
-      detailId: state.detail && state.detail.record
-        ? state.detail.record.record_id || null
-        : null,
+      detailId: detailRecord ? detailRecord.record_id || null : null,
       formOpen: Boolean(state.formOpen),
       editingId: state.editingId || null,
+      /* b-1405（C3 092253）：当前记录/编辑表单照片（相对路径）进 ui state，空则省略。 */
+      ...(currentPhotos.length ? { photos: currentPhotos } : {}),
       draft,
     },
   };
-});
+}

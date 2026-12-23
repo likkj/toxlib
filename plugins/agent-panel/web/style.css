@@ -363,6 +363,11 @@
   font: 11.5px/1.5 ui-monospace, Consolas, monospace;
 }
 
+/* b-1401 G：流式思考中 summary 高亮（默认仍折叠，不自动展开） */
+.agent-panel-thinking[data-ap-streaming="1"] .agent-panel-thinking-head {
+  color: var(--accent);
+}
+
 .agent-panel-tool-head {
   display: flex;
   align-items: center;
@@ -462,6 +467,20 @@
   word-break: break-word;
 }
 
+/* b-1401 E：AskUserQuestion 选项预览（选中时显示，纯 textContent） */
+.agent-panel-question-preview {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow: auto;
+  font: 11.5px/1.5 ui-monospace, Consolas, monospace;
+}
+
 .agent-panel-turn {
   text-align: center;
   color: var(--muted);
@@ -472,6 +491,10 @@
 
 .agent-panel-turn-error {
   color: var(--danger);
+}
+
+.agent-panel-turn-interrupted {
+  color: var(--muted);
 }
 
 .agent-panel-notice-line {
@@ -1846,22 +1869,35 @@
   border-radius: 5px;
 }
 
-/* 消息区顶部 sticky 单行条（b-1380：当前回答所属 user 消息） */
+/* 消息区顶部 sticky 单行条（b-1380 / b-1402：聚焦视口顶部 user 消息，始终显示 + 视觉区分 + 点击跳转） */
 .agent-panel-chat-sticky-user {
   position: sticky;
   top: 0;
   z-index: 5;
   flex: 0 0 auto;
   margin: -12px -10px 0;
-  padding: 4px 10px;
+  padding: 4px 10px 4px 8px;
   border-bottom: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
   background: var(--bg);
+  background-image: linear-gradient(to right, var(--line), var(--bg) 65%);
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.agent-panel-chat-sticky-user::before {
+  content: "你 · ";
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.agent-panel-chat-sticky-user:hover {
+  border-left-color: var(--accent-strong);
 }
 
 .agent-panel-chat-sticky-user[hidden] {

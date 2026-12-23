@@ -1606,9 +1606,27 @@ export const TOURS = {
       },
       {
         title: '结果内容',
-        body: ['统计表与图在这里显示；插件「导出」把数据与图交给你，不代跑 Prism。'],
+        body: ['统计表与图在这里显示；插件「导出」把数据与图交给你（xlsx / Prism 数据表 / SVG），要改图可用顶部「进入 Prism 修改图」。'],
         targets: ['tour-analysis-result-body'],
         missingCallout: '这个结果标签页还没有内容。',
+      },
+      {
+        title: '结果工具栏',
+        body: ['结果页顶部一排 6 个按钮：图格式 / 坐标轴 / 两两比较 / CLD / 改图型 / 新建图；当前分析用不上时会置灰，并在下方提示原因。'],
+        targets: ['tour-analysis-result-toolbar'],
+        missingCallout: '先在分析页跑一次分析，或打开一条历史分析。',
+      },
+      {
+        title: '自动建图与应用',
+        body: ['勾选要自动生成的图（最多 4 种，按当前分析方法可用性置灰），点「应用」按当前数据重绘结果图。'],
+        targets: ['tour-analysis-result-auto'],
+        missingCallout: '先跑出一次带图的分析结果。',
+      },
+      {
+        title: '进入 Prism 修改图',
+        body: ['插件按钮「进入 Prism 修改图」按当前方法与参数生成 .prism（数据表 + 分析节点），另存后在 Prism 里打开继续改；方法不支持时按钮置灰并给出原因。'],
+        targets: ['tour-analysis-result-plugin'],
+        missingCallout: '先打开一条分析结果；这个按钮由分析插件渲染。',
       },
     ],
   },

@@ -16,6 +16,13 @@
   "session_id": ...}``；中断：``control_request subtype=interrupt``。
 - 输出归一化：assistant/user/stream_event/result → text_delta / thinking_delta /
   tool_started / tool_input / tool_completed / turn_completed / session_state / error。
+  b-1401：argv 带 ``--include-partial-messages`` 与 ``--tools``（含 AskUserQuestion）；
+  stream_event 增量标 ``ephemeral:true``（仅实时推送不落盘），块结束时补一条 ``final:true``
+  汇总（前端按替换/流式收敛）；随后完整 assistant 同类块按已流式索引去重。
+- steer（插话）前发 interrupt 可能让 CLI 吐出 ``result subtype=error_during_execution``；
+  窗口内消费该中间结果并保持 running（不 emit turn_completed/idle），手动 ``interrupt()``
+  单独标记并归一为 ``turn_completed{isError:false,status:'interrupted',interrupted:true}``。
+- normal result 后在后台线程按需取 ``get_context_usage`` 并 emit ``context``（失败不阻断）。
 - 进程清理：关 stdin → 等 3s → ``taskkill /T /F``（Windows）或 killpg（POSIX）。
 """
 
@@ -51,6 +58,27 @@ INIT_TIMEOUT_SECONDS = 60.0
 GRACEFUL_EXIT_SECONDS = 3.0
 CONTROL_TIMEOUT_SECONDS = 15.0
 COMPACT_TEXT_LIMIT = 4000
+# b-1401：显式内置工具清单（对齐 dashboard DAILY_TOOLS + TodoWrite/NotebookEdit/EnterPlanMode）。
+# --tools 是硬边界（MCP 工具不受它限制）；AskUserQuestion 必须在列才会注入问人 UI。
+CLAUDE_TOOLS: tuple[str, ...] = (
+    "Read",
+    "Grep",
+    "Glob",
+    "Bash",
+    "Agent",
+    "Skill",
+    "Write",
+    "Edit",
+    "WebFetch",
+    "WebSearch",
+    "ExitPlanMode",
+    "AskUserQuestion",
+    "TodoWrite",
+    "NotebookEdit",
+    "EnterPlanMode",
+)
+# steer/手动 interrupt 后的 CLI 中间 result 识别窗口（秒）
+STEER_INTERRUPT_WINDOW_SECONDS = 10.0
 
 
 def _is_number(value: Any) -> bool:
@@ -264,6 +292,9 @@ def build_argv(
         "stream-json",
         "--setting-sources",
         setting_sources,
+        "--include-partial-messages",
+        "--tools",
+        ",".join(CLAUDE_TOOLS),
     ]
     if include_print:
         argv.append("--print")
@@ -376,6 +407,9 @@ class ClaudeClient:
         self.available_output_styles: list[str] = []
         self._compact_metadata: Optional[dict[str, Any]] = None
         self._compact_output = ""
+        self._stream_blocks: dict[int, dict[str, Any]] = {}
+        self._steer_interrupt_at = 0.0
+        self._manual_interrupt_at = 0.0
 
     # ------------------------------------------------------------------ #
     # 生命周期
@@ -409,6 +443,9 @@ class ClaudeClient:
         self._exited_event.clear()
         self._closed = False
         self._stopping = False
+        self._stream_blocks = {}
+        self._steer_interrupt_at = 0.0
+        self._manual_interrupt_at = 0.0
         with self._lock:
             self._pending.clear()
             self._pending_control.clear()
@@ -572,6 +609,14 @@ class ClaudeClient:
                 thread.join(timeout=1.0)
         self._proc = None
         with self._lock:
+            for waiter in list(self._pending_control.values()):
+                try:
+                    waiter["error"] = "stopped"
+                    event = waiter.get("event")
+                    if isinstance(event, threading.Event):
+                        event.set()
+                except Exception:  # noqa: BLE001
+                    pass
             self._pending.clear()
             self._pending_control.clear()
         self.sink.emit({"type": "session_state", "state": "stopped", "provider": "claude", "sessionId": self.native_session_id or None})
@@ -949,8 +994,27 @@ class ClaudeClient:
         message = frame.get("message") if isinstance(frame.get("message"), dict) else {}
         content = message.get("content")
         if isinstance(content, list):
-            for block in content:
+            for index, block in enumerate(content):
+                block_type = str(block.get("type") or "") if isinstance(block, dict) else ""
+                if block_type in ("text", "thinking", "redacted_thinking"):
+                    entry = self._stream_blocks.get(index)
+                    if entry is not None:
+                        if entry.get("finalized") is not True:
+                            if block_type == "text":
+                                full_text = block.get("text")
+                                kind = "text"
+                            else:
+                                full_text = block.get("thinking")
+                                kind = "thinking"
+                            if isinstance(full_text, str) and full_text:
+                                self._finalize_stream_block(
+                                    {**entry, "type": kind, "text": full_text, "finalized": False}
+                                )
+                            else:
+                                self._finalize_stream_block(entry)
+                        continue
                 self._block_text(block)
+            self._stream_blocks = {}
         session_id = frame.get("session_id")
         if isinstance(session_id, str) and session_id:
             self.native_session_id = session_id
@@ -968,29 +1032,60 @@ class ClaudeClient:
         if isinstance(session_id, str) and session_id:
             self.native_session_id = session_id
 
+    def _stream_entry(self, index: int) -> dict[str, Any]:
+        entry = self._stream_blocks.get(index)
+        if entry is None:
+            entry = {
+                "type": "",
+                "text": "",
+                "tool_id": "",
+                "tool_name": "",
+                "finalized": False,
+            }
+            self._stream_blocks[index] = entry
+        return entry
+
+    def _finalize_stream_block(self, entry: dict[str, Any]) -> None:
+        """b-1401：stream_event 块结束补一条 final 汇总（非 ephemeral，可落盘/重连）。"""
+        if not isinstance(entry, dict) or entry.get("finalized") is True:
+            return
+        entry["finalized"] = True
+        block_type = str(entry.get("type") or "")
+        text = str(entry.get("text") or "")
+        if not text:
+            return
+        if block_type == "text":
+            self.sink.emit({"type": "text_delta", "text": text, "final": True})
+        elif block_type == "thinking":
+            self.sink.emit({"type": "thinking_delta", "text": text, "final": True})
+
     def _handle_stream_event(self, event: dict[str, Any]) -> None:
         event_type = str(event.get("type") or "")
-        if event_type == "content_block_delta":
-            delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
-            delta_type = str(delta.get("type") or "")
-            if delta_type == "text_delta" and isinstance(delta.get("text"), str):
-                self.sink.emit({"type": "text_delta", "text": delta["text"]})
-            elif delta_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
-                self.sink.emit({"type": "thinking_delta", "text": delta["thinking"]})
-            elif delta_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
-                self.sink.emit(
-                    {
-                        "type": "tool_input",
-                        "toolUseId": str(event.get("tool_use_id") or ""),
-                        "text": delta["partial_json"],
-                        "partial": True,
-                    }
-                )
-        elif event_type == "content_block_start":
+        if event_type == "message_start":
+            self._stream_blocks = {}
+            return
+        raw_index = event.get("index")
+        index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else 0
+        if event_type == "content_block_start":
             block = event.get("content_block") if isinstance(event.get("content_block"), dict) else {}
-            if block.get("type") == "tool_use":
+            block_type = str(block.get("type") or "")
+            entry = {
+                "type": block_type,
+                "text": "",
+                "tool_id": "",
+                "tool_name": "",
+                "finalized": False,
+            }
+            if block_type == "text":
+                entry["text"] = str(block.get("text") or "")
+            elif block_type in ("thinking", "redacted_thinking"):
+                entry["type"] = "thinking"
+                entry["text"] = str(block.get("thinking") or "")
+            elif block_type == "tool_use":
                 tool_id = str(block.get("id") or "")
                 name = str(block.get("name") or "")
+                entry["tool_id"] = tool_id
+                entry["tool_name"] = name
                 self.sink.emit(
                     {
                         "type": "tool_started",
@@ -1001,18 +1096,123 @@ class ClaudeClient:
                         "input": block.get("input") if isinstance(block.get("input"), dict) else {},
                     }
                 )
+            self._stream_blocks[index] = entry
+            return
+        if event_type == "content_block_delta":
+            delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
+            delta_type = str(delta.get("type") or "")
+            entry = self._stream_entry(index)
+            if delta_type == "text_delta":
+                text = delta.get("text")
+                if isinstance(text, str) and text:
+                    entry["type"] = "text"
+                    entry["text"] = str(entry.get("text") or "") + text
+                    self.sink.emit({"type": "text_delta", "text": text, "ephemeral": True})
+            elif delta_type == "thinking_delta":
+                text = delta.get("thinking")
+                if isinstance(text, str) and text:
+                    entry["type"] = "thinking"
+                    entry["text"] = str(entry.get("text") or "") + text
+                    self.sink.emit({"type": "thinking_delta", "text": text, "ephemeral": True})
+            elif delta_type == "input_json_delta":
+                partial = delta.get("partial_json")
+                if isinstance(partial, str) and partial:
+                    entry["type"] = "tool_use"
+                    entry["input_json"] = str(entry.get("input_json") or "") + partial
+                    tool_id = str(entry.get("tool_id") or event.get("tool_use_id") or "")
+                    if tool_id:
+                        self.sink.emit(
+                            {
+                                "type": "tool_input",
+                                "toolUseId": tool_id,
+                                "text": partial,
+                                "partial": True,
+                                "ephemeral": True,
+                            }
+                        )
+            return
+        if event_type == "content_block_stop":
+            entry = self._stream_blocks.get(index)
+            if entry is not None:
+                self._finalize_stream_block(entry)
+            return
+
+    def _emit_manual_interrupt_result(self, frame: dict[str, Any], duration_ms: Optional[float]) -> None:
+        """b-1401：手动 interrupt 所致 error_during_execution 归一为「已中断」而非出错。"""
+        turn_event: dict[str, Any] = {
+            "type": "turn_completed",
+            "provider": "claude",
+            "sessionId": self.native_session_id or None,
+            "subtype": str(frame.get("subtype") or "interrupted"),
+            "status": "interrupted",
+            "isError": False,
+            "interrupted": True,
+            "result": "",
+            "usage": frame.get("usage") if isinstance(frame.get("usage"), dict) else {},
+            "stopReason": frame.get("stop_reason") or frame.get("stopReason") or "",
+        }
+        if duration_ms is not None:
+            turn_event["durationMs"] = duration_ms
+        model_usage = frame.get("modelUsage")
+        if model_usage is None:
+            model_usage = frame.get("model_usage")
+        if isinstance(model_usage, dict):
+            turn_event["modelUsage"] = model_usage
+        total_cost = _first_number(frame.get("total_cost_usd"), frame.get("totalCostUsd"))
+        if total_cost is not None:
+            turn_event["totalCostUsd"] = total_cost
+        self.sink.emit(turn_event)
+        self.sink.emit(
+            {
+                "type": "session_state",
+                "state": "idle",
+                "provider": "claude",
+                "sessionId": self.native_session_id or None,
+            }
+        )
+
+    def _spawn_context_refresh(self) -> None:
+        """result 后后台线程取 context（不在 stdout 读线程同步 request_control 防死锁）。"""
+        if self._stopping or self._closed or not self.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._emit_context_after_turn,
+            daemon=True,
+            name="agent-panel-claude-context",
+        )
+        thread.start()
+
+    def _emit_context_after_turn(self) -> None:
+        try:
+            context = self.get_context_usage("summary")
+        except Exception:  # noqa: BLE001 - 上下文刷新失败不阻断回合
+            return
+        if self._stopping or self._closed or self._proc is None:
+            return
+        event = dict(context) if isinstance(context, dict) else {}
+        event["type"] = "context"
+        try:
+            self.sink.emit(event)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _handle_result(self, frame: dict[str, Any]) -> None:
         session_id = frame.get("session_id")
         if isinstance(session_id, str) and session_id:
             self.native_session_id = session_id
         self.status = "idle"
+        self._stream_blocks = {}
         is_error = bool(frame.get("is_error"))
+        subtype = str(frame.get("subtype") or "")
         local_command = str(frame.get("local_command") or frame.get("localCommand") or "")
         raw_result = frame.get("result")
         duration_ms = _first_number(frame.get("duration_ms"), frame.get("durationMs"))
+        now = time.monotonic()
+        compact_turn = local_command == "compact" or self._compact_metadata is not None
         # b-1269：/compact 回合在 result 处结算（compact_boundary / local_command_output 可能先到）
-        if local_command == "compact" or self._compact_metadata is not None:
+        if compact_turn:
+            self._steer_interrupt_at = 0.0
+            self._manual_interrupt_at = 0.0
             if is_error:
                 message = (
                     raw_result
@@ -1039,11 +1239,34 @@ class ClaudeClient:
         else:
             # 非 compact 回合的 local_command_output 不跨回合残留
             self._compact_output = ""
+            # b-1401 D：steer 前置 interrupt 引起、随后由新 user frame 继续的中间 result，
+            # 不结束回合（不 emit turn_completed / idle，保持 running），让队列不被提前排空。
+            if (
+                subtype == "error_during_execution"
+                and is_error
+                and self._steer_interrupt_at
+                and (now - self._steer_interrupt_at) <= STEER_INTERRUPT_WINDOW_SECONDS
+            ):
+                self._steer_interrupt_at = 0.0
+                self.status = "running"
+                return
+            manual_interrupted = (
+                bool(self._manual_interrupt_at)
+                and (now - self._manual_interrupt_at) <= STEER_INTERRUPT_WINDOW_SECONDS
+                and (is_error or subtype in ("error_during_execution", "interrupted"))
+            )
+            # 正常 result / 新发送都清陈旧标记
+            self._steer_interrupt_at = 0.0
+            self._manual_interrupt_at = 0.0
+            if manual_interrupted:
+                self._emit_manual_interrupt_result(frame, duration_ms)
+                self._spawn_context_refresh()
+                return
         turn_event: dict[str, Any] = {
             "type": "turn_completed",
             "provider": "claude",
             "sessionId": self.native_session_id or None,
-            "subtype": str(frame.get("subtype") or ""),
+            "subtype": subtype,
             "isError": is_error,
             "result": raw_result if not is_error else self.sink.redact(raw_result or "", limit=400),
             "usage": frame.get("usage") if isinstance(frame.get("usage"), dict) else {},
@@ -1070,6 +1293,8 @@ class ClaudeClient:
                 "sessionId": self.native_session_id or None,
             }
         )
+        if not compact_turn:
+            self._spawn_context_refresh()
 
     # ------------------------------------------------------------------ #
     # 交互 / 消息 / 中断
@@ -1130,11 +1355,16 @@ class ClaudeClient:
         if not isinstance(text, str) or not text.strip():
             raise ClientError("E_USAGE", "消息内容不能为空")
         content = attachment_payloads.claude_user_content(text, attachments)
+        self._manual_interrupt_at = 0.0
         if mode == "steer":
+            self._steer_interrupt_at = time.monotonic()
             try:
                 self._send_control_request("interrupt")
             except ClientError:
-                pass
+                self._steer_interrupt_at = 0.0
+        else:
+            self._steer_interrupt_at = 0.0
+        self._stream_blocks = {}
         frame = {
             "type": "user",
             "message": {"role": "user", "content": content},
@@ -1291,10 +1521,15 @@ class ClaudeClient:
         return {"accepted": True, **(result if isinstance(result, dict) else {})}
 
     def interrupt(self) -> bool:
-        """发送 interrupt 控制请求（等待短暂确认；超时不算失败）。"""
+        """发送 interrupt 控制请求（等待短暂确认；超时不算失败）。
+
+        b-1401：单独记录手动中断时间窗，后续 error_during_execution result 归一为
+        turn_completed{interrupted:true,status:'interrupted',isError:false}。
+        """
         request_id = self._next_request_id()
         event = threading.Event()
         waiter = {"event": event}
+        self._manual_interrupt_at = time.monotonic()
         with self._lock:
             self._pending_control[request_id] = waiter
         try:
@@ -1306,6 +1541,7 @@ class ClaudeClient:
                 }
             )
         except ClientError:
+            self._manual_interrupt_at = 0.0
             with self._lock:
                 self._pending_control.pop(request_id, None)
             return False

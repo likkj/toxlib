@@ -7113,14 +7113,14 @@
     "code": "acute.probit_ntested",
     "zh": "受试数",
     "definition": "每个剂量组的受试动物总数",
-    "help": "按列求和得到该组受试数",
+    "help": "按列求和得到该组受试数（同列多行相加；每档 1 行即可）",
     "unit": null
   },
   {
     "code": "acute.probit_ndead",
     "zh": "死亡数",
     "definition": "每个剂量组的死亡动物数",
-    "help": "按列求和得到该组死亡数",
+    "help": "按列求和得到该组死亡数（同列多行相加；每档 1 行即可）",
     "unit": null
   },
   {

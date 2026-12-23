@@ -161,8 +161,11 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
 后端键 `probit`：对 dose 取对数后拟合二项 probit，输出 `lcx`（35 档）+ `lc50` +
 拟合系数 / 优度，CI 用 Fieller。
 
-- **GUI 入口**：急性视图「LC50分析」或记录树「LC50结果录入」→ 两块宽表
-  （受试数表 + 死亡数表），可挂一篇同实验记录（`refs.records`）。
+- **GUI 入口**：记录表单「记录类型 = LC50」→ 两块宽表（受试数表 + 死亡数表），
+  保存生成 `kind=lc50` 记录后自动跑 probit 并打开结果标签页；也可在急性视图
+  「LC50分析」选已存记录跑 probit。宽表按列求和后每剂量只存两行（`replicate=1`），
+  逐重复原始计数另建 `kind=general` 记录并用 `refs.records` 关联（见
+  `references/records.md` 的「LC50 记录录入」）。
 - **CLI 入口**：`toxlib analysis crosscheck-probit`——给含 `dose,ntested,ndead`
   三列的 CSV，同时跑 Python 主实现与 R(drc) 并互校：
 

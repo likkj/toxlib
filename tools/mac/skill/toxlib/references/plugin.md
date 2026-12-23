@@ -68,7 +68,13 @@ toxlib plugin action ui-inspector.screenshot --value '{"op":"screenshot","out":"
   - **drafts 范围**：`drafts` 含 `project`（项目信息表单）/ `design`（设计页）/ `analysis`（分析方法与参数）/
     `board`（板编辑器输入：`#group-name` 组别前缀、`#group-bio`、`#group-tech`、复制别名
     `#copy-alias-input`、逐位统一编辑 `.segment-input`（`index`/`value`/`readOnly`）；仅在板视图激活或相关
-    弹层打开时出现）。记录表单草稿在 `state.records.draft`（`formOpen` 为真时有值）。不采集无关大字段。
+    弹层打开时出现）。记录表单草稿在 `state.records.draft`（`formOpen` 为真时有值；含 `editingId` /
+    `kind` / 日期与文本字段、`rows` / `tables`、`photos`（完整 `{name, path, sha256}`）、`variables` /
+    `formulas` / `rnaRows`，以及 `lc50` 的 `logBase` / `level` / 系列名与宽表 `model`（`columns`/`rows`））。
+    不采集无关大字段。
+  - **写前必查草稿（b-1403）**：动手写记录 / 设计 / 板前先 `toxlib ui state --json` 看
+    `formOpen` / `editingId` / `draft`（以及各视图 `drafts.*`）。用户可能正在编辑表单——先按草稿里已有的
+    内容继续，别把它当空白另建一条。草稿**只读**：`ui state` 没有写回 GUI 表单的 apply 通道。
 - `ui screenshot`：显式触发截图；`--out` **必填**且父目录必须已存在（不自动创建，缺报
   `E_OUTPUT_DIR_NOT_FOUND`）；`--method auto|window|render`；`--window <id|标题串>`（`--method window`：
   可传 `ui state` 的 `window_id` 或含 `toxlib` 的标题串；省略按 toxlib 窗口匹配）；`--url URL`

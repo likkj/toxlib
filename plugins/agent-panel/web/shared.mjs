@@ -1522,12 +1522,15 @@ export function questionKey(question, index) {
 /**
  * 把问答表单值整理为 answers 对象。
  * values: { [index]: { selected: string[], custom: string } }
- * 单选 → 字符串（自定义文本优先）；多选 → 字符串数组。
+ * 单选 → 字符串（自定义文本优先）；多选 → 默认字符串数组；
+ * b-1401 E：Claude 对齐 dashboard 契约，多选按 ", " 连接为字符串（自定义追加在最后），
+ * Codex/dsh 等仍保持数组形态。
  * Claude 原样写入 updatedInput.answers；Codex 接受 {qid: "A"|["A","B"]}；
  * dsh 按选项标签匹配 selected，其余作为 custom。
  */
-export function buildQuestionAnswers(questions, values) {
+export function buildQuestionAnswers(questions, values, provider = '') {
   const answers = {};
+  const isClaude = String(provider || '') === 'claude';
   (Array.isArray(questions) ? questions : []).forEach((question, index) => {
     const raw = values && values[index] ? values[index] : {};
     const selectedRaw = raw.selected;
@@ -1537,7 +1540,12 @@ export function buildQuestionAnswers(questions, values) {
     const custom = String(raw.custom == null ? '' : raw.custom).trim();
     const key = questionKey(question, index);
     if (question && question.multiSelect) {
-      answers[key] = custom ? [...selected, custom] : selected;
+      if (isClaude) {
+        const parts = custom ? [...selected, custom] : selected.slice();
+        answers[key] = parts.join(', ');
+      } else {
+        answers[key] = custom ? [...selected, custom] : selected;
+      }
     } else {
       answers[key] = custom || (selected[0] || '');
     }

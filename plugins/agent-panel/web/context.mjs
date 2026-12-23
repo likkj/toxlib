@@ -15,9 +15,11 @@ export const LINKED_CONTEXT_MAX_WELLS = 96;
 export const LINKED_CONTEXT_MAX_WELL_LEN = 32;
 export const LINKED_CONTEXT_MAX_ANALYSIS_ITEMS = 64;
 export const LINKED_CONTEXT_MAX_ANALYSIS_ITEM_LEN = 128;
+export const LINKED_CONTEXT_MAX_PHOTOS = 16;
+export const LINKED_CONTEXT_MAX_ASSETS = 32;
 
 const TAB_KEYS = ['id', 'title', 'view', 'key', 'exp', 'plate', 'recordKind', 'analysisId'];
-const TOP_KEYS = ['project', 'view', 'tab', 'exp', 'plate', 'selection', 'analysis', 'records'];
+const TOP_KEYS = ['project', 'view', 'tab', 'exp', 'plate', 'selection', 'analysis', 'records', 'assets'];
 const BASE_TAB_KEYS = ['id', 'title', 'view', 'key'];
 
 /** b-1303：严格按当前视图白名单派生 linkedContext（禁止全局 snapshot.exp/plate 回退泄漏）。 */
@@ -98,6 +100,18 @@ function cleanStringList(value, maxItems, maxItemLen) {
   return { items, truncated };
 }
 
+function cleanPathList(value, maxItems) {
+  if (!Array.isArray(value)) return { items: [], truncated: false };
+  const paths = [];
+  value.forEach((entry) => {
+    if (typeof entry === 'string') paths.push(entry);
+    else if (entry && typeof entry === 'object' && typeof entry.path === 'string') paths.push(entry.path);
+  });
+  const parsed = cleanStringList(paths, maxItems, LINKED_CONTEXT_MAX_STRING);
+  if (paths.length > maxItems) parsed.truncated = true;
+  return parsed;
+}
+
 function utf8Bytes(text) {
   const str = String(text == null ? '' : text);
   if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
@@ -149,6 +163,13 @@ function shrinkTexts(ctx, limit) {
       }
     });
   });
+  if (Array.isArray(ctx.assets)) {
+    ctx.assets = ctx.assets.map((item) => (
+      typeof item === 'string' && Array.from(item).length > limit
+        ? Array.from(item).slice(0, limit).join('')
+        : item
+    ));
+  }
 }
 
 function trimToByteLimit(ctx) {
@@ -167,6 +188,13 @@ function trimToByteLimit(ctx) {
       analysis.activeTableSelection = analysis.activeTableSelection.slice(0, cap);
       analysis.truncated = true;
     }
+    if (ctx.records && Array.isArray(ctx.records.photos) && ctx.records.photos.length > cap) {
+      ctx.records.photos = ctx.records.photos.slice(0, cap);
+      ctx.records.truncated = true;
+    }
+    if (Array.isArray(ctx.assets) && ctx.assets.length > cap) {
+      ctx.assets = ctx.assets.slice(0, cap);
+    }
   }
   if (compactSize(ctx) > LINKED_CONTEXT_MAX_BYTES && ctx.selection && ctx.selection.wells) {
     delete ctx.selection.wells;
@@ -181,7 +209,7 @@ function trimToByteLimit(ctx) {
     if (compactSize(ctx) <= LINKED_CONTEXT_MAX_BYTES) return ctx;
     shrinkTexts(ctx, textLimits[i]);
   }
-  const dropOrder = ['records', 'analysis', 'selection', 'tab', 'plate', 'exp', 'view'];
+  const dropOrder = ['assets', 'records', 'analysis', 'selection', 'tab', 'plate', 'exp', 'view'];
   for (let i = 0; i < dropOrder.length; i += 1) {
     if (compactSize(ctx) <= LINKED_CONTEXT_MAX_BYTES) return ctx;
     delete ctx[dropOrder[i]];
@@ -255,8 +283,20 @@ export function clampLinkedContext(raw) {
     if (Object.keys(analysis).length) out.analysis = analysis;
   }
   if (raw.records && typeof raw.records === 'object' && !Array.isArray(raw.records)) {
+    const records = {};
     const detailId = cleanText(raw.records.detailId);
-    if (detailId) out.records = { detailId };
+    if (detailId) records.detailId = detailId;
+    if (Array.isArray(raw.records.photos)) {
+      const parsed = cleanStringList(raw.records.photos, LINKED_CONTEXT_MAX_PHOTOS, LINKED_CONTEXT_MAX_STRING);
+      if (parsed.items.length) records.photos = parsed.items;
+      if (parsed.truncated) records.truncated = true;
+    }
+    if (raw.records.truncated === true) records.truncated = true;
+    if (Object.keys(records).length) out.records = records;
+  }
+  if (Array.isArray(raw.assets)) {
+    const parsed = cleanStringList(raw.assets, LINKED_CONTEXT_MAX_ASSETS, LINKED_CONTEXT_MAX_STRING);
+    if (parsed.items.length) out.assets = parsed.items;
   }
   const ordered = { schemaVersion: LINKED_CONTEXT_SCHEMA_VERSION };
   TOP_KEYS.forEach((key) => {
@@ -339,8 +379,36 @@ export function deriveLinkedContext(snapshot) {
   }
   const records = policy.records ? snapshot.records : null;
   if (records && typeof records === 'object' && !Array.isArray(records)) {
+    const rec = {};
     const detailId = cleanText(records.detailId);
-    if (detailId) raw.records = { detailId };
+    if (detailId) rec.detailId = detailId;
+    let photoSource = null;
+    /* b-1405（C3）：真实 records provider 有当前记录/表单照片时优先；空数组回落到 draft.photos。 */
+    if (Array.isArray(records.photos) && records.photos.length) photoSource = records.photos;
+    else if (records.draft && typeof records.draft === 'object' && Array.isArray(records.draft.photos)) {
+      photoSource = records.draft.photos;
+    }
+    if (photoSource) {
+      const parsed = cleanPathList(photoSource, LINKED_CONTEXT_MAX_PHOTOS);
+      if (parsed.items.length) rec.photos = parsed.items;
+      if (parsed.truncated) rec.truncated = true;
+    }
+    if (records.truncated === true) rec.truncated = true;
+    if (Object.keys(rec).length) raw.records = rec;
+  }
+  if (policy.records) {
+    /* b-1405（C3）：真实 shell provider 在快照顶层暴露 study.assets 路径。 */
+    let assetsSource = null;
+    if (Array.isArray(snapshot.assets)) assetsSource = snapshot.assets;
+    else if (snapshot.study && typeof snapshot.study === 'object' && Array.isArray(snapshot.study.assets)) {
+      assetsSource = snapshot.study.assets;
+    } else if (records && typeof records === 'object' && Array.isArray(records.assets)) {
+      assetsSource = records.assets;
+    }
+    if (assetsSource) {
+      const parsed = cleanPathList(assetsSource, LINKED_CONTEXT_MAX_ASSETS);
+      if (parsed.items.length) raw.assets = parsed.items;
+    }
   }
   return clampLinkedContext(raw);
 }
@@ -383,6 +451,10 @@ export function linkedContextSummary(ctx) {
     if (bits.length) parts.push(bits.join(' '));
   }
   if (ctx.records && ctx.records.detailId) parts.push(`记录 ${ctx.records.detailId}`);
+  if (ctx.records && Array.isArray(ctx.records.photos) && ctx.records.photos.length) {
+    parts.push(`照片 ${ctx.records.photos.length} 张`);
+  }
+  if (Array.isArray(ctx.assets) && ctx.assets.length) parts.push(`素材 ${ctx.assets.length} 项`);
   return parts.join(' · ');
 }
 

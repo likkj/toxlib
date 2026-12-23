@@ -192,9 +192,11 @@ LINKED_CONTEXT_MAX_WELLS = 96
 LINKED_CONTEXT_MAX_WELL_LEN = 32
 LINKED_CONTEXT_MAX_ANALYSIS_ITEMS = 64
 LINKED_CONTEXT_MAX_ANALYSIS_ITEM_LEN = 128
+LINKED_CONTEXT_MAX_PHOTOS = 16
+LINKED_CONTEXT_MAX_ASSETS = 32
 _LINKED_CONTEXT_TOP_KEYS = (
     "schemaVersion", "project", "view", "tab", "exp", "plate",
-    "selection", "analysis", "records",
+    "selection", "analysis", "records", "assets",
 )
 _LINKED_CONTEXT_TAB_KEYS = (
     "id", "title", "view", "key", "exp", "plate", "recordKind", "analysisId",
@@ -812,6 +814,23 @@ class SessionRuntime:
         event["sessionId"] = self.id
         event["ts"] = ts
         message = {"sessionId": self.id, "type": event_type, "ts": ts, "event": event}
+        # b-1401 G：流式增量（text/thinking partial）标 ephemeral：只实时 SSE 广播，
+        # 不占 seq / 内存 history（snapshot recent 30）/ 磁盘 history（2000/2MB）。
+        if event.get("ephemeral") is True:
+            with self._emit_lock:
+                self.last_activity_ms = ts
+                subscribers = list(self.subscribers)
+            for sub in subscribers:
+                try:
+                    if sub.full():
+                        try:
+                            sub.get_nowait()
+                        except queue.Empty:
+                            pass
+                    sub.put_nowait(message)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
         with self._emit_lock:
             seq = self._next_seq
             self._next_seq = seq + 1
@@ -1688,7 +1707,28 @@ def _lc_records(raw: Any) -> Optional[dict[str, Any]]:
         text = _lc_text(raw["detailId"])
         if text is not None:
             out["detailId"] = text
+    if "photos" in raw and raw["photos"] is not None:
+        photos, truncated = _lc_str_list(
+            raw["photos"], max_items=LINKED_CONTEXT_MAX_PHOTOS,
+            max_item_len=LINKED_CONTEXT_MAX_STRING,
+        )
+        if photos:
+            out["photos"] = photos
+        if truncated:
+            out["truncated"] = True
+    if "truncated" in raw and raw["truncated"] is not None:
+        if _lc_bool(raw["truncated"]):
+            out["truncated"] = True
     return out or None
+
+
+def _lc_assets(raw: Any) -> Optional[list[str]]:
+    if not isinstance(raw, list):
+        raise _lc_invalid("assets 必须是列表")
+    assets, _truncated = _lc_str_list(
+        raw, max_items=LINKED_CONTEXT_MAX_ASSETS, max_item_len=LINKED_CONTEXT_MAX_STRING,
+    )
+    return assets or None
 
 
 def _linked_context_bytes(ctx: dict[str, Any]) -> int:
@@ -1716,6 +1756,12 @@ def _lc_shrink_texts(ctx: dict[str, Any], limit: int) -> None:
                         new_items.append(item[:limit])
                 if new_items:
                     block[key] = new_items
+    assets = ctx.get("assets")
+    if isinstance(assets, list):
+        ctx["assets"] = [
+            item[:limit] if isinstance(item, str) and len(item) > limit else item
+            for item in assets
+        ]
 
 
 def _trim_linked_context(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1738,6 +1784,13 @@ def _trim_linked_context(ctx: dict[str, Any]) -> dict[str, Any]:
         ):
             an["activeTableSelection"] = an["activeTableSelection"][:cap]
             an["truncated"] = True
+        rec = ctx.get("records")
+        if isinstance(rec, dict) and isinstance(rec.get("photos"), list) and len(rec["photos"]) > cap:
+            rec["photos"] = rec["photos"][:cap]
+            rec["truncated"] = True
+        assets = ctx.get("assets")
+        if isinstance(assets, list) and len(assets) > cap:
+            ctx["assets"] = assets[:cap]
     # 2) 去掉列表本身（保留 truncated 标记）
     if _linked_context_bytes(ctx) > LINKED_CONTEXT_MAX_BYTES:
         sel = ctx.get("selection")
@@ -1755,7 +1808,7 @@ def _trim_linked_context(ctx: dict[str, Any]) -> dict[str, Any]:
             return ctx
         _lc_shrink_texts(ctx, limit)
     # 4) 仍超限：按从低优先级到必需字段丢弃（保持固定键顺序靠重建）
-    for key in ("records", "analysis", "selection", "tab", "plate", "exp", "view"):
+    for key in ("assets", "records", "analysis", "selection", "tab", "plate", "exp", "view"):
         if _linked_context_bytes(ctx) <= LINKED_CONTEXT_MAX_BYTES:
             return ctx
         ctx.pop(key, None)
@@ -1799,6 +1852,10 @@ def normalize_linked_context(raw: Any) -> Optional[dict[str, Any]]:
         records = _lc_records(raw["records"])
         if records is not None:
             ctx["records"] = records
+    if "assets" in raw and raw["assets"] is not None:
+        assets = _lc_assets(raw["assets"])
+        if assets is not None:
+            ctx["assets"] = assets
     # 固定键顺序重建（丢弃未知键，删除空节点）
     ordered: dict[str, Any] = {"schemaVersion": 1}
     for key in _LINKED_CONTEXT_TOP_KEYS:
@@ -2558,6 +2615,26 @@ def stop_session(session_id: Any) -> dict[str, Any]:
         return {"stopped": True, "sessionId": sid, "session": copy.deepcopy(record)}
     removed = runtime.cancel_pending(reason="stopped")
     queued_messages = [_pending_item_payload(item) for item in removed]
+    # b-1401 E：停止会话时结算待回答 Ask 卡片（前端置灰/历史卡留流内），先于 session_state stopped
+    pending_questions = [
+        entry for entry in list(runtime.pending_interactions.values())
+        if isinstance(entry, dict) and entry.get("type") == "question_request"
+    ]
+    for entry in pending_questions:
+        try:
+            runtime.emit(
+                {
+                    "type": "question_resolved",
+                    "interactionId": str(entry.get("interactionId") or ""),
+                    "provider": str(entry.get("provider") or runtime.record.get("provider") or ""),
+                    "toolName": str(entry.get("toolName") or entry.get("name") or ""),
+                    "answers": {},
+                    "decision": "cancel",
+                    "reason": "stopped",
+                }
+            )
+        except Exception:  # noqa: BLE001 - 单条结算失败不阻断停止
+            pass
     try:
         runtime.client.stop()
     except Exception:  # noqa: BLE001 - 清理失败仍要落状态
