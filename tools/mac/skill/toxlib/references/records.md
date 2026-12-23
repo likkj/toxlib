@@ -59,51 +59,68 @@ toxlib record add --project P --exp EXP-1 --kind general --date 2026-12-06 \
 
 ### LC50 记录录入（kind=lc50）
 
-`kind=lc50` 存的是**按剂量合计**的 7 列长表（表头仍是
+`kind=lc50` 存的是**逐重复**的 7 列长表（表头仍是
 `group,series,value,unit,replicate,sample,note`）：
 
-- `group` = 剂量**数值**（不是设计组 id）；`unit` = 剂量单位；`replicate` 固定 `1`；
-  `sample` / `note` 留空。
-- **每个剂量档两行**：一行 `series=<受试数名>`、`value=` 该档合计受试数；一行
-  `series=<死亡数名>`、`value=` 该档合计死亡数。默认系列名就是 `受试数` / `死亡数`
-  （GUI 面板里可改，长表 `series` 跟它一致）。
+- `group` = 剂量**数值**（不是设计组 id）；`unit` = 剂量单位；`sample` / `note` 留空。
+- 宽表第 r 行（0 起）对应 `replicate = String(r+1)`（`'1'`..`'n'`）：同一剂量、同一重复
+  出两行——一行 `series=<受试数名>`、`value=` 该重复受试数；一行 `series=<死亡数名>`、
+  `value=` 该重复死亡数。默认系列名就是 `受试数` / `死亡数`（GUI 面板里可改，长表
+  `series` 跟它一致）。
+- 两侧都空的 `(行, 剂量)` 不落行；**只填一侧**（如只填受试数、死亡空）时仍出两行，
+  空白侧 `value` 为 `null`（**不按 0 补**）——分析入口对每个 `(dose, replicate)` 校验受试数 /
+  死亡数成对出现（缺行或缺值都算缺侧），缺一侧会报错（错误信息带剂量与重复号）。
+- 旧记录（每剂量两行、`replicate=1` 或缺失）按 `'1'` 归并；分析时与逐重复记录一样按
+  剂量聚合（同 dose 的受试数 / 死亡数分别累加），LC50 / CI / GOF 与旧聚合口径一致。
+- **跨版本前向不兼容（先升级）**：逐重复（`replicate` 为 `'1'`..`'n'`）的 LC50 记录由
+  **支持逐重复的新版 toxlib** 写入。不支持逐重复的旧客户端打开这类记录会丢重复（旧
+  `wideTableFromRows` 回填只认前序重复，编辑保存会丢行）或分析报错（旧
+  `triplets_from_long_rows` 遇同剂量多行报「出现多次」）。Windows / Mac 共用同一项目、
+  两端版本不一致时，先升级到支持逐重复的版本再打开。
 - **剂量 0 的对照不进 LC50 记录**（空白对照 BC / 溶剂对照 VC 无法取 log）：它们另记
   `kind=general`（或用 `--notes` 说明）；probit 只吃正剂量。
 - 顶层可选 `lc50` 对象 `{log_base, level}`：`log_base` 是大于 1 的数或 `e`（自然对数），
-  `level` 在 (0, 1) 之间。GUI LC50 表单新建默认 **10 / 0.5**，改后随记录保存并在编辑时
-  回填；GUI 保存后会顺手跑 probit 并打开结果标签页。**CLI `record add --kind lc50` 本批
-  没有 `lc50` 参数**：CLI 写出的 lc50 记录不带顶层 `lc50`，读侧回落 10 / 0.5；要用
-  非默认对数底 / LC 水平，走 GUI 表单（或在后续支持该参数后再用 CLI）。
+  `level` 在 (0, 1) 之间（`0.1`=LC10、`0.5`=LC50、`0.9`=LC90）。GUI LC50 表单新建默认
+  **10 / 0.5**，改后随记录保存并在编辑时回填；GUI 保存后会顺手跑 probit 并打开结果标签页。
+- **CLI 旗标（092249）**：`record add` 与 `record revise` 都有 `--log-base` / `--level` /
+  `--lc50`：
+  - 仅 `--kind lc50` 可用；给其他 kind 报 `E_USAGE`；
+  - `--log-base` 取 `10`（默认）/ `e`（也接受 `ln` / `natural`）/ 大于 1 的数；
+    `--level` 必须在 (0, 1) 内；非法值报 `E_USAGE`；
+  - `--lc50` 接受整个对象的内联 JSON 或 JSON 文件，与 `--log-base` / `--level` 互斥
+    （坏 JSON 报 `E_SCHEMA_INVALID`，结构 / 取值非法报 `E_USAGE`）；缺字段按默认 10 / 0.5 补齐；
+  - 不给旗标：`add` 不写顶层 `lc50`（读侧回落 10 / 0.5），`revise` 沿用旧 `lc50`；
+    `revise` 只给 `--log-base` / `--level` 时以旧 `lc50` 为底、显式旗标覆盖；`--lc50` 整体替换；
+  - `--dry-run` 也校验但不落盘；CLI 只写记录、**不自动跑分析**。
 - `--timepoint` 只收**非负整数天**，可省略（不写就是 `null`）。仓库没有给「急性 24h」
   单独定义枚举：想标 24h 填 `1`（天）或省略，按项目习惯统一即可；probit / LC50 分析不读
   `timepoint`，也不会按它筛记录。
-- 逐重复原始计数（每重复受试数 / 死亡数）**不保留**：GUI 两块宽表按列求和（同列多行
-  相加）后只写每剂量两行、`replicate=1`。要留逐重复明细，先建 `kind=general` 原始记录，
-  再用 `--record-ref` 把 LC50 记录关联过去：
 
 ```bash
-# ① 原始逐重复计数（general 记录，保留每重复明细）
-toxlib record add --project P --exp EXP-1 --kind general --date 2026-12-06 \
-  --summary "LC50 原始逐重复计数" --data raw.csv --json
-
-# ② 按剂量合计的 LC50 记录（7 列长表：每个正剂量档两行）
+# 逐重复 LC50 记录（每剂量 × 每重复两行，replicate=1..n；旧聚合记录仍兼容）
 cat > lc50.csv <<'CSV'
 group,series,value,unit,replicate,sample,note
-0.1,受试数,30,mg/l,1,,
-0.1,死亡数,2,mg/l,1,,
-1,受试数,30,mg/l,1,,
-1,死亡数,8,mg/l,1,,
-10,受试数,30,mg/l,1,,
-10,死亡数,27,mg/l,1,,
+0.1,受试数,15,mg/l,1,,
+0.1,死亡数,1,mg/l,1,,
+0.1,受试数,15,mg/l,2,,
+0.1,死亡数,1,mg/l,2,,
+1,受试数,15,mg/l,1,,
+1,死亡数,4,mg/l,1,,
+1,受试数,15,mg/l,2,,
+1,死亡数,4,mg/l,2,,
+10,受试数,15,mg/l,1,,
+10,死亡数,14,mg/l,1,,
+10,受试数,15,mg/l,2,,
+10,死亡数,13,mg/l,2,,
 CSV
 toxlib record add --project P --exp EXP-1 --kind lc50 --date 2026-12-06 \
-  --summary "急性 LC50" --data lc50.csv --record-ref REC-RAW --dry-run
-toxlib record add --project P --exp EXP-1 --kind lc50 --date 2026-12-06 \
-  --summary "急性 LC50" --data lc50.csv --record-ref REC-RAW --json
+  --summary "急性 LC50" --data lc50.csv --log-base e --level 0.1 --json
+toxlib record revise --project P REC-1 --level 0.9 --json
 ```
 
 CLI 只写记录、不自动跑分析；要出 LC50 用 `toxlib analysis crosscheck-probit`
-（见 `references/analysis.md`），或把记录带回 GUI LC50 表单查看。
+（见 `references/analysis.md`），或把记录带回 GUI LC50 表单查看。只填一侧（受试数 /
+死亡数缺一行）的长表会在分析入口被成对校验拦下（不按 0 补）。
 
 ### 查 / 导 / 修订
 

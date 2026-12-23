@@ -6,9 +6,10 @@
  *
  * 为什么走长表：GUI 的 ``/api/analysis/run`` 会把 rows 经 ``build_stats_input``
  * 规范成 7 列长表，三元组行只能走直接 run_analysis / CLI（b-745 实测）。所以
- * 两块宽表要**按列求和聚合**后展开成「每个剂量档 两行（受试数 / 死亡数）」的长表，
- * 再带 params 调 run_analysis。后端 ``triplets_from_long_rows`` 要求每个剂量档在
- * 两个 series 各出现一次，聚合后天然满足。
+ * 两块宽表按「行 = 重复（replicate=1..n）」**逐重复**展开成「每个 (剂量, 重复)
+ * 受试数 / 死亡数两行」的 7 列长表，再带 params 调 run_analysis（092252）。后端
+ * ``triplets_from_long_rows`` 校验每个 (dose, replicate) 两侧 series 成对出现，
+ * 再按剂量求和成三元组（旧记录 replicate 缺失或 `'1'` 归为 `'1'`，结果不变）。
  *
  * 剂量放哪一列：默认 ``dose_column='group'``（group 放剂量数值本身）。理由：
  * ``_probit_triplets`` 默认从 group 取 dose，且分析页 XY 表也把 X（剂量）放 group，
@@ -35,7 +36,7 @@ export function positiveDoseGroups(groups) {
 
 /**
  * b-1403（092250）：LC50 两块宽表默认行数。设计里有 ``replicates.biological`` (>0)
- * 时取它；否则默认 **1 行**（每列按列求和，1 行即可；加行按钮供分重复填）。
+ * 时取它；否则默认 **1 行**（每行一个重复，1 行时整列按合计填；加行按钮供分重复填）。
  */
 export function defaultLc50RowCount(biological) {
   const bio = Number(biological);
@@ -45,7 +46,7 @@ export function defaultLc50RowCount(biological) {
 
 /**
  * 按设计组造默认宽表：列 = 正数剂量组；行数由调用方给（默认 1，见 defaultLc50RowCount）。
- * 单元格一律留空，UI 用「按列求和预览」消除歧义（每个剂量组的总受试数 / 总死亡数）。
+ * 单元格一律留空，UI 用「按列求和预览」显示合计（每个剂量组的总受试数 / 总死亡数）。
  */
 export function defaultWideTable(groups, options = {}) {
   const columns = positiveDoseGroups(groups);
@@ -125,13 +126,13 @@ export function collectWideTable(wide) {
   });
 }
 
-function makeLongRow({ doseColumn, dose, groupLabel, series, value, unit }) {
+function makeLongRow({ doseColumn, dose, groupLabel, series, value, unit, replicate }) {
   const row = {
     group: '',
     series,
     value,
     unit: unit || '',
-    replicate: '1',
+    replicate: replicate === null || replicate === undefined ? '1' : String(replicate),
     sample: '',
     note: '',
   };
@@ -145,53 +146,86 @@ function makeLongRow({ doseColumn, dose, groupLabel, series, value, unit }) {
 }
 
 /**
- * 两块宽表 → 7 列长表。每列先按列求和（受试数 / 死亡数），再为每个剂量档出两行：
- * series=受试数名 → value=合计受试数；series=死亡数名 → value=合计死亡数。
- * 两个 series 都填的剂量档才出；只有一处填的也出（另一处按 0 计，交由校验兜底）。
- * 完全空白的列跳过（该设计组不做）。
+ * 两块宽表 → 7 列长表（092252 逐重复落盘）。宽表第 r 行（0 起）对应
+ * ``replicate=String(r+1)``：该行在某个剂量列只要有一侧非空，就出两行（先受试数
+ * 后死亡数），空白侧写 ``null``（**不按 0 补**）；两侧都空则该 (行, 剂量) 不出行。
+ * 分析入口 ``triplets_from_long_rows`` 对 (dose, replicate) 两侧 series 成对校验，
+ * 缺行或缺值都算缺侧并报错。输出顺序：剂量列优先、列内按行序升序、每行先受试数
+ * 后死亡数；单行宽表时与旧输出一致（replicate='1'）。
  */
 export function expandToLongRows(wide, options = {}) {
   const ntestedSeries = options.ntestedSeries || term(DEFAULT_NTESTED_SERIES);
   const ndeadSeries = options.ndeadSeries || term(DEFAULT_NDEAD_SERIES);
   const doseColumn = options.doseColumn || DEFAULT_DOSE_COLUMN;
+  const model = wide || { columns: [], rows: [] };
+  const columns = model.columns || [];
+  const rows = model.rows || [];
   const out = [];
-  collectWideTable(wide).forEach((cell) => {
-    if (cell.testedFilled === 0 && cell.deadFilled === 0) return;
-    out.push(makeLongRow({
-      doseColumn,
-      dose: cell.dose,
-      groupLabel: cell.label,
-      series: ntestedSeries,
-      value: cell.ntested,
-      unit: cell.unit,
-    }));
-    out.push(makeLongRow({
-      doseColumn,
-      dose: cell.dose,
-      groupLabel: cell.label,
-      series: ndeadSeries,
-      value: cell.ndead,
-      unit: cell.unit,
-    }));
+  columns.forEach((column, colIndex) => {
+    const dose = column && column.dose;
+    const unit = (column && column.unit) || '';
+    const groupLabel = (column && column.label) || '';
+    rows.forEach((row, rowIndex) => {
+      const testedText = cellText(row && row.ntested && row.ntested[colIndex]);
+      const deadText = cellText(row && row.ndead && row.ndead[colIndex]);
+      if (testedText === '' && deadText === '') return;
+      const replicate = String(rowIndex + 1);
+      out.push(makeLongRow({
+        doseColumn,
+        dose,
+        groupLabel,
+        series: ntestedSeries,
+        value: testedText === '' ? null : Number(testedText),
+        unit,
+        replicate,
+      }));
+      out.push(makeLongRow({
+        doseColumn,
+        dose,
+        groupLabel,
+        series: ndeadSeries,
+        value: deadText === '' ? null : Number(deadText),
+        unit,
+        replicate,
+      }));
+    });
   });
   return out;
 }
 
+/** replicate 比较：数值优先（'1','2','10'），非数值回退 localeCompare。 */
+function compareReplicateKeys(left, right) {
+  const a = Number(left);
+  const b = Number(right);
+  if (Number.isFinite(a) && Number.isFinite(b)) return a - b;
+  return String(left).localeCompare(String(right));
+}
+
+function replicateKeyOf(row) {
+  const text = cellText(row && row.replicate);
+  return text === '' ? '1' : text;
+}
+
 /**
- * 从已落盘的长表还原两块宽表（b-1109：编辑 kind=lc50 记录时回填）。
- * 按 group（剂量）升序聚合成一行；前两个 series 名依次视作受试数 / 死亡数
- * （与 expandToLongRows 的输出顺序一致）。没有可用行时返回空模型。
+ * 从已落盘的长表还原两块宽表（b-1109：编辑 kind=lc50 记录时回填；092252 逐重复）。
+ * 按 replicate 分组还原多行（数值优先排序）；同 (replicate, dose, series) 的
+ * 多行按数值累加，与分析的按剂量聚合口径一致。replicate 为空 / 旧记录恒 `'1'`
+ * 归为 `'1'` → 仍还原为 1 行。前两个 series 名依次视作受试数 / 死亡数（与
+ * expandToLongRows 的输出顺序一致）。没有可用行时返回空模型。
  */
 export function wideTableFromRows(rows, options = {}) {
   const list = Array.isArray(rows) ? rows : [];
   const seriesOrder = [];
-  const byDose = new Map();
+  const buckets = new Map();
   list.forEach((row) => {
     if (!row) return;
     const dose = Number(row.group);
     if (!Number.isFinite(dose) || dose <= 0) return;
     const series = row.series === null || row.series === undefined ? '' : String(row.series);
     if (!seriesOrder.includes(series)) seriesOrder.push(series);
+    const key = replicateKeyOf(row);
+    if (!buckets.has(key)) buckets.set(key, new Map());
+    const byDose = buckets.get(key);
     if (!byDose.has(dose)) {
       byDose.set(dose, {
         dose,
@@ -202,24 +236,40 @@ export function wideTableFromRows(rows, options = {}) {
     }
     const cell = byDose.get(dose);
     if (!cell.unit && row.unit) cell.unit = row.unit;
-    cell.values.set(series, row.value);
+    if (row.value === null || row.value === undefined || cellText(row.value) === '') return;
+    const numeric = Number(row.value);
+    if (Number.isFinite(numeric)) {
+      cell.values.set(series, (cell.values.get(series) || 0) + numeric);
+    }
   });
   const ntestedSeries = options.ntestedSeries || seriesOrder[0] || '';
   const ndeadSeries = options.ndeadSeries || seriesOrder[1] || '';
-  const cells = [...byDose.values()].sort((left, right) => left.dose - right.dose);
-  const columns = cells.map((cell) => ({
-    dose: cell.dose,
-    unit: cell.unit,
-    label: cell.label,
-  }));
-  const row = { ntested: [], ndead: [] };
-  cells.forEach((cell) => {
-    const tested = cell.values.get(ntestedSeries);
-    const dead = cell.values.get(ndeadSeries);
-    row.ntested.push(tested === null || tested === undefined ? '' : String(tested));
-    row.ndead.push(dead === null || dead === undefined ? '' : String(dead));
+  const byReplicate = [...buckets.entries()].sort((left, right) =>
+    compareReplicateKeys(left[0], right[0]));
+  const doseCells = new Map();
+  byReplicate.forEach(([, byDose]) => {
+    byDose.forEach((cell, dose) => {
+      const existing = doseCells.get(dose);
+      if (!existing) {
+        doseCells.set(dose, { dose, unit: cell.unit, label: '' });
+      } else if (!existing.unit && cell.unit) {
+        existing.unit = cell.unit;
+      }
+    });
   });
-  return { model: { columns, rows: [row] }, ntestedSeries, ndeadSeries };
+  const columns = [...doseCells.values()].sort((left, right) => left.dose - right.dose);
+  const wideRows = byReplicate.map(([, byDose]) => {
+    const row = { ntested: [], ndead: [] };
+    columns.forEach((column) => {
+      const cell = byDose.get(column.dose);
+      const tested = cell ? cell.values.get(ntestedSeries) : undefined;
+      const dead = cell ? cell.values.get(ndeadSeries) : undefined;
+      row.ntested.push(tested === undefined ? '' : String(tested));
+      row.ndead.push(dead === undefined ? '' : String(dead));
+    });
+    return row;
+  });
+  return { model: { columns, rows: wideRows }, ntestedSeries, ndeadSeries };
 }
 
 function isCount(value) {

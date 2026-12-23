@@ -252,6 +252,8 @@ CONTRACT_METHODS: dict[str, tuple[str, ...]] = {
 }
 
 _SERVICES: dict[str, Any] = {}
+# key -> 注册时来源（b-1424：``registry_sources.reset()`` 清簿记后据此恢复追踪）
+_SERVICE_SOURCES: dict[str, registry_sources.RegistrationSource] = {}
 
 
 def _version_tuple(value: Any, *, label: str) -> tuple[int, ...]:
@@ -311,7 +313,29 @@ def register_service(service: Any, *, replace: bool = False) -> Any:
         raise ValueError(f"服务 {key!r} 已注册，不能重复注册（replace=True 可显式覆盖）")
     if verdict == registry_sources.APPLY:
         _SERVICES[key] = service
+        _SERVICE_SOURCES[key] = registry_sources.current_source()
     return service
+
+
+def _resync_sources() -> None:
+    """按已注册服务重建 service 来源追踪（``registry_sources.reset()`` 钩子）。
+
+    ``reset()`` 只清簿记、不动 ``_SERVICES``；这里把仍在字典里的每个服务按注册时
+    记录的来源重新登记，保证任何调用顺序下 ``active_source("service", key)`` 非空。
+    """
+    for key in sorted(_SERVICES):
+        if registry_sources.active_source(SERVICE_REGISTRY, key) is not None:
+            continue
+        source = _SERVICE_SOURCES.get(key) or registry_sources.RegistrationSource()
+        with registry_sources.registration_source(
+            source=source.source, plugin_id=source.plugin_id, version=source.version
+        ):
+            registry_sources.adjudicate(
+                SERVICE_REGISTRY, key, _SERVICES[key], replace=True
+            )
+
+
+registry_sources.register_resync(SERVICE_REGISTRY, _resync_sources)
 
 
 def get_service(key: str, *, version_min: Optional[str] = None) -> Any:
@@ -350,12 +374,15 @@ def registration_transaction() -> Iterator[None]:
     自行清理（manager 目前只承诺服务注册不残留）。
     """
     services_before = dict(_SERVICES)
+    sources_before = dict(_SERVICE_SOURCES)
     registry_before = registry_sources.snapshot_state(SERVICE_REGISTRY)
     try:
         yield
     except BaseException:
         _SERVICES.clear()
         _SERVICES.update(services_before)
+        _SERVICE_SOURCES.clear()
+        _SERVICE_SOURCES.update(sources_before)
         registry_sources.restore_state(registry_before, SERVICE_REGISTRY)
         raise
 

@@ -244,6 +244,11 @@ const ui = {
   effortPreview: null,
   modePopOpen: false,
   modelPopOpen: false,
+  /* b-1415：斜杠命令补全菜单（纯前端内存态；不落盘、不跨标签复用） */
+  slashOpen: false,
+  slashQuery: '',
+  slashItems: [],
+  slashIndex: 0,
   /* b-1365：队列条动作在途禁用态（防抖；随 tab 快照保留） */
   queueBusyId: '',
   queueBusyAction: '',
@@ -280,6 +285,10 @@ function uiState() {
   if (typeof ui.directoryMessage !== 'string') ui.directoryMessage = '';
   if (typeof ui.modePopOpen !== 'boolean') ui.modePopOpen = false;
   if (typeof ui.modelPopOpen !== 'boolean') ui.modelPopOpen = false;
+  if (typeof ui.slashOpen !== 'boolean') ui.slashOpen = false;
+  if (typeof ui.slashQuery !== 'string') ui.slashQuery = '';
+  if (!Array.isArray(ui.slashItems)) ui.slashItems = [];
+  if (!Number.isInteger(ui.slashIndex) || ui.slashIndex < 0) ui.slashIndex = 0;
   if (typeof ui.queueBusyId !== 'string') ui.queueBusyId = '';
   if (typeof ui.queueBusyAction !== 'string') ui.queueBusyAction = '';
   if (!Array.isArray(ui.attachments)) ui.attachments = [];
@@ -398,6 +407,185 @@ function capabilityEnabled(name) {
   return value !== false;
 }
 
+/* ---------------- b-1415：斜杠命令补全菜单（纯前端，只列面板支持的 3 条命令） ---------------- */
+
+const SLASH_COMMANDS = [
+  { name: 'context', aliases: [], argumentHint: '[summary|full]', description: '查看或刷新上下文用量' },
+  { name: 'compact', aliases: [], argumentHint: '', description: '压缩当前会话上下文' },
+  { name: 'fork', aliases: [], argumentHint: '', description: '从当前会话分叉新会话' },
+];
+
+/** 按 capabilityEnabled 门控后的菜单命令目录；无 commands 目录的 provider（如 Codex）同样内置这 3 条兜底。 */
+export function slashCommandCatalog() {
+  return SLASH_COMMANDS
+    .filter((cmd) => capabilityEnabled(cmd.name))
+    .map((cmd) => ({ ...cmd, aliases: cmd.aliases.slice() }));
+}
+
+/** 匹配与排序：按 name/aliases/description 包含匹配；exact name > name startsWith > name includes > 其它，再按名称长度/字典序。 */
+export function matchSlashCommands(query, commands) {
+  const term = String(query == null ? '' : query).replace(/^\//, '').toLowerCase();
+  const list = Array.isArray(commands) ? commands : [];
+  const scoreOf = (cmd) => {
+    const name = String(cmd && cmd.name ? cmd.name : '').toLowerCase();
+    if (!name) return 0;
+    if (name === term) return 4;
+    if (name.startsWith(term)) return 3;
+    if (name.includes(term)) return 2;
+    const aliases = Array.isArray(cmd.aliases) ? cmd.aliases : [];
+    const desc = String(cmd.description || '').toLowerCase();
+    if (aliases.some((alias) => String(alias).toLowerCase().includes(term))) return 1;
+    if (desc.includes(term)) return 1;
+    return 0;
+  };
+  return list
+    .map((cmd) => ({ cmd, score: scoreOf(cmd) }))
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const an = String(a.cmd && a.cmd.name ? a.cmd.name : '').toLowerCase();
+      const bn = String(b.cmd && b.cmd.name ? b.cmd.name : '').toLowerCase();
+      if (an.length !== bn.length) return an.length - bn.length;
+      if (an < bn) return -1;
+      if (an > bn) return 1;
+      return 0;
+    })
+    .map((entry) => entry.cmd);
+}
+
+function resetSlashMenuState() {
+  ui.slashOpen = false;
+  ui.slashQuery = '';
+  ui.slashItems = [];
+  ui.slashIndex = 0;
+}
+
+/** 光标前文本匹配 ^/[^\s]*$ 时返回 { query }；多行/光标不在开头/已有空白均不触发。 */
+function slashTokenBefore(input) {
+  const value = String(input && input.value != null ? input.value : '');
+  const sel = input && typeof input.selectionStart === 'number'
+    ? input.selectionStart
+    : value.length;
+  const before = value.slice(0, Math.max(0, Math.min(sel, value.length)));
+  if (!/^\/[^\s]*$/.test(before)) return null;
+  return { query: before.slice(1) };
+}
+
+function renderSlashMenu(root) {
+  const scope = root || findTabRoot();
+  if (!scope || typeof scope.querySelector !== 'function') return;
+  const menu = scope.querySelector('[data-ap-slash-menu]');
+  if (!menu) return;
+  clearNode(menu);
+  menu.hidden = !ui.slashOpen;
+  if (!ui.slashOpen) return;
+  const items = Array.isArray(ui.slashItems) ? ui.slashItems : [];
+  const doc = menu.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.createElement !== 'function') return;
+  if (!items.length) {
+    const empty = doc.createElement('div');
+    empty.className = 'agent-panel-slash-empty';
+    empty.dataset.apSlashEmpty = '';
+    empty.textContent = '没有匹配的命令';
+    menu.appendChild(empty);
+    return;
+  }
+  items.forEach((cmd, index) => {
+    const active = index === ui.slashIndex;
+    const item = doc.createElement('button');
+    item.type = 'button';
+    item.className = `agent-panel-slash-item${active ? ' on' : ''}`;
+    item.dataset.apSlashItem = String(index);
+    if (active) item.dataset.apSlashActive = '';
+    if (typeof item.setAttribute === 'function') {
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    const main = doc.createElement('span');
+    main.className = 'agent-panel-slash-main';
+    const name = doc.createElement('span');
+    name.className = 'agent-panel-slash-name';
+    name.textContent = `/${cmd.name}`;
+    main.appendChild(name);
+    if (cmd.argumentHint) {
+      const hint = doc.createElement('span');
+      hint.className = 'agent-panel-slash-hint';
+      hint.textContent = ` ${cmd.argumentHint}`;
+      main.appendChild(hint);
+    }
+    const desc = doc.createElement('span');
+    desc.className = 'agent-panel-slash-desc';
+    desc.textContent = String(cmd.description || '');
+    item.appendChild(main);
+    item.appendChild(desc);
+    menu.appendChild(item);
+  });
+  const activeNode = typeof menu.querySelector === 'function'
+    ? menu.querySelector('[data-ap-slash-active]')
+    : null;
+  if (activeNode && typeof activeNode.scrollIntoView === 'function') {
+    activeNode.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function updateSlashMenu(root, input) {
+  const token = slashTokenBefore(input);
+  if (!token) {
+    resetSlashMenuState();
+    renderSlashMenu(root);
+    return;
+  }
+  const items = matchSlashCommands(token.query, slashCommandCatalog());
+  ui.slashOpen = true;
+  ui.slashQuery = token.query;
+  ui.slashItems = items;
+  ui.slashIndex = 0;
+  renderSlashMenu(root);
+}
+
+function closeSlashMenu(root) {
+  if (!ui.slashOpen) return false;
+  resetSlashMenuState();
+  renderSlashMenu(root);
+  return true;
+}
+
+/** 选中当前项：只把 slash token 替换为 '/name ' 并放好光标，不自动发送、不改 dirty 逻辑。 */
+function selectSlashCommand(root, index) {
+  const items = Array.isArray(ui.slashItems) ? ui.slashItems : [];
+  const idx = Number.isInteger(index) ? index : ui.slashIndex;
+  const cmd = items[idx];
+  if (!cmd) return false;
+  const scope = root || findTabRoot();
+  const target = scope && typeof scope.querySelector === 'function'
+    ? scope.querySelector('[data-ap-input]')
+    : null;
+  if (!target) return false;
+  const value = String(target.value != null ? target.value : '');
+  const rest = value.replace(/^\/[^\s]*/, '').replace(/^[ \t]+/, '');
+  const insert = `/${cmd.name} `;
+  target.value = insert + rest;
+  try {
+    target.selectionStart = insert.length;
+    target.selectionEnd = insert.length;
+  } catch (_) {
+    /* ignore */
+  }
+  if (typeof target.setSelectionRange === 'function') {
+    try {
+      target.setSelectionRange(insert.length, insert.length);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  resetSlashMenuState();
+  renderSlashMenu(scope);
+  autosizeInput(target);
+  paintComposerActions(scope);
+  focusNode(target);
+  return true;
+}
+
 function clearSessionScopedState(options = {}) {
   const state = uiState();
   state.sessionId = '';
@@ -427,6 +615,7 @@ function clearSessionScopedState(options = {}) {
   state.directoryMessage = '';
   state.pendingEchoes = [];
   state.planFeedback = {};
+  resetSlashMenuState();
 }
 
 function resetAfterSessionEnd() {
@@ -587,6 +776,7 @@ export function renderTab() {
     <div class="agent-panel-chat-queue-strip" data-ap-queue-strip role="region" aria-label="排队中的消息" hidden><div class="agent-panel-chat-queue-list" data-ap-queue-list></div></div>
     <div class="agent-panel-chat-ask-dock" data-ap-ask-dock hidden></div>
     <div class="agent-panel-chat-composer" data-ap-composer>
+      <div class="agent-panel-slash-menu" data-ap-slash-menu role="listbox" aria-label="斜杠命令" hidden></div>
       <div class="agent-panel-chat-attachments" data-ap-attachments hidden></div>
       <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input data-tour="tour-agent-input" rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）" title="问点什么…（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）"></textarea>
       <div class="agent-panel-chat-composer-bar">
@@ -1047,6 +1237,7 @@ function clearActiveForTab() {
   state.directoryMessage = '';
   state.pendingEchoes = [];
   state.planFeedback = {};
+  resetSlashMenuState();
   resetLinkedContextPaused();
 }
 
@@ -1277,6 +1468,7 @@ function newSessionTab() {
   state.historyDrawerOpen = false;
   state.modePopOpen = false;
   state.modelPopOpen = false;
+  resetSlashMenuState();
   clearActiveForTab();
   syncExpandedTitleIds();
   paint();
@@ -1330,6 +1522,7 @@ function newConversationInCurrentTab() {
   state.modePopOpen = false;
   state.modelPopOpen = false;
   state.historyDrawerOpen = false;
+  resetSlashMenuState();
   clearActiveForTab();
   syncExpandedTitleIds();
   paint();
@@ -1353,6 +1546,7 @@ function switchSessionTab(key) {
   state.modePopOpen = false;
   state.modelPopOpen = false;
   state.historyDrawerOpen = false;
+  resetSlashMenuState();
   restoreTabRecord(target);
   paint();
   autosizeComposer(findTabRoot());
@@ -1540,6 +1734,9 @@ async function closeSessionTab(key) {
     /* b-1362：关闭标签只解绑，不 POST session/stop；旧会话留后台并登记 backgroundSessions。 */
     if (sid) registerBackgroundSession(sid, record, 'closed');
     closeEventStream();
+    /* b-1421：关闭活动标签并切换/清空到目标标签前重置 slash 菜单状态（与 switchSessionTab 对齐），
+     * 避免中键关闭（auxclick 不触发 root click 的外部关闭）把旧菜单泄漏到新标签。 */
+    resetSlashMenuState();
     state.tabs.splice(index, 1);
     const next = state.tabs[Math.min(index, state.tabs.length - 1)] || null;
     if (next) {
@@ -3764,6 +3961,7 @@ async function resumeSession(sessionId) {
     state.historyDrawerOpen = false;
     state.modePopOpen = false;
     state.modelPopOpen = false;
+    resetSlashMenuState();
     state.provider = provider;
     const selection = selectionFor(provider);
     if (record.model) selection.model = String(record.model);
@@ -4573,6 +4771,7 @@ function paint() {
   if (modePop) modePop.hidden = !ui.modePopOpen;
   const modelPop = root.querySelector('[data-ap-model-popover]');
   if (modelPop) modelPop.hidden = !ui.modelPopOpen;
+  renderSlashMenu(root);
   const modeChipBtn = root.querySelector('[data-ap-action="toggle-mode-pop"]');
   if (modeChipBtn) modeChipBtn.setAttribute('aria-expanded', ui.modePopOpen ? 'true' : 'false');
   const modelChipBtn = root.querySelector('[data-ap-action="toggle-model-pop"]');
@@ -4728,6 +4927,7 @@ function adoptSessionData(data, options = {}) {
     : ((session && session.models) || []);
   state.status = String((session && session.status) || 'starting');
   resetTurnState(state.turn);
+  resetSlashMenuState();
   clearQuestionDrafts();
   state.pendingEchoes = [];
   state.planFeedback = {};
@@ -5328,6 +5528,7 @@ async function handleQueueAction(action, queueId) {
 async function sendMessage(modeArg) {
   const state = uiState();
   const root = findTabRoot();
+  closeSlashMenu(root);
   const input = root ? root.querySelector('[data-ap-input]') : null;
   const text = input ? String(input.value || '') : '';
   if (!text.trim()) {
@@ -6496,6 +6697,11 @@ function paintHistoryAria(root) {
 function handleComposerEscape(event) {
   if (!event || event.key !== 'Escape') return false;
   if (closestNode(event.target, 'dialog')) return false;
+  if (ui.slashOpen) {
+    resetSlashMenuState();
+    renderSlashMenu(findTabRoot());
+    return true;
+  }
   if (ui.navTocOpen) {
     ui.navTocOpen = false;
     ui.directoryMessage = '';
@@ -6528,9 +6734,26 @@ function bindTabControls(root, signal) {
   const opts = { signal };
   bindContextPanelEvents(root);
   wirePopoverAria(root);
+  const slashMenuNode = root.querySelector('[data-ap-slash-menu]');
+  if (slashMenuNode && typeof slashMenuNode.addEventListener === 'function') {
+    /* b-1415：mousedown preventDefault 保留输入框焦点，再选中当前项（点击本身不触发发送）。 */
+    slashMenuNode.addEventListener('mousedown', (event) => {
+      const item = closestNode(event && event.target, '[data-ap-slash-item]');
+      if (!item) return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      const raw = item.dataset ? String(item.dataset.apSlashItem == null ? '' : item.dataset.apSlashItem) : '';
+      const idx = Number(raw);
+      selectSlashCommand(root, raw !== '' && Number.isInteger(idx) ? idx : ui.slashIndex);
+    }, opts);
+  }
   root.addEventListener('click', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const insideSlashMenu = target.closest('[data-ap-slash-menu]');
+    if (!insideSlashMenu && ui.slashOpen) {
+      resetSlashMenuState();
+      renderSlashMenu(root);
+    }
     const stickyUserBar = target.closest('[data-ap-sticky-user]');
     if (stickyUserBar) {
       scrollToStickyUserMessage(root);
@@ -6975,6 +7198,7 @@ function bindTabControls(root, signal) {
     if (target.matches && target.matches('[data-ap-input]')) {
       autosizeInput(target);
       paintComposerActions(root);
+      updateSlashMenu(root, target);
     }
     if (target.matches && target.matches('[data-ap-effort]')) {
       const levels = ui.effortLevels || [];
@@ -7154,6 +7378,27 @@ function bindTabControls(root, signal) {
     if (intent) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
       sendMessage(intent);
+      return;
+    }
+    /* b-1415：slash 菜单导航（仅菜单打开且非 IME/非修饰键；Enter 带 Ctrl/⌘ 已在上面走发送）。 */
+    if (ui.slashOpen) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        const items = Array.isArray(ui.slashItems) ? ui.slashItems : [];
+        if (items.length) {
+          const delta = event.key === 'ArrowDown' ? 1 : -1;
+          ui.slashIndex = (ui.slashIndex + delta + items.length) % items.length;
+          renderSlashMenu(root);
+        }
+        return;
+      }
+      if ((event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey)
+        || (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey)) {
+        if (!Array.isArray(ui.slashItems) || !ui.slashItems.length) return;
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        selectSlashCommand(root, ui.slashIndex);
+        return;
+      }
     }
   }, opts);
 

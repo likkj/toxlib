@@ -35,6 +35,21 @@ toxlib plugin action        ACTION_ID --value '{"x":1}' --json
   切换实现在设置 `registry_choices`（`references/settings.md`）。
 - 插件 manifest 的 `host_api_version` 与宿主比 **MAJOR**；MAJOR 不同不会加载。
 
+## 内置外部引擎插件（spss-engine）
+
+`spss-engine` 是内置可停用插件，注册 analysis 后端 `spss_probit`（SPSS production
+模式跑 LC50 probit）与插件自有路由 `GET /api/plugins/spss-engine/status`（只读检测
+SPSS 可用性：找到路径 / 未找到 / 不可执行）。设置页左栏「核心插件」→「SPSS 引擎设置」
+可查看检测结果、点「重新检测」，并以链接形式看到 Windows / Mac 的 SPSS 下载途径
+（仅展示网址，不自动下载或抓取）。
+
+- 本机 SPSS 通过环境变量 `TOXLIB_SPSS_EXE` 指定（兼容 `SPSS_EXE`），值为 `stats.exe`
+  路径；未设置时按默认安装目录查找。
+- 宿主 `adapters/ui`、`core` 不认识 SPSS；SPSS 路径 / 语法 / 进程名全在插件目录。
+- 插件停用（重启生效）后 `spss_probit` 与 status 路由都不注册；其余内置分析不受影响。
+- `spss_probit` 的参数 / 结果 / 数据口径见 `references/analysis.md` 的「SPSS 外部引擎
+  probit（spss_probit）」小节。
+
 ## 边界
 
 - 插件目录在**状态根**（`TOXLIB_UI_HOME` > 设置里的 `paths.state_home` > `~/.toxlocal`），

@@ -171,7 +171,7 @@ from core.calculators.qpcr.rna_rows import (
     rows_to_rna_measurements,
 )
 from core.design.adapters.long_table import decode_long_table
-from core.design.experiment_record import RECORD_KINDS, normalize_meta
+from core.design.experiment_record import RECORD_KINDS, normalize_lc50, normalize_meta
 from core.design.external_call import (
     STATUS_OK as EXTERNAL_OK,
     ExternalCallRequest,
@@ -4717,6 +4717,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RECORD_ID",
         help="关联的其他实验记录 id（b-769，结果录入 → 所属记录），可重复",
     )
+    _add_record_lc50_arguments(recadd)
     reclist = recsub.add_parser("list", help="列实验记录（可按 exp / kind / 日期 / 关键词过滤）")
     _add_common(reclist)
     reclist.add_argument(
@@ -4803,6 +4804,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RECORD_ID",
         help="关联的其他实验记录 id（b-769），可重复；给出时整体替换，省略沿用旧版本",
     )
+    _add_record_lc50_arguments(recrevise)
 
     recimp = recsub.add_parser(
         "import-instrument",
@@ -5344,6 +5346,78 @@ def _read_long_table(path: Optional[str]) -> list[dict]:
         raise CliError("E_SCHEMA_INVALID", f"长表解析失败：{exc}") from None
 
 
+def _add_record_lc50_arguments(parser: argparse.ArgumentParser) -> None:
+    """record add / revise 的 LC50 录入参数旗标（092249）。"""
+    parser.add_argument(
+        "--log-base",
+        dest="log_base",
+        default=None,
+        metavar="BASE",
+        help="LC50 对数底：10（默认）/ e（自然对数）/ 大于 1 的数；仅 --kind lc50，与 --lc50 互斥",
+    )
+    parser.add_argument(
+        "--level",
+        dest="level",
+        type=float,
+        default=None,
+        metavar="LEVEL",
+        help="LCx 概率档 (0,1)：LC10=0.1、LC50=0.5（默认）、LC90=0.9；仅 --kind lc50，与 --lc50 互斥",
+    )
+    parser.add_argument(
+        "--lc50",
+        dest="lc50_opt",
+        default=None,
+        metavar="JSON|FILE",
+        help='整个 lc50 对象（JSON 或文件）：{"log_base":10|"e"|>1,"level":0.1..0.9}；仅 --kind lc50，与 --log-base/--level 互斥',
+    )
+
+
+def _record_lc50_args(
+    args: argparse.Namespace,
+    kind: Any,
+    prior: Any = None,
+) -> Optional[dict[str, Any]]:
+    """把 ``--log-base`` / ``--level`` / ``--lc50`` 合并校验成顶层 ``lc50`` 对象（092249）。
+
+    - kind 不是 ``lc50`` 却给了任一旗标 → ``E_USAGE``；
+    - kind=lc50 且无旗标：add 返回 ``None``（不写顶层 lc50），revise 返回 ``prior``（沿用旧值）；
+    - ``--lc50`` 与 ``--log-base`` / ``--level`` 互斥 → ``E_USAGE``；``--lc50`` 坏 JSON 走
+      ``_read_json_arg``（``E_SCHEMA_INVALID``）；
+    - 只给 ``--log-base`` / ``--level`` 时以旧 lc50 为底、显式旗标覆盖，缺键由
+      ``normalize_lc50`` 补默认 10 / 0.5；非法值（底 ≤ 1、level 越界等）→ ``E_USAGE``。
+    """
+    log_base = getattr(args, "log_base", None)
+    level = getattr(args, "level", None)
+    lc50_opt = getattr(args, "lc50_opt", None)
+    flags_given = log_base is not None or level is not None or lc50_opt is not None
+    if kind != "lc50":
+        if flags_given:
+            raise CliError(
+                "E_USAGE",
+                "--log-base / --level / --lc50 仅用于 --kind lc50",
+            )
+        return None
+    if not flags_given:
+        return prior
+    if lc50_opt is not None and (log_base is not None or level is not None):
+        raise CliError(
+            "E_USAGE",
+            "--lc50 与 --log-base / --level 互斥，不能同时给出",
+        )
+    try:
+        if lc50_opt is not None:
+            raw = _read_json_arg(lc50_opt, "--lc50")
+            return normalize_lc50(raw)
+        merged = dict(prior) if isinstance(prior, dict) else {}
+        if log_base is not None:
+            merged["log_base"] = log_base
+        if level is not None:
+            merged["level"] = level
+        return normalize_lc50(merged)
+    except ValueError as exc:
+        raise CliError("E_USAGE", str(exc)) from None
+
+
 def _record_refs(args: argparse.Namespace) -> dict:
     # b-769：``records`` 是关联的其他实验记录 id（结果录入 → 所属记录）。
     return {
@@ -5411,6 +5485,8 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
         "instrument": getattr(args, "instrument", None),
         "refs": _record_refs(args),
     }
+    # 092249：LC50 录入参数（仅 kind=lc50 且给旗标时落顶层 lc50；CLI 不触发分析）。
+    meta["lc50"] = _record_lc50_args(args, meta["kind"])
     dry_run = bool(getattr(args, "dry_run", False))
     with _project_session(args, write=True) as (root, store):
         project = store.load()
@@ -5429,6 +5505,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
                     "photos": photos,
                     "written": False,
                     "would_write": ["records/"],
+                    **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
                 },
                 [],
             )
@@ -5449,6 +5526,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
             "rows": len(rows),
             "photos": photos,
             "written": True,
+            **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
         },
         [],
     )
@@ -5614,6 +5692,9 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
             ),
             "refs": _record_refs(args) if refs_supplied else (prior.get("refs") or {}),
         }
+        # 092249：修订时省略 lc50 旗标沿用旧值；--lc50 整体替换；--log-base/--level 覆盖式合并。
+        effective_kind = args.kind if args.kind is not None else prior.get("kind")
+        meta["lc50"] = _record_lc50_args(args, effective_kind, prior.get("lc50"))
         photos: list[dict[str, str]] = []
         photos_added = False
         if photos_supplied:
@@ -5650,6 +5731,7 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
                     "photos": meta["photos"],
                     "written": False,
                     "would_write": ["records/"],
+                    **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
                 },
                 [],
             )
@@ -5672,6 +5754,7 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
             "date": meta["date"],
             "rows": row_count,
             "written": True,
+            **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
         },
         [],
     )

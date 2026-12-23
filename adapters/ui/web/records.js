@@ -2314,7 +2314,8 @@ async function openForm(host, detail, preferredKind) {
         && editing.qpcr_results.spec.calibrator_groups) || [];
     state.qpcr.calibrator = calibrators[0] || '';
   }
-  /* b-1109：LC50 面板状态。编辑 kind=lc50 记录时从已存长表还原两块宽表，
+  /* b-1109 / 092252：LC50 面板状态。编辑 kind=lc50 记录时从已存长表按
+     replicate 分组还原两块宽表（旧记录 replicate=1 仍是 1 行，多重复还原 n 行），
      并从记录顶层 lc50 对象回填对数底 / LC 水平（b-1109 attempt-2；旧记录缺字段
      回落默认 10 / 0.5）；新建 / 其他 kind 按实验设计组造空表。 */
   state.lc50 = createLc50State(designInfo.groups, designInfo.biological);
@@ -4440,7 +4441,9 @@ async function saveForm(host) {
       return;
     }
   } else if (isLc50) {
-    /* b-1109：LC50 记录由两块宽表按列求和展开成 7 列长表；提交后跑 probit 分析。 */
+    /* b-1109 / 092252：LC50 记录由两块宽表按 replicate 逐重复展开成 7 列长表
+       （同列第 r 行 → replicate=r+1；两侧都空的 (行,剂量) 不出行）；分析按剂量聚合。
+       提交后跑 probit 分析。 */
     if (!state.lc50) state.lc50 = createLc50State([]);
     if (!state.lc50.model.columns.length) {
       setFormStatus(host, msg('acute.l461_0'), true);

@@ -38,6 +38,7 @@ toxlib analysis run --project P --method multiple_comparison \
 | `multiple_comparison` | `tukey` / `dunn` / `games_howell` / `dunnett` | Dunnett 要 `--control <组名>` |
 | `dose_response` | —— | R 的 drc；`--model` / `--reference` / `--timeout` |
 | `probit` | —— | 急性 probit / LCx（LC50 与 Fieller 95% CI） |
+| `spss_probit` | —— | 急性 probit / LCx（SPSS 外部引擎，插件 `spss-engine`；逐重复行提交、OXML 读 35 档 LCx 与拟合优度） |
 
 注册表还注册了 `anova`（单因素 ANOVA / 重复测量）、`linear_regression`（线性回归 / 标准曲线）、
 `qpcr_figures`（qPCR 三图）；查完整清单用 `analysis methods`。
@@ -163,9 +164,12 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
 
 - **GUI 入口**：记录表单「记录类型 = LC50」→ 两块宽表（受试数表 + 死亡数表），
   保存生成 `kind=lc50` 记录后自动跑 probit 并打开结果标签页；也可在急性视图
-  「LC50分析」选已存记录跑 probit。宽表按列求和后每剂量只存两行（`replicate=1`），
-  逐重复原始计数另建 `kind=general` 记录并用 `refs.records` 关联（见
-  `references/records.md` 的「LC50 记录录入」）。
+  「LC50分析」选已存记录跑 probit。宽表第 r 行落成 `replicate=r+1`（逐重复保存）；
+  分析入口 `triplets_from_long_rows` 对每个 `(dose, replicate)` 校验受试数 / 死亡数
+  两侧 series 成对出现（缺一侧报错、**不按 0 补**），再按剂量累加聚合；旧记录
+  `replicate` 缺失 / `'1'` 归为 `'1'`，与逐重复记录结果一致。GOF 仍是按剂量汇总
+  结构（df=剂量档数−2），不是逐重复 SPSS 原文的 df（见 `references/records.md`
+  的「LC50 记录录入」）。
 - **CLI 入口**：`toxlib analysis crosscheck-probit`——给含 `dose,ntested,ndead`
   三列的 CSV，同时跑 Python 主实现与 R(drc) 并互校：
 
@@ -178,6 +182,36 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
 - 〔事实〕`analysis run --method probit` 在 CLI 上喂不进数据：长表构造
   （`stats_input.build_stats_input()`）只保留 7 列长表并拒绝未知列，而 CLI 不透传 probit 需要的
   `ndead_series` / `ntested_series`。要出 LC50 用上面两条入口。
+
+### SPSS 外部引擎 probit（spss_probit）
+
+内置插件 `spss-engine` 注册的 analysis key `spss_probit`：用本机 SPSS
+`stats.exe -production silent job.spj` 跑 `PROBIT ndead OF ntested WITH dose`，
+OXML 读 35 档 `Confidence Limits`、`ChiSquareTests` 拟合优度与 `Parameter Estimates`。
+
+- **输入口径**：从 `kind=lc50` 记录的逐重复长表取数，按 `(dose, replicate)` 校验
+  受试数 / 死亡数两侧 series 成对（缺一侧报 `E_SCHEMA_INVALID`，**不按 0 补**），
+  每个 replicate 一行提交 SPSS（**不按剂量汇总**，与 toxfig 一致；因此 GOF 的 df
+  是逐重复行数 − 2，与内置 `probit` 的按档汇总 df 不同）。至少 3 个剂量档。
+- **参数**：`ndead_series`（死亡数 series 名）、`ntested_series`（受试数 series 名；
+  或 `ntested_constant`）、`dose_column`（默认 `group`）、`log_base`（默认 `10`；
+  `e` 会换算为数学常数 e 传给 `/LOG`）、`level`（默认 0.5，取最接近的 35 档概率行）、
+  `timeout`（默认 180 秒，上限 600）、`figure`（默认 true）。
+- **结果**：沿用 `probit` 形状 —— `lcx[{probability,estimate,ci_low,ci_high}]`（35 档）、
+  `lc50{estimate,ci_low,ci_high,level,probability}`、`goodness_of_fit{chi_square,df,p}`、
+  `coefficients`、`iterations`、`converged`、`doses_used`，并加 `engine='spss'`。
+  产物落 `<项目根>/analysis/<analysis_id>/`（复用宿主 storage），图由
+  `get_figure_renderer().dose_response` 绘制。
+- **引擎定位**：环境变量 `TOXLIB_SPSS_EXE`（兼容 `SPSS_EXE`）指向 `stats.exe`；
+  未设置时按默认安装目录查找。缺失 / 不可执行报 `E_ANALYSIS_UNAVAILABLE`；
+  超时（只杀本次启动的进程树）、缺 `result.html` / `result.xml` 空 / 缺
+  `Confidence Limits` pivot（SPSS production 退出码恒 0，不作成功判据）报
+  `E_ANALYSIS_FAILED`。
+- **CLI 用法**：`analysis run --method spss_probit` 需要把 series 映射通过 `--param`
+  传入（长表来自记录里的 `kind=lc50` 行），例如
+  `--param ndead_series=死亡数 --param ntested_series=受试数 --param log_base=e --param level=0.5`。
+- **设置页**：GUI 设置左栏「核心插件」→「SPSS 引擎设置」显示可用性检测结果（可用 /
+  未找到 / 不可执行）并提供重新检测；下载途径只以链接展示，不自动下载或抓取。
 
 ### 导出（GUI 与 CLI）
 

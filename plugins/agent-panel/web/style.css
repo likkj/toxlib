@@ -1670,6 +1670,7 @@
 
 /* b-1383：composer 单个带边框容器（附件 chips 行 / textarea / 底部工具行自上而下） */
 .agent-panel-chat-composer {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1677,6 +1678,80 @@
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg);
+}
+
+/* b-1415：斜杠命令补全菜单（绝对定位在输入框上方，不遮挡输入区/工具行） */
+.agent-panel-slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 4px);
+  z-index: 30;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 8px 24px var(--line);
+}
+
+.agent-panel-slash-menu[hidden] {
+  display: none;
+}
+
+.agent-panel-slash-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  font: 12px/1.35 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.agent-panel-slash-item:hover,
+.agent-panel-slash-item:focus-visible,
+.agent-panel-slash-item[data-ap-slash-active],
+.agent-panel-slash-item.on {
+  background: var(--line);
+}
+
+.agent-panel-slash-main {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.agent-panel-slash-name {
+  color: var(--fg);
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.agent-panel-slash-hint {
+  color: var(--muted);
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.agent-panel-slash-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+
+.agent-panel-slash-empty {
+  padding: 6px 8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .agent-panel-chat-composer .agent-panel-chat-textarea {

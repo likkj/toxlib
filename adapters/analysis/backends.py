@@ -62,7 +62,11 @@ _PROBIT_TRIPLET_KEYS = ("dose", "ntested", "ndead")
 
 
 def _probit_triplets(rows, params) -> list[dict]:
-    """取 probit 的三元组输入：已是三元组行 → 直接用；否则按 params 从长表取。"""
+    """取 probit 的三元组输入：已是三元组行 → 直接用；否则按 params 从长表取。
+
+    长表可以是逐重复（replicate=1..n）或旧记录每剂量两行：``triplets_from_long_rows``
+    校验每个 (dose, replicate) 受试数 / 死亡数成对出现后按剂量聚合（092252）。
+    """
     from core.design.analysis import AnalysisRequestInvalid
 
     rows = list(rows)
@@ -728,6 +732,7 @@ class ProbitBackend:
     入参是**已规整的** ``(dose, ntested, ndead)`` 三元组行；也接受长表 +
     ``params`` 里的 series 映射（``ndead_series`` / ``ntested_series`` 或
     ``ntested_constant``）。宽表录入的 UI 是下一个 brief，后端不负责解析宽表。
+    逐重复长表（replicate=1..n）按剂量聚合后拟合，结果与旧聚合口径逐位一致。
 
     输出对齐 SPSS 产物契约：``lcx``（35 档）+ ``lc50`` + 拟合系数/优度/迭代，
     CI 用 Fieller（``ci_method='fieller'``），见 ``adapters.analysis.probit``。

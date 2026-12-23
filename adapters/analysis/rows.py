@@ -209,6 +209,15 @@ def _count(value, column: str, index: int) -> float:
     return number
 
 
+def _replicate_key(row: dict[str, Any]) -> str:
+    """长表的 replicate 归一成字符串键：缺失 / 空串按旧记录口径归为 ``'1'``。"""
+    raw = row.get("replicate")
+    if raw is None:
+        return "1"
+    text = str(raw).strip()
+    return text or "1"
+
+
 def triplets_from_long_rows(
     rows,
     *,
@@ -216,6 +225,7 @@ def triplets_from_long_rows(
     ntested_series: str | None = None,
     ntested_constant: float | None = None,
     dose_column: str = "group",
+    aggregate_by_dose: bool = True,
 ) -> list[dict[str, float]]:
     """把「两块宽表」方向的长表投影成 ``(dose, ntested, ndead)`` 三元组。
 
@@ -224,10 +234,14 @@ def triplets_from_long_rows(
 
     - ``ndead_series``：死亡数所在 series 名（必填）；
     - ``ntested_series``：受试数所在 series 名；或用 ``ntested_constant`` 给设计值；
-    - ``dose_column``：剂量从哪一列取（默认 ``group``，也可 ``sample`` / ``series``）。
+    - ``dose_column``：剂量从哪一列取（默认 ``group``，也可 ``sample`` / ``series``）；
+    - ``aggregate_by_dose``：默认 ``True``（092252）——逐重复长表按
+      ``(dose, replicate)`` 成对校验（受试数 / 死亡数两侧 series 必须都出现，
+      缺一侧直接报错、**不按 0 补**），再对同 dose 的各重复 value 累加；旧记录
+      ``replicate`` 缺失或 ``'1'`` 归为 ``'1'``，单行旧记录结果不变。
+      给 ``False`` 时退回 b-745 的严格口径（同 dose 同 series 出现第二次即报错）。
 
-    每个剂量档必须在 ``ndead_series`` 与 ``ntested_series`` 各出现一次；返回按
-    剂量升序的三元组列表。
+    返回按剂量升序的三元组列表。
     """
     if not isinstance(ndead_series, str) or not ndead_series.strip():
         raise AnalysisRequestInvalid("从长表取数需要 params.ndead_series（死亡数 series 名）")
@@ -246,8 +260,8 @@ def triplets_from_long_rows(
     ntested_name = ntested_series.strip() if isinstance(ntested_series, str) else None
     wanted = {ndead_series} | ({ntested_name} if ntested_name else set())
 
-    dead_by_dose: dict[float, float] = {}
-    tested_by_dose: dict[float, float] = {}
+    dead_by_key: dict[tuple[float, str], float] = {}
+    tested_by_key: dict[tuple[float, str], float] = {}
     for index, row in enumerate(rows):
         series = str(_require(row, "series", index))
         if series not in wanted:
@@ -263,28 +277,54 @@ def triplets_from_long_rows(
             raise AnalysisRequestInvalid(
                 f"rows[{index}] 的剂量 {dose_column} 不是数字：{raw_dose!r}"
             ) from None
-        count = _count(_require(row, "value", index), "value", index)
+        raw_value = _require(row, "value", index)
+        if (
+            aggregate_by_dose
+            and (
+                raw_value is None
+                or (isinstance(raw_value, str) and not raw_value.strip())
+            )
+        ):
+            # 092252 逐重复长表的「空白侧」写 null/空串：不计入计数，留给下面的
+            # (dose, replicate) 成对校验报缺侧（不按 0 补）。
+            continue
+        count = _count(raw_value, "value", index)
+        replicate = _replicate_key(row) if aggregate_by_dose else "1"
+        key = (dose, replicate)
         if series == ndead_series:
-            if dose in dead_by_dose:
+            if not aggregate_by_dose and key in dead_by_key:
                 raise AnalysisRequestInvalid(f"剂量 {raw_dose!r} 的死亡数出现多次")
-            dead_by_dose[dose] = count
+            dead_by_key[key] = dead_by_key.get(key, 0.0) + count
         else:
-            if dose in tested_by_dose:
+            if not aggregate_by_dose and key in tested_by_key:
                 raise AnalysisRequestInvalid(f"剂量 {raw_dose!r} 的受试数出现多次")
-            tested_by_dose[dose] = count
+            tested_by_key[key] = tested_by_key.get(key, 0.0) + count
 
-    if not dead_by_dose:
+    if not dead_by_key:
         raise AnalysisRequestInvalid(
             f"长表里没有 series={ndead_series!r} 的死亡数记录"
         )
-    if ntested_constant is None and set(tested_by_dose) != set(dead_by_dose):
-        missing = sorted(set(dead_by_dose) - set(tested_by_dose))
-        extra = sorted(set(tested_by_dose) - set(dead_by_dose))
+    if ntested_constant is None and set(tested_by_key) != set(dead_by_key):
+        missing_tested = sorted(set(dead_by_key) - set(tested_by_key))
+        missing_dead = sorted(set(tested_by_key) - set(dead_by_key))
+        if missing_tested:
+            dose, replicate = missing_tested[0]
+            raise AnalysisRequestInvalid(
+                f"剂量 {dose:g} 重复 {replicate} 缺受试数"
+                "（受试数与死亡数必须成对出现，不按 0 补）"
+            )
+        dose, replicate = missing_dead[0]
         raise AnalysisRequestInvalid(
-            "受试数与死亡数的剂量档不一致"
-            + (f"；缺受试数：{missing}" if missing else "")
-            + (f"；多受试数：{extra}" if extra else "")
+            f"剂量 {dose:g} 重复 {replicate} 缺死亡数"
+            "（受试数与死亡数必须成对出现，不按 0 补）"
         )
+
+    dead_by_dose: dict[float, float] = {}
+    for (dose, _replicate), count in dead_by_key.items():
+        dead_by_dose[dose] = dead_by_dose.get(dose, 0.0) + count
+    tested_by_dose: dict[float, float] = {}
+    for (dose, _replicate), count in tested_by_key.items():
+        tested_by_dose[dose] = tested_by_dose.get(dose, 0.0) + count
 
     triplets: list[dict[str, float]] = []
     for dose in sorted(dead_by_dose):
