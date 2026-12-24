@@ -40,7 +40,7 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 「跑 LC50 / probit」「查急性设计合不合 TG 202」 | `analysis crosscheck-probit` / `acute check` | `references/analysis.md` / `references/exposure-acute.md` |
 | 「登记一条环境暴露基准」「按基准换算浓度」 | `exposure …` | `references/exposure-acute.md` |
 | 「装插件」「启停插件」「卸载插件」「重启插件」「看注册表」「调插件动作」 | `plugin …` | `references/plugin.md` |
-| 「看界面状态」「截一张界面图」「写前先看用户正在编辑的草稿」 | `ui state` / `ui screenshot`（写记录 / 设计 / 板前先跑 `ui state --json` 看 `draft`） | `references/plugin.md` / `references/parity.md` |
+| 「看界面状态」「截一张界面图」「写前先看用户正在编辑的草稿」「把草稿字段写回当前表单（只填不保存）」 | `ui state` / `ui screenshot` / `plugin action ui-inspector.draft.apply`（写记录 / 设计 / 板前先跑 `ui state --json` 看 `draft`） | `references/plugin.md` / `references/parity.md` |
 | 「改本机设置」「备份保留几天」「换端口」 | `settings set`（白名单不含 `providers` / `ui` / `install`，写这些节静默无效） | `references/settings.md` |
 | 「面板里 Claude/Codex/dsh/Hermes 装没装」「检查更新」「装/升级/修依赖」「看安装任务」「开关 provider 显示」 | `agent …`（probe / updates / plan / start / cancel / job / upgrade-all / enable / disable） | `references/agent.md` |
 | 「提交反馈」「看反馈列表」「标记已解决」「导出反馈 zip」 | `feedback submit` / `list` / `resolve` / `export` | `references/settings.md` |
@@ -67,7 +67,7 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 4 | **写命令先 `--dry-run`**：只校验、返回 `written:false` / `would_write` | **dry-run 也会取写锁**（写实现先拿锁再校验）。锁被别人占着时 dry-run 一样退 2，不代表命令写坏了。个别命令没有预览实现（如 `plate undo --mode record`）会**拒绝** dry-run，不静默写盘。 |
 | 5 | **不手改项目文件**；所有写操作走 CLI | 校验、锁、备份轮转、撤销快照都在这条路上。 |
 | 6 | **撞锁不重试**：退 2 `E_PROJECT_LOCKED` 就是有人正在写 | 不要循环重试轰炸。`error.details` 里有持有者信息；改用只读命令，或等人关掉 GUI。 |
-| 7 | **动手写记录 / 设计 / 板前先读 UI 状态**：`toxlib ui state --json` 看 `formOpen` / `editingId` / `draft`（及各视图 `drafts.*`） | 用户可能正在编辑表单，先按草稿内容继续（或提醒用户），别把表单当空白另建一条。草稿**只读**：没有写回 GUI 的通道。字段见 `references/plugin.md` 与 `references/records.md`。 |
+| 7 | **动手写记录 / 设计 / 板前先读 UI 状态**：`toxlib ui state --json` 看 `formOpen` / `editingId` / `draft`（及各视图 `drafts.*`） | 用户可能正在编辑表单，先按草稿内容继续（或提醒用户），别把表单当空白另建一条。b-1452 起可用 `toxlib plugin action ui-inspector.draft.apply` 只填**当前打开**的记录表单（不保存、不落盘；`base` 不等拒绝 `E_CONFLICT` 零部分修改；`photos` 只读；`lc50` 不改 `columns`）。字段与错误码见 `references/plugin.md` 与 `references/records.md`。 |
 
 **需人明确确认后才做**：安装 / 升级 / 改配置类动作（`toxlib agent start`、
 `toxlib agent upgrade-all --execute`、`toxlib agent enable|disable`、`toxlib update`、带 `--force`

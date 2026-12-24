@@ -29,7 +29,7 @@ export const TOURS = {
    * 覆盖工作台全部界面区域与「新手第一步：初始化项目」。view 仍写 welcome
    * 供数据校验，但 keepView=true：不切欢迎页、保持用户当前项目与视图。
    * 默认收起的右栏 / 底部面板用 reveal 交由宿主步骤钩子临时展开，切步或关闭时
-   * 恢复原布局。步骤较多（11 步）——测试对「新手指引」分组单独放宽到 12 步。 */
+   * 恢复原布局。步骤较多（12 步）——测试对「新手指引」分组单独放宽到 12 步。 */
   [ONBOARDING_ID]: {
     id: ONBOARDING_ID,
     group: '新手指引',
@@ -83,6 +83,20 @@ export const TOURS = {
         targets: ['tour-right-panel-tabs', 'tour-right-panel'],
         missingCallout: '右侧栏没有展开；点活动栏 ▥ 或布局按钮即可打开。',
         reveal: 'right-panel',
+      },
+      {
+        /* b-1440：文字选中演示步骤——宿主 prepareStep 按 selectTextDemo 程序化选中
+         * 当前视图正文文字并回填名词索引搜索框；rightTab 把右栏切到 terms 展示过滤结果。 */
+        title: '选中文字：名词索引搜索与引用到 Agent',
+        body: [
+          '在主区正文里用左键拖选文字（或双击选词），松手后出现浮动工具条；也可以右键选中文字打开选区菜单。',
+          '浮动工具条 / 右键菜单的两个消费动作：「在名词索引中搜索」把选中文字填入右栏「本页信息 → 名词索引」搜索框并过滤术语（本步已选中正文文字并回填示例）；「引用到Agent」把选中文字连同当前界面上下文引用到右栏 Agent 页签，是另一条消费路径。',
+        ],
+        targets: ['tour-editor-views'],
+        reveal: 'right-panel',
+        rightTab: 'terms',
+        selectTextDemo: true,
+        missingCallout: '当前视图没有可选中的正文文字；打开任意项目视图后重看本步即可看到选区演示。',
       },
       {
         title: '底部面板',
@@ -281,7 +295,7 @@ export const TOURS = {
         title: '界面上下文 linkedContext',
         body: [
           '「界面上下文」芯片位于 footer 最底部（输入框与底部工具行下方），实时显示当前标签页派生出的 linkedContext（设计 / 板 / 分析 / 记录等按视图白名单派生）。',
-          '每条消息按当前所在标签页实时带入界面上下文；点 × 可本会话暂停附带（可恢复）。界面无法派生时芯片隐藏。',
+          '每条消息按当前所在标签页实时带入界面上下文；点 × 可本会话暂停附带（可恢复）。在主区选中文字后点浮动工具条或右键菜单「引用到Agent」可冻结当前完整上下文并标「已引用」，切页或点取消引用回落实时。界面无法派生时芯片隐藏。',
         ],
         targets: ['tour-agent-linked-context', 'tour-agent-input'],
         rightTab: 'agent-panel',

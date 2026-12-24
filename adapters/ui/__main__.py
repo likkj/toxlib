@@ -765,7 +765,11 @@ def main(argv: list[str] | None = None) -> int:
         _serve_in_background(server)
         _apply_macos_app_icon()
         try:
-            window = webview.create_window("toxlib", url, width=1200, height=800)
+            # b-1432：pywebview 默认 text_select=False 会注入 body { user-select: none }，
+            # 导致所有标签页正文文字不可选；显式打开原生选择（逐区仍由 CSS user-select 控制）。
+            window = webview.create_window(
+                "toxlib", url, width=1200, height=800, text_select=True
+            )
             # b-670：重启时先关服务再关窗口，webview.start() 才会返回，
             # 主线程才能切换暂存版本并拉起新进程。
             set_restart_window_closer(lambda: window.destroy())

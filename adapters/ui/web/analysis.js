@@ -58,6 +58,9 @@ const state = {
   collapsedGroups: {},
   //: b-1128：对话框术语抽屉是否展开。
   termsOpen: false,
+  //: b-1430：分析运行中（单飞守卫）与当前运行方法（重渲染时不清空忙文案）。
+  running: false,
+  runningMethod: '',
 };
 
 //: 分析页的三种表型（与后端 `ANALYSIS_TABLE_SHAPES` 一一对应）。
@@ -156,6 +159,14 @@ function escapeHtml(value) {
 
 function setMessage(host, text, isError) {
   const el = byId('analysis-message');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'muted' + (isError ? ' error' : '');
+}
+
+/** b-1430：分析参数对话框内的提示（运行中忙文案 / 校验与运行失败错误）。 */
+function setDialogMessage(text, isError) {
+  const el = byId('analysis-dialog-message');
   if (!el) return;
   el.textContent = text || '';
   el.className = 'muted' + (isError ? ' error' : '');
@@ -2575,6 +2586,45 @@ export function buildParams(input) {
     if (source.figure !== undefined) params.figure = Boolean(source.figure);
     return params;
   }
+  /* b-1438：插件 LC50 probit 方法的参数分支（schema 标 probit_params，宿主不硬编码
+   * 插件名）。series 缺省与 probit_entry 同口径；ntested_constant 与 ntested_series
+   * 二选一（给常数后不再下发 series，后端两者同时给会报错）。 */
+  const methodSchema = schemaFor(source.method);
+  if (methodSchema && methodSchema.probit_params === true) {
+    const text = (value) => String(
+      value === undefined || value === null ? '' : value,
+    ).trim();
+    const ndeadSeries = text(source.ndead_series) || term('shell.acute.series_ndead', '死亡数');
+    if (ndeadSeries) params.ndead_series = ndeadSeries;
+    const constantText = text(source.ntested_constant);
+    const constant = constantText === '' ? NaN : Number(constantText);
+    if (constantText !== '' && Number.isFinite(constant) && constant > 0
+        && constant === Math.floor(constant)) {
+      params.ntested_constant = constant;
+    } else {
+      const ntestedSeries = text(source.ntested_series)
+        || term('shell.acute.series_ntested', '受试数');
+      if (ntestedSeries) params.ntested_series = ntestedSeries;
+    }
+    params.dose_column = text(source.dose_column) || 'group';
+    const logText = text(source.log_base).toLowerCase();
+    if (logText === 'e' || logText === 'ln' || logText === 'natural') {
+      params.log_base = 'e';
+    } else {
+      const logNumber = logText === '' ? 10 : Number(logText);
+      params.log_base = Number.isFinite(logNumber) && logNumber > 1 ? logNumber : 10;
+    }
+    const level = Number(source.level);
+    params.level = Number.isFinite(level) && level > 0 && level < 1 ? level : 0.5;
+    const timeoutText = text(source.timeout);
+    const timeout = Number(timeoutText);
+    if (timeoutText !== '' && Number.isFinite(timeout) && timeout > 0 && timeout <= 600) {
+      params.timeout = timeout;
+    }
+    if (source.figure !== undefined) params.figure = Boolean(source.figure);
+    if (source.series) params.series = source.series;
+    return params;
+  }
   if (source.method === 'linear_regression') {
     if (source.invert_y !== undefined && source.invert_y !== null
         && String(source.invert_y).trim() !== '') {
@@ -3351,6 +3401,8 @@ function readDialogDomIntoState() {
 }
 
 function openAnalysisDialog(host) {
+  // b-1430：运行中拒绝重入（对话框保持打开等待结果，不叠开新一次）。
+  if (state.running) return;
   const table = activeTable();
   if (!table) {
     setMessage(host, msg('analysis.l1334_0'), true);
@@ -3371,8 +3423,7 @@ function openAnalysisDialog(host) {
   }
   // b-1114：每次打开都复位方法默认值，不残留上次未提交的选择。
   resetMethodDefaults();
-  const message = byId('analysis-dialog-message');
-  if (message) message.textContent = '';
+  setDialogMessage('');
   const drawer = byId('analysis-terms-drawer');
   if (drawer) drawer.hidden = true;
   renderDialogLibrary();
@@ -3448,10 +3499,11 @@ function buildDialog(host) {
 }
 
 function confirmDialog(host) {
+  // b-1430：运行中拒绝重入（单飞守卫）。
+  if (state.running) return;
   readDialogDomIntoState();
-  const message = byId('analysis-dialog-message');
   const fail = (text) => {
-    if (message) message.textContent = text;
+    setDialogMessage(text, true);
   };
   if (!state.method) {
     fail(msg('analysis.l1400_0'));
@@ -3481,8 +3533,7 @@ function confirmDialog(host) {
     fail(msg('analysis.l1409_0'));
     return;
   }
-  const dialog = byId('analysis-dialog');
-  if (dialog) dialog.close();
+  // b-1430：不再先关闭对话框；runAnalysis 保持打开并显示忙态，成功后再关。
   runAnalysis(host);
 }
 
@@ -4223,6 +4274,8 @@ function readDialogNewValues() {
 }
 
 async function runAnalysis(host) {
+  // b-1430：运行中拒绝重入（单飞守卫）。
+  if (state.running) return;
   const app = host.app;
   const table = activeTable();
   const method = state.method;
@@ -4250,6 +4303,19 @@ async function runAnalysis(host) {
     })(),
     invert_y: readValue('analysis-invert-y'),
     group_by: readValue('analysis-group-by') || '',
+    /* b-1438：LC50 probit 对话框控件的复数值（其它方法缺这些元素时为空串/undefined，
+     * buildParams 只在 schema 标 probit_params 的方法里读取）。 */
+    ndead_series: readValue('analysis-ndead-series'),
+    ntested_series: readValue('analysis-ntested-series'),
+    ntested_constant: readValue('analysis-ntested-constant'),
+    dose_column: readValue('analysis-dose-column'),
+    log_base: readValue('analysis-log-base'),
+    level: readValue('analysis-level'),
+    timeout: readValue('analysis-timeout'),
+    figure: (() => {
+      const el = byId('analysis-probit-figure');
+      return el ? el.checked : undefined;
+    })(),
     /* b-885：绘图插件的可选参数（箱线图 / 折线图）。 */
     plot_x: readValue('analysis-plot-x'),
     error: readValue('analysis-error'),
@@ -4275,12 +4341,28 @@ async function runAnalysis(host) {
     params,
   });
 
+  const dialog = byId('analysis-dialog');
+  const okButton = byId('analysis-dialog-ok');
   const openButton = byId('analysis-open-dialog');
+  const busyText = msg('analysis.running', { method: methodLabel(method) });
+  state.running = true;
+  state.runningMethod = method;
   if (openButton) openButton.disabled = true;
+  if (okButton) okButton.disabled = true;
+  if (dialog) dialog.setAttribute('aria-busy', 'true');
+  setDialogMessage(busyText);
   setMessage(host, msg('analysis.l1625_0'));
   try {
       const body = await app.api('/api/analysis/run', app.postOptions(payload));
       const data = (body && body.data) || {};
+      // b-1430：成功 → 清 busy → 关对话框 → 开结果标签页 → 刷新历史 → 完成文案。
+      state.running = false;
+      state.runningMethod = '';
+      if (dialog) {
+        dialog.removeAttribute('aria-busy');
+        if (dialog.open) dialog.close();
+      }
+      setDialogMessage('');
       openResultTab(host, method, payload.record_ids, data);
     loadHistory(host);  // 刚落盘一条：刷新历史列表（不阻塞结果页）
     setMessage(
@@ -4288,9 +4370,16 @@ async function runAnalysis(host) {
       msg('analysis.l1633_0', { analysis_id: data.analysis_id, method: data.method || method }),
     );
   } catch (error) {
-    setMessage(host, analysisErrorText(error) || msg('analysis.l1636_0', { message: error.message }), true);
+    const text = analysisErrorText(error) || msg('analysis.l1636_0', { message: error.message });
+    // b-1430：失败清 busy 但保持对话框打开，错误同时写对话框与页面兜底位置。
+    setDialogMessage(text, true);
+    setMessage(host, text, true);
   } finally {
+    state.running = false;
+    state.runningMethod = '';
     if (openButton) openButton.disabled = false;
+    if (okButton) okButton.disabled = false;
+    if (dialog) dialog.removeAttribute('aria-busy');
   }
 }
 
@@ -4489,7 +4578,8 @@ export function renderAnalysisView(host) {
   if (title) {
     title.textContent = state.exp ? msg('analysis.l1805_0', { exp: state.exp }) : msg('analysis.l1805_1');
   }
-  setMessage(host, '');
+  // b-1430：运行中重渲染不清空页面级忙文案（用户关窗后仍能看到等待提示）。
+  if (!state.running) setMessage(host, '');
   loadMethods(host).then(() => {
     if (byId('analysis-dialog') && byId('analysis-dialog').open) renderDialogLibrary();
   });

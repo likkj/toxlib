@@ -179,7 +179,7 @@ def report_state(payload: dict[str, Any]) -> dict[str, Any]:
                 windows.pop(str(old.get("window_id") or ""), None)
         _write_doc(doc)
         window_count = len(windows)
-    return {
+    result = {
         "stored": True,
         "window_id": window_id,
         "received_at": received_at,
@@ -188,6 +188,13 @@ def report_state(payload: dict[str, Any]) -> dict[str, Any]:
         "ttl_seconds": float(TTL_SECONDS),
         "state_file": str(plugin_state_path(PLUGIN_ID, STATE_FILENAME)),
     }
+    # b-1452：只读草稿写回队列，把本窗口 pending 命令捎带回前端（不创建队列文件）。
+    from ui_inspector_draft import pending_for_window
+
+    pending = pending_for_window(window_id)
+    if pending:
+        result["pending_apply"] = pending
+    return result
 
 
 def state_snapshot(

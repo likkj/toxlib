@@ -89,7 +89,30 @@ toxlib plugin action ui-inspector.screenshot --value '{"op":"screenshot","out":"
     不采集无关大字段。
   - **写前必查草稿（b-1403）**：动手写记录 / 设计 / 板前先 `toxlib ui state --json` 看
     `formOpen` / `editingId` / `draft`（以及各视图 `drafts.*`）。用户可能正在编辑表单——先按草稿里已有的
-    内容继续，别把它当空白另建一条。草稿**只读**：`ui state` 没有写回 GUI 表单的 apply 通道。
+    内容继续，别把它当空白另建一条。
+  - **草稿写回（b-1452，只填不保存）**：已打开的 records 表单可用插件动作把字段写回 GUI
+    （只填**当前打开**的表单，不保存、不落盘、不写项目数据；落库仍要用户点保存或走
+    `record add/revise`）：
+
+    ```bash
+    toxlib plugin action ui-inspector.draft.apply --value '{"expected":{"editingId":null},"base":{"summary":""},"patch":{"summary":"新摘要"}}' --json
+    ```
+
+    - 请求 `{window?, expected:{editingId|null}, base:{<patch键>:旧值}, patch:{非空}, wait_ms?}`：
+      `expected` 的 `editingId` 必须等于当前编辑记录（新建为 `null`），否则 `E_RECORD_CHANGED`；
+      `base` 每个 patch 键必须给旧值，缺键 `E_PATCH_INVALID`、任一键与当前草稿深比较不等
+      `E_CONFLICT`（`details.fields`，无 force、零部分修改）；目标窗口未打开记录表单
+      `E_FORM_NOT_OPEN`；显式 `window` 不存在 `E_WINDOW_NOT_FOUND`；`photos` / `editingId` /
+      `activeTable` / `experiment` / `refs` / `qpcr` 只读 `E_READ_ONLY_FIELD`；未知键或形状错
+      `E_PATCH_INVALID`；`kind` 不在当前选项表或结构化字段与当前类型不匹配
+      `E_KIND_MISMATCH`；apply 阻塞等界面 ack（`wait_ms` 默认 6000），超时 `E_APPLY_TIMEOUT`。
+    - 白名单：标量 `date/timepoint/operator/purpose/summary/notes/method/instrument`；`kind`
+      （限当前选项表）；`rows` / `tables` / `rnaRows` / `variables` / `formulas` 整数组替换
+      （不改表数量，`tables` 数量须与当前一致）；`lc50` 允许 `logBase/level/ntestedSeries/ndeadSeries/model`
+      （`model.columns` 不可改，行列数须匹配，单元格为空串或非负整数）。
+    - **`photos` 只读不可写回**；写前先用 `ui state --json` 读 `records.draft` 作 `base`；
+      成功后 `#records-form-status` 给出提示（不调用保存）。`ui-inspector` 被停用时不注册这些
+      动作（报 `E_PLUGIN`）；队列只落本地 `plugin-state/ui-inspector/draft-apply.json`。
 - `ui screenshot`：显式触发截图；`--out` **必填**且父目录必须已存在（不自动创建，缺报
   `E_OUTPUT_DIR_NOT_FOUND`）；`--method auto|window|render`；`--window <id|标题串>`（`--method window`：
   可传 `ui state` 的 `window_id` 或含 `toxlib` 的标题串；省略按 toxlib 窗口匹配）；`--url URL`

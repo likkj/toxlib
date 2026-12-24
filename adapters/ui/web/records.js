@@ -1142,6 +1142,15 @@ function bind(host) {
     if (event.target.closest('#records-form-photo')) chooseRecordPhoto(host);
   });
   bindPhotoDrop(host, $('#records-form'));
+  /* b-1452：草稿写回接线 —— ui-inspector 前端收到 report 响应的 pending_apply 后
+     派发该 DOM 事件；detail.response 由本视图同步填回，插件前端再 POST ack。 */
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('toxlib:records-draft-apply', (event) => {
+      const detail = event ? event.detail : null;
+      if (!detail || typeof detail !== 'object') return;
+      detail.response = applyRecordsDraft(host, detail);
+    });
+  }
   /* b-645：点浮层外面收起关联引用多选下拉。Escape 由全局 dismiss 命令在
      shell.js 的 overlay-dismiss 里统一收（含焦点归还），这里只处理点击。 */
   document.addEventListener('click', (event) => {
@@ -4322,6 +4331,174 @@ function setFormStatus(host, textValue, isError) {
   el.className = 'notice' + (isError ? ' error' : '');
 }
 
+/* ── b-1452：records 表单草稿写回（只填当前打开表单、不保存）──────────────
+ * 校验 / 冲突比较在文件末尾的纯函数（validateDraftApply，不碰 DOM）；这里只做
+ * 接线 + 把通过校验的 plan 写入 state / DOM，并在 #records-form-status 给出结果提示。 */
+
+const DRAFT_ERROR_MSG = {
+  E_FORM_NOT_OPEN: 'records.msg.draft_form_closed',
+  E_RECORD_CHANGED: 'records.msg.draft_record_changed',
+  E_CONFLICT: 'records.msg.draft_conflict',
+  E_PATCH_INVALID: 'records.msg.draft_invalid',
+  E_READ_ONLY_FIELD: 'records.msg.draft_read_only',
+  E_KIND_MISMATCH: 'records.msg.draft_kind_mismatch',
+  E_APPLY_TIMEOUT: 'records.msg.draft_timeout',
+};
+
+function draftFailureMessage(host, result) {
+  const code = String((result && result.code) || '');
+  const details = (result && result.details) || {};
+  const fields = Array.isArray(details.fields) ? details.fields.join('、') : '';
+  const field = details.field || fields || '—';
+  const labelCode = DRAFT_ERROR_MSG[code] || 'records.msg.draft_failed';
+  const vars = {
+    fields: fields || field,
+    field,
+    detail: details.kind || field,
+    message: (result && result.message) || code || '',
+  };
+  return message(host, labelCode, vars);
+}
+
+function applyRecordsDraft(host, detail) {
+  const payload = detail || {};
+  const kindSelect = host.$('records-form-kind');
+  const kindOptions = kindSelect
+    ? [...kindSelect.options].map((option) => option.value).filter(Boolean)
+    : [];
+  const draft = state.formOpen ? buildRecordsUiState(state).draft : null;
+  const checked = validateDraftApply(
+    {
+      formOpen: state.formOpen,
+      draft,
+      kindOptions,
+      rnaSeries: RNA_METRICS.map((metric) => metric.series),
+    },
+    payload,
+  );
+  const base = {
+    window_id: payload.window_id || '',
+    command_id: payload.command_id || '',
+  };
+  if (!checked.ok) {
+    setFormStatus(host, draftFailureMessage(host, checked), true);
+    return {
+      ok: false,
+      applied: false,
+      ...base,
+      code: checked.code,
+      message: checked.message,
+      details: checked.details || {},
+    };
+  }
+  try {
+    applyDraftPlan(host, checked.plan);
+  } catch (err) {
+    const wrapped = {
+      code: 'E_PATCH_INVALID',
+      message: err && err.message ? err.message : '草稿写回失败',
+      details: {},
+    };
+    setFormStatus(host, draftFailureMessage(host, wrapped), true);
+    return { ok: false, applied: false, ...base, ...wrapped };
+  }
+  setFormStatus(
+    host,
+    message(host, 'records.msg.draft_applied', { count: checked.changed.length }),
+    false,
+  );
+  /* 让 ui-inspector 的观察者按既有防抖重报刷新 state（不调用保存、不落盘）。 */
+  emitUiEvent('draft.changed', { area: 'records', source: 'draft-apply' });
+  return {
+    ok: true,
+    applied: true,
+    ...base,
+    editing_id: state.editingId || null,
+    changed: checked.changed,
+  };
+}
+
+function applyDraftPlan(host, plan) {
+  if (plan.kind) {
+    const kindSelect = host.$('records-form-kind');
+    if (kindSelect) kindSelect.value = plan.kind;
+    syncKindPanels(host);
+  }
+  Object.keys(plan.scalars || {}).forEach((field) => {
+    const input = host.$(`records-form-${field}`);
+    if (input) input.value = plan.scalars[field];
+  });
+  if (plan.tables) {
+    plan.tables.forEach((item, index) => {
+      const table = state.formTables[index];
+      if (!table || !table.grid) return;
+      table.grid.value = gridFromRows(item.rows, table.grid.value.shape);
+      table.grid.tsvDirty = false;
+      table.grid.dirty = false;
+      table.exclusions = [];
+      if (item.name !== undefined) table.name = item.name;
+    });
+    state.grid = state.formTables[state.activeTable]
+      ? state.formTables[state.activeTable].grid
+      : state.grid;
+  }
+  if (plan.rows) {
+    const table = state.formTables[state.activeTable];
+    if (!table || !table.grid) throw new Error('当前没有可写回的表');
+    table.grid.value = gridFromRows(plan.rows, table.grid.value.shape);
+    table.grid.tsvDirty = false;
+    table.grid.dirty = false;
+    table.exclusions = [];
+    state.grid = table.grid;
+  }
+  if (plan.tables || plan.rows) {
+    const grid = state.grid;
+    if (grid) {
+      grid.focus = { row: 0, col: 0, sub: 0 };
+      grid.anchor = { ...grid.focus };
+      grid.editing = null;
+      grid.popoverRow = null;
+    }
+    renderTableBar(host);
+    syncGridControls(host);
+    syncTsvText(host);
+    renderGrid(host);
+    schedulePreprocess(host, true);
+  }
+  if (plan.rnaRows) {
+    const previous = state.rnaGrid || {};
+    state.rnaGrid = {
+      source: previous.source || '',
+      groups: Array.isArray(previous.groups) ? previous.groups.slice() : [],
+      rows: plan.rnaRows,
+    };
+    renderRnaGrid(host);
+  }
+  if (plan.variables || plan.formulas) {
+    if (plan.variables) state.formVariables = plan.variables;
+    if (plan.formulas) state.formFormulas = plan.formulas;
+    renderPreprocess(host);
+    schedulePreprocess(host, true);
+  }
+  if (plan.lc50) {
+    if (!state.lc50) state.lc50 = createLc50State([]);
+    const next = { ...plan.lc50 };
+    if (next.model) {
+      const columns = ((state.lc50.model && state.lc50.model.columns) || []).slice();
+      next.model = {
+        columns,
+        rows: next.model.rows.map((row) => ({
+          ntested: row.ntested.slice(),
+          ndead: row.ndead.slice(),
+        })),
+      };
+      next.model.columns = columns;
+    }
+    state.lc50 = { ...state.lc50, ...next };
+    renderLc50Panel(host);
+  }
+}
+
 function gridIssueMessage(host, issue) {
   const code = String((issue && issue.code) || '');
   return message(host, `records.msg.${code}`, issue || {});
@@ -5316,4 +5493,585 @@ export function buildRecordsUiState(state) {
       draft,
     },
   };
+}
+
+/* ── b-1452：records 表单草稿写回纯校验 / 冲突比较 ───────────────────────
+ * 不碰 document / 网络：records.js 的 applyRecordsDraft 把 payload 和当前草稿交给
+ * validateDraftApply，校验全部通过后拿到 plan 再写 state / DOM。node --test
+ * 也可在最小 document 桩下 import records.js 使用这些纯函数。
+ * 口径：只填当前打开的表单、不保存；expected.editingId 必须匹配 state.editingId；
+ * 每个 patch 键必须带 base 旧值并深比较，不等 → E_CONFLICT（零部分修改）；
+ * photos / editingId / activeTable / experiment / refs / qpcr 只读；kind 限当前
+ * 选项表；rows/tables/rnaRows/variables/formulas 整数组替换；lc50 只改允许字段
+ * 与 model.rows 单元格（columns 不可改）。 */
+export const DRAFT_KINDS = Object.freeze(['general', 'rna', 'qpcr', 'lc50']);
+export const DRAFT_SCALAR_FIELDS = Object.freeze([
+  'date',
+  'timepoint',
+  'operator',
+  'purpose',
+  'summary',
+  'notes',
+  'method',
+  'instrument',
+]);
+export const DRAFT_READ_ONLY_FIELDS = Object.freeze([
+  'photos',
+  'editingId',
+  'activeTable',
+  'experiment',
+  'refs',
+  'qpcr',
+]);
+export const DRAFT_STRUCTURED_FIELDS = Object.freeze([
+  'kind',
+  'rows',
+  'tables',
+  'rnaRows',
+  'variables',
+  'formulas',
+  'lc50',
+]);
+const ALLOWED_PATCH_FIELDS = new Set([
+  ...DRAFT_SCALAR_FIELDS,
+  ...DRAFT_STRUCTURED_FIELDS,
+]);
+const GRID_COLUMNS = Object.freeze([
+  'group',
+  'series',
+  'value',
+  'unit',
+  'replicate',
+  'sample',
+  'note',
+]);
+const RNA_KEYS = Object.freeze(['group', 'instrument', 'well', 'blank', 'values']);
+const DEFAULT_RNA_SERIES = Object.freeze([
+  'A230',
+  'A260',
+  'A280',
+  'A260/280',
+  'A260/230',
+  '浓度',
+]);
+const SCALAR_LIMITS = {
+  date: 10,
+  timepoint: 10,
+  operator: 200,
+  purpose: 1000,
+  summary: 4000,
+  notes: 8000,
+  method: 200,
+  instrument: 200,
+};
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DIGITS_RE = /^\d+$/;
+const MAX_ROWS = 10000;
+const MAX_TABLE_ROWS = 10000;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function has(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+/** 深比较（数组按序、对象键集合无关）；base 与当前草稿同形值逐项比较用。 */
+export function deepEqualDraftValue(left, right) {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return false;
+    if (left.length !== right.length) return false;
+    return left.every((item, index) => deepEqualDraftValue(item, right[index]));
+  }
+  if (isPlainObject(left) || isPlainObject(right)) {
+    if (!isPlainObject(left) || !isPlainObject(right)) return false;
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    return leftKeys.every((key) => has(right, key) && deepEqualDraftValue(left[key], right[key]));
+  }
+  return false;
+}
+
+function fail(code, message, details) {
+  return { ok: false, code, message, details: details || {} };
+}
+
+function scalarText(value, field, labelName) {
+  if (typeof value !== 'string') {
+    return { error: `${labelName}（${field}）必须是字符串` };
+  }
+  if (value.length > SCALAR_LIMITS[field]) {
+    return { error: `${labelName}（${field}）超过长度上限 ${SCALAR_LIMITS[field]}` };
+  }
+  if (field === 'date' && value !== '' && !DATE_RE.test(value)) {
+    return { error: 'date 需为 YYYY-MM-DD 或空串' };
+  }
+  if (field === 'timepoint' && value !== '' && !DIGITS_RE.test(value)) {
+    return { error: 'timepoint 需为空串或非负整数' };
+  }
+  return { value };
+}
+
+function normalizeCell(raw) {
+  if (raw === null || raw === undefined) return { value: '' };
+  if (typeof raw === 'string') return { value: raw };
+  if (typeof raw === 'number' && Number.isFinite(raw)) return { value: String(raw) };
+  return { error: '格子取值必须是字符串、数字或 null' };
+}
+
+function validateRowsArray(value, fieldName) {
+  if (!Array.isArray(value)) return { error: `${fieldName} 必须是数组` };
+  if (value.length > MAX_ROWS) return { error: `${fieldName} 行数超过上限 ${MAX_ROWS}` };
+  const rows = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const row = value[index];
+    if (!isPlainObject(row)) return { error: `${fieldName}[${index}] 必须是对象` };
+    const keys = Object.keys(row);
+    for (const key of keys) {
+      if (!GRID_COLUMNS.includes(key)) {
+        return { error: `${fieldName}[${index}] 含未知列 ${key}` };
+      }
+    }
+    const out = {};
+    for (const key of keys) {
+      const raw = row[key];
+      if (raw !== null && typeof raw !== 'string' && typeof raw !== 'number') {
+        return { error: `${fieldName}[${index}].${key} 必须是字符串、数字或 null` };
+      }
+      if (typeof raw === 'string' && raw.length > 4000) {
+        return { error: `${fieldName}[${index}].${key} 过长` };
+      }
+      out[key] = raw;
+    }
+    rows.push(out);
+  }
+  return { rows };
+}
+
+function validateTables(value, currentTables) {
+  if (!Array.isArray(value)) return { error: 'tables 必须是数组' };
+  const expected = Array.isArray(currentTables) ? currentTables.length : 0;
+  if (!expected) return { error: '当前表单没有可替换的表' };
+  if (value.length !== expected) {
+    return { error: `tables 长度须等于当前表数量 ${expected}（不能新增或删除表）` };
+  }
+  const tables = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    if (!isPlainObject(item)) return { error: `tables[${index}] 必须是对象` };
+    const keys = Object.keys(item);
+    for (const key of keys) {
+      if (key !== 'name' && key !== 'rows') {
+        return { error: `tables[${index}] 含未知键 ${key}` };
+      }
+    }
+    if (!has(item, 'rows')) return { error: `tables[${index}] 缺少 rows` };
+    const rowsResult = validateRowsArray(item.rows, `tables[${index}].rows`);
+    if (rowsResult.error) return rowsResult;
+    if (rowsResult.rows.length > MAX_TABLE_ROWS) {
+      return { error: `tables[${index}].rows 超过上限 ${MAX_TABLE_ROWS}` };
+    }
+    const entry = { rows: rowsResult.rows };
+    if (has(item, 'name')) {
+      if (typeof item.name !== 'string' || item.name.length > 100) {
+        return { error: `tables[${index}].name 必须是不超过 100 字的字符串` };
+      }
+      entry.name = item.name;
+    }
+    tables.push(entry);
+  }
+  return { tables };
+}
+
+function validateRnaRows(value, allowedSeries) {
+  if (!Array.isArray(value)) return { error: 'rnaRows 必须是数组' };
+  if (value.length < 1) return { error: 'rnaRows 不能为空数组' };
+  if (value.length > 1000) return { error: `rnaRows 行数超过上限 1000` };
+  const series = Array.isArray(allowedSeries) && allowedSeries.length
+    ? allowedSeries
+    : DEFAULT_RNA_SERIES;
+  const rows = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const row = value[index];
+    if (!isPlainObject(row)) return { error: `rnaRows[${index}] 必须是对象` };
+    for (const key of Object.keys(row)) {
+      if (!RNA_KEYS.includes(key)) return { error: `rnaRows[${index}] 含未知键 ${key}` };
+    }
+    const out = { group: '', instrument: '', well: '', blank: false, values: {} };
+    for (const field of ['group', 'instrument', 'well']) {
+      if (!has(row, field)) continue;
+      const raw = row[field];
+      if (raw !== null && typeof raw !== 'string') {
+        return { error: `rnaRows[${index}].${field} 必须是字符串或 null` };
+      }
+      if (typeof raw === 'string' && raw.length > 200) {
+        return { error: `rnaRows[${index}].${field} 过长` };
+      }
+      out[field] = raw === null ? '' : raw;
+    }
+    if (has(row, 'blank')) {
+      if (typeof row.blank !== 'boolean') {
+        return { error: `rnaRows[${index}].blank 必须是布尔值` };
+      }
+      out.blank = row.blank;
+    }
+    if (has(row, 'values')) {
+      if (!isPlainObject(row.values)) {
+        return { error: `rnaRows[${index}].values 必须是对象` };
+      }
+      for (const key of Object.keys(row.values)) {
+        if (!series.includes(key)) {
+          return { error: `rnaRows[${index}].values 含未知指标 ${key}` };
+        }
+        const raw = row.values[key];
+        if (raw !== null && typeof raw !== 'string' && typeof raw !== 'number') {
+          return { error: `rnaRows[${index}].values.${key} 必须是字符串、数字或 null` };
+        }
+        if (typeof raw === 'string' && raw.length > 200) {
+          return { error: `rnaRows[${index}].values.${key} 过长` };
+        }
+        out.values[key] = raw === null || raw === undefined ? '' : String(raw);
+      }
+    }
+    series.forEach((key) => {
+      if (!has(out.values, key)) out.values[key] = '';
+    });
+    rows.push(out);
+  }
+  return { rows };
+}
+
+function validateVariables(value) {
+  if (!Array.isArray(value)) return { error: 'variables 必须是数组' };
+  if (value.length > 500) return { error: 'variables 条数超过上限 500' };
+  const items = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    if (!isPlainObject(item)) return { error: `variables[${index}] 必须是对象` };
+    for (const key of Object.keys(item)) {
+      if (key !== 'name' && key !== 'value' && key !== 'unit') {
+        return { error: `variables[${index}] 含未知键 ${key}` };
+      }
+    }
+    const out = { name: '', value: '', unit: '' };
+    for (const field of ['name', 'unit']) {
+      if (!has(item, field)) continue;
+      if (typeof item[field] !== 'string') {
+        return { error: `variables[${index}].${field} 必须是字符串` };
+      }
+      if (item[field].length > 200) return { error: `variables[${index}].${field} 过长` };
+      out[field] = item[field];
+    }
+    if (has(item, 'value')) {
+      const raw = item.value;
+      if (raw !== null && raw !== undefined && typeof raw !== 'string' && typeof raw !== 'number') {
+        return { error: `variables[${index}].value 必须是字符串、数字或 null` };
+      }
+      if (typeof raw === 'string' && raw.length > 4000) {
+        return { error: `variables[${index}].value 过长` };
+      }
+      out.value = raw === null || raw === undefined ? '' : String(raw);
+    }
+    items.push(out);
+  }
+  return { variables: items };
+}
+
+function validateFormulas(value, tableCount) {
+  if (!Array.isArray(value)) return { error: 'formulas 必须是数组' };
+  if (value.length > 500) return { error: 'formulas 条数超过上限 500' };
+  const items = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    if (!isPlainObject(item)) return { error: `formulas[${index}] 必须是对象` };
+    for (const key of Object.keys(item)) {
+      if (!['name', 'expression', 'unit', 'table'].includes(key)) {
+        return { error: `formulas[${index}] 含未知键 ${key}` };
+      }
+    }
+    const out = { name: '', expression: '', unit: '', table: 1 };
+    for (const field of ['name', 'expression', 'unit']) {
+      if (!has(item, field)) continue;
+      if (typeof item[field] !== 'string') {
+        return { error: `formulas[${index}].${field} 必须是字符串` };
+      }
+      const limit = field === 'expression' ? 4000 : 200;
+      if (item[field].length > limit) return { error: `formulas[${index}].${field} 过长` };
+      out[field] = item[field];
+    }
+    if (has(item, 'table')) {
+      const table = item.table;
+      if (!Number.isInteger(table) || table < 1 || table > Math.max(1, tableCount)) {
+        return { error: `formulas[${index}].table 须为 1–${Math.max(1, tableCount)} 的整数` };
+      }
+      out.table = table;
+    }
+    items.push(out);
+  }
+  return { formulas: items };
+}
+
+function validateLc50(value, currentLc50) {
+  if (!isPlainObject(value)) return { error: 'lc50 必须是对象' };
+  const keys = Object.keys(value);
+  if (!keys.length) return { error: 'lc50 不能为空对象' };
+  for (const key of keys) {
+    if (!['logBase', 'level', 'ntestedSeries', 'ndeadSeries', 'model'].includes(key)) {
+      return { error: `lc50 含未知键 ${key}` };
+    }
+  }
+  const currentModel = (currentLc50 && currentLc50.model) || {};
+  const columns = Array.isArray(currentModel.columns) ? currentModel.columns : [];
+  const currentRows = Array.isArray(currentModel.rows) ? currentModel.rows : [];
+  const out = {};
+  if (has(value, 'logBase')) {
+    const raw = value.logBase;
+    const text = String(raw);
+    if (raw === 10 || text === '10') out.logBase = '10';
+    else if (text === 'e') out.logBase = 'e';
+    else return { error: "lc50.logBase 只能是 '10' 或 'e'" };
+  }
+  if (has(value, 'level')) {
+    const raw = value.level;
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      return { error: 'lc50.level 必须是 0–1 的数值' };
+    }
+    const number = Number(raw);
+    if (String(raw) === '' || !Number.isFinite(number) || number < 0 || number > 1) {
+      return { error: 'lc50.level 必须是 0–1 的数值' };
+    }
+    out.level = raw;
+  }
+  for (const field of ['ntestedSeries', 'ndeadSeries']) {
+    if (!has(value, field)) continue;
+    const raw = value[field];
+    if (typeof raw !== 'string' || !raw.trim() || raw.length > 100) {
+      return { error: `lc50.${field} 必须是非空字符串（≤100 字）` };
+    }
+    out[field] = raw;
+  }
+  if (has(value, 'model')) {
+    const model = value.model;
+    if (!isPlainObject(model)) return { error: 'lc50.model 必须是对象' };
+    for (const key of Object.keys(model)) {
+      if (key !== 'columns' && key !== 'rows') {
+        return { error: `lc50.model 含未知键 ${key}` };
+      }
+    }
+    if (has(model, 'columns') && !deepEqualDraftValue(model.columns, columns)) {
+      return { readonly: true, error: 'lc50.model.columns 不可改' };
+    }
+    if (has(model, 'rows')) {
+      if (!Array.isArray(model.rows)) return { error: 'lc50.model.rows 必须是数组' };
+      if (model.rows.length !== currentRows.length) {
+        return { error: `lc50.model.rows 行数须为 ${currentRows.length}（不能增删行）` };
+      }
+      const rows = [];
+      for (let rowIndex = 0; rowIndex < model.rows.length; rowIndex += 1) {
+        const row = model.rows[rowIndex];
+        if (!isPlainObject(row)) return { error: `lc50.model.rows[${rowIndex}] 必须是对象` };
+        for (const key of Object.keys(row)) {
+          if (key !== 'ntested' && key !== 'ndead') {
+            return { error: `lc50.model.rows[${rowIndex}] 含未知键 ${key}` };
+          }
+        }
+        const outRow = {};
+        for (const kind of ['ntested', 'ndead']) {
+          const cells = row[kind];
+          if (!Array.isArray(cells)) {
+            return { error: `lc50.model.rows[${rowIndex}].${kind} 必须是数组` };
+          }
+          if (cells.length !== columns.length) {
+            return {
+              error: `lc50.model.rows[${rowIndex}].${kind} 长度须为 ${columns.length}（与列数一致）`,
+            };
+          }
+          const line = [];
+          for (let colIndex = 0; colIndex < cells.length; colIndex += 1) {
+            const cell = cells[colIndex];
+            if (cell === null || cell === undefined) {
+              line.push('');
+              continue;
+            }
+            if (typeof cell === 'number') {
+              if (!Number.isInteger(cell) || cell < 0) {
+                return { error: 'lc50 单元格必须为空串或非负整数' };
+              }
+              line.push(String(cell));
+              continue;
+            }
+            if (typeof cell === 'string') {
+              if (cell === '') {
+                line.push('');
+                continue;
+              }
+              if (!DIGITS_RE.test(cell) || cell.length > 12) {
+                return { error: 'lc50 单元格必须为空串或非负整数' };
+              }
+              line.push(cell);
+              continue;
+            }
+            return { error: 'lc50 单元格必须为空串或非负整数' };
+          }
+          outRow[kind] = line;
+        }
+        rows.push(outRow);
+      }
+      out.model = { rows };
+    }
+  }
+  return { lc50: out };
+}
+
+/**
+ * 校验一条写回请求。
+ *
+ * @param {{formOpen:boolean, draft:object|null, kindOptions?:string[], rnaSeries?:string[]}} current
+ * @param {{expected?:object, base?:object, patch?:object}} payload
+ * @returns {{ok:true, plan:object, changed:string[]} | {ok:false, code:string, message:string, details:object}}
+ */
+export function validateDraftApply(current, payload) {
+  const ctx = current || {};
+  const draft = ctx.draft;
+  if (!ctx.formOpen || !isPlainObject(draft)) {
+    return fail('E_FORM_NOT_OPEN', '记录表单没有打开，无法写回草稿');
+  }
+  const request = isPlainObject(payload) ? payload : {};
+  const expected = request.expected;
+  const base = request.base;
+  const patch = request.patch;
+  if (!isPlainObject(expected) || !has(expected, 'editingId')) {
+    return fail('E_PATCH_INVALID', '缺少 expected.editingId（null 表示新建）', { field: 'expected' });
+  }
+  if (expected.editingId !== null && typeof expected.editingId !== 'string') {
+    return fail('E_PATCH_INVALID', 'expected.editingId 必须是字符串或 null', { field: 'expected' });
+  }
+  if (!isPlainObject(base)) {
+    return fail('E_PATCH_INVALID', 'base 必须是对象（每个 patch 键都要有旧值）', { field: 'base' });
+  }
+  if (!isPlainObject(patch) || !Object.keys(patch).length) {
+    return fail('E_PATCH_INVALID', 'patch 必须是非空对象', { field: 'patch' });
+  }
+  const currentEditingId = draft.editingId === undefined ? null : draft.editingId;
+  if (expected.editingId !== currentEditingId) {
+    return fail('E_RECORD_CHANGED', '当前编辑的记录已变化，未写回草稿', {
+      expected: expected.editingId,
+      actual: currentEditingId,
+    });
+  }
+
+  const patchKeys = Object.keys(patch);
+  for (const key of patchKeys) {
+    if (DRAFT_READ_ONLY_FIELDS.includes(key)) {
+      return fail('E_READ_ONLY_FIELD', `字段 ${key} 只读，不能写回`, { field: key });
+    }
+    if (!ALLOWED_PATCH_FIELDS.has(key)) {
+      return fail('E_PATCH_INVALID', `patch 含未知字段 ${key}`, { field: key });
+    }
+    if (!has(base, key)) {
+      return fail('E_PATCH_INVALID', `base 缺少 patch 键 ${key} 的旧值`, { field: key });
+    }
+  }
+  if (has(patch, 'rows') && has(patch, 'tables')) {
+    return fail('E_PATCH_INVALID', 'rows 与 tables 不能同时在同一次 patch 中给出', {
+      field: 'tables',
+    });
+  }
+
+  let effectiveKind = draft.kind || 'general';
+  if (has(patch, 'kind')) {
+    const options = Array.isArray(ctx.kindOptions) && ctx.kindOptions.length
+      ? ctx.kindOptions
+      : DRAFT_KINDS;
+    if (
+      typeof patch.kind !== 'string'
+      || !DRAFT_KINDS.includes(patch.kind)
+      || !options.includes(patch.kind)
+    ) {
+      return fail('E_KIND_MISMATCH', `记录类型 ${patch.kind} 不在当前可选项内`, {
+        field: 'kind',
+        kind: patch.kind,
+      });
+    }
+    effectiveKind = patch.kind;
+  }
+
+  const plan = { scalars: {} };
+  const changed = [];
+  const conflicts = [];
+  const tableCount = Array.isArray(draft.tables) ? draft.tables.length : 0;
+
+  for (const key of patchKeys) {
+    const value = patch[key];
+    if (DRAFT_SCALAR_FIELDS.includes(key)) {
+      const checked = scalarText(value, key, key);
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: key });
+      plan.scalars[key] = checked.value;
+    } else if (key === 'kind') {
+      plan.kind = value;
+    } else if (key === 'rows') {
+      if (effectiveKind !== 'general') {
+        return fail('E_KIND_MISMATCH', 'rows 仅适用于 general 记录类型', {
+          field: 'rows',
+          kind: effectiveKind,
+        });
+      }
+      const checked = validateRowsArray(value, 'rows');
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: 'rows' });
+      plan.rows = checked.rows;
+    } else if (key === 'tables') {
+      if (effectiveKind !== 'general') {
+        return fail('E_KIND_MISMATCH', 'tables 仅适用于 general 记录类型', {
+          field: 'tables',
+          kind: effectiveKind,
+        });
+      }
+      const checked = validateTables(value, draft.tables);
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: 'tables' });
+      plan.tables = checked.tables;
+    } else if (key === 'rnaRows') {
+      if (effectiveKind !== 'rna') {
+        return fail('E_KIND_MISMATCH', 'rnaRows 仅适用于 rna 记录类型', {
+          field: 'rnaRows',
+          kind: effectiveKind,
+        });
+      }
+      const checked = validateRnaRows(value, ctx.rnaSeries);
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: 'rnaRows' });
+      plan.rnaRows = checked.rows;
+    } else if (key === 'variables') {
+      const checked = validateVariables(value);
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: 'variables' });
+      plan.variables = checked.variables;
+    } else if (key === 'formulas') {
+      const checked = validateFormulas(value, tableCount);
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: 'formulas' });
+      plan.formulas = checked.formulas;
+    } else if (key === 'lc50') {
+      if (effectiveKind !== 'lc50') {
+        return fail('E_KIND_MISMATCH', 'lc50 仅适用于 lc50 记录类型', {
+          field: 'lc50',
+          kind: effectiveKind,
+        });
+      }
+      const checked = validateLc50(value, draft.lc50);
+      if (checked.readonly) {
+        return fail('E_READ_ONLY_FIELD', checked.error, { field: 'lc50.model.columns' });
+      }
+      if (checked.error) return fail('E_PATCH_INVALID', checked.error, { field: 'lc50' });
+      plan.lc50 = checked.lc50;
+    }
+    const currentValue = key === 'lc50' ? draft.lc50 : draft[key];
+    if (!deepEqualDraftValue(base[key], currentValue)) conflicts.push(key);
+    changed.push(key);
+  }
+  if (conflicts.length) {
+    return fail('E_CONFLICT', `表单内容已和你读到的不同，未写回：${conflicts.join('、')}`, {
+      fields: conflicts,
+    });
+  }
+  return { ok: true, plan, changed };
 }

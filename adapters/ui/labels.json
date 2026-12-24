@@ -5242,6 +5242,69 @@
     "unit": null
   },
   {
+    "code": "records.msg.draft_applied",
+    "zh": "草稿已写回",
+    "definition": "已把 {count} 个字段写回当前表单（未保存）",
+    "help": "点保存才会落盘",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_conflict",
+    "zh": "草稿已变化",
+    "definition": "表单内容已和你读到的不同，未写回：{fields}",
+    "help": "重新读取草稿后再写回",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_form_closed",
+    "zh": "表单未打开",
+    "definition": "记录表单没有打开，无法写回草稿。",
+    "help": "先在界面打开记录表单",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_record_changed",
+    "zh": "记录已切换",
+    "definition": "当前编辑的记录已变化，未写回草稿。",
+    "help": "重新读取草稿后再写回",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_invalid",
+    "zh": "草稿格式错",
+    "definition": "草稿字段格式不合法：{field}",
+    "help": "检查字段与取值后重试",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_read_only",
+    "zh": "字段只读",
+    "definition": "字段 {field} 只读，不能写回。",
+    "help": "照片等只读字段不写回",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_kind_mismatch",
+    "zh": "类型不匹配",
+    "definition": "字段与当前记录类型不匹配：{detail}",
+    "help": "按当前记录类型填写",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_timeout",
+    "zh": "写回超时",
+    "definition": "等待界面确认超时，草稿可能未写回。",
+    "help": "确认界面已打开后重试",
+    "unit": null
+  },
+  {
+    "code": "records.msg.draft_failed",
+    "zh": "写回失败",
+    "definition": "草稿写回失败：{message}",
+    "help": "按提示修正后重试",
+    "unit": null
+  },
+  {
     "code": "records.msg.experiment_required",
     "zh": "需要实验",
     "definition": "请先选择所属实验，再保存记录。",
@@ -6869,6 +6932,27 @@
     "unit": null
   },
   {
+    "code": "shell.selection.search",
+    "zh": "在名词索引中搜索",
+    "definition": "把选中的文字填入右栏名词索引搜索框",
+    "help": "按所选文字过滤当前页术语",
+    "unit": null
+  },
+  {
+    "code": "shell.selection.quote",
+    "zh": "引用到Agent",
+    "definition": "把选中文字与当前界面上下文引用给右栏 Agent",
+    "help": "冻结当前界面并标为已引用",
+    "unit": null
+  },
+  {
+    "code": "shell.selection.copy",
+    "zh": "复制",
+    "definition": "复制选中的文字到剪贴板",
+    "help": "保留选区并复制所选文字",
+    "unit": null
+  },
+  {
     "code": "analysis.interpret.title",
     "zh": "解读",
     "definition": "分析结果正文里的模板化说明",
@@ -7113,14 +7197,14 @@
     "code": "acute.probit_ntested",
     "zh": "受试数",
     "definition": "每个剂量组的受试动物总数",
-    "help": "按列求和得到该组受试数（同列每一行是一个重复，逐重复保存、同列多行相加；每档 1 行即可）",
+    "help": "同列逐重复相加得该组受试数",
     "unit": null
   },
   {
     "code": "acute.probit_ndead",
     "zh": "死亡数",
     "definition": "每个剂量组的死亡动物数",
-    "help": "按列求和得到该组死亡数（同列每一行是一个重复，逐重复保存、同列多行相加；每档 1 行即可）",
+    "help": "同列逐重复相加得该组死亡数",
     "unit": null
   },
   {
@@ -14860,6 +14944,146 @@
     "zh": "插件操作",
     "definition": "分析结果页顶部的中性插件动作挂载点：宿主只提供位置与结果页只读上下文，具体按钮与文案由插件渲染。",
     "help": "结果页顶部插件动作区",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.ndead_series",
+    "zh": "死亡数系列",
+    "definition": "输入长表中死亡数所在的 series 名。",
+    "help": "长表 series 名，如死亡数",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.ndead_series",
+    "zh": "死亡数系列",
+    "definition": "probit 按该 series 取每个重复的死亡数。",
+    "help": "与受试数成对出现",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.ntested_series",
+    "zh": "受试数系列",
+    "definition": "输入长表中受试数所在的 series 名。",
+    "help": "长表 series 名，如受试数",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.ntested_series",
+    "zh": "受试数系列",
+    "definition": "probit 按该 series 取每个重复的受试数。",
+    "help": "与死亡数成对出现",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.ntested_constant",
+    "zh": "每档受试数",
+    "definition": "每档固定受试数（不填则用受试数系列）。",
+    "help": "留空用受试数系列",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.ntested_constant",
+    "zh": "每档受试数",
+    "definition": "给定固定受试数时不再读取受试数系列。",
+    "help": "与受试数系列二选一",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.dose_column",
+    "zh": "剂量列",
+    "definition": "从长表哪一列读取剂量数值。",
+    "help": "默认读 group 列",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.dose_column",
+    "zh": "剂量列",
+    "definition": "剂量必须为正数；默认取 group 列。",
+    "help": "默认读 group 列",
+    "unit": null
+  },
+  {
+    "code": "analysis.opt.dose_column_group",
+    "zh": "组别列",
+    "definition": "剂量数值写在 group 列。",
+    "help": "剂量写在 group 列",
+    "unit": null
+  },
+  {
+    "code": "analysis.opt.dose_column_sample",
+    "zh": "样本列",
+    "definition": "剂量数值写在 sample 列。",
+    "help": "剂量写在 sample 列",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.log_base",
+    "zh": "对数底",
+    "definition": "拟合前对剂量取对数的底。",
+    "help": "log10 或自然对数 ln",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.log_base",
+    "zh": "对数底",
+    "definition": "剂量先取对数再拟合；默认 10。",
+    "help": "log10 或自然对数 ln",
+    "unit": null
+  },
+  {
+    "code": "analysis.opt.log_base_10",
+    "zh": "log10",
+    "definition": "以 10 为底的对数。",
+    "help": "默认常用对数",
+    "unit": null
+  },
+  {
+    "code": "analysis.opt.log_base_e",
+    "zh": "ln",
+    "definition": "以自然常数 e 为底的对数。",
+    "help": "自然对数",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.level",
+    "zh": "LC 水平",
+    "definition": "要反解的死亡概率水平（LCx 的 x）。",
+    "help": "0–1，默认 0.5 即 LC50",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.level",
+    "zh": "LC 水平",
+    "definition": "取最接近该概率的 LCx 档作为结果。",
+    "help": "0–1，默认 0.5 即 LC50",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.timeout",
+    "zh": "超时秒数",
+    "definition": "本次外部引擎运行的超时时间。",
+    "help": "上限 600 秒，默认 180",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.timeout",
+    "zh": "超时秒数",
+    "definition": "超时只结束本次启动的进程树。",
+    "help": "上限 600 秒，默认 180",
+    "unit": null
+  },
+  {
+    "code": "analysis.ctrl.probit_figure",
+    "zh": "绘制剂量反应图",
+    "definition": "分析结果附剂量反应曲线图。",
+    "help": "默认勾选，取消不生成图",
+    "unit": null
+  },
+  {
+    "code": "analysis.help.probit_figure",
+    "zh": "绘制剂量反应图",
+    "definition": "取消后只返回数值结果，不画图。",
+    "help": "默认勾选，取消不生成图",
     "unit": null
   }
 ]

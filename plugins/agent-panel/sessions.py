@@ -176,6 +176,8 @@ _HISTORY_ENVELOPE_PLACEHOLDER = {
 
 _LOCK = threading.RLock()
 _RUNTIMES: dict[str, "SessionRuntime"] = {}
+# b-1448：正在启动中的会话 id 占用表（防止并发原地复用同一 sid）
+_STARTING_IDS: set[str] = set()
 _LOADED_ROOT: Optional[str] = None
 _STATE_RECORDS: list[dict[str, Any]] = []
 # b-1360：后台空闲会话回收 daemon（首次 start_session 成功后懒启动，幂等）
@@ -196,7 +198,7 @@ LINKED_CONTEXT_MAX_PHOTOS = 16
 LINKED_CONTEXT_MAX_ASSETS = 32
 _LINKED_CONTEXT_TOP_KEYS = (
     "schemaVersion", "project", "view", "tab", "exp", "plate",
-    "selection", "analysis", "records", "assets",
+    "selection", "analysis", "records", "assets", "quote",
 )
 _LINKED_CONTEXT_TAB_KEYS = (
     "id", "title", "view", "key", "exp", "plate", "recordKind", "analysisId",
@@ -246,6 +248,7 @@ def _load_locked() -> None:
     _LOADED_ROOT = root
     _STATE_RECORDS = []
     _RUNTIMES.clear()
+    _STARTING_IDS.clear()
     data = plugin_state.read_plugin_state_json(PLUGIN_ID, SESSIONS_FILE, None)
     if not isinstance(data, dict):
         return
@@ -290,6 +293,7 @@ def reset_sessions_for_tests() -> None:
     with _LOCK:
         runtimes = list(_RUNTIMES.values())
         _RUNTIMES.clear()
+        _STARTING_IDS.clear()
         _STATE_RECORDS = []
         _LOADED_ROOT = None
     for runtime in runtimes:
@@ -1738,7 +1742,7 @@ def _linked_context_bytes(ctx: dict[str, Any]) -> int:
 
 
 def _lc_shrink_texts(ctx: dict[str, Any], limit: int) -> None:
-    for key in ("project", "view", "exp", "plate"):
+    for key in ("project", "view", "exp", "plate", "quote"):
         value = ctx.get(key)
         if isinstance(value, str) and len(value) > limit:
             ctx[key] = value[:limit]
@@ -1808,7 +1812,8 @@ def _trim_linked_context(ctx: dict[str, Any]) -> dict[str, Any]:
             return ctx
         _lc_shrink_texts(ctx, limit)
     # 4) 仍超限：按从低优先级到必需字段丢弃（保持固定键顺序靠重建）
-    for key in ("assets", "records", "analysis", "selection", "tab", "plate", "exp", "view"):
+    # b-1432：quote 排在基础上下文（tab/plate/exp/view）之前，超限先牺牲引用文本。
+    for key in ("assets", "records", "analysis", "selection", "quote", "tab", "plate", "exp", "view"):
         if _linked_context_bytes(ctx) <= LINKED_CONTEXT_MAX_BYTES:
             return ctx
         ctx.pop(key, None)
@@ -1856,6 +1861,10 @@ def normalize_linked_context(raw: Any) -> Optional[dict[str, Any]]:
         assets = _lc_assets(raw["assets"])
         if assets is not None:
             ctx["assets"] = assets
+    if "quote" in raw and raw["quote"] is not None:
+        quote = _lc_text(raw["quote"], limit=LINKED_CONTEXT_MAX_STRING)
+        if quote is not None:
+            ctx["quote"] = quote
     # 固定键顺序重建（丢弃未知键，删除空节点）
     ordered: dict[str, Any] = {"schemaVersion": 1}
     for key in _LINKED_CONTEXT_TOP_KEYS:
@@ -1972,6 +1981,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
         )
     # b-1290 F1：resume 时定位旧面板记录以继承历史（显式 resumeFromSessionId 或按 nativeSessionId 反查）
     resume_source: Optional[dict[str, Any]] = None
+    resume_source_from_record = False
     if resume_from_session_id:
         if not _SESSION_ID_RE.match(resume_from_session_id):
             raise SessionError(
@@ -1982,10 +1992,12 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             found = _find_record_locked(resume_from_session_id)
             if found is not None:
                 resume_source = copy.deepcopy(found)
+                resume_source_from_record = True
         if resume_source is None:
             runtime_src = _RUNTIMES.get(resume_from_session_id)
             if runtime_src is not None:
                 resume_source = copy.deepcopy(runtime_src.record)
+                resume_source_from_record = True
         if resume_source is None:
             if _read_history_file(resume_from_session_id).get("events"):
                 resume_source = {"id": resume_from_session_id, "provider": provider}
@@ -2010,6 +2022,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             resume_source = copy.deepcopy(
                 max(candidates, key=lambda item: int(item.get("updatedAt") or 0))
             )
+            resume_source_from_record = True
     if (
         not resume_session_id
         and resume_source is not None
@@ -2019,6 +2032,33 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
         native_from_source = str(resume_source.get("nativeSessionId") or "").strip()
         if native_from_source and not _SESSION_ID_RE.match(native_from_source):
             resume_session_id = native_from_source
+    # b-1448：opt-in 原地复用——传 reuseFromSessionId 时沿用旧 sid 而不是 fork 新 sid
+    reuse_from_session_id = str(payload.get("reuseFromSessionId") or "").strip()
+    reuse_requested = bool(reuse_from_session_id)
+    if reuse_requested:
+        if not _SESSION_ID_RE.match(reuse_from_session_id):
+            raise SessionError(
+                "E_USAGE", "reuseFromSessionId 非法（必须形如 sess-<8..32 位小写 hex>）"
+            )
+        reuse_source_sid = str((resume_source or {}).get("id") or "").strip()
+        if resume_source is None or not reuse_source_sid:
+            raise SessionError(
+                "E_USAGE",
+                "reuseFromSessionId 需要同时提供可解析的恢复源会话",
+                hint="请同时传 resumeFromSessionId=旧面板会话 id",
+            )
+        if reuse_source_sid != reuse_from_session_id:
+            raise SessionError(
+                "E_USAGE",
+                "reuseFromSessionId 必须等于解析出的恢复源会话 id",
+                hint=f"resume_source.id={reuse_source_sid}",
+            )
+        if not resume_source_from_record:
+            raise SessionError(
+                "E_SESSION_NOT_FOUND",
+                f"会话 {reuse_from_session_id} 仅有历史文件、没有会话记录，无法原地复用",
+                hint="可改用不带 reuseFromSessionId 的恢复（fork 新会话）",
+            )
     linked_context = normalize_linked_context(payload.get("linkedContext"))
     if linked_context is None and resume_source is not None:
         old_linked = resume_source.get("linkedContext")
@@ -2029,42 +2069,103 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
                 linked_context = None
     system_prompt = str(settings.get("systemPrompt") or "")
 
-    # b-1360：在创建 client/子进程前检查总活跃容量（必要时淘汰最旧空闲后台）
-    _ensure_runtime_capacity()
+    # b-1450：reuse 的占用检查必须早于容量驱逐——目标是 live/启动中时直接 E_SESSION_BUSY，
+    # 被拒绝的复用请求不得触发 _ensure_runtime_capacity 驱逐任何会话（含目标本身）。
+    reuse_reserved = False
+    if reuse_requested:
+        with _LOCK:
+            _load_locked()
+            if reuse_from_session_id in _RUNTIMES or reuse_from_session_id in _STARTING_IDS:
+                raise SessionError(
+                    "E_SESSION_BUSY",
+                    f"会话 {reuse_from_session_id} 正在运行或启动中，不能原地复用",
+                    hint="请先停止该会话，或等待启动完成后再试",
+                )
+            _STARTING_IDS.add(reuse_from_session_id)
+            reuse_reserved = True
 
-    session_id = "sess-" + uuid.uuid4().hex[:12]
-    inherited_history = False
-    source_sid = str((resume_source or {}).get("id") or "").strip()
-    if resume_source is not None and source_sid and _SESSION_ID_RE.match(source_sid):
-        try:
-            _prepare_fork_history(source_sid, session_id)
-        except Exception as exc:  # noqa: BLE001
-            raise SessionError("E_SESSION_RESUME_FAILED", f"恢复会话历史失败：{exc}") from None
-        inherited_history = True
-    resuming = bool(resume_session_id or resume_source is not None)
-    now = _now_ms()
-    record: dict[str, Any] = {
-        "id": session_id,
-        "provider": provider,
-        "nativeSessionId": "",
-        "cwd": cwd,
-        "title": _default_session_title(payload.get("title"), provider, cwd),
-        "createdAt": now,
-        "updatedAt": now,
-        "status": "starting",
-        "model": model,
-        "effort": effort,
-        "permissionMode": permission_mode,
-        "models": [],
-        "version": "",
-        "linkedContext": linked_context,
-        # b-1395：resume 仅保留 contextInjected 兼容读法，不再跳过后续每条消息的注入
-        "contextInjected": bool(resuming),
-    }
-    with _LOCK:
-        _load_locked()
-        _upsert_record_locked(record)
-        _persist_locked()
+    def _release_reuse_reservation() -> None:
+        nonlocal reuse_reserved
+        if not reuse_reserved:
+            return
+        with _LOCK:
+            _STARTING_IDS.discard(reuse_from_session_id)
+        reuse_reserved = False
+
+    try:
+        # b-1360：在创建 client/子进程前检查总活跃容量（必要时淘汰最旧空闲后台）
+        _ensure_runtime_capacity()
+
+        session_id = reuse_from_session_id if reuse_requested else "sess-" + uuid.uuid4().hex[:12]
+        inherited_history = False
+        reuse_previous_record: Optional[dict[str, Any]] = None
+        source_sid = str((resume_source or {}).get("id") or "").strip()
+        if (
+            not reuse_requested
+            and resume_source is not None
+            and source_sid
+            and _SESSION_ID_RE.match(source_sid)
+        ):
+            try:
+                _prepare_fork_history(source_sid, session_id)
+            except Exception as exc:  # noqa: BLE001
+                raise SessionError("E_SESSION_RESUME_FAILED", f"恢复会话历史失败：{exc}") from None
+            inherited_history = True
+        resuming = bool(resume_session_id or resume_source is not None)
+        now = _now_ms()
+        if reuse_requested and resume_source is not None:
+            # 原记录深拷贝为底：保留 createdAt/title/isPinned/archived 等字段
+            reuse_previous_record = copy.deepcopy(resume_source)
+            record: dict[str, Any] = copy.deepcopy(resume_source)
+            record["id"] = session_id
+            record["provider"] = provider
+            record["status"] = "starting"
+            record["updatedAt"] = now
+            record["model"] = model
+            record["effort"] = effort
+            record["permissionMode"] = permission_mode
+            record["linkedContext"] = linked_context
+            record["contextInjected"] = bool(resuming)
+            requested_title = payload.get("title")
+            if requested_title is not None and str(requested_title).strip():
+                record["title"] = _default_session_title(requested_title, provider, cwd)
+            elif not record.get("title"):
+                record["title"] = _default_session_title(None, provider, cwd)
+        else:
+            record = {
+                "id": session_id,
+                "provider": provider,
+                "nativeSessionId": "",
+                "cwd": cwd,
+                "title": _default_session_title(payload.get("title"), provider, cwd),
+                "createdAt": now,
+                "updatedAt": now,
+                "status": "starting",
+                "model": model,
+                "effort": effort,
+                "permissionMode": permission_mode,
+                "models": [],
+                "version": "",
+                "linkedContext": linked_context,
+                # b-1395：resume 仅保留 contextInjected 兼容读法，不再跳过后续每条消息的注入
+                "contextInjected": bool(resuming),
+            }
+        with _LOCK:
+            _load_locked()
+            if reuse_requested:
+                if session_id in _RUNTIMES or (session_id in _STARTING_IDS and not reuse_reserved):
+                    raise SessionError(
+                        "E_SESSION_BUSY",
+                        f"会话 {session_id} 正在运行或启动中，不能原地复用",
+                        hint="请先停止该会话，或等待启动完成后再试",
+                    )
+                if not reuse_reserved:
+                    _STARTING_IDS.add(session_id)
+            _upsert_record_locked(record)
+            _persist_locked()
+    except BaseException:
+        _release_reuse_reservation()
+        raise
 
     holder: dict[str, "SessionRuntime"] = {}
 
@@ -2105,6 +2206,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
         with _LOCK:
             _load_locked()
             _RUNTIMES[session_id] = runtime
+            _STARTING_IDS.discard(session_id)
             _upsert_record_locked(record)
             _persist_locked()
         try:
@@ -2113,20 +2215,33 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             pass
         return runtime.snapshot()
     except SessionError:
-        _cleanup_failed_start(session_id, client, remove_history=inherited_history)
+        _cleanup_failed_start(
+            session_id, client, remove_history=inherited_history,
+            restore_record=reuse_previous_record,
+        )
         raise
     except ClientError as exc:
-        _cleanup_failed_start(session_id, client, remove_history=inherited_history)
+        _cleanup_failed_start(
+            session_id, client, remove_history=inherited_history,
+            restore_record=reuse_previous_record,
+        )
         raise SessionError(
             exc.code, exc.message, hint=exc.hint, details=exc.details
         ) from None
     except Exception as exc:  # noqa: BLE001
-        _cleanup_failed_start(session_id, client, remove_history=inherited_history)
+        _cleanup_failed_start(
+            session_id, client, remove_history=inherited_history,
+            restore_record=reuse_previous_record,
+        )
         raise SessionError("E_SESSION_START_FAILED", f"会话启动失败：{exc}") from None
 
 
 def _cleanup_failed_start(
-    session_id: str, client: Any, *, remove_history: bool = False
+    session_id: str,
+    client: Any,
+    *,
+    remove_history: bool = False,
+    restore_record: Optional[dict[str, Any]] = None,
 ) -> None:
     if client is not None:
         try:
@@ -2135,10 +2250,21 @@ def _cleanup_failed_start(
             pass
     with _LOCK:
         _RUNTIMES.pop(session_id, None)
+        _STARTING_IDS.discard(session_id)
         global _STATE_RECORDS
-        _STATE_RECORDS = [item for item in _STATE_RECORDS if item.get("id") != session_id]
+        if restore_record is not None:
+            restored = False
+            for index, item in enumerate(_STATE_RECORDS):
+                if item.get("id") == session_id:
+                    _STATE_RECORDS[index] = copy.deepcopy(restore_record)
+                    restored = True
+                    break
+            if not restored:
+                _STATE_RECORDS.append(copy.deepcopy(restore_record))
+        else:
+            _STATE_RECORDS = [item for item in _STATE_RECORDS if item.get("id") != session_id]
         _persist_locked()
-    if remove_history:
+    if remove_history and restore_record is None:
         try:
             filename = _history_filename(session_id)
             plugin_state.plugin_state_path(PLUGIN_ID, filename).unlink()
@@ -3270,6 +3396,7 @@ def search_sessions(
                 "status": str(rec.get("status") or ""),
                 "live": bool(rec.get("live")),
                 "background": bool(rec.get("background")),
+                "needsInput": bool(rec.get("needsInput")),
                 "archived": rec.get("archived") is True,
                 "isPinned": rec.get("isPinned") is True,
                 "createdAt": rec.get("createdAt") or 0,
@@ -3720,6 +3847,11 @@ def list_sessions() -> list[dict[str, Any]]:
         _load_locked()
         by_id = {item["id"]: copy.deepcopy(item) for item in _STATE_RECORDS if isinstance(item.get("id"), str)}
         live_entries = list(_RUNTIMES.items())
+        # b-1435：待输入 attention（派生、不落盘）：有 pending approval/question/plan 交互即 true
+        needs_input_by_id = {
+            sid: bool(getattr(runtime, "pending_interactions", None))
+            for sid, runtime in live_entries
+        }
         for sid, runtime in live_entries:
             by_id[sid] = copy.deepcopy(runtime.record)
     # b-1360：非持久派生字段（仅随 API 返回，不写入 sessions.json）
@@ -3739,6 +3871,7 @@ def list_sessions() -> list[dict[str, Any]]:
         item["background"] = bool(live and background_by_id.get(sid))
         item["archived"] = item.get("archived") is True
         item["isPinned"] = item.get("isPinned") is True
+        item["needsInput"] = bool(live and needs_input_by_id.get(sid))
         item["project"] = _session_project_label(item, default_root)
     return items
 

@@ -3,7 +3,7 @@
   "plugin_id": "notify-hub",
   "name": "通知中心（notify-hub）",
   "version": "1.1.0",
-  "host_api_version": "1.7.2",
+  "host_api_version": "1.7.3",
   "description": "toxlib 通知 hub：注册 notify.broker 服务（notify / cancel / sources）供其它插件投递通知，来源由 broker 派生为 toxlib / toxlib.<caller> 并只记本地 history.json；默认仅本机 info 通知（不走 Apprise 外部渠道），可在设置中切换 router 语义；事件自动通知默认关闭且固定 info；不直连外部端口。",
   "author": "toxlib",
   "entry": {

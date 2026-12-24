@@ -15,7 +15,10 @@
 > **动手写记录 / 设计 / 板前先读 UI 状态**：先跑 `toxlib ui state --json`，看
 > `front.state.records.formOpen` / `editingId` / `draft`（以及各视图的 `drafts.*`）——
 > 用户可能正在编辑表单，先按 `draft` 里已有的内容继续（或提醒用户），不要默认表单是
-> 空白就另建一条。`draft` **只读**：没有写回 GUI 表单的通道，别假装能替你回填。
+> 空白就另建一条。b-1452 起可用 `toxlib plugin action ui-inspector.draft.apply` 把字段
+> 写回**当前打开**的记录表单（只填不保存、不落盘；`expected` 的 `editingId` 与逐键 `base`
+> 不等即拒绝 `E_CONFLICT` 零部分修改；`photos` 只读不可写回），落库仍走
+> `record add/revise`；用法与错误码见 `references/plugin.md`。
 
 ```bash
 toxlib record add --project P --exp EXP-1 --kind general --date 2026-12-06 \

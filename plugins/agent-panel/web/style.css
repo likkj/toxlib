@@ -415,6 +415,83 @@
   color: var(--danger);
 }
 
+/* b-1459：TodoWrite 待办清单卡片（常显列表，非 details） */
+.agent-panel-todo {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 11.5px;
+}
+
+.agent-panel-todo-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.agent-panel-todo-title {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.agent-panel-todo-count {
+  margin-left: auto;
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.agent-panel-todo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 9px;
+}
+
+.agent-panel-todo-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--fg);
+}
+
+.agent-panel-todo-mark {
+  flex: 0 0 auto;
+  width: 14px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.agent-panel-todo-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.agent-panel-todo-item[data-ap-todo-status='in_progress'] .agent-panel-todo-mark {
+  color: var(--accent);
+}
+
+.agent-panel-todo-item[data-ap-todo-status='in_progress'] .agent-panel-todo-text {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.agent-panel-todo-item[data-ap-todo-status='completed'] .agent-panel-todo-mark {
+  color: var(--accent-strong);
+}
+
+.agent-panel-todo-item[data-ap-todo-status='completed'] .agent-panel-todo-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.agent-panel-todo-item[data-ap-todo-status='pending'] .agent-panel-todo-mark {
+  color: var(--muted);
+}
+
 .agent-panel-root .agent-panel-card {
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1032,6 +1109,21 @@
   background: var(--accent-strong);
 }
 
+.agent-panel-chat-tab.attention .agent-panel-chat-tab-dot {
+  background: var(--accent-strong);
+}
+
+.agent-panel-chat-tab-attention {
+  flex: 0 0 auto;
+  padding: 0 3px;
+  border: 1px solid var(--accent-strong);
+  border-radius: 8px;
+  color: var(--accent-strong);
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
 .agent-panel-chat-tab-title {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1132,12 +1224,16 @@
 }
 
 .agent-panel-session-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 4px 26px 4px 8px;
   border-radius: 6px;
   border-top: 1px solid var(--line);
+  min-height: 40px;
+  max-height: 44px;
+  overflow: hidden;
 }
 
 .agent-panel-session-row:hover {
@@ -1147,6 +1243,45 @@
 .agent-panel-session-main {
   flex: 1 1 auto;
   min-width: 0;
+  cursor: pointer;
+}
+
+.agent-panel-session-main:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+.agent-panel-session-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.agent-panel-session-title-row .agent-panel-session-title {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.agent-panel-session-attention-badge {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--accent-strong);
+  border-radius: 8px;
+  color: var(--accent-strong);
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.agent-panel-session-row-current .agent-panel-session-title {
+  font-weight: 600;
+}
+
+.agent-panel-session-row-attention {
+  border-top-color: var(--accent-strong);
 }
 
 .agent-panel-session-title {
@@ -1155,6 +1290,17 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* b-1448：历史行中文副标题（单行省略） */
+.agent-panel-session-sub {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* b-1358：历史管理工具条 / 搜索 / 筛选 / 项目分组 / 命中摘录 / 行操作 */
@@ -1207,10 +1353,73 @@
 
 .agent-panel-session-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.agent-panel-session-row:hover .agent-panel-session-actions,
+.agent-panel-session-row:focus-within .agent-panel-session-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* b-1448：删除小叉固定在历史行右上角，默认仅 hover/focus-within 显示 */
+.agent-panel-session-delete-x {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.agent-panel-session-row:hover .agent-panel-session-delete-x,
+.agent-panel-session-row:focus-within .agent-panel-session-delete-x {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.agent-panel-session-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.agent-panel-session-icon-btn:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--bg);
+}
+
+.agent-panel-session-icon-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  color: var(--fg);
+}
+
+.agent-panel-session-icon-btn:disabled {
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .agent-panel-session-hit {

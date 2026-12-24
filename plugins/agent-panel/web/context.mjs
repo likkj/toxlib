@@ -19,7 +19,7 @@ export const LINKED_CONTEXT_MAX_PHOTOS = 16;
 export const LINKED_CONTEXT_MAX_ASSETS = 32;
 
 const TAB_KEYS = ['id', 'title', 'view', 'key', 'exp', 'plate', 'recordKind', 'analysisId'];
-const TOP_KEYS = ['project', 'view', 'tab', 'exp', 'plate', 'selection', 'analysis', 'records', 'assets'];
+const TOP_KEYS = ['project', 'view', 'tab', 'exp', 'plate', 'selection', 'analysis', 'records', 'assets', 'quote'];
 const BASE_TAB_KEYS = ['id', 'title', 'view', 'key'];
 
 /** b-1303：严格按当前视图白名单派生 linkedContext（禁止全局 snapshot.exp/plate 回退泄漏）。 */
@@ -142,7 +142,7 @@ function compactSize(ctx) {
 }
 
 function shrinkTexts(ctx, limit) {
-  ['project', 'view', 'exp', 'plate'].forEach((key) => {
+  ['project', 'view', 'exp', 'plate', 'quote'].forEach((key) => {
     if (typeof ctx[key] === 'string' && Array.from(ctx[key]).length > limit) {
       ctx[key] = Array.from(ctx[key]).slice(0, limit).join('');
     }
@@ -209,7 +209,9 @@ function trimToByteLimit(ctx) {
     if (compactSize(ctx) <= LINKED_CONTEXT_MAX_BYTES) return ctx;
     shrinkTexts(ctx, textLimits[i]);
   }
-  const dropOrder = ['assets', 'records', 'analysis', 'selection', 'tab', 'plate', 'exp', 'view'];
+  /* b-1432：quote 追加在丢弃顺序中、基础上下文（project/view/tab 等）之前，
+   * 超限时先牺牲引用文本，保护页面身份等基础上下文。 */
+  const dropOrder = ['assets', 'records', 'analysis', 'selection', 'quote', 'tab', 'plate', 'exp', 'view'];
   for (let i = 0; i < dropOrder.length; i += 1) {
     if (compactSize(ctx) <= LINKED_CONTEXT_MAX_BYTES) return ctx;
     delete ctx[dropOrder[i]];
@@ -298,6 +300,11 @@ export function clampLinkedContext(raw) {
     const parsed = cleanStringList(raw.assets, LINKED_CONTEXT_MAX_ASSETS, LINKED_CONTEXT_MAX_STRING);
     if (parsed.items.length) out.assets = parsed.items;
   }
+  /* b-1432：引用选中文本（仅点「引用到 Agent」时由 tab.mjs 显式传入，实时派生不带）。 */
+  if (raw.quote !== undefined && raw.quote !== null) {
+    const quote = cleanText(raw.quote);
+    if (quote) out.quote = quote;
+  }
   const ordered = { schemaVersion: LINKED_CONTEXT_SCHEMA_VERSION };
   TOP_KEYS.forEach((key) => {
     if (out[key] !== undefined) ordered[key] = out[key];
@@ -305,8 +312,10 @@ export function clampLinkedContext(raw) {
   return trimToByteLimit(ordered);
 }
 
-/** 从宿主 getUiState() 快照派生 linkedContext（按视图白名单；welcome/empty 返回 null）。 */
-export function deriveLinkedContext(snapshot) {
+/** 从宿主 getUiState() 快照派生 linkedContext（按视图白名单；welcome/empty 返回 null）。
+ * b-1432：可选第二参数 opts.quote 显式带入被引用文本；实时派生（不传）不带 quote，
+ * 保证「只有点引用到 Agent 才填入」。 */
+export function deriveLinkedContext(snapshot, opts) {
   if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
   const project = cleanText(snapshot.project);
   if (!project) return null;
@@ -410,6 +419,8 @@ export function deriveLinkedContext(snapshot) {
       if (parsed.items.length) raw.assets = parsed.items;
     }
   }
+  const explicitQuote = opts && typeof opts.quote === 'string' ? opts.quote : '';
+  if (explicitQuote) raw.quote = explicitQuote;
   return clampLinkedContext(raw);
 }
 
@@ -455,6 +466,10 @@ export function linkedContextSummary(ctx) {
     parts.push(`照片 ${ctx.records.photos.length} 张`);
   }
   if (Array.isArray(ctx.assets) && ctx.assets.length) parts.push(`素材 ${ctx.assets.length} 项`);
+  if (ctx.quote) {
+    const excerpt = Array.from(String(ctx.quote)).slice(0, 32).join('');
+    parts.push(`引用 ${excerpt}`);
+  }
   return parts.join(' · ');
 }
 

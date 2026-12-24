@@ -3,7 +3,7 @@
   "plugin_id": "spss-engine",
   "name": "SPSS 引擎（LC50 probit）",
   "version": "1.0.0",
-  "host_api_version": "1.7.2",
+  "host_api_version": "1.7.3",
   "description": "内置外部引擎插件：用本机 SPSS stats.exe 的 production 模式跑 LC50 probit（analysis key spss_probit），从 OXML 读 35 档 LCx 与 Pearson 拟合优度，结果沿用现有 analysis 落盘 / 结果页 / 剂量反应绘图链路；插件设置页检测 SPSS 可用性（找到路径 / 未找到 / 不可执行）并只以链接展示下载途径，不自动下载或抓取。",
   "author": "toxlib",
   "entry": {

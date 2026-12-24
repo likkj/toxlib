@@ -3083,6 +3083,279 @@ export const ANALYSIS_DIALOG_SCHEMA = {
         "timeout"
       ]
     },
+    "spss_probit": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "type": "static",
+              "text_code": "analysis.l753_0",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            },
+            {
+              "id": "analysis-ndead-series",
+              "key": "ndead_series",
+              "type": "text",
+              "label_code": "analysis.ctrl.ndead_series",
+              "help_code": "analysis.help.ndead_series",
+              "default": "死亡数"
+            },
+            {
+              "id": "analysis-ntested-series",
+              "key": "ntested_series",
+              "type": "text",
+              "label_code": "analysis.ctrl.ntested_series",
+              "help_code": "analysis.help.ntested_series",
+              "default": "受试数"
+            },
+            {
+              "id": "analysis-ntested-constant",
+              "key": "ntested_constant",
+              "type": "number",
+              "label_code": "analysis.ctrl.ntested_constant",
+              "help_code": "analysis.help.ntested_constant",
+              "min": 1,
+              "step": 1
+            },
+            {
+              "id": "analysis-dose-column",
+              "key": "dose_column",
+              "type": "select",
+              "label_code": "analysis.ctrl.dose_column",
+              "help_code": "analysis.help.dose_column",
+              "default": "group",
+              "values": [
+                "group",
+                "sample"
+              ],
+              "options": [
+                {
+                  "value": "group",
+                  "label_code": "analysis.opt.dose_column_group",
+                  "help_code": "analysis.help.dose_column"
+                },
+                {
+                  "value": "sample",
+                  "label_code": "analysis.opt.dose_column_sample",
+                  "help_code": "analysis.help.dose_column"
+                }
+              ]
+            },
+            {
+              "id": "analysis-log-base",
+              "key": "log_base",
+              "type": "select",
+              "label_code": "analysis.ctrl.log_base",
+              "help_code": "analysis.help.log_base",
+              "default": "10",
+              "values": [
+                "10",
+                "e"
+              ],
+              "options": [
+                {
+                  "value": "10",
+                  "label_code": "analysis.opt.log_base_10",
+                  "help_code": "analysis.help.log_base"
+                },
+                {
+                  "value": "e",
+                  "label_code": "analysis.opt.log_base_e",
+                  "help_code": "analysis.help.log_base"
+                }
+              ]
+            },
+            {
+              "id": "analysis-level",
+              "key": "level",
+              "type": "number",
+              "label_code": "analysis.ctrl.level",
+              "help_code": "analysis.help.level",
+              "default": 0.5,
+              "min": 0.01,
+              "max": 0.99,
+              "step": 0.05
+            },
+            {
+              "id": "analysis-timeout",
+              "key": "timeout",
+              "type": "number",
+              "label_code": "analysis.ctrl.timeout",
+              "help_code": "analysis.help.timeout",
+              "default": 180,
+              "min": 1,
+              "max": 600,
+              "step": 10
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-probit-figure",
+              "key": "figure",
+              "type": "checkbox",
+              "label_code": "analysis.ctrl.probit_figure",
+              "help_code": "analysis.help.probit_figure",
+              "default": true
+            },
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "probit_params": true,
+      "glossary_codes": [
+        "stats.dose_response",
+        "stats.ec50",
+        "stats.confidence_interval"
+      ],
+      "param_keys": [
+        "alpha",
+        "confidence",
+        "control",
+        "dose_column",
+        "equal_var",
+        "figure",
+        "figure_type",
+        "group_by",
+        "level",
+        "log_base",
+        "ndead_series",
+        "ntested_constant",
+        "ntested_series",
+        "p_digits",
+        "p_style",
+        "series",
+        "test",
+        "timeout"
+      ]
+    },
     "qpcr_figures": {
       "tabs": [
         {

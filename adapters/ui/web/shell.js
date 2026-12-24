@@ -118,6 +118,13 @@ import {
 import { configureSlotHost, mountSlotHosts, navigate, readOnlyState } from './slot_host.mjs';
 import { loadPluginFrontends } from './plugin_frontends.mjs';
 import { getService, serviceContext, serviceContextFor } from './services.mjs';
+import {
+  TEXT_SELECTION_DEBOUNCE_MS,
+  getTextSelectionSnapshot,
+  installTextSelectionActions,
+  normalizeSelectedText,
+  selectTourDemoText,
+} from './text_selection.mjs';
 import { emit, eventContext, eventContextFor } from './events.mjs';
 import { withFrontendSource } from './frontend_source.mjs';
 import { configureTour, isTourActive, openTour, openTourCatalog } from './tour.mjs';
@@ -641,6 +648,43 @@ function bindGlossarySearch(host) {
       input.focus();
     });
   }
+}
+
+/** b-1432 路径 A：把选中文字填入右栏名词索引搜索框（复用既有 filterGlossary）。 */
+function searchTermIndexForText(text) {
+  const query = normalizeSelectedText(text);
+  if (!query) return false;
+  const panel = $('right-panel');
+  if (panel && panel.classList.contains('hidden')) toggleRightPanel(true);
+  setRightPanelTab('terms');
+  const host = $('right-terms-host');
+  if (!host) return false;
+  const details = host.querySelector('details.view-glossary');
+  if (details) {
+    details.open = true;
+    shell.glossaryOpen[shell.activeView] = true;
+  }
+  const input = host.querySelector('[data-glossary-search]');
+  if (!input) return false;
+  input.value = query;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+  return true;
+}
+
+/** b-1432 路径 B：把选中文字作为 text.quote 事件发给右栏 Agent，并展开切换到 Agent 页签。 */
+function quoteSelectionToAgent(text) {
+  const quote = normalizeSelectedText(text);
+  if (!quote) return false;
+  const panel = $('right-panel');
+  if (panel && panel.classList.contains('hidden')) toggleRightPanel(true);
+  setRightPanelTab('agent-panel');
+  emitUiEvent('text.quote', {
+    text: quote,
+    view: shell.activeView || '',
+    tabId: shell.activeTabId || null,
+  });
+  return true;
 }
 
 /** 当前视图对应的标签页教程（b-1048）：只认 group==='标签页教程'，每个视图至多一条。 */
@@ -7335,6 +7379,11 @@ registerUiStateProvider('shell', () => {
     activeTabId: shell.activeTabId || null,
     activeTab: tabSnapshot(activeTab),
     tabs: shell.tabs.map(tabSnapshot),
+    /* b-1432：只读文本选区快照（仅主区标签页正文；无选区时 text 为空）。 */
+    textSelection: getTextSelectionSnapshot({
+      view: shell.activeView,
+      tabId: shell.activeTabId || null,
+    }),
     tree: {
       filter: shell.filter || '',
       selectedNodeId: shell.selectedNodeId || null,
@@ -7595,6 +7644,12 @@ async function boot() {
   /* b-1187：宿主通用 UI 观察者（输入 / 原生 dialog 开合 / 窗口焦点）。 */
   installUiHostObservers();
   uiHostObserversInstalled = true;
+  /* b-1432：恢复正文文字选择后的选区浮动工具条与右键菜单（不写静态 id）。 */
+  installTextSelectionActions({
+    term: (code, fallback) => term(code, fallback),
+    searchTermIndex: searchTermIndexForText,
+    quoteToAgent: quoteSelectionToAgent,
+  });
   /* b-667：窗口模式里导出靠 <a download>，WKWebView 存到系统下载文件夹；
      状态栏说明落点，避免用户以为没反应。 */
   const downloadHint = $('status-download');
@@ -7680,10 +7735,66 @@ async function boot() {
   let tourView = null;
   let tourReveal = null;
   let tourAgentPopover = '';
+  let tourSelectionDemo = null;
   let tourStepTimers = [];
   const clearTourStepTimers = () => {
     tourStepTimers.forEach((timer) => clearTimeout(timer));
     tourStepTimers = [];
+  };
+  const clearTourSelectionDemo = () => {
+    if (!tourSelectionDemo) return;
+    tourSelectionDemo = null;
+    try {
+      const selection = window.getSelection ? window.getSelection() : null;
+      if (selection && typeof selection.removeAllRanges === 'function') selection.removeAllRanges();
+    } catch (err) {
+      /* 清理选区失败不阻断切步 / 关闭 */
+    }
+  };
+  /* b-1440：新手引导等步骤展示时程序化选中正文文字并回填名词索引搜索框。
+   * 选区走 text_selection.mjs 的 selectTourDemoText（真实 Selection API/Range，
+   * 触发 b-1432 浮动工具条）；回填复用 searchTermIndexForText。 */
+  const startTourSelectionDemo = () => {
+    const schedule = (fn, delay) => {
+      const id = setTimeout(fn, delay);
+      tourStepTimers.push(id);
+    };
+    let left = 40;
+    const attempt = () => {
+      if (tourSelectionDemo) return;
+      const allowFallback = left <= 0;
+      const text = selectTourDemoText({ allowFallback });
+      if (!text) {
+        if (left > 0) {
+          left -= 1;
+          schedule(attempt, 100);
+        }
+        return;
+      }
+      let range = null;
+      try {
+        const selection = window.getSelection();
+        if (selection && selection.rangeCount) range = selection.getRangeAt(0).cloneRange();
+      } catch (err) {
+        range = null;
+      }
+      const demo = { text, range };
+      tourSelectionDemo = demo;
+      schedule(() => {
+        if (tourSelectionDemo !== demo) return;
+        const applied = searchTermIndexForText(text);
+        if (applied && demo.range) {
+          try {
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(demo.range);
+          } catch (err) {
+            /* 搜索框回填已生效；选区恢复失败不阻断演示 */
+          }
+        }
+      }, TEXT_SELECTION_DEBOUNCE_MS + 60);
+    };
+    schedule(attempt, 60);
   };
   const runTourStepRetry = (attempt) => {
     let left = 40;
@@ -7840,6 +7951,8 @@ async function boot() {
           syncMenuChecks();
         }
       }
+      /* b-1440：文字选中演示步骤——程序化选中正文并回填名词索引搜索框。 */
+      if (step.selectTextDemo) startTourSelectionDemo();
       if (step.settingsPanel) showTourPluginSettings(String(step.settingsPanel));
       if (step.settingsSubTab) {
         const subTab = String(step.settingsSubTab);
@@ -7878,6 +7991,7 @@ async function boot() {
     },
     cleanupStep: () => {
       clearTourStepTimers();
+      clearTourSelectionDemo();
       closeTourAgentPopover();
       restoreTourReveal();
     },

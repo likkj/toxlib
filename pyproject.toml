@@ -1,6 +1,6 @@
 [project]
 name = "toxlib"
-version = "1.7.2"
+version = "1.7.3"
 description = "tox-workspace 的命令行入口（M3）"
 requires-python = ">=3.10"
 dependencies = [

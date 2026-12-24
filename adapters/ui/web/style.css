@@ -1610,6 +1610,8 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
 .analysis-impact-summary { flex: 0 0 auto; max-height: 22%; overflow-y: auto; }
 .analysis-terms-bar { flex: 0 0 auto; }
 .analysis-dialog > p, .analysis-dialog > .row { flex: 0 0 auto; }
+/* b-1430：分析运行失败的可读错误文案（对话框内 / 页面兜底）。 */
+#analysis-message.error, #analysis-dialog-message.error { color: var(--danger); }
 .analysis-subhead { font-size: 12px; margin: 8px 0 4px; color: var(--muted); }
 .analysis-purpose-group h4 { font-size: 12px; margin: 0 0 4px; color: var(--muted); }
 .analysis-purpose-group ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -2210,3 +2212,71 @@ h3 { font-size: 14px; margin: 16px 0 6px; color: var(--muted); }
 .settings-plugin-pane { flex: 1 1 auto; min-width: 0; }
 .settings-plugin-pane-empty { margin: 0; color: var(--muted); }
 .settings-plugin-pane-error { margin: 0; }
+
+/* —— b-1432：恢复全局文字选择后，纯 chrome 与树行保持不可选（保护拖拽/按钮） —— */
+.titlebar,
+.menubar,
+.activity-bar,
+.editor-tabs,
+.editor-tab,
+.tab-header,
+.right-panel-head,
+.right-panel-tabs,
+.right-panel-tab,
+.status-bar,
+.context-menu,
+.tree-row,
+.panel-head,
+.panel-tabs,
+.panel-tab {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* —— b-1432：选区浮动工具条 / 选区右键菜单（只用 class + data-*，不写静态 id） —— */
+.text-selection-toolbar,
+.text-selection-menu {
+  position: fixed;
+  /* b-1440：引导演示步骤里选区工具条需浮在 tour 遮罩（z-index 9000）之上可见。 */
+  z-index: 9100;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.15);
+}
+.text-selection-toolbar[hidden],
+.text-selection-menu[hidden] {
+  display: none;
+}
+.text-selection-menu {
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 168px;
+}
+.text-selection-btn {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: var(--fg);
+  border-color: transparent;
+  border-radius: 4px;
+  padding: 4px 8px;
+  min-height: 24px;
+  min-width: 24px;
+  white-space: nowrap;
+}
+.text-selection-toolbar .text-selection-btn {
+  width: auto;
+}
+.text-selection-btn:hover {
+  background: #eaeef2;
+}
+.text-selection-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}

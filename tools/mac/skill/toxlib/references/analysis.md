@@ -189,14 +189,23 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
 `stats.exe -production silent job.spj` 跑 `PROBIT ndead OF ntested WITH dose`，
 OXML 读 35 档 `Confidence Limits`、`ChiSquareTests` 拟合优度与 `Parameter Estimates`。
 
-- **输入口径**：从 `kind=lc50` 记录的逐重复长表取数，按 `(dose, replicate)` 校验
+- **输入口径**：从记录的逐重复长表取数（`kind=lc50` 记录，或带受试数 / 死亡数
+  series 且剂量写在数值列的 `kind=general` 记录，如示例 SAMPLE-ACUTE-01 的 24/48/96 h
+  三条记录），按 `(dose, replicate)` 校验
   受试数 / 死亡数两侧 series 成对（缺一侧报 `E_SCHEMA_INVALID`，**不按 0 补**），
   每个 replicate 一行提交 SPSS（**不按剂量汇总**，与 toxfig 一致；因此 GOF 的 df
-  是逐重复行数 − 2，与内置 `probit` 的按档汇总 df 不同）。至少 3 个剂量档。
+  是逐重复行数 − 2，与内置 `probit` 的按档汇总 df 不同）。至少 3 个剂量档；
+  剂量必须为正（剂量 0 的对照不参与 LC50）。
 - **参数**：`ndead_series`（死亡数 series 名）、`ntested_series`（受试数 series 名；
-  或 `ntested_constant`）、`dose_column`（默认 `group`）、`log_base`（默认 `10`；
+  或 `ntested_constant`，两者只能给一个）、`dose_column`（默认 `group`）、`log_base`（默认 `10`；
   `e` 会换算为数学常数 e 传给 `/LOG`）、`level`（默认 0.5，取最接近的 35 档概率行）、
   `timeout`（默认 180 秒，上限 600）、`figure`（默认 true）。
+- **GUI 用法**：分析视图「分析…」通用对话框 → 目的分组「剂量反应」选 `spss_probit`
+  （b-1438 方案 B：宿主 schema 已含该方法的参数控件；方法显示名来自后端
+  `description` / `methodLabel`）。选项页填死亡数系列（默认 `死亡数`）、受试数系列
+  （默认 `受试数`；填「每档受试数」后以常数替代系列）、剂量列（默认 `group`，数值剂量
+  / `sample`）、对数底（默认 `log10`，可改 `ln`）、LC 水平（默认 0.5）、超时秒数
+  （默认 180）；报告页「绘制剂量反应图」默认勾选。
 - **结果**：沿用 `probit` 形状 —— `lcx[{probability,estimate,ci_low,ci_high}]`（35 档）、
   `lc50{estimate,ci_low,ci_high,level,probability}`、`goodness_of_fit{chi_square,df,p}`、
   `coefficients`、`iterations`、`converged`、`doses_used`，并加 `engine='spss'`。

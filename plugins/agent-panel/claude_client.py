@@ -3,8 +3,18 @@
 启动（b-1227/b-1230 实测 2.1.347/2.1.346 无需 --print；失败自动回退带 --print）：
 
     claude --output-format stream-json --verbose --input-format stream-json \
-           --setting-sources user,project,local --permission-mode <mode> \
+           --setting-sources user,project,local --permission-prompt-tool=stdio \
+           --tools <内置工具> --permission-mode <mode> \
            [--enable-auto-mode] [--model <m>] [--effort <e>] [--resume=<id>]
+
+- b-1455：``--permission-prompt-tool=stdio`` 固定追加——Claude CLI 2.1.354 在未声明权限提示
+  通道时会把 AskUserQuestion / EnterPlanMode / ExitPlanMode 从工具池剔除，即使 ``--tools``
+  列了它们也不会下发；声明 stdio 通道后 CLI 把 can_use_tool 走既有的 stdin/stdout 控制协议。
+- b-1457：``build_env`` 默认注入 ``CLAUDE_CODE_ENABLE_TASKS=0``（``setdefault``）——Claude CLI
+  2.1.354 clean env 下任务模式默认开启，TodoWrite 即使列在 ``--tools`` 也不在工具池（init
+  tools 无 TodoWrite）；置 0 后 TodoWrite 才暴露（与 b-1455 的 stdio 通道配合，AskUserQuestion
+  与 TodoWrite 均在列）。优先级：``env_extra`` 显式同名 > 继承的 ``os.environ`` 显式同名 >
+  本默认值；不覆盖显式设置，也不动其它 ANTHROPIC_*/CLAUDE_* 既有变量。
 
 - stdin/stdout 逐行 JSON 帧；控制帧：
   - 发 ``{"type":"control_request","request_id":"req_N","request":{"subtype":"initialize","hooks":null}}``；
@@ -60,6 +70,10 @@ CONTROL_TIMEOUT_SECONDS = 15.0
 COMPACT_TEXT_LIMIT = 4000
 # b-1401：显式内置工具清单（对齐 dashboard DAILY_TOOLS + TodoWrite/NotebookEdit/EnterPlanMode）。
 # --tools 是硬边界（MCP 工具不受它限制）；AskUserQuestion 必须在列才会注入问人 UI。
+# b-1455：Claude CLI 2.1.354 还需 --permission-prompt-tool=stdio 才会把 AskUserQuestion /
+# EnterPlanMode / ExitPlanMode 暴露给模型（未声明权限提示通道时这三项被 CLI 从工具池剔除）。
+# b-1457：2.1.354 在 clean env 下任务模式默认开启，TodoWrite 也不在工具池；build_env 默认注入
+# CLAUDE_CODE_ENABLE_TASKS=0 后 TodoWrite 才随 --tools 暴露（显式同名 env 优先，见 build_env）。
 CLAUDE_TOOLS: tuple[str, ...] = (
     "Read",
     "Grep",
@@ -295,6 +309,8 @@ def build_argv(
         "--include-partial-messages",
         "--tools",
         ",".join(CLAUDE_TOOLS),
+        # b-1455：2.1.354 声明权限提示通道后才暴露 AskUserQuestion/EnterPlanMode/ExitPlanMode
+        "--permission-prompt-tool=stdio",
     ]
     if include_print:
         argv.append("--print")
@@ -328,9 +344,17 @@ def build_argv(
 
 
 def build_env(env_extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """构造 Claude CLI 子进程环境（继承 os.environ + env_extra 覆盖）。
+
+    b-1457：默认注入 ``CLAUDE_CODE_ENABLE_TASKS=0``——Claude CLI 2.1.354 clean env 下任务模式
+    默认开启，TodoWrite 即使列在 ``--tools`` 也不在工具池；置 0 才暴露 TodoWrite。
+    用 ``setdefault`` 不覆盖显式设置：优先级 ``env_extra`` 同名 > 继承 ``os.environ`` 同名 >
+    本默认值 ``"0"``；其它 ANTHROPIC_*/CLAUDE_* 变量原样保留（仅清 ``CLAUDECODE``）。
+    """
     env = proc_util.merged_env(env_extra)
     env.pop("CLAUDECODE", None)
     env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-py"
+    env.setdefault("CLAUDE_CODE_ENABLE_TASKS", "0")
     return env
 
 

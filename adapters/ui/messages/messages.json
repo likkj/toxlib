@@ -291,6 +291,7 @@
   "analysis.l1555_0": "读取历史分析失败：{message}",
   "analysis.l1567_0": "{length} 条记录",
   "analysis.l1625_0": "分析中…",
+  "analysis.running": "正在运行「{method}」，请稍候…",
   "analysis.l1633_0": "完成：analysis/{analysis_id}/（{method}）；结果已开在新标签页",
   "analysis.l1636_0": "分析失败：{message}",
   "analysis.l1657_0": "先在树里选择一个实验",

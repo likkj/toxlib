@@ -7,20 +7,20 @@
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "acute_toxicity",
-  "summary": "急性毒性 24 h 观察：空白/溶剂对照 + 0.1/1/10 mg/L 处理组 × 3 重复，记录死亡率。",
+  "summary": "急性毒性 24 h 观察：空白/溶剂对照（剂量 0）+ 0.1/1/10 mg/L 处理组 × 3 重复，记录死亡率与逐重复受试数/死亡数（LC50 可用口径）。",
   "timepoint": 1,
   "created_at": "2026-12-01T08:00:00Z",
   "updated_at": "2026-12-01T08:00:00Z",
   "supersedes": null,
-  "row_count": 15,
+  "row_count": 33,
   "artifacts": [
     {
       "path": "record.json",
-      "sha256": "9b4d5643b7435d8766bf55294345a75ec50167df2800e17b58fd64588c2bdd8d"
+      "sha256": "a6170d1c2bf008e59cd4e808908e062fba31f445e233a13f146c627d1cd92dd1"
     },
     {
       "path": "data.csv",
-      "sha256": "65b73cda70349aac52cbcecfaf7c37fbf32754a06dc86d13bac02cdb7ed4eecc"
+      "sha256": "b610216a3b9a7e08598543dc6143f68966816df82cc5ae90080fca5c52091cb8"
     }
   ]
 }

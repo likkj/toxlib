@@ -4,7 +4,7 @@
 
 96 孔板与 7 列 CSV · 试剂与溶液 · 仪器读数与 qPCR · 统计、剂量反应与作图 · CLI 与 AI 助手协作 · 插件扩展
 
-当前版本 1.7.2 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
+当前版本 1.7.3 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
 
 [核心流程](#核心流程) · [核心能力](#核心能力) · [插件生态](#插件生态) · [快速开始](#快速开始) · [进阶使用](#进阶使用) · [技术栈](#技术栈) · [数据与限制](#数据与限制) · [文档与许可](#文档与许可)
 
@@ -236,11 +236,11 @@ python -m adapters.cli analysis run --project demo --method describe --record re
 
 ### 界面状态与截图
 
-`ui-inspector` 插件默认启用：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿的实际值（支持 `--window ID` / `--all`；`records.draft` 含只读 `lc50.model` 宽表与完整 `photos{name,path,sha256}` 对象，无写回通道；skill 文档同步 LC50 录入、照片落点与去重、写前先读 ui state 草稿）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`；Windows OS 窗口实测、无头 Chrome / Edge render；macOS `screencapture` 路径已实现但未实机核验）。状态与截图只落本机状态目录、显式触发、不自动上传。
+`ui-inspector` 插件默认启用：`toxlib ui state --json` 返回多窗口 `windows[]` / `selected_window_id`，含未保存草稿的实际值（支持 `--window ID` / `--all`；`records.draft` 含只读 `lc50.model` 宽表与完整 `photos{name,path,sha256}` 对象，并提供 `ui-inspector.draft.apply` / `ui-inspector.draft.ack` 插件动作把 patch 写回当前打开的 records 表单——只填不保存、逐键 base 冲突校验、photos 等只读；skill 文档同步 LC50 录入、照片落点与去重、写前先读 ui state 草稿）；`toxlib ui screenshot --out PATH --json` 显式截图（`--method auto|window|render`；Windows OS 窗口实测、无头 Chrome / Edge render；macOS `screencapture` 路径已实现但未实机核验）。状态与截图只落本机状态目录、显式触发、不自动上传。
 
 ### Agent 面板与 `toxlib agent`
 
-右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。1.7.1 起工具调用卡与思考过程默认折叠（思考过程流式输出并在折叠标题显示进展），插话不再误报回合出错且手动中断显示「已中断」，AskUserQuestion 对齐 dashboard（显式工具清单、选项预览、必答校验、多选字符串回传、停止结算 pending），上下文用量在回合结束与打开弹窗时刷新，置顶 user 条随视口聚焦消息切换并可点击跳转，界面上下文带入当前记录照片路径与项目素材；1.7.2 起输入框输入 `/` 弹出 slash 命令补全菜单（`/context` `/compact` `/fork`，键盘 / 鼠标选中只插入命令不自动发送）。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
+右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。1.7.1 起工具调用卡与思考过程默认折叠（思考过程流式输出并在折叠标题显示进展），b-1459 起 Claude TodoWrite 调用渲染为常显待办清单卡片（逐次调用各一张，标题「待办」+ 已完成/总数，非折叠工具卡），插话不再误报回合出错且手动中断显示「已中断」，AskUserQuestion 对齐 dashboard（显式工具清单、选项预览、必答校验、多选字符串回传、停止结算 pending），上下文用量在回合结束与打开弹窗时刷新，置顶 user 条随视口聚焦消息切换并可点击跳转，界面上下文带入当前记录照片路径与项目素材；1.7.2 起输入框输入 `/` 弹出 slash 命令补全菜单（`/context` `/compact` `/fork`，键盘 / 鼠标选中只插入命令不自动发送）。1.7.3 起：正文可选文字（`.editor-views` 选区弹出浮动工具条 / 右键菜单：在名词索引中搜索 / 引用到 Agent / 复制），引用到 Agent 冻结为 `quote` 上下文快照（chip 标「已引用」可取消，切页回落实时；不自动预填 / 发送）；历史会话面板对齐 claudian（状态中文、当前 / 已打开 / 运行中标注、待输入徽标、行主区点击恢复、hover 在新标签打开、非 live 恢复自动加载历史、复用原会话不重复建行、限高紧凑单行副标题与标签序号、右上角删除小叉、已归档行取消归档）；新手引导扩为 12 步（第 6 步真实选中文字示范回填名词索引）；Claude `--permission-prompt-tool=stdio` 恢复 AskUserQuestion、`CLAUDE_CODE_ENABLE_TASKS=0` 暴露 TodoWrite。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
 
 ### 外部命令与反馈
 
@@ -303,7 +303,7 @@ toxlib 以 Python 实现、界面为原生前端，运行期第三方依赖只�
 | 实时跟随 | 单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突为 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。 |
 | UI 状态与截图 | 草稿值与截图可能含敏感信息，只落本地且必须显式命令触发；多窗口 front 是启发式，状态 TTL 15s；Windows 窗口匹配依赖标题含 `toxlib` 且窗口可见非最小化，DPI / 多屏 / 缩放组合未穷举；无头 render 只能还原磁盘态（不含未保存草稿与打开中的对话框）；macOS `screencapture` 路径未实机核验。 |
 | 安装与平台 | 重建应用仅 macOS GUI 提供；Mac 原生文件选择面板 / 安装流程 / R 包实机运行未手测；首次安装的安装器下载、DOI 校验与插件自身网络请求不读取「设置 → 网络」里的代理。 |
-| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh / Hermes CLI（真实 CLI 登录会话、附件发送、Hermes 真实模型会话、真实 Claude 2.1.354 的插话 / 思考流式 / AskUserQuestion / 上下文用量增长与真实浏览器剪贴板粘贴 / 拖拽 / 预览弹窗 / 置顶条滚动观感与读屏播报未纳入自动化验证或未人工实测）。 |
+| 本机服务与界面 | 本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供，不自管凭据，会话依赖本机已安装并登录的 Claude / Codex / dsh / Hermes CLI（真实 CLI 登录会话、附件发送、Hermes 真实模型会话、真实 Claude 2.1.354 的插话 / 思考流式 / AskUserQuestion（b-1455 已按探针补 `--permission-prompt-tool=stdio`、b-1457 默认注入 `CLAUDE_CODE_ENABLE_TASKS=0` 以暴露 TodoWrite，工具暴露与 can_use_tool 协议经 mock 探针验证、用户真机确认工具可调用，真实 GUI 端到端与 auto 模式仍未核）、b-1459 TodoWrite 待办清单卡片（离线事件序列检查已过，真实 GUI/浏览器观感与实时 SSE partial 次序未核〔未核〕）、1.7.3 文字选中浮动工具条 / 右键菜单与历史会话面板（真实 pywebview 窗口与窄栏观感、真实后端 / CLI 下 `reuseFromSessionId` 端到端时序未核〔未核〕）/ 上下文用量增长与真实浏览器剪贴板粘贴 / 拖拽 / 预览弹窗 / 置顶条滚动观感与读屏播报未纳入自动化验证或未人工实测）。 |
 
 > [!TIP]
 > 换机或备份时可用 `project export` / `import` 迁出 / 迁入项目包（可挑成员、映射 ID、处理冲突）；项目数据与私有状态都留在本机，不会自动上传。

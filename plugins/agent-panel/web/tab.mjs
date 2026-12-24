@@ -91,6 +91,91 @@ export const VIEW_STATE_VERSION = 1;
 /* b-1358：历史管理（搜索防抖 / 项目分组 / 行操作） */
 export const SESSION_SEARCH_DEBOUNCE_MS = 300;
 export const SESSION_TITLE_MAX_LENGTH = 200;
+/* b-1435：历史行状态展示层中文化（枚举 key 保持后端英文不变）。 */
+export const SESSION_STATUS_LABELS = {
+  starting: '启动中',
+  ready: '就绪',
+  running: '运行中',
+  idle: '空闲',
+  stopped: '已停止',
+  error: '出错',
+  interrupted: '已中断',
+};
+export function sessionStatusLabel(status) {
+  const key = String(status == null ? '' : status).trim();
+  if (!key) return '';
+  return SESSION_STATUS_LABELS[key] || key;
+}
+
+/* b-1448：历史行中文副标题（单行）——待输入优先；否则 状态中文 · 打开态/日期。 */
+function formatSessionSubtitleDate(value) {
+  const ts = Number(value);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  if (sameDay) {
+    const hh = String(date.getHours()).padStart(2, '0');
+    const mm = String(date.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+  return `${date.getMonth() + 1}月${date.getDate()}日`;
+}
+
+export function formatSessionSubtitle(record, state) {
+  const rec = record && typeof record === 'object' ? record : {};
+  const ctx = state && typeof state === 'object' ? state : {};
+  const sid = String(rec.id || rec.sessionId || '');
+  const tabs = Array.isArray(ctx.tabs) ? ctx.tabs : [];
+  const activeKey = String(ctx.activeTabKey || '');
+  const activeIndex = tabs.findIndex((tab) => tab && tab.key === activeKey);
+  const activeTab = activeIndex >= 0 ? tabs[activeIndex] : null;
+  const stateSid = String(ctx.sessionId || '');
+  let openState = 'closed';
+  let openIndex = -1;
+  if (sid && (sid === stateSid || (activeTab && tabSessionId(activeTab) === sid))) {
+    openState = 'current';
+    openIndex = activeIndex;
+  } else {
+    const idx = tabs.findIndex((tab) => tab && tab.key !== activeKey && tabSessionId(tab) === sid);
+    if (idx >= 0) {
+      openState = 'open';
+      openIndex = idx;
+    }
+  }
+  let needsInput = false;
+  if (openState === 'current') {
+    needsInput = Boolean(ctx.turn && ctx.turn.pending && Object.keys(ctx.turn.pending).length > 0);
+  } else if (openState === 'open') {
+    const openTab = tabs[openIndex] || null;
+    if (typeof rec.needsInput === 'boolean') needsInput = rec.needsInput === true;
+    else needsInput = Boolean(openTab && openTab.needsInput === true);
+  } else {
+    needsInput = rec.needsInput === true;
+  }
+  if (needsInput) return SESSION_ATTENTION_LABEL;
+  const live = rec.live === true;
+  let statusText = '';
+  if (live) statusText = rec.background === true ? '后台运行中' : '运行中';
+  else if (rec.status) statusText = sessionStatusLabel(rec.status);
+  const parts = [];
+  if (statusText) parts.push(statusText);
+  if (openState === 'current') {
+    parts.push(openIndex >= 0 ? `当前标签 ${openIndex + 1}` : '当前标签');
+  } else if (openState === 'open') {
+    parts.push(openIndex >= 0 ? `在标签 ${openIndex + 1} 中打开` : '在标签中打开');
+  } else if (!live) {
+    const rawTs = rec.updatedAt != null ? rec.updatedAt : rec.createdAt;
+    const dateText = formatSessionSubtitleDate(rawTs);
+    if (dateText) parts.push(dateText);
+  }
+  return parts.join(' · ');
+}
+/* b-1435：attention 统一用词「待输入」；claudian 语义同 action-required（仅待输入档）。 */
+export const SESSION_ATTENTION_LABEL = '待输入';
 /* b-1365：队列条预览按码点截断（避免拆 surrogate） */
 export const QUEUE_PREVIEW_MAX = 40;
 const SESSION_ID_RE = /^sess-[a-f0-9]{8,32}$/;
@@ -170,9 +255,8 @@ const ui = {
   /* b-1380：附件草稿（仅元数据）/ Ask dock 收起态（仅内存） */
   attachments: [],
   askDockCollapsed: false,
-  /* b-1383：上传在途计数 / 标签编号开关 / 标签右键菜单 / 图片预览弹窗 / 预览请求序号 */
+  /* b-1383：上传在途计数 / 标签右键菜单 / 图片预览弹窗 / 预览请求序号 */
   uploadingAttachments: 0,
-  showTabNumbers: false,
   tabMenu: null,
   preview: null,
   previewSeq: 0,
@@ -188,6 +272,10 @@ const ui = {
   linkedContext: null,
   /* b-1395：本会话暂停附带界面上下文（内存态，不落盘） */
   linkedContextPaused: false,
+  /* b-1432：选中引用态（点「引用到 Agent」后冻结完整上下文快照；切宿主页清空） */
+  quotedContext: null,
+  quotedTabId: '',
+  quotedView: '',
   contextUsage: null,
   contextDetail: 'summary',
   contextLoading: false,
@@ -258,6 +346,10 @@ const ui = {
 
 function uiState() {
   if (!Array.isArray(ui.pendingEchoes)) ui.pendingEchoes = [];
+  if (ui.quotedContext && typeof ui.quotedContext !== 'object') ui.quotedContext = null;
+  if (ui.quotedContext === undefined) ui.quotedContext = null;
+  if (typeof ui.quotedTabId !== 'string') ui.quotedTabId = '';
+  if (typeof ui.quotedView !== 'string') ui.quotedView = '';
   if (!ui.planFeedback || typeof ui.planFeedback !== 'object') ui.planFeedback = {};
   if (!Array.isArray(ui.tabs)) ui.tabs = [];
   if (typeof ui.activeTabKey !== 'string') ui.activeTabKey = '';
@@ -294,7 +386,6 @@ function uiState() {
   if (!Array.isArray(ui.attachments)) ui.attachments = [];
   if (typeof ui.askDockCollapsed !== 'boolean') ui.askDockCollapsed = false;
   if (!Number.isFinite(Number(ui.uploadingAttachments)) || Number(ui.uploadingAttachments) < 0) ui.uploadingAttachments = 0;
-  if (typeof ui.showTabNumbers !== 'boolean') ui.showTabNumbers = false;
   if (ui.tabMenu && typeof ui.tabMenu !== 'object') ui.tabMenu = null;
   if (ui.preview === undefined) ui.preview = null;
   if (!Number.isFinite(Number(ui.previewSeq))) ui.previewSeq = 0;
@@ -362,6 +453,10 @@ function deriveChipContext() {
 
 function refreshLinkedContextFromHost() {
   const state = uiState();
+  if (state.quotedContext && typeof state.quotedContext === 'object') {
+    state.linkedContext = clampLinkedContext(state.quotedContext);
+    return;
+  }
   const snapshot = readSnapshot();
   if (!snapshot || !snapshot.project || !snapshotHasMainTab(snapshot)) {
     state.linkedContext = null;
@@ -374,7 +469,63 @@ function resetLinkedContextPaused() {
   const state = uiState();
   state.linkedContextPaused = false;
   state.linkedContext = null;
+  state.quotedContext = null;
+  state.quotedTabId = '';
+  state.quotedView = '';
   refreshLinkedContextFromHost();
+}
+
+function snapshotViewId(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return '';
+  if (snapshot.view && typeof snapshot.view === 'object' && snapshot.view.id) {
+    return String(snapshot.view.id);
+  }
+  return String(snapshot.activeView || '');
+}
+
+function clearQuotedContext() {
+  const state = uiState();
+  state.quotedContext = null;
+  state.quotedTabId = '';
+  state.quotedView = '';
+  refreshLinkedContextFromHost();
+  if (panelActive()) paint();
+}
+
+function quotedPageChanged() {
+  const state = uiState();
+  if (!state.quotedContext || typeof state.quotedContext !== 'object') return false;
+  const snapshot = readSnapshot();
+  if (!snapshot || !snapshot.project) return true;
+  const quotedProject = state.quotedContext.project ? String(state.quotedContext.project) : '';
+  if (quotedProject && String(snapshot.project) !== quotedProject) return true;
+  const snapTab = activeTabIdFrom(snapshot);
+  if (state.quotedTabId && snapTab && snapTab !== state.quotedTabId) return true;
+  const snapView = snapshotViewId(snapshot);
+  if (state.quotedView && snapView && snapView !== state.quotedView) return true;
+  return false;
+}
+
+function applyTextQuote(event) {
+  const state = uiState();
+  const snapshot = readSnapshot();
+  if (!snapshot || !snapshot.project || !snapshotHasMainTab(snapshot)) return;
+  const selection = snapshot.textSelection && typeof snapshot.textSelection === 'object'
+    ? snapshot.textSelection
+    : null;
+  const rawQuote = event && typeof event.text === 'string' && event.text
+    ? event.text
+    : (selection && typeof selection.text === 'string' ? selection.text : '');
+  const quote = String(rawQuote || '').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!quote) return;
+  const context = clampLinkedContext(deriveLinkedContext(snapshot, { quote }));
+  if (!context) return;
+  state.quotedContext = context;
+  state.quotedTabId = String((event && event.tabId) || activeTabIdFrom(snapshot) || '');
+  state.quotedView = String((event && event.view) || snapshotViewId(snapshot) || '');
+  state.linkedContext = context;
+  state.linkedContextPaused = false;
+  if (panelActive()) paint();
 }
 
 function pauseLinkedContext() {
@@ -969,7 +1120,6 @@ function buildPersistedViewState() {
       ? ui.activeTabKey
       : (tabs[0] ? tabs[0].tabKey : null),
     expandedTitleTabIds: expanded,
-    showTabNumbers: Boolean(ui.showTabNumbers),
     nextTabSeq: Number.isFinite(Number(ui.tabSeq)) ? Math.max(0, Math.floor(Number(ui.tabSeq))) : 0,
     updatedAt: new Date().toISOString(),
   };
@@ -1048,7 +1198,7 @@ function decodePersistedTabs(raw) {
       status: hasSid ? 'restored' : 'idle',
       sessionId: hasSid ? rawSid : '',
       draft: !hasSid,
-      expandedTitle: expandedSet ? expandedSet.has(key) : true,
+      expandedTitle: expandedSet ? expandedSet.has(key) : false,
       snapshot: null,
       restored: hasSid,
       live: false,
@@ -1068,7 +1218,6 @@ function decodePersistedTabs(raw) {
     tabs,
     activeTabKey,
     tabSeq,
-    showTabNumbers: raw.showTabNumbers === true,
     expandedTitleTabIds: tabs.filter((tab) => tab.expandedTitle).map((tab) => tab.key),
   };
 }
@@ -1120,7 +1269,6 @@ async function hydrateTabsOnce() {
     if (state.tabs.length) return;
     state.tabs = decoded.tabs;
     state.tabSeq = Math.max(Number(state.tabSeq) || 0, decoded.tabSeq);
-    state.showTabNumbers = decoded.showTabNumbers === true;
     state.expandedTitleTabIds = decoded.tabs.filter((tab) => tab.expandedTitle).map((tab) => tab.key);
     state.activeTabKey = decoded.activeTabKey;
     const active = decoded.tabs.find((tab) => tab.key === decoded.activeTabKey) || decoded.tabs[0];
@@ -1156,7 +1304,7 @@ const TAB_STATE_FIELDS = [
   'interrupting',
   'queueBusyId',
   'queueBusyAction',
-  'historyLoading',
+  /* b-1445：historyLoading 是在途瞬时态，不进 tab 快照（见 restoredHistoryInflight）。 */
   'historyNextBefore',
   'historyExhausted',
   'historyStatus',
@@ -1168,6 +1316,9 @@ const TAB_STATE_FIELDS = [
   'planFeedback',
   'linkedContext',
   'linkedContextPaused',
+  'quotedContext',
+  'quotedTabId',
+  'quotedView',
   'sessionEventSeq',
 ];
 
@@ -1267,6 +1418,11 @@ function applyTabSnapshot(snap) {
   if (typeof ui.directoryLoading !== 'boolean') ui.directoryLoading = false;
   if (typeof ui.directoryMessage !== 'string') ui.directoryMessage = '';
   if (!ui.contextDetail) ui.contextDetail = 'summary';
+  if (!ui.quotedContext || typeof ui.quotedContext !== 'object') ui.quotedContext = null;
+  if (typeof ui.quotedTabId !== 'string') ui.quotedTabId = '';
+  if (typeof ui.quotedView !== 'string') ui.quotedView = '';
+  /* b-1445：在途 loading 状态不信任快照，按当前 sessionId 是否仍有首屏历史请求在途推导。 */
+  ui.historyLoading = restoredHistoryInflight.has(String(ui.sessionId || ''));
 }
 
 function createTabRecord(provider, title) {
@@ -1280,7 +1436,7 @@ function createTabRecord(provider, title) {
     status: 'idle',
     sessionId: '',
     draft: false,
-    expandedTitle: true,
+    expandedTitle: false,
     snapshot: null,
   };
 }
@@ -1290,7 +1446,7 @@ function createDraftTabRecord(provider) {
   tab.draft = true;
   tab.sessionId = '';
   tab.label = null;
-  tab.expandedTitle = true;
+  tab.expandedTitle = false;
   tab.snapshot = null;
   return tab;
 }
@@ -1334,6 +1490,8 @@ function restoreTabRecord(tab) {
     state.sessionId = tab.sessionId;
     if (tab.restored) state.status = tab.status || (tab.live ? 'inactive' : 'restored');
   }
+  /* b-1445：切回仍在途的恢复历史请求时保持 loading，否则解除（不沿用快照里的旧值）。 */
+  state.historyLoading = restoredHistoryInflight.has(String(state.sessionId || ''));
   state.starting = false;
   state.stopping = false;
   state.busy = false;
@@ -1354,6 +1512,62 @@ function ensureActiveStream() {
   if (sseAllowed && state.sessionId && capabilityEnabled('context')
     && !state.contextUsage && !state.contextLoading) {
     loadContextForSession(state.contextDetail || 'summary');
+  }
+  /* b-1443：非 live 恢复的当前标签只读最新一页历史填满消息区（不 start、不开 SSE）。 */
+  if (!sseAllowed) maybeLoadRestoredHistory(active);
+}
+
+/* b-1443：恢复非 live 当前标签的首屏历史页大小（后端兼容范围 1..200）。 */
+const RESTORED_HISTORY_LIMIT = 50;
+
+/* b-1445：首屏恢复历史请求按 sessionId 记录在途；不随 tab 快照持久化，
+ * 避免切走后响应被丢弃、快照里的 historyLoading=true 又永久挡住切回后的自动加载。 */
+const restoredHistoryInflight = new Map();
+
+function turnHasVisibleItems(turn) {
+  return Boolean(turn && Array.isArray(turn.items) && turn.items.length > 0);
+}
+
+function maybeLoadRestoredHistory(active) {
+  const state = uiState();
+  if (!panelActive() || !active) return;
+  if (active.restored !== true || active.live === true) return;
+  const sid = String(state.sessionId || '');
+  if (!sid) return;
+  if (state.status !== 'restored') return;
+  if (turnHasVisibleItems(state.turn)) return;
+  if (state.historyNextBefore != null) return;
+  if (state.historyExhausted || state.historyLoading || restoredHistoryInflight.has(sid)) return;
+  void loadRestoredHistoryPage(sid);
+}
+
+async function loadRestoredHistoryPage(sid) {
+  const state = uiState();
+  if (state.historyLoading || restoredHistoryInflight.has(sid)) return;
+  const request = { sid };
+  restoredHistoryInflight.set(sid, request);
+  state.historyLoading = true;
+  state.historyStatus = '';
+  paint();
+  try {
+    const body = await hostApi(
+      `${BASE}/history?sessionId=${encodeURIComponent(sid)}&limit=${RESTORED_HISTORY_LIMIT}`,
+    );
+    if (state.sessionId !== sid) return;
+    const data = (body && body.data) || {};
+    const { events } = applyHistoryPage(state, data);
+    if (!events.length && state.historyNextBefore == null) state.historyExhausted = true;
+  } catch (error) {
+    if (state.sessionId !== sid) return;
+    /* 保守处理：失败不自动 start / 不抛错，置位 exhausted 防止反复重试。 */
+    state.historyExhausted = true;
+    state.historyStatus = `加载历史失败：${formatError(error)}`;
+  } finally {
+    if (restoredHistoryInflight.get(sid) === request) restoredHistoryInflight.delete(sid);
+    if (state.sessionId === sid) {
+      state.historyLoading = restoredHistoryInflight.has(sid);
+      paint();
+    }
   }
 }
 
@@ -1442,6 +1656,7 @@ function stashActiveTabSnapshot() {
   if (state.sessionId) current.draft = false;
   current.provider = state.provider || current.provider;
   current.status = state.status || '';
+  current.needsInput = activePendingInput();
   if (state.session && state.session.title) current.title = String(state.session.title);
   current.snapshot = snapshotActiveState();
 }
@@ -1858,10 +2073,10 @@ function paintTabs(root) {
     ui.activeTabKey,
     visible,
     ui.renamingTabKey,
-    ui.showTabNumbers ? 1 : 0,
     ui.tabs.map((tab, index) => [
       tab.key, tab.title, tab.label || '', tab.status, tab.sessionId ? 1 : 0,
       tab.provider, tab.draft ? 1 : 0, tab.expandedTitle !== false ? 1 : 0, index,
+      tabNeedsInput(tab) ? 1 : 0,
     ]),
   ]);
   if (box.__apTabsSig === sig) return;
@@ -1870,15 +2085,18 @@ function paintTabs(root) {
   ui.tabs.forEach((tab, index) => {
     const active = tab.key === ui.activeTabKey;
     const running = tab.status === 'running' || tab.status === 'starting';
+    const attention = tabNeedsInput(tab);
     const expanded = tab.expandedTitle !== false;
     const label = tab.label || null;
     const title = tab.title || '新会话';
     const wrap = makeNode(
       doc,
       'div',
-      `agent-panel-chat-tab${active ? ' on' : ''}${running ? ' running' : ''}${tab.draft ? ' draft' : ''}`,
+      `agent-panel-chat-tab${active ? ' on' : ''}${running ? ' running' : ''}${tab.draft ? ' draft' : ''}`
+        + `${attention ? ' attention' : ''}`,
     );
     wrap.dataset.apTabWrap = tab.key;
+    wrap.dataset.apTabAttention = attention ? '1' : '0';
     if (ui.renamingTabKey === tab.key) {
       const input = makeNode(doc, 'input', 'agent-panel-chat-tab-label-input');
       input.type = 'text';
@@ -1927,11 +2145,14 @@ function paintTabs(root) {
     mainBtn.title = label ? `${label}（${title}）` : title;
     mainBtn.setAttribute('aria-label', `标签 ${index + 1}：${label || title}`);
     mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-dot'));
-    if (ui.showTabNumbers) {
-      mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-num', `#${index + 1}`));
-    }
     const badgeText = expanded ? (label || truncateExpandedTitle(title)) : String(index + 1);
     mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-title', badgeText));
+    if (attention) {
+      const attentionBadge = makeNode(doc, 'span', 'agent-panel-chat-tab-attention', SESSION_ATTENTION_LABEL);
+      attentionBadge.title = '会话正在等待你的输入';
+      attentionBadge.setAttribute('aria-label', SESSION_ATTENTION_LABEL);
+      mainBtn.appendChild(attentionBadge);
+    }
     const closeBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-x', '×');
     closeBtn.type = 'button';
     closeBtn.dataset.apTabClose = tab.key;
@@ -1943,12 +2164,13 @@ function paintTabs(root) {
   });
 }
 
-/** b-1383：标签右键菜单四项（与 Claudian 一一对应：Rename tab… / Show number #N / Move left / Close tab）。
- * 首标签 Move left 禁用；仅 1 个标签时 Close tab 置灰禁用（中键关闭同规则；× 按钮保留既有可关闭唯一标签 + 撤销栈）。 */
+/** b-1383：标签右键菜单四项；b-1448 默认显示序号，第二项改为「显示名称」开关（展开标题/收起序号）。 */
 function tabMenuItemsFor(index, total) {
+  const tab = ui.tabs[index] || null;
+  const expanded = Boolean(tab && tab.expandedTitle !== false);
   return [
     { action: 'rename', label: '重命名标签…' },
-    { action: 'toggle-number', label: `显示编号 #${index + 1}`, checked: Boolean(ui.showTabNumbers) },
+    { action: 'toggle-title', label: '显示名称', checked: expanded },
     { action: 'move-left', label: '左移', disabled: index <= 0 },
     { action: 'close', label: '关闭标签', disabled: Number(total) <= 1 },
   ];
@@ -2046,10 +2268,8 @@ function handleTabMenuAction(action) {
     beginTabRename(key);
     return;
   }
-  if (action === 'toggle-number') {
-    ui.showTabNumbers = !ui.showTabNumbers;
-    paint();
-    schedulePersist();
+  if (action === 'toggle-title') {
+    toggleTabExpanded(key);
     return;
   }
   if (action === 'move-left') {
@@ -2447,16 +2667,25 @@ function paintLinkedContextChip(root) {
     ? String(snapshot.view.id || '') : String((snapshot && snapshot.activeView) || '');
   const hasMainTab = snapshotHasMainTab(snapshot);
   const baseHidden = !project || viewId === 'welcome' || viewId === 'empty' || !hasMainTab;
+  const quoted = ui.quotedContext && typeof ui.quotedContext === 'object'
+    ? clampLinkedContext(ui.quotedContext)
+    : null;
   const paused = Boolean(ui.linkedContextPaused);
   const live = snapshot ? clampLinkedContext(deriveLinkedContext(snapshot)) : null;
-  const context = live || (ui.linkedContext && typeof ui.linkedContext === 'object' ? ui.linkedContext : null);
+  const context = quoted || live || (ui.linkedContext && typeof ui.linkedContext === 'object' ? ui.linkedContext : null);
   let hidden = false;
   let summaryText = '';
   let fullText = '';
   let badgeText = '';
   let showPause = false;
   let showResume = false;
-  if (baseHidden) {
+  let showQuoteClear = false;
+  if (quoted) {
+    summaryText = `界面上下文（已引用）：${linkedContextChipSummary(quoted)}`;
+    fullText = `界面上下文（已引用）：${linkedContextSummary(quoted)}`;
+    badgeText = '已引用';
+    showQuoteClear = true;
+  } else if (baseHidden) {
     hidden = true;
   } else if (paused) {
     summaryText = context
@@ -2474,14 +2703,16 @@ function paintLinkedContextChip(root) {
   } else {
     hidden = true;
   }
-  const mode = paused ? 'paused' : 'live';
-  const titleText = fullText ? (paused ? `${fullText}（已暂停）` : fullText) : '';
-  const sig = JSON.stringify([hidden, summaryText, titleText, badgeText, showPause, showResume, mode]);
+  const mode = quoted ? 'quoted' : (paused ? 'paused' : 'live');
+  const titleText = fullText ? (paused && !quoted ? `${fullText}（已暂停）` : fullText) : '';
+  const sig = JSON.stringify([
+    hidden, summaryText, titleText, badgeText, showPause, showResume, showQuoteClear, mode,
+  ]);
   if (chip.__apChipSig === sig) return;
   chip.__apChipSig = sig;
   chip.hidden = hidden;
   chip.dataset.apMode = mode;
-  chip.dataset.apState = paused ? 'paused' : (context ? 'linked' : 'empty');
+  chip.dataset.apState = quoted ? 'quoted' : (paused ? 'paused' : (context ? 'linked' : 'empty'));
   if (typeof chip.setAttribute === 'function') chip.setAttribute('title', titleText);
   if (!doc) return;
   clearNode(chip);
@@ -2490,6 +2721,14 @@ function paintLinkedContextChip(root) {
   if (titleText) textNode.setAttribute('title', titleText);
   chip.appendChild(textNode);
   if (badgeText) chip.appendChild(makeNode(doc, 'span', 'agent-panel-badge agent-panel-chip-badge', badgeText));
+  if (showQuoteClear) {
+    const quoteBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-chip-clear', '×');
+    quoteBtn.type = 'button';
+    quoteBtn.dataset.apQuoteClear = '';
+    quoteBtn.setAttribute('aria-label', '取消引用');
+    quoteBtn.setAttribute('title', '取消引用');
+    chip.appendChild(quoteBtn);
+  }
   if (showPause) {
     const pauseBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small agent-panel-chip-clear', '×');
     pauseBtn.type = 'button';
@@ -3269,6 +3508,112 @@ function findSessionRecord(sid) {
   return results.find((item) => item && String(item.sessionId || item.id || '') === id) || null;
 }
 
+/* ---------------- b-1435：历史行状态标注 / 待输入 attention / 打开态 ---------------- */
+
+function activePendingInput() {
+  return Boolean(ui.turn && ui.turn.pending && Object.keys(ui.turn.pending).length > 0);
+}
+
+function snapshotPendingInput(snapshot) {
+  const snap = snapshot && typeof snapshot === 'object' ? snapshot : null;
+  const turn = snap && snap.turn && typeof snap.turn === 'object' ? snap.turn : null;
+  return Boolean(turn && turn.pending && Object.keys(turn.pending).length > 0);
+}
+
+function sessionOpenState(sid) {
+  const state = uiState();
+  const id = String(sid || '');
+  if (!id) return 'closed';
+  const activeTab = state.tabs.find((tab) => tab && tab.key === state.activeTabKey) || null;
+  if (id === String(state.sessionId || '') || (activeTab && tabSessionId(activeTab) === id)) {
+    return 'current';
+  }
+  if (state.tabs.some((tab) => tab && tab.key !== state.activeTabKey && tabSessionId(tab) === id)) {
+    return 'open';
+  }
+  return 'closed';
+}
+
+function openTabForSession(sid, options = {}) {
+  const id = String(sid || '');
+  if (!id) return null;
+  const state = uiState();
+  return state.tabs.find((tab) => {
+    if (!tab || tabSessionId(tab) !== id) return false;
+    if (options.includeActive === false && tab.key === state.activeTabKey) return false;
+    return true;
+  }) || null;
+}
+
+function tabNeedsInput(tab) {
+  if (!tab) return false;
+  if (tab.key === ui.activeTabKey) return activePendingInput();
+  const sid = tabSessionId(tab);
+  if (sid) {
+    const record = findSessionRecord(sid);
+    if (record && typeof record.needsInput === 'boolean') return record.needsInput === true;
+  }
+  if (typeof tab.needsInput === 'boolean') return tab.needsInput;
+  return snapshotPendingInput(tab.snapshot);
+}
+
+function rowNeedsInput(record, sid, openState, openTab) {
+  const state = uiState();
+  if (openState === 'current' || (sid && sid === String(state.sessionId || ''))) {
+    return activePendingInput();
+  }
+  if (openTab && tabNeedsInput(openTab)) return true;
+  return Boolean(record && record.needsInput === true);
+}
+
+function syncActiveAttentionMeta() {
+  const state = uiState();
+  const pending = activePendingInput();
+  const active = state.tabs.find((tab) => tab && tab.key === state.activeTabKey) || null;
+  if (active) active.needsInput = pending;
+  const sid = String(state.sessionId || '');
+  if (!sid || !state.stateData || !Array.isArray(state.stateData.sessions)) return;
+  state.stateData.sessions.forEach((record) => {
+    if (record && record.id === sid) record.needsInput = pending;
+  });
+}
+
+function syncInactiveTabsNeedsInput() {
+  const state = uiState();
+  const sessions = state.stateData && Array.isArray(state.stateData.sessions)
+    ? state.stateData.sessions : [];
+  state.tabs.forEach((tab) => {
+    if (!tab || tab.key === state.activeTabKey) return;
+    const sid = tabSessionId(tab);
+    if (!sid) return;
+    const record = sessions.find((item) => item && item.id === sid);
+    if (record && typeof record.needsInput === 'boolean') tab.needsInput = record.needsInput === true;
+  });
+}
+
+function activeSessionIsLive() {
+  const state = uiState();
+  const sid = String(state.sessionId || '');
+  if (!sid) return false;
+  const tab = state.tabs.find((item) => item && item.key === state.activeTabKey) || null;
+  if (tab && tab.restored === true && tab.live !== true) return false;
+  if (state.status === 'restored' || state.status === 'stopped' || state.status === 'error') return false;
+  return true;
+}
+
+function markSessionBackgroundInState(sid) {
+  const state = uiState();
+  const id = String(sid || '');
+  if (!id) return;
+  const sessions = state.stateData && Array.isArray(state.stateData.sessions)
+    ? state.stateData.sessions : [];
+  sessions.forEach((record) => {
+    if (!record || record.id !== id) return;
+    record.live = true;
+    record.background = true;
+  });
+}
+
 function cancelSessionSearchRequest() {
   const state = ui;
   if (state.sessionSearchTimer !== null && state.sessionSearchTimer !== undefined) {
@@ -3633,10 +3978,39 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   const background = live && record.background === true;
   const archived = record.archived === true;
   const isPinned = record.isPinned === true;
-  const row = makeNode(doc, 'div', 'agent-panel-session-row');
+  /* b-1435：已打开/当前/运行中 标注 + 待输入 attention（未知/缺失按无标注处理）。 */
+  const openState = sessionOpenState(sid);
+  const openTab = openState === 'open' ? openTabForSession(sid, { includeActive: false }) : null;
+  const running = live;
+  const needsInput = rowNeedsInput(record, sid, openState, openTab);
+  const row = makeNode(
+    doc,
+    'div',
+    `agent-panel-session-row${openState === 'current' ? ' agent-panel-session-row-current' : ''}`
+      + `${openState === 'open' ? ' agent-panel-session-row-open' : ''}`
+      + `${needsInput ? ' agent-panel-session-row-attention' : ''}`,
+  );
   row.dataset.apSessionId = sid;
+  row.dataset.apSessionOpenState = openState;
+  row.dataset.apSessionRunning = running ? '1' : '0';
+  row.setAttribute('data-ap-session-open-state', openState);
+  row.setAttribute('data-ap-session-running', running ? '1' : '0');
+  if (record.status) {
+    row.dataset.apSessionStatus = String(record.status);
+    row.setAttribute('data-ap-session-status', String(record.status));
+  }
+  if (needsInput) {
+    row.dataset.apSessionNeedsInput = '1';
+    row.setAttribute('data-ap-session-needs-input', '1');
+  }
   const main = makeNode(doc, 'div', 'agent-panel-session-main');
+  main.dataset.apSessionOpen = sid;
+  main.setAttribute('data-ap-session-open', sid);
+  main.setAttribute('role', 'button');
+  main.setAttribute('tabindex', '0');
   const titleText = String(record.title || sid);
+  main.setAttribute('aria-label', `打开会话 ${titleText}`);
+  const titleRow = makeNode(doc, 'div', 'agent-panel-session-title-row');
   const titleEl = makeNode(doc, 'div', 'agent-panel-session-title');
   if (searchMode && record.titleMatched) {
     const searchTerms = (ui.sessionSearchMeta && Array.isArray(ui.sessionSearchMeta.terms))
@@ -3645,26 +4019,15 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   } else {
     titleEl.textContent = titleText;
   }
-  main.appendChild(titleEl);
-  const metaBits = [];
-  const provider = String(record.provider || '');
-  if (provider) metaBits.push(provider);
-  if (record.status) metaBits.push(String(record.status));
-  if (live) metaBits.push(background ? '后台运行中' : '运行中');
-  const project = sessionProjectLabel(record);
-  if (project) metaBits.push(project);
-  if (archived) metaBits.push('已归档');
-  if (isPinned) metaBits.push('已置顶');
-  if (searchMode) {
-    const matchCount = Number(record.matchCount) || 0;
-    if (matchCount > 0) metaBits.push(`匹配 ${matchCount} 处`);
-    else if (record.metadataOnly || record.metadataMatched) metaBits.push('标题/元数据匹配');
-  } else {
-    metaBits.push(`历史 ${Number.isFinite(Number(record.historyCount)) ? Number(record.historyCount) : 0} 条`);
+  titleRow.appendChild(titleEl);
+  if (needsInput) {
+    const badge = makeNode(doc, 'span', 'agent-panel-session-attention-badge', SESSION_ATTENTION_LABEL);
+    badge.title = '会话正在等待你的输入';
+    badge.setAttribute('aria-label', SESSION_ATTENTION_LABEL);
+    titleRow.appendChild(badge);
   }
-  if (record.linkedContext) metaBits.push('最近界面上下文');
-  if (record.contextInjected) metaBits.push('上下文已注入');
-  main.appendChild(makeNode(doc, 'div', 'agent-panel-meta', metaBits.filter(Boolean).join(' · ')));
+  main.appendChild(titleRow);
+  main.appendChild(makeNode(doc, 'div', 'agent-panel-session-sub', formatSessionSubtitle(record, ui)));
   if (searchMode && Array.isArray(record.hits) && record.hits.length) {
     const fallbackTerms = (ui.sessionSearchMeta && Array.isArray(ui.sessionSearchMeta.terms))
       ? ui.sessionSearchMeta.terms : [];
@@ -3688,6 +4051,17 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   const actions = makeNode(doc, 'div', 'agent-panel-session-actions');
   actions.dataset.apSessionMeta = sid;
   actions.setAttribute('data-ap-session-meta', sid);
+  /* b-1435：claudian 同款 hover 行操作图标（新标签打开）；Generate title 无现成后端路径不做假按钮。 */
+  if (openState === 'closed') {
+    const openTabBtn = makeNode(doc, 'button', 'agent-panel-session-icon-btn', '⧉');
+    openTabBtn.type = 'button';
+    openTabBtn.dataset.apSessionOpenTab = sid;
+    openTabBtn.setAttribute('data-ap-session-open-tab', sid);
+    openTabBtn.title = '在新标签打开';
+    openTabBtn.setAttribute('aria-label', `在新标签打开 ${titleText}`);
+    if (ui.starting || ui.stopping || ui.sending) openTabBtn.disabled = true;
+    actions.appendChild(openTabBtn);
+  }
   if (live) {
     const stopBtn = makeNode(
       doc,
@@ -3702,17 +4076,6 @@ function buildSessionRow(doc, rawRecord, searchMode) {
     if (ui.stopping) stopBtn.disabled = true;
     actions.appendChild(stopBtn);
   }
-  const resumeBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '恢复');
-  resumeBtn.type = 'button';
-  resumeBtn.dataset.apSessionResume = sid;
-  if (sid === ui.sessionId) {
-    resumeBtn.textContent = '当前';
-    resumeBtn.disabled = true;
-  } else if (ui.starting || ui.stopping) {
-    resumeBtn.disabled = true;
-  }
-  actions.appendChild(resumeBtn);
-
   const renameBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '重命名');
   renameBtn.type = 'button';
   renameBtn.dataset.apSessionRename = sid;
@@ -3724,7 +4087,7 @@ function buildSessionRow(doc, rawRecord, searchMode) {
     doc,
     'button',
     'agent-panel-btn agent-panel-btn-small',
-    archived ? '恢复' : '归档',
+    archived ? '取消归档' : '归档',
   );
   archiveBtn.type = 'button';
   archiveBtn.dataset.apSessionArchive = sid;
@@ -3745,12 +4108,14 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   pinBtn.title = isPinned ? '取消置顶' : '置顶';
   if (ui.sessionActionBusy) pinBtn.disabled = true;
   actions.appendChild(pinBtn);
+  row.appendChild(actions);
 
+  /* b-1448：删除改为行右上角小叉（row 直接子节点，避免点击被 [data-ap-session-open] 委托抢走）。 */
   const deleteBtn = makeNode(
     doc,
     'button',
-    'agent-panel-btn agent-panel-btn-small agent-panel-session-delete-btn',
-    '删除',
+    'agent-panel-session-icon-btn agent-panel-session-delete-x',
+    '×',
   );
   deleteBtn.type = 'button';
   deleteBtn.dataset.apSessionDelete = sid;
@@ -3763,8 +4128,7 @@ function buildSessionRow(doc, rawRecord, searchMode) {
     deleteBtn.setAttribute('aria-label', `删除会话 ${titleText}`);
     if (ui.sessionActionBusy) deleteBtn.disabled = true;
   }
-  actions.appendChild(deleteBtn);
-  row.appendChild(actions);
+  row.appendChild(deleteBtn);
   return row;
 }
 
@@ -3824,7 +4188,9 @@ function paintSessions(root) {
   if (countEl) countEl.textContent = String(displayed.length);
   if (!listEl || !doc) return;
   const sig = JSON.stringify([
-    ui.sessionId, ui.starting, ui.stopping, ui.sseTabKey, ui.tabs.map((tab) => [tab.key, tab.sessionId || '']),
+    ui.sessionId, ui.activeTabKey, ui.starting, ui.stopping, ui.sending, ui.sseTabKey,
+    ui.tabs.map((tab) => [tab.key, tab.sessionId || '', tabNeedsInput(tab) ? 1 : 0]),
+    activePendingInput() ? 1 : 0,
     ui.sessionSearchQuery.trim(), ui.sessionSearchVersion, ui.sessionSearchLoading, ui.sessionSearchError,
     scope, ui.sessionGroupByProject ? 1 : 0, ui.sessionActionBusy ? 1 : 0,
     searchActive ? displayed.length : 0,
@@ -3832,6 +4198,7 @@ function paintSessions(root) {
     displayed.map((item) => item && [
       item.id || item.sessionId, item.title, item.provider, item.status, item.historyCount, item.updatedAt,
       item.live ? 1 : 0, item.background ? 1 : 0, item.archived ? 1 : 0, item.isPinned ? 1 : 0,
+      item.needsInput ? 1 : 0,
       item.project || '', item.matchCount || 0, item.hitTruncated ? 1 : 0,
       item.metadataOnly ? 1 : 0, item.metadataMatched ? 1 : 0, item.titleMatched ? 1 : 0,
       (item.matchedIn || []).join(','),
@@ -3897,9 +4264,10 @@ function paintSessions(root) {
   });
 }
 
-async function resumeSession(sessionId) {
+async function resumeSession(sessionId, options = {}) {
   const state = uiState();
   const sid = String(sessionId || '');
+  const preferNewTab = Boolean(options && options.preferNewTab);
   if (!sid || state.starting || state.stopping || state.sending) return;
   const sessions = state.stateData && Array.isArray(state.stateData.sessions)
     ? state.stateData.sessions : [];
@@ -3909,7 +4277,11 @@ async function resumeSession(sessionId) {
     paint();
     return;
   }
-  if (state.sessionId === sid) {
+  const activeTab = state.tabs.find((item) => item && item.key === state.activeTabKey) || null;
+  /* b-1443：当前标签是 restored 非 live 引用时可走恢复分支生成 live 会话；仅真正 live 的当前会话早退。 */
+  const currentRestoredNonLive = Boolean(activeTab)
+    && activeTab.restored === true && activeTab.live !== true && tabSessionId(activeTab) === sid;
+  if (state.sessionId === sid && !currentRestoredNonLive) {
     setNotice('该会话已是当前会话。', false);
     paint();
     return;
@@ -3925,10 +4297,11 @@ async function resumeSession(sessionId) {
   const live = record.live === true || (Boolean(backgroundEntry) && await fetchSessionLive(sid));
   if (live) {
     /* b-1362：后台 live 会话重开——绑定同 sessionId 重开 SSE，不 POST session/start 也不停止当前会话。 */
-    const activeTab = state.tabs.find((item) => item.key === state.activeTabKey) || null;
     let tab = null;
     let reusedActive = false;
-    if (activeTab && activeTab.draft && !activeTab.sessionId && !activeTab.snapshot) {
+    if (!preferNewTab && activeTab && (
+      (activeTab.draft && !activeTab.sessionId && !activeTab.snapshot) || currentRestoredNonLive
+    )) {
       tab = activeTab;
       reusedActive = true;
     } else {
@@ -3983,6 +4356,8 @@ async function resumeSession(sessionId) {
       resetLinkedContextPaused();
     }
     if (!state.sessionId) state.sessionId = sid;
+    /* b-1445：applyTabSnapshot 推导后，按最终 sessionId 再校准在途 loading。 */
+    state.historyLoading = restoredHistoryInflight.has(String(state.sessionId || ''));
     if (!state.status || state.status === 'stopped' || state.status === 'restored') state.status = 'inactive';
     tab.restored = true;
     tab.live = true;
@@ -4003,13 +4378,19 @@ async function resumeSession(sessionId) {
   }
   const oldSid = state.sessionId;
   closeEventStream();
+  /* b-1435 F29：恢复非 live 历史会话不再停止当前 live 会话——旧会话留后台保活并登记 backgroundSessions。 */
   if (oldSid) {
-    await postSessionStop(oldSid);
-    forgetBackgroundSession(oldSid);
+    if (activeSessionIsLive()) {
+      markSessionBackgroundInState(oldSid);
+      const currentTab = state.tabs.find((item) => item && item.key === state.activeTabKey) || null;
+      registerBackgroundSession(oldSid, currentTab || { provider: state.provider, title: '' }, 'overwritten');
+    } else {
+      forgetBackgroundSession(oldSid);
+    }
   }
   forgetBackgroundSession(sid);
   const current = state.tabs.find((item) => item.key === state.activeTabKey);
-  if (current) {
+  if (current && !currentRestoredNonLive) {
     current.snapshot = snapshotActiveState();
     current.sessionId = '';
     current.status = 'stopped';
@@ -4030,8 +4411,23 @@ async function resumeSession(sessionId) {
     ? clampLinkedContext(record.linkedContext)
     : null;
   const nativeSessionId = String(record.nativeSessionId || '').trim();
-  const tab = createTabRecord(provider, String(record.title || '恢复的会话'));
-  state.tabs.push(tab);
+  let tab;
+  if (currentRestoredNonLive && activeTab) {
+    /* b-1443：当前 restored 非 live 标签就地复用（不新增标签），重置为待绑定后走 startSession。 */
+    tab = activeTab;
+    tab.provider = provider;
+    tab.title = tab.title || String(record.title || '恢复的会话');
+    tab.sessionId = '';
+    tab.draft = false;
+    tab.restored = false;
+    tab.live = false;
+    tab.status = 'idle';
+    tab.snapshot = null;
+    tab.needsInput = false;
+  } else {
+    tab = createTabRecord(provider, String(record.title || '恢复的会话'));
+    state.tabs.push(tab);
+  }
   state.activeTabKey = tab.key;
   state.historyDrawerOpen = false;
   paint();
@@ -4040,10 +4436,25 @@ async function resumeSession(sessionId) {
     // 旧面板会话 id 通过 resumeFromSessionId 交给后端继承历史，禁止把 sess-... 当 --resume。
     resumeSessionId: nativeSessionId,
     resumeFromSessionId: sid,
+    // b-1448：恢复时原地复用旧 sid（不再 fork 新会话/多一行历史）。
+    reuseFromSessionId: sid,
     linkedContext: linked || undefined,
     cwd: record.cwd || '',
     provider,
   });
+}
+
+/* b-1435 F16：在新标签打开历史会话（强制新标签，不覆盖当前；当前 live 会话保活不停止）。 */
+async function openSessionInNewTab(sessionId) {
+  const state = uiState();
+  const sid = String(sessionId || '');
+  if (!sid || state.starting || state.stopping || state.sending) return;
+  const existing = state.tabs.find((tab) => tab.key !== state.activeTabKey && tabSessionId(tab) === sid);
+  if (existing) {
+    switchSessionTab(existing.key);
+    return;
+  }
+  await resumeSession(sid, { preferNewTab: true });
 }
 
 function formatAttachmentSize(size) {
@@ -4667,6 +5078,7 @@ function paint() {
   if (typeof document === 'undefined') return;
   const root = findTabRoot();
   if (!root) return;
+  syncActiveAttentionMeta();
   const settings = currentSettings();
   if (!ui.provider) {
     const def = settings && settings.ui && settings.ui.defaultProvider;
@@ -4856,6 +5268,7 @@ async function refreshState(fresh) {
   } finally {
     if (seq === ui.loadSeq) {
       ui.loading = false;
+      syncInactiveTabsNeedsInput();
       paint();
     }
   }
@@ -5002,6 +5415,7 @@ async function startSession(options = {}) {
       linkedContext: linkedForStart,
       resumeSessionId: opts.resumeSessionId || '',
       resumeFromSessionId: opts.resumeFromSessionId || '',
+      reuseFromSessionId: opts.reuseFromSessionId || '',
     });
   } catch (error) {
     setNotice(`启动会话失败：${formatError(error)}`, true);
@@ -5582,9 +5996,13 @@ async function sendMessage(modeArg) {
   /* b-1395：发送时按当前标签页现算界面上下文（readUiState + deriveLinkedContext），
    * 不依赖可能过期的事件态；本会话暂停附带或无法派生时省略。 */
   const currentSnapshot = readSnapshot();
-  const liveLinkedContext = state.linkedContextPaused || !currentSnapshot
-    ? null
-    : clampLinkedContext(deriveLinkedContext(currentSnapshot));
+  const pinnedLinkedContext = state.quotedContext
+    ? clampLinkedContext(state.quotedContext)
+    : null;
+  const liveLinkedContext = pinnedLinkedContext
+    || (state.linkedContextPaused || !currentSnapshot
+      ? null
+      : clampLinkedContext(deriveLinkedContext(currentSnapshot)));
   const linkedContext = liveLinkedContext && typeof liveLinkedContext === 'object'
     ? liveLinkedContext : undefined;
   const pendingAttachments = Array.isArray(state.attachments) ? state.attachments.slice() : [];
@@ -6494,9 +6912,23 @@ function enforceLifecycle() {
 export function onHostUiEvent(event) {
   if (!event || !event.kind) return;
   const kind = String(event.kind);
+  if (kind === 'text.quote') {
+    if (panelActive()) {
+      ui.detached = false;
+      ensureActiveStream();
+    }
+    applyTextQuote(event);
+    return;
+  }
   if (kind === 'project.changed' || kind === 'view.changed'
     || kind === 'tabs.changed' || kind === 'window.changed') {
     enforceLifecycle();
+  }
+  if ((kind === 'tabs.changed' || kind === 'view.changed' || kind === 'project.changed')
+    && quotedPageChanged()) {
+    ui.quotedContext = null;
+    ui.quotedTabId = '';
+    ui.quotedView = '';
   }
   if (kind === 'tabs.changed' || kind === 'view.changed' || kind === 'selection.changed'
     || kind === 'project.changed' || kind === 'window.changed') {
@@ -6599,7 +7031,7 @@ function focusHistoryDrawer(root) {
   const scope = root || findTabRoot();
   if (!scope || typeof scope.querySelector !== 'function') return;
   if (focusNode(scope.querySelector('[data-ap-session-search]'))) return;
-  const first = scope.querySelector('[data-ap-session-resume]') || scope.querySelector('[data-ap-session-hit]');
+  const first = scope.querySelector('[data-ap-session-hit]');
   if (focusNode(first)) return;
   focusNode(scope.querySelector('[data-ap-sessions] [data-ap-action="toggle-history"]'));
 }
@@ -6815,15 +7247,26 @@ function bindTabControls(root, signal) {
       pauseLinkedContext();
       return;
     }
+    const quoteClear = target.closest('[data-ap-quote-clear]');
+    if (quoteClear) {
+      clearQuotedContext();
+      return;
+    }
     const chipResume = target.closest('[data-ap-chip-resume]');
     if (chipResume) {
       resumeLinkedContext();
       return;
     }
-    const resumeBtn = target.closest('[data-ap-session-resume]');
-    if (resumeBtn) {
-      if (resumeBtn.disabled) return;
-      resumeSession(String(resumeBtn.dataset.apSessionResume || ''));
+    const openNewTabBtn = target.closest('[data-ap-session-open-tab]');
+    if (openNewTabBtn) {
+      if (openNewTabBtn.disabled) return;
+      openSessionInNewTab(String(openNewTabBtn.dataset.apSessionOpenTab || ''));
+      return;
+    }
+    const sessionOpen = target.closest('[data-ap-session-open]');
+    if (sessionOpen) {
+      if (sessionOpen.disabled) return;
+      resumeSession(String(sessionOpen.dataset.apSessionOpen || ''));
       return;
     }
     const sessionStopBtn = target.closest('[data-ap-session-stop]');
@@ -6958,8 +7401,12 @@ function bindTabControls(root, signal) {
       const opening = !ui.historyDrawerOpen;
       ui.historyDrawerOpen = opening;
       paint();
-      if (opening) focusHistoryDrawer(root);
-      else focusHistoryToggle(root);
+      if (opening) {
+        refreshState(false);
+        focusHistoryDrawer(root);
+      } else {
+        focusHistoryToggle(root);
+      }
     } else if (action === 'toggle-mode-pop') {
       ui.modePopOpen = !ui.modePopOpen;
       ui.modelPopOpen = false;

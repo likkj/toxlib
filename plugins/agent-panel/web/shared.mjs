@@ -1343,7 +1343,8 @@ export function buildSessionUpdatePayload(patch) {
 /* ---------------- 会话请求体构造 ---------------- */
 
 export function buildStartPayload({
-  provider, cwd, model, effort, permissionMode, settings, linkedContext, resumeSessionId, resumeFromSessionId,
+  provider, cwd, model, effort, permissionMode, settings, linkedContext, resumeSessionId,
+  resumeFromSessionId, reuseFromSessionId,
 }) {
   if (!PROVIDERS.includes(provider)) throw new Error(`未知 provider：${provider}`);
   const cfg = providerSettingsOf(settings, provider);
@@ -1371,6 +1372,7 @@ export function buildStartPayload({
   if (chosenPermission) payload.permissionMode = chosenPermission;
   if (resumeSessionId) payload.resumeSessionId = String(resumeSessionId);
   if (resumeFromSessionId) payload.resumeFromSessionId = String(resumeFromSessionId);
+  if (reuseFromSessionId) payload.reuseFromSessionId = String(reuseFromSessionId);
   if (linkedContext && typeof linkedContext === 'object') payload.linkedContext = linkedContext;
   return payload;
 }

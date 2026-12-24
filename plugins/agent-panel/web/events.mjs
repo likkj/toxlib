@@ -203,6 +203,40 @@ function stringifyValue(value) {
   }
 }
 
+const TODO_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+
+/** b-1459：工具名是否为待办工具（大小写不敏感，兼容 todo_write）。 */
+export function isTodoTool(name) {
+  const lowered = String(name == null ? '' : name).trim().toLowerCase();
+  return lowered === 'todowrite' || lowered === 'todo_write';
+}
+
+/** b-1459：从 TodoWrite 输入对象或 tool_input JSON 文本提取待办清单；无法解析返回 null，不抛错。 */
+export function normalizeTodos(inputOrText) {
+  let payload = inputOrText;
+  if (typeof payload === 'string') {
+    const text = payload.trim();
+    if (!text) return null;
+    try {
+      payload = JSON.parse(text);
+    } catch (_) {
+      return null;
+    }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const list = payload.todos;
+  if (!Array.isArray(list)) return null;
+  return list.map((entry) => {
+    const raw = entry && typeof entry === 'object' ? entry : {};
+    const status = String(raw.status == null ? '' : raw.status).trim().toLowerCase();
+    return {
+      content: raw.content == null ? '' : String(raw.content),
+      activeForm: raw.activeForm == null ? '' : String(raw.activeForm),
+      status: TODO_STATUSES.has(status) ? status : 'pending',
+    };
+  });
+}
+
 function findToolItem(turn, toolId) {
   if (!toolId) return null;
   for (let i = turn.items.length - 1; i >= 0; i -= 1) {
@@ -580,10 +614,21 @@ export function applyNormalizedEvent(turn, event) {
         inputText: ev.input && Object.keys(ev.input).length ? stringifyValue(ev.input) : '',
         output: '',
       };
+      /* b-1459：TodoWrite 带 todos 的 input 保留结构化清单（空 input 不写）。 */
+      if (isTodoTool(name) && ev.input && Object.keys(ev.input).length) {
+        const todos = normalizeTodos(ev.input);
+        if (todos) item.todos = todos;
+      }
       pushTurnItem(turn, item);
     } else {
       item.name = name || item.name;
-      if (ev.input && Object.keys(ev.input).length) item.inputText = stringifyValue(ev.input);
+      if (ev.input && Object.keys(ev.input).length) {
+        item.inputText = stringifyValue(ev.input);
+        if (isTodoTool(item.name)) {
+          const todos = normalizeTodos(ev.input);
+          if (todos) item.todos = todos;
+        }
+      }
       if (item.status !== 'done' && item.status !== 'error') item.status = 'running';
     }
     return { kind: 'tool_started', item };
@@ -609,6 +654,11 @@ export function applyNormalizedEvent(turn, event) {
     else if (!item.inputText || item.inputText !== text) item.inputText = text;
     if (ev.channel === 'output' || ev.channel === 'patch') {
       item.output = ev.partial ? (item.output || '') + text : text;
+    }
+    /* b-1459：非 partial 的 TodoWrite tool_input 尝试更新待办清单；解析失败保留旧值，partial 一律忽略。 */
+    if (!ev.partial && isTodoTool(item.name) && text) {
+      const todos = normalizeTodos(text);
+      if (todos) item.todos = todos;
     }
     return { kind: 'tool_input', item };
   }
@@ -1570,6 +1620,33 @@ function renderToolCard(doc, item) {
   return details;
 }
 
+const TODO_MARK = { completed: '✓', in_progress: '◐', pending: '○' };
+
+/* b-1459：TodoWrite 独立待办清单卡片（常显列表，非 details；b-1401「工具卡默认折叠」的例外）。 */
+function renderTodoCard(doc, item) {
+  const todos = Array.isArray(item.todos) ? item.todos : [];
+  const done = todos.filter((entry) => entry && entry.status === 'completed').length;
+  const card = makeEl(doc, 'div', 'agent-panel-todo');
+  card.dataset.apStatus = item.status || 'running';
+  const head = makeEl(doc, 'div', 'agent-panel-todo-head');
+  head.appendChild(makeEl(doc, 'span', 'agent-panel-todo-title', '待办'));
+  head.appendChild(makeEl(doc, 'span', 'agent-panel-todo-count', `${done}/${todos.length}`));
+  card.appendChild(head);
+  const list = makeEl(doc, 'div', 'agent-panel-todo-list');
+  todos.forEach((entry) => {
+    const raw = entry && typeof entry === 'object' ? entry : {};
+    const status = raw.status === 'completed' || raw.status === 'in_progress' ? raw.status : 'pending';
+    const row = makeEl(doc, 'div', 'agent-panel-todo-item');
+    row.setAttribute('data-ap-todo-status', status);
+    row.appendChild(makeEl(doc, 'span', 'agent-panel-todo-mark', TODO_MARK[status]));
+    const text = status === 'in_progress' && raw.activeForm ? raw.activeForm : (raw.content || '');
+    row.appendChild(makeEl(doc, 'span', 'agent-panel-todo-text', text));
+    list.appendChild(row);
+  });
+  card.appendChild(list);
+  return card;
+}
+
 function renderApprovalCard(doc, item) {
   const card = makeEl(doc, 'div', 'agent-panel-card agent-panel-approval');
   card.dataset.apInteractionCard = item.interactionId || '';
@@ -2189,7 +2266,9 @@ function renderItemNode(doc, item, drafts, draftStore, options) {
   } else if (item.kind === 'thinking') {
     node = renderThinkingNode(doc, item);
   } else if (item.kind === 'tool') {
-    node = renderToolCard(doc, item);
+    node = isTodoTool(item.name) && Array.isArray(item.todos)
+      ? renderTodoCard(doc, item)
+      : renderToolCard(doc, item);
   } else if (item.kind === 'approval') {
     node = renderApprovalCard(doc, item);
   } else if (item.kind === 'question') {
@@ -2266,6 +2345,7 @@ function itemSignature(item) {
       return JSON.stringify([
         'tool', item.toolId || '', item.name || '', item.status || '',
         item.inputText || '', item.output || '', item.isError ? 1 : 0,
+        Array.isArray(item.todos) ? item.todos : null,
       ]);
     case 'approval':
       return JSON.stringify([
