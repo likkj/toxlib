@@ -4,7 +4,16 @@
   "title": "experiment.record",
   "description": "records/<record_id>/record.json：一次实验的过程信息 + 长表数据描述（长表本体在 data.csv，见 experiment.data.schema.json）。实验记录**绑定一个 experiment**（顶层 experiment 存 exp_id），**不进 runs/**——与 run 是并列的两层〔已定 · 用户 2026-12-05；b-583 改口径〕。",
   "type": "object",
-  "required": ["schema_version", "experiment", "kind", "record_id", "created_at", "updated_at", "refs", "data"],
+  "required": [
+    "schema_version",
+    "experiment",
+    "kind",
+    "record_id",
+    "created_at",
+    "updated_at",
+    "refs",
+    "data"
+  ],
   "properties": {
     "schema_version": {
       "type": "string",
@@ -18,7 +27,12 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["general", "rna", "qpcr", "lc50"],
+      "enum": [
+        "general",
+        "rna",
+        "qpcr",
+        "lc50"
+      ],
       "description": "实验类别：元信息标签，不是不同通道；所有记录走同一条通道 experiment_records。rna 于 b-631 按用户拍板加回（RNA 测量以「一条记录=一批」并入记录层）。lc50 于 b-1109 加入：LC50 录入迁入实验记录表单（两块宽表 → 7 列长表），录入参数存顶层可选 lc50 对象（b-1109 attempt-2）。旧的 kind=general + refs.records 记录仍合法可读。"
     },
     "record_id": {
@@ -37,21 +51,45 @@
       "description": "更新时间（UTC，秒精度）；本阶段无更新动词，等于 created_at。"
     },
     "date": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-      "description": "实验日期 YYYY-MM-DD；可空。"
+      "description": "真实实验日期（开始日）YYYY-MM-DD；可空；新建不默认今天。b-1535 attempt-3 起区间写法（如 2026.1.1-2026.2.2）落 date=开始日 + date_end=结束日。"
+    },
+    "date_end": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "description": "实验日期区间结束日 YYYY-MM-DD（b-1535 attempt-3，可选）；date 为开始日，单日记录不写入 record.json；不早于 date。"
     },
     "operator": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "操作人；可空。"
     },
     "purpose": {
-      "type": ["string", "null"],
-      "description": "实验目的（自由文本）；可空。"
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "实验目的（纯文本，保留用于旧记录 / 列表 / 搜索兼容；b-1535 attempt-2 起 UI 的唯一「实验目的」输入是 objective_text 富文本正文，未显式给出 purpose 时由实验目的正文纯文本派生）；可空。"
     },
     "summary": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "做了什么（自由文本摘要）；可空。"
+    },
+    "title": {
+      "type": "string",
+      "description": "记录标题（b-1535，自由文本）；可选，空值不写入 record.json。显示名优先级 title→summary→date→record_id。"
     },
     "timepoint": {
       "type": "integer",
@@ -59,7 +97,10 @@
       "description": "观察时点（整数天，b-812）：慢性的「一篇记录 = 一个观察时点」。可选——老记录与非慢性记录没有它；空值不写入 record.json。分析合并多篇记录时宿主把它注入行内 sample，供按 组×时点 分组。"
     },
     "notes": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "备注；可空。"
     },
     "method": {
@@ -70,12 +111,31 @@
       "type": "string",
       "description": "测量仪器（自由文本）；可空，空值不写入 record.json。b-585。"
     },
+    "objective_text": {
+      "type": "string",
+      "description": "实验目的富文本正文（b-1535 attempt-2，记录页第 一 部分主体）；白名单消毒后的 HTML 子集（或旧记录纯文本）；可选，空值不写入 record.json。"
+    },
+    "materials_text": {
+      "type": "string",
+      "description": "实验材料与方法富文本正文（b-1535 attempt-2，记录页第 二 部分主体）；白名单消毒后的 HTML 子集（或旧记录纯文本）；可选，空值不写入 record.json。"
+    },
+    "results_text": {
+      "type": "string",
+      "description": "实验结果富文本正文（b-1535 attempt-2，记录页第 三 部分主体）；白名单消毒后的 HTML 子集（或旧记录纯文本）；可选，空值不写入 record.json。"
+    },
+    "analysis_text": {
+      "type": "string",
+      "description": "结果分析富文本正文（b-1535 attempt-2，记录页第 四 部分主体）；白名单消毒后的 HTML 子集（或旧记录纯文本）；可选，空值不写入 record.json。"
+    },
     "photos": {
       "type": "array",
-      "description": "照片引用：只存项目内相对路径 + sha256，二进制在 assets/records/；空数组不写入 record.json。b-585。",
+      "description": "照片引用：只存项目内相对路径 + sha256，二进制在 assets/records/；b-1535 attempt-2 起在记录页归属「3 实验结果」区；空数组不写入 record.json。b-585。",
       "items": {
         "type": "object",
-        "required": ["path", "sha256"],
+        "required": [
+          "path",
+          "sha256"
+        ],
         "additionalProperties": false,
         "properties": {
           "path": {
@@ -94,27 +154,40 @@
     "refs": {
       "type": "object",
       "description": "结构化引用：只存 id / 自由字符串，不复制被引用内容。",
-      "required": ["plates", "reagents", "entities", "samples"],
+      "required": [
+        "plates",
+        "reagents",
+        "entities",
+        "samples"
+      ],
       "additionalProperties": false,
       "properties": {
         "plates": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "引用的板 id（plate_id）。"
         },
         "reagents": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "引用的试剂 id。"
         },
         "entities": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "引用的化合物实体 id。"
         },
         "samples": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "样本标识（自由字符串）。"
         },
         "records": {
@@ -142,7 +215,10 @@
       "description": "记录级变量（数值常量，b-836 · F5）：同一条记录内跨组共享，可参与表内公式。可选——老记录没有它也合法；空数组不写入 record.json。变量名只能用中英文 / 数字 / 下划线且不以数字开头（`值` 与 `表N` 是公式保留字）。变量不写入 data.csv。",
       "items": {
         "type": "object",
-        "required": ["name", "value"],
+        "required": [
+          "name",
+          "value"
+        ],
         "additionalProperties": false,
         "properties": {
           "name": {
@@ -155,7 +231,10 @@
             "description": "数值；必须有限。"
           },
           "unit": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "单位说明，只作显示、不参与运算；可空。"
           }
         }
@@ -166,7 +245,10 @@
       "description": "表内派生公式（b-836 · F5；b-844 起支持多表）：分析时按公式逐格重算、不落盘。可选——老记录没有它也合法；空数组不写入 record.json。表达式只允许数字、变量、`+ - * / **`、括号与一元正负；引用写法见 docs/architecture/08_契约与文件格式.md。",
       "items": {
         "type": "object",
-        "required": ["name", "expression"],
+        "required": [
+          "name",
+          "expression"
+        ],
         "additionalProperties": false,
         "properties": {
           "name": {
@@ -180,7 +262,10 @@
             "description": "公式表达式，例如 (投食量 - 值) / 表2.值。"
           },
           "unit": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "派生值单位，例如 %；可空（空则沿用原始格单位）。"
           },
           "table": {
@@ -197,7 +282,12 @@
       "description": "多表元数据（b-844，可选；只有一张表时不写，旧记录形状不变）。表 1 的文件固定是 data.csv，表 N 是 data.<N>.csv；每张表仍是 7 列长表（列定义见 data）。元素顺序即表号顺序。",
       "items": {
         "type": "object",
-        "required": ["index", "file", "columns", "rows"],
+        "required": [
+          "index",
+          "file",
+          "columns",
+          "rows"
+        ],
         "additionalProperties": false,
         "properties": {
           "index": {
@@ -220,7 +310,15 @@
             "maxItems": 7,
             "items": {
               "type": "string",
-              "enum": ["group", "series", "value", "unit", "replicate", "sample", "note"]
+              "enum": [
+                "group",
+                "series",
+                "value",
+                "unit",
+                "replicate",
+                "sample",
+                "note"
+              ]
             },
             "description": "该表长表列名与列序（内部真源）。"
           },
@@ -231,7 +329,9 @@
           },
           "series": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "description": "该表出现过的指标名，按首次出现顺序；可空。"
           }
         }
@@ -242,7 +342,10 @@
       "description": "数据禁用标记（b-880，可选；老记录没有它也合法，空数组不写入 record.json）。禁用只影响分析与统计，**不改写 data.csv、不删除原始值**，可撤销。语义坐标是落盘长表的 (table, group, series, replicate) + 同名格序号 ordinal——**绝不是网格序号**（后者随形状切换 / 删行删列漂移）。list 形状 series=整表指标名、replicate=行序+1；xy / 分组形状 group=行标题、series=列标题、replicate=子列序+1。",
       "items": {
         "type": "object",
-        "required": ["table", "group"],
+        "required": [
+          "table",
+          "group"
+        ],
         "additionalProperties": false,
         "properties": {
           "table": {
@@ -260,7 +363,10 @@
             "description": "指标名（长表 series 字段）；列表形状常为整表指标名、可能为空。"
           },
           "replicate": {
-            "type": ["string", "integer"],
+            "type": [
+              "string",
+              "integer"
+            ],
             "description": "重复序号（长表 replicate 字段，1 起）；XY / 分组里等于子列序 +1。"
           },
           "ordinal": {
@@ -284,10 +390,16 @@
       "type": "object",
       "description": "LC50 / probit 录入参数（b-1109 attempt-2，可选；仅 kind=lc50 记录写入，旧记录 / 其他 kind 缺该键仍合法，读侧回落 log_base=10、level=0.5）。",
       "additionalProperties": false,
-      "required": ["log_base", "level"],
+      "required": [
+        "log_base",
+        "level"
+      ],
       "properties": {
         "log_base": {
-          "type": ["number", "string"],
+          "type": [
+            "number",
+            "string"
+          ],
           "description": "probit 前对剂量取对数的底：大于 1 的数（默认 10），或 'e' 表示自然对数。"
         },
         "level": {
@@ -301,7 +413,11 @@
     "data": {
       "type": "object",
       "description": "长表描述；表本体在 data.csv。",
-      "required": ["file", "columns", "rows"],
+      "required": [
+        "file",
+        "columns",
+        "rows"
+      ],
       "additionalProperties": false,
       "properties": {
         "file": {
@@ -314,7 +430,15 @@
           "maxItems": 7,
           "items": {
             "type": "string",
-            "enum": ["group", "series", "value", "unit", "replicate", "sample", "note"]
+            "enum": [
+              "group",
+              "series",
+              "value",
+              "unit",
+              "replicate",
+              "sample",
+              "note"
+            ]
           },
           "description": "长表列名与列序（内部真源）。"
         },
@@ -325,7 +449,9 @@
         },
         "series": {
           "type": "array",
-          "items": { "type": "string" },
+          "items": {
+            "type": "string"
+          },
           "description": "出现过的指标名，按首次出现顺序；可空。"
         }
       }

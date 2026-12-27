@@ -7,7 +7,7 @@
 
 .notify-hub-card {
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--tox-radius-card);
   padding: 8px;
   margin-bottom: 8px;
   background: var(--bg);
@@ -67,7 +67,7 @@
   box-sizing: border-box;
   padding: 4px 6px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--tox-radius-field);
   background: var(--bg);
   color: var(--fg);
   font: inherit;
@@ -87,7 +87,7 @@
 .notify-hub-btn {
   padding: 3px 10px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--tox-radius-button);
   background: var(--bg);
   color: var(--fg);
   font: inherit;
@@ -129,7 +129,7 @@
 
 .notify-hub-details {
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--tox-radius-card);
   padding: 6px 8px;
   margin-bottom: 8px;
   background: var(--bg);
@@ -269,8 +269,8 @@
 .notify-hub-switch-track {
   position: absolute;
   inset: 0;
-  border-radius: 10px;
-  background: var(--line);
+  border-radius: var(--tox-radius-pill);
+  background: var(--tox-color-line-strong);
   transition: background 0.15s ease;
   pointer-events: none;
 }
@@ -283,12 +283,12 @@
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--bg);
+  background: var(--tox-color-on-accent);
   transition: transform 0.15s ease;
 }
 
 .notify-hub-switch > input:checked + .notify-hub-switch-track {
-  background: var(--accent);
+  background: var(--tox-color-accent);
 }
 
 .notify-hub-switch > input:checked + .notify-hub-switch-track::after {
@@ -423,7 +423,7 @@
   height: 20px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--tox-radius-button);
   background: transparent;
   color: var(--fg);
   cursor: pointer;
@@ -453,7 +453,7 @@
   box-sizing: border-box;
   padding: 8px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--tox-radius-card);
   background: var(--bg);
   color: var(--fg);
   font-size: 12px;

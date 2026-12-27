@@ -8,6 +8,10 @@
 - 预置主题（b-1522）：随包 ``themes/<id>.zip`` 由 :func:`ensure_presets_seeded` 幂等
   seed 到用户目录，状态记 ``<state_home>/theme-presets.json``（seeded/deleted），
   source 三态 builtin / preset / user；卸载预置写 tombstone 不复活；
+- 预置主题随包刷新（b-1536）：``seeded`` 每条记录源 zip 指纹 ``sha256`` 与解包目录内容
+  指纹 ``content_sha256``；zip 指纹变化且目录内容仍等于上次 seed 指纹时原子重解包覆盖
+  （旧 assets 随整目录替换清除）；用户改过的副本（内容指纹不符）标记 ``customized`` 并保留，
+  用户自装同 id 目录也保留；未变化不重写；
 - 缺包 / 无效包回退内置 ``classic`` 并在返回里记录 ``manifest_error``，不崩不白屏；
 - zip 安装复用 ``adapters/plugins/manager.install_zip`` 的安全口径（文件数 / 总大小 /
   单文件 / 符号链接 / 加密 / 重复 / 绝对路径 / ``..``），并额外拒绝非主题白名单文件。
@@ -15,6 +19,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -172,6 +177,82 @@ def _builtin_theme_ids() -> set[str]:
         return set()
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tree_sha256(directory: Path) -> str:
+    """主题目录内容指纹（相对 POSIX 路径 + 各文件 sha256）；读失败返回空串。"""
+    if not directory.is_dir():
+        return ""
+    digest = hashlib.sha256()
+    try:
+        files = [
+            path
+            for path in directory.rglob("*")
+            if path.is_file()
+            and not any(part.startswith(".") for part in path.relative_to(directory).parts)
+        ]
+        files.sort(key=lambda p: p.relative_to(directory).as_posix())
+        for path in files:
+            rel = path.relative_to(directory).as_posix()
+            digest.update(rel.encode("utf-8") + b"\0")
+            digest.update(_file_sha256(path).encode("ascii") + b"\n")
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+def _replace_theme_dir(zip_path: Path, theme_id: str, target: Path) -> None:
+    """原子替换已 seed 的预置目录：先完整解包校验到临时目录，再换入，失败回滚旧副本。"""
+    root = target.parent
+    root.mkdir(parents=True, exist_ok=True)
+    temp: Optional[Path] = None
+    backup: Optional[Path] = None
+    try:
+        _extracted_id, _manifest, temp = _extract_and_validate(zip_path, root, dir_name=theme_id)
+        backup = root / f".backup-{theme_id}-{os.getpid()}-{secrets.token_hex(4)}"
+        os.replace(target, backup)
+        try:
+            os.replace(temp, target)
+            temp = None
+        except BaseException:
+            try:
+                os.replace(backup, target)
+                backup = None
+            except OSError:
+                pass
+            raise
+        record = _record_for(target, "preset")
+        if not record.get("valid"):
+            try:
+                shutil.rmtree(target, ignore_errors=True)
+                os.replace(backup, target)
+                backup = None
+            except OSError:
+                pass
+            raise ThemeInvalid(
+                f"刷新预置主题 {theme_id!r} 后复读失败：{record.get('manifest_error') or '校验失败'}"
+            )
+    finally:
+        if temp is not None:
+            shutil.rmtree(temp, ignore_errors=True)
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def _seeded_entry(version: str, zip_sha: str, target: Path) -> dict[str, Any]:
+    return {
+        "version": version,
+        "sha256": zip_sha,
+        "content_sha256": _tree_sha256(target),
+    }
+
+
 def _read_zip_identity(zip_path: Path) -> tuple[str, str]:
     """只读 zip 内 theme.json 取 ``(id, version)``；不落盘。"""
     with zipfile.ZipFile(zip_path) as zf:
@@ -189,14 +270,16 @@ def _read_zip_identity(zip_path: Path) -> tuple[str, str]:
 
 
 def ensure_presets_seeded() -> dict[str, Any]:
-    """把随包预置 zip（``themes/<id>.zip``）幂等 seed 到用户主题目录（b-1522）。
+    """把随包预置 zip（``themes/<id>.zip``）幂等 seed / 刷新到用户主题目录（b-1522/b-1536）。
 
-    跳过内置（lap/classic）、已删 tombstone（deleted）、已 seeded 且目录存在；
-    复用 :func:`install_zip` 全部安全校验；任何失败只记录不抛异常（不阻断启动）。
-    状态写 ``<state_home>/theme-presets.json``（不放 ui-state.json，reset-ui-state
-    不会让已删预置复活）。
+    跳过内置（lap/classic）、已删 tombstone（deleted）、未变化的已 seeded 副本与
+    用户改过的副本（``customized`` 或内容指纹不同于上次 seed 指纹）；zip 指纹变化且
+    副本仍是上次 seed 内容时原子重解包覆盖（``refreshed``）。旧版无指纹登记项视为
+    未改动的旧预置副本，首次升级时迁移刷新。复用 :func:`install_zip` 全部安全校验；
+    任何失败只记录不抛异常（不阻断启动）。状态写 ``<state_home>/theme-presets.json``
+    （不放 ui-state.json，reset-ui-state 不会让已删预置复活）。
     """
-    result: dict[str, Any] = {"seeded": [], "skipped": [], "failed": []}
+    result: dict[str, Any] = {"seeded": [], "refreshed": [], "skipped": [], "failed": []}
     zips = preset_zips()
     if not zips:
         return result
@@ -208,6 +291,7 @@ def ensure_presets_seeded() -> dict[str, Any]:
         for zip_path in zips:
             try:
                 theme_id, version = _read_zip_identity(zip_path)
+                zip_sha = _file_sha256(zip_path)
             except (ThemeError, zipfile.BadZipFile, OSError, ValueError) as exc:
                 result["failed"].append({"zip": zip_path.name, "error": str(exc)})
                 continue
@@ -215,13 +299,50 @@ def ensure_presets_seeded() -> dict[str, Any]:
                 result["skipped"].append(theme_id)
                 continue
             target = user_themes_root() / theme_id
-            if theme_id in seeded and target.is_dir():
-                result["skipped"].append(theme_id)
+            entry = seeded.get(theme_id)
+            if isinstance(entry, dict) and target.is_dir():
+                if entry.get("customized") is True:
+                    result["skipped"].append(theme_id)
+                    continue
+                recorded_zip = entry.get("sha256") if isinstance(entry.get("sha256"), str) else ""
+                recorded_content = (
+                    entry.get("content_sha256") if isinstance(entry.get("content_sha256"), str) else ""
+                )
+                current_content = _tree_sha256(target)
+                if not current_content:
+                    result["skipped"].append(theme_id)
+                    continue
+                if recorded_content and current_content != recorded_content:
+                    # 用户改过的预置副本：标记保留，后续 zip 更新也不再覆盖。
+                    entry["customized"] = True
+                    _save_preset_state(state)
+                    result["skipped"].append(theme_id)
+                    continue
+                if recorded_zip == zip_sha:
+                    if recorded_content != current_content:
+                        entry["content_sha256"] = current_content
+                        _save_preset_state(state)
+                    result["skipped"].append(theme_id)
+                    continue
+                # 旧预置副本（zip 已更新，或 b-1536 前无指纹的 legacy 登记项）：刷新。
+                try:
+                    _replace_theme_dir(zip_path, theme_id, target)
+                except (ThemeError, OSError, zipfile.BadZipFile) as exc:
+                    result["failed"].append({"zip": zip_path.name, "error": str(exc)})
+                    continue
+                seeded[theme_id] = _seeded_entry(version, zip_sha, target)
+                _save_preset_state(state)
+                result["refreshed"].append(theme_id)
                 continue
             if target.exists():
-                # 用户自装同 id 目录：不覆盖，只登记 seeded 避免反复尝试。
+                # 用户自装同 id 目录：不覆盖，只登记 seeded 避免反复尝试；标记 customized
+                # 以免后续 zip 更新时被当作预置旧副本覆盖。
                 if theme_id not in seeded:
-                    seeded[theme_id] = {"version": version}
+                    seeded[theme_id] = {
+                        "version": version,
+                        "customized": True,
+                        "content_sha256": _tree_sha256(target),
+                    }
                     _save_preset_state(state)
                     result["seeded"].append(theme_id)
                 else:
@@ -232,7 +353,7 @@ def ensure_presets_seeded() -> dict[str, Any]:
             except (ThemeError, OSError, zipfile.BadZipFile) as exc:
                 result["failed"].append({"zip": zip_path.name, "error": str(exc)})
                 continue
-            seeded[theme_id] = {"version": version}
+            seeded[theme_id] = _seeded_entry(version, zip_sha, target)
             _save_preset_state(state)
             result["seeded"].append(theme_id)
     return result

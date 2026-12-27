@@ -4789,7 +4789,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="general（一般）/ rna（RNA 测量）/ qpcr（qPCR 结果）/ lc50（LC50 结果）；默认 general",
     )
     recadd.add_argument(
-        "--date", default=None, metavar="YYYY-MM-DD", help="实验日期；省略取今天"
+        "--date", default=None, metavar="YYYY-MM-DD", help="真实实验日期（开始日）；省略不填、不默认今天"
+    )
+    recadd.add_argument(
+        "--date-end", dest="date_end", default=None, metavar="YYYY-MM-DD",
+        help="日期区间结束日（可选；不早于 --date）",
     )
     recadd.add_argument("--operator", default=None, help="操作人")
     recadd.add_argument("--purpose", default=None, help="实验目的（自由文本）")
@@ -4801,6 +4805,11 @@ def build_parser() -> argparse.ArgumentParser:
     recadd.add_argument("--notes", default=None, help="备注")
     recadd.add_argument("--method", default=None, help="测量方法（自由文本）")
     recadd.add_argument("--instrument", default=None, help="测量仪器（自由文本）")
+    recadd.add_argument("--title", default=None, help="记录标题（自由文本，b-1535）")
+    recadd.add_argument("--objective-text", default=None, help="实验目的自由文本（b-1535）")
+    recadd.add_argument("--materials-text", default=None, help="实验材料与方法自由文本（b-1535）")
+    recadd.add_argument("--results-text", default=None, help="实验结果自由文本（b-1535）")
+    recadd.add_argument("--analysis-text", default=None, help="结果分析自由文本（b-1535）")
     recadd.add_argument(
         "--photo", action="append", default=None, metavar="PATH",
         help="照片路径（可重复；复制进 assets/records/ 并在记录里存 {path, sha256}）",
@@ -4876,7 +4885,11 @@ def build_parser() -> argparse.ArgumentParser:
     recrevise.add_argument("--exp", default=None, dest="experiment", metavar="EXP_ID", help="省略沿用旧版本")
     recrevise.add_argument("--kind", choices=RECORD_KINDS, default=None, help="省略沿用旧版本")
     recrevise.add_argument(
-        "--date", default=None, metavar="YYYY-MM-DD", help="省略沿用旧版本"
+        "--date", default=None, metavar="YYYY-MM-DD", help="开始日；省略沿用旧版本，空串清空"
+    )
+    recrevise.add_argument(
+        "--date-end", dest="date_end", default=None, metavar="YYYY-MM-DD",
+        help="结束日；省略沿用旧版本，空串清空",
     )
     recrevise.add_argument("--operator", default=None, help="省略沿用旧版本")
     recrevise.add_argument("--purpose", default=None, help="省略沿用旧版本")
@@ -4888,6 +4901,11 @@ def build_parser() -> argparse.ArgumentParser:
     recrevise.add_argument("--notes", default=None, help="省略沿用旧版本")
     recrevise.add_argument("--method", default=None, help="省略沿用旧版本")
     recrevise.add_argument("--instrument", default=None, help="省略沿用旧版本")
+    recrevise.add_argument("--title", default=None, help="记录标题（b-1535）；省略沿用旧版本")
+    recrevise.add_argument("--objective-text", default=None, help="实验目的自由文本；省略沿用旧版本")
+    recrevise.add_argument("--materials-text", default=None, help="实验材料与方法自由文本；省略沿用旧版本")
+    recrevise.add_argument("--results-text", default=None, help="实验结果自由文本；省略沿用旧版本")
+    recrevise.add_argument("--analysis-text", default=None, help="结果分析自由文本；省略沿用旧版本")
     recrevise.add_argument(
         "--photo", action="append", default=None, metavar="PATH",
         help="新照片（可重复）；给出时整体替换旧照片列表，省略沿用旧版本",
@@ -5588,8 +5606,9 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
     meta = {
         "experiment": getattr(args, "experiment", None),
         "kind": args.kind,
-        "date": _record_date(getattr(args, "date", None), "--date")
-        or date.today().isoformat(),
+        # b-1535 attempt-3：真实实验日期，新建不默认今天；区间落 date=开始日 + date_end=结束日。
+        "date": _record_date(getattr(args, "date", None), "--date"),
+        "date_end": _record_date(getattr(args, "date_end", None), "--date-end"),
         "operator": getattr(args, "operator", None),
         "purpose": getattr(args, "purpose", None),
         "summary": getattr(args, "summary", None),
@@ -5597,6 +5616,11 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
         "notes": getattr(args, "notes", None),
         "method": getattr(args, "method", None),
         "instrument": getattr(args, "instrument", None),
+        "title": getattr(args, "title", None),
+        "objective_text": getattr(args, "objective_text", None),
+        "materials_text": getattr(args, "materials_text", None),
+        "results_text": getattr(args, "results_text", None),
+        "analysis_text": getattr(args, "analysis_text", None),
         "refs": _record_refs(args),
     }
     # 092249：LC50 录入参数（仅 kind=lc50 且给旗标时落顶层 lc50；CLI 不触发分析）。
@@ -5637,6 +5661,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
             "experiment": meta["experiment"],
             "kind": meta["kind"],
             "date": meta["date"],
+            "date_end": meta.get("date_end"),
             "rows": len(rows),
             "photos": photos,
             "written": True,
@@ -5672,7 +5697,10 @@ def cmd_record_list(args: argparse.Namespace) -> tuple[Any, list]:
             item_date = str(item.get("date") or "")
             if not item_date:
                 continue
-            if since and item_date < since:
+            # b-1535 attempt-3：日期区间按「与 [since, until] 有交集」匹配：
+            # 开始日 <= until 且 结束日（date_end 缺失取开始日）>= since。
+            item_end = str(item.get("date_end") or item_date)
+            if since and item_end < since:
                 continue
             if until and item_date > until:
                 continue
@@ -5791,6 +5819,11 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
                 if args.date is not None
                 else prior.get("date")
             ),
+            "date_end": (
+                _record_date(getattr(args, "date_end", None), "--date-end")
+                if getattr(args, "date_end", None) is not None
+                else prior.get("date_end")
+            ),
             "operator": (
                 args.operator if args.operator is not None else prior.get("operator")
             ),
@@ -5803,6 +5836,27 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
             "method": args.method if args.method is not None else prior.get("method"),
             "instrument": (
                 args.instrument if args.instrument is not None else prior.get("instrument")
+            ),
+            "title": getattr(args, "title", None) if getattr(args, "title", None) is not None else prior.get("title"),
+            "objective_text": (
+                getattr(args, "objective_text", None)
+                if getattr(args, "objective_text", None) is not None
+                else prior.get("objective_text")
+            ),
+            "materials_text": (
+                getattr(args, "materials_text", None)
+                if getattr(args, "materials_text", None) is not None
+                else prior.get("materials_text")
+            ),
+            "results_text": (
+                getattr(args, "results_text", None)
+                if getattr(args, "results_text", None) is not None
+                else prior.get("results_text")
+            ),
+            "analysis_text": (
+                getattr(args, "analysis_text", None)
+                if getattr(args, "analysis_text", None) is not None
+                else prior.get("analysis_text")
             ),
             "refs": _record_refs(args) if refs_supplied else (prior.get("refs") or {}),
         }
@@ -5866,6 +5920,7 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
             "experiment": meta["experiment"],
             "kind": meta["kind"],
             "date": meta["date"],
+            "date_end": meta.get("date_end"),
             "rows": row_count,
             "written": True,
             **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),

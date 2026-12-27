@@ -5671,6 +5671,13 @@ export async function openAttachDialog(expId) {
   }
 }
 
+/* b-1535：可扩展的重命名处理器（记录归类等非实验 / 板的命名弹窗复用同一对话框）。 */
+const renameHandlers = new Map();
+
+export function registerRenameHandler(kind, handler) {
+  renameHandlers.set(kind, handler);
+}
+
 export function openRenameDialog(kind, id, current) {
   renameTarget = { kind, id };
   $('rename-value').value = current || '';
@@ -6030,9 +6037,15 @@ export function initDataViews() {
         return;
       }
       renameError('');
+      const target = renameTarget;
       $('rename-dialog').close();
-      if (renameTarget.kind === 'experiment') renameExperiment(renameTarget.id, value);
-      else renamePlate(renameTarget.id, value);
+      const handler = renameHandlers.get(target.kind);
+      if (handler) {
+        Promise.resolve(handler(target, value)).catch((err) => handleError(err));
+        return;
+      }
+      if (target.kind === 'experiment') renameExperiment(target.id, value);
+      else renamePlate(target.id, value);
     });
   }
   if ($('entity-import-browse')) {

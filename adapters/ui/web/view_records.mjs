@@ -32,11 +32,20 @@ registerView({
     needsProject: true,
   },
   onShow(tab, host) {
+    /* b-1535：每条记录独立标签页——标签 key 决定渲染什么：
+       key=null → 记录概览列表（实验记录节点）；
+       key=record:<record_id> → 该记录页（预填可编辑，保存走 revise）；
+       key=record:new:<seq> → 新建记录页（与旧记录同一渲染器）。 */
+    const key = (tab && tab.key) || '';
+    if (key.startsWith('record:')) {
+      if (typeof host.renderRecordPage === 'function') return host.renderRecordPage(tab);
+      return undefined;
+    }
     /* b-639：子项的录入面板只在被点开时打开一次；之后切标签回来不重开，
        避免把正在填的表单冲掉。 */
     const recordKind = tab && tab.recordKind;
     if (tab) tab.recordKind = null;
-    host.renderRecordList(recordKind);
+    return host.renderRecordList(recordKind);
   },
   statusText(ctx) {
     const count = (ctx.shell && ctx.shell.recordsCount) || 0;
@@ -44,15 +53,29 @@ registerView({
   },
   tree: {
     kind: 'records_entry',
-    /* b-639：实验记录节点的两个录入子项与主入口共用本视图；activate 把节点的
-       recordKind（rna / qpcr）带进标签页，记录视图据此直接打开对应录入面板。
-       b-1109：LC50 录入迁入记录表单（kind=lc50 面板），lc50_entry 别名移除。 */
-    kinds: ['rna_entry', 'qpcr_entry'],
+    /* b-1535：树里「实验记录」节点打开概览；其记录子节点（kind=record_entry）
+       打开该记录的独立标签页。RNA 测量录入 / qPCR结果录入 子入口已删除。 */
+    kinds: ['record_entry'],
     activate(node, host) {
       /* 入口挂在实验节点下（b-583）：先切到该实验再打开本视图，
          列表据此按实验过滤（照 RNA 视图的 activate 形态）。 */
       host.selectExperiment(node.expId);
-      host.activateSelf({ forceNew: host.forceNew, recordKind: node.recordKind });
+      if (node.recordId) {
+        /* b-1535 attempt-3：具体记录节点也走默认 chooseTab 行为——已打开就切过去，
+           未打开就覆盖 / 替换当前活动标签；只有 Ctrl / 中键（host.forceNew）才新开标签。 */
+        host.activateSelf({
+          forceNew: Boolean(host.forceNew),
+          key: `record:${node.recordId}`,
+          title: node.label || undefined,
+        });
+        return;
+      }
+      /* 点「实验记录」节点与其他树节点走同一个默认 chooseTab 行为
+         ——已有概览标签（无 key）就切过去，没有就替换当前活动标签，不强制新开。 */
+      host.activateSelf({
+        forceNew: Boolean(host.forceNew),
+        recordKind: node.recordKind,
+      });
     },
   },
 }, { builtin: true });

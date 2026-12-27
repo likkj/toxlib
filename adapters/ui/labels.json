@@ -4803,14 +4803,14 @@
   {
     "code": "records.date",
     "zh": "实验日期",
-    "definition": "测量数据对应的日期",
-    "help": "按日期检索",
+    "definition": "真实实验日期；单日用任意非减号分隔（如 2026.1.1、2026/1/1），区间用减号连接（2026.1.1-2026.2.2）",
+    "help": "新建不默认今天；区间落开始/结束日",
     "unit": null
   },
   {
     "code": "records.timepoint",
     "zh": "观察时点（天）",
-    "definition": "这篇记录对应实验的第几天（b-812）；慢性的一篇记录 = 一个观察时点",
+    "definition": "这篇记录对应实验的第几天；慢性的一篇记录 = 一个观察时点",
     "help": "整数天，可留空；分析时按 组别 × 时点 分开",
     "unit": null
   },
@@ -4858,8 +4858,8 @@
   },
   {
     "code": "records.photos",
-    "zh": "照片",
-    "definition": "实验照片引用（复制进项目 assets/records/）",
+    "zh": "实验照片",
+    "definition": "这张记录附带的实验照片引用（放在实验结果区）",
     "help": "只存相对路径与 sha256",
     "unit": null
   },
@@ -4873,7 +4873,7 @@
   {
     "code": "records.photos.hint",
     "zh": "照片要求",
-    "definition": "照片复制进项目后记录里只存引用",
+    "definition": "实验照片复制进项目后记录里只存引用",
     "help": "png/jpg/webp/bmp，≤20MB",
     "unit": null
   },
@@ -4998,8 +4998,8 @@
   },
   {
     "code": "records.search",
-    "zh": "关键词",
-    "definition": "在目的、摘要里搜索",
+    "zh": "搜索",
+    "definition": "在标题、目的、摘要里搜索",
     "help": "输入后自动筛选",
     "unit": null
   },
@@ -5090,8 +5090,8 @@
   {
     "code": "records.action.create",
     "zh": "新建记录",
-    "definition": "打开录入表单",
-    "help": "过程信息加长表",
+    "definition": "打开新建记录标签页",
+    "help": "四部分记录页与结构化录入",
     "unit": null
   },
   {
@@ -5111,7 +5111,7 @@
   {
     "code": "records.action.cancel",
     "zh": "取消",
-    "definition": "关闭表单不保存",
+    "definition": "关闭记录标签页不保存",
     "help": "输入会丢弃",
     "unit": null
   },
@@ -5139,7 +5139,7 @@
   {
     "code": "records.empty.hint",
     "zh": "新建第一条",
-    "definition": "用上方按钮录入过程信息与数据",
+    "definition": "用上方按钮打开新建记录页录入过程信息与数据",
     "help": "保存后出现在列表",
     "unit": null
   },
@@ -5153,21 +5153,21 @@
   {
     "code": "records.form.title",
     "zh": "新建记录",
-    "definition": "录入过程信息与长表",
-    "help": "保存后不可修改",
+    "definition": "四部分记录页：实验目的 / 材料与方法 / 实验结果 / 结果分析",
+    "help": "保存后可修订新版本",
     "unit": null
   },
   {
     "code": "records.hint",
     "zh": "记录本次实验",
-    "definition": "按类型、日期和关键词查找测量记录",
-    "help": "点一行看详情",
+    "definition": "按类型、日期和搜索查找测量记录",
+    "help": "点一行打开记录页",
     "unit": null
   },
   {
     "code": "records.form.hint",
     "zh": "一起保存",
-    "definition": "过程信息与长表数据一起保存",
+    "definition": "四部分记录页与结构化数据一起保存",
     "help": "长表每行一条",
     "unit": null
   },
@@ -15203,6 +15203,293 @@
     "zh": "用户",
     "definition": "用户主题",
     "help": "用户自行导入的主题",
+    "unit": null
+  },
+  {
+    "code": "records.title",
+    "zh": "标题",
+    "definition": "记录标题（自由文本）；显示名优先用它",
+    "help": "可留空",
+    "unit": null
+  },
+  {
+    "code": "records.section.objective",
+    "zh": "1 实验目的",
+    "definition": "记录页第一部分：实验目的",
+    "help": "写下本次实验想回答的问题",
+    "unit": null
+  },
+  {
+    "code": "records.section.materials",
+    "zh": "2 材料与方法",
+    "definition": "记录页第二部分：材料与方法",
+    "help": "材料、方法、仪器与关联引用",
+    "unit": null
+  },
+  {
+    "code": "records.section.results",
+    "zh": "3 实验结果",
+    "definition": "记录页第三部分：结果与结构化录入",
+    "help": "自由书写 + 结构化数据表",
+    "unit": null
+  },
+  {
+    "code": "records.section.analysis",
+    "zh": "4 结果分析",
+    "definition": "记录页第四部分：结果分析与备注",
+    "help": "解释结果与异常说明",
+    "unit": null
+  },
+  {
+    "code": "records.objective_text",
+    "zh": "实验目的",
+    "definition": "写下本次实验想回答的问题与实验设计目标（富文本正文，支持工具栏格式）",
+    "help": "实验目的只有一个输入",
+    "unit": null
+  },
+  {
+    "code": "records.materials_text",
+    "zh": "材料与方法",
+    "definition": "记录实验材料、试剂、方法与数据处理说明（富文本正文主体）",
+    "help": "支持工具栏格式，保存时消毒",
+    "unit": null
+  },
+  {
+    "code": "records.results_text",
+    "zh": "实验结果",
+    "definition": "书写实验结果说明与结论（富文本正文；结构化数据表仍保留用于分析）",
+    "help": "结构化录入仍保留用于分析",
+    "unit": null
+  },
+  {
+    "code": "records.analysis_text",
+    "zh": "结果分析",
+    "definition": "对结果的解释、讨论与局限（富文本正文主体）",
+    "help": "支持工具栏格式，保存时消毒",
+    "unit": null
+  },
+  {
+    "code": "records.group.new",
+    "zh": "新建归类",
+    "definition": "在实验记录节点下新建归类文件夹",
+    "help": "单层、按实验作用域",
+    "unit": null
+  },
+  {
+    "code": "records.group.delete",
+    "zh": "删除归类",
+    "definition": "删除归类文件夹，其中记录回未分类",
+    "help": "不删除记录本身",
+    "unit": null
+  },
+  {
+    "code": "records.group.unassign",
+    "zh": "移出归类",
+    "definition": "把记录从当前归类移回未分类",
+    "help": "记录保留",
+    "unit": null
+  },
+  {
+    "code": "records.action.close_tab",
+    "zh": "关闭标签",
+    "definition": "关闭当前记录标签页",
+    "help": "回到其他标签",
+    "unit": null
+  },
+  {
+    "code": "records.action.assign_group",
+    "zh": "归入归类",
+    "definition": "把记录归入某个归类文件夹",
+    "help": "只能选同一实验的归类",
+    "unit": null
+  },
+  {
+    "code": "rich.toolbar",
+    "zh": "格式工具栏",
+    "definition": "富文本正文的格式工具栏",
+    "help": "支持标题/加粗/列表等",
+    "unit": null
+  },
+  {
+    "code": "rich.placeholder",
+    "zh": "在这里输入正文…",
+    "definition": "富文本正文为空时的占位提示",
+    "help": "支持直接粘贴与工具栏格式",
+    "unit": null
+  },
+  {
+    "code": "rich.heading",
+    "zh": "标题",
+    "definition": "切换二级标题与普通段落",
+    "help": "点击切换 H2 / 正文",
+    "unit": null
+  },
+  {
+    "code": "rich.bold",
+    "zh": "加粗",
+    "definition": "把选中文字加粗",
+    "help": "Ctrl+B",
+    "unit": null
+  },
+  {
+    "code": "rich.italic",
+    "zh": "斜体",
+    "definition": "把选中文字设为斜体",
+    "help": "Ctrl+I",
+    "unit": null
+  },
+  {
+    "code": "rich.underline",
+    "zh": "下划线",
+    "definition": "给选中文字加下划线",
+    "help": "Ctrl+U",
+    "unit": null
+  },
+  {
+    "code": "rich.strike",
+    "zh": "删除线",
+    "definition": "给选中文字加删除线",
+    "help": "删除线标记",
+    "unit": null
+  },
+  {
+    "code": "rich.color",
+    "zh": "文字颜色",
+    "definition": "设置选中文字的颜色",
+    "help": "打开颜色选择",
+    "unit": null
+  },
+  {
+    "code": "rich.highlight",
+    "zh": "背景高亮",
+    "definition": "设置选中文字的背景色",
+    "help": "打开颜色选择",
+    "unit": null
+  },
+  {
+    "code": "rich.ul",
+    "zh": "无序列表",
+    "definition": "切换无序列表",
+    "help": "项目符号列表",
+    "unit": null
+  },
+  {
+    "code": "rich.ol",
+    "zh": "有序列表",
+    "definition": "切换有序列表",
+    "help": "编号列表",
+    "unit": null
+  },
+  {
+    "code": "rich.quote",
+    "zh": "引用",
+    "definition": "切换引用块",
+    "help": "引用段落",
+    "unit": null
+  },
+  {
+    "code": "rich.code",
+    "zh": "代码",
+    "definition": "切换代码块",
+    "help": "等宽代码段落",
+    "unit": null
+  },
+  {
+    "code": "rich.table",
+    "zh": "插入表格",
+    "definition": "在光标处插入 3×3 表格",
+    "help": "含表头行",
+    "unit": null
+  },
+  {
+    "code": "rich.link",
+    "zh": "插入链接",
+    "definition": "在光标处插入链接",
+    "help": "输入 URL 后插入",
+    "unit": null
+  },
+  {
+    "code": "rich.image",
+    "zh": "插入图片",
+    "definition": "在光标处插入图片 URL",
+    "help": "支持 http(s) 或项目路径",
+    "unit": null
+  },
+  {
+    "code": "rich.hr",
+    "zh": "分隔线",
+    "definition": "在光标处插入水平分隔线",
+    "help": "横线",
+    "unit": null
+  },
+  {
+    "code": "rich.align_left",
+    "zh": "左对齐",
+    "definition": "段落左对齐",
+    "help": "左对齐",
+    "unit": null
+  },
+  {
+    "code": "rich.align_center",
+    "zh": "居中",
+    "definition": "段落居中对齐",
+    "help": "居中",
+    "unit": null
+  },
+  {
+    "code": "rich.align_right",
+    "zh": "右对齐",
+    "definition": "段落右对齐",
+    "help": "右对齐",
+    "unit": null
+  },
+  {
+    "code": "rich.align_justify",
+    "zh": "两端对齐",
+    "definition": "段落两端对齐",
+    "help": "两端对齐",
+    "unit": null
+  },
+  {
+    "code": "rich.symbol",
+    "zh": "插入符号",
+    "definition": "在光标处插入 Ω 符号",
+    "help": "希腊字母",
+    "unit": null
+  },
+  {
+    "code": "rich.sup",
+    "zh": "上标",
+    "definition": "把选中文字设为上标",
+    "help": "x²",
+    "unit": null
+  },
+  {
+    "code": "rich.sub",
+    "zh": "下标",
+    "definition": "把选中文字设为下标",
+    "help": "x₂",
+    "unit": null
+  },
+  {
+    "code": "rich.insert",
+    "zh": "插入",
+    "definition": "把链接/图片插入正文",
+    "help": "确认插入",
+    "unit": null
+  },
+  {
+    "code": "rich.cancel",
+    "zh": "取消",
+    "definition": "取消插入链接/图片",
+    "help": "关闭输入框",
+    "unit": null
+  },
+  {
+    "code": "records.date.invalid",
+    "zh": "日期格式错误",
+    "definition": "实验日期无法识别：单日用任意非减号分隔（如 2026.1.1、2026/1/1），区间用减号连接且减号前后都要是合法日期",
+    "help": "减号前后都须为合法日期",
     "unit": null
   }
 ]

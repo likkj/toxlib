@@ -8810,6 +8810,74 @@ def experiment_records(
     return items, []
 
 
+def record_groups_get(path: Optional[str]) -> tuple[Any, list]:
+    """读取项目根 ``record_groups.json``（b-1535 记录归类文件夹）。"""
+    from adapters.storage.dir_manifest import record_groups as groups_store
+
+    root = _root(path)
+    return groups_store.read_record_groups(root), []
+
+
+def record_groups_post(payload: dict) -> tuple[Any, list]:
+    """记录归类文件夹写操作（b-1535）：create / rename / delete / assign。
+
+    走项目写锁与原子写；assign 校验记录存在且归类与记录属于同一实验。
+    """
+    from adapters.storage.dir_manifest import record_groups as groups_store
+
+    action = str(payload.get("action") or "").strip()
+    try:
+        with _write_session(payload.get("path")) as (root, _store):
+            if action == "create":
+                saved, group = groups_store.create_group(
+                    root, payload.get("experiment"), payload.get("name")
+                )
+                result: Any = {**saved, "group": group}
+            elif action == "rename":
+                result = groups_store.rename_group(
+                    root, payload.get("group_id"), payload.get("name")
+                )
+            elif action == "delete":
+                result = groups_store.delete_group(root, payload.get("group_id"))
+            elif action == "assign":
+                record_id = str(payload.get("record_id") or "").strip()
+                group_id = str(payload.get("group_id") or "").strip()
+                if record_id and group_id:
+                    root_path = root
+                    groups = groups_store.read_record_groups(root_path)
+                    target = next(
+                        (g for g in groups["groups"] if g["id"] == group_id), None
+                    )
+                    if target is None:
+                        raise ValueError(f"归类不存在：{group_id!r}")
+                    channel = get_record_channel(root, key="experiment_records")
+                    record = channel.read(record_id)
+                    if record is None:
+                        raise ApiError("E_NOT_FOUND", f"实验记录不存在：{record_id}")
+                    record_exp = (record.get("payload") or {}).get("experiment")
+                    if target["experiment"] != record_exp:
+                        raise ApiError(
+                            "E_USAGE",
+                            f"归类属于实验 {target['experiment']!r}，记录属于 {record_exp!r}",
+                            hint="只能把记录归入同一实验的归类",
+                        )
+                result = groups_store.assign_record(root, record_id, group_id)
+            else:
+                raise ApiError("E_USAGE", f"未知归类操作：{action!r}")
+            design_events.emit(
+                design_events.RECORDS_CHANGED,
+                {
+                    "project": str(root),
+                    "record_id": str(payload.get("record_id") or ""),
+                    "experiment": str(payload.get("experiment") or ""),
+                    "action": f"groups:{action}",
+                },
+            )
+    except ValueError as exc:
+        raise ApiError("E_USAGE", str(exc)) from None
+    return result, []
+
+
 def experiment_record(
     path: Optional[str], record_id: Optional[str], preview: Optional[str] = None
 ) -> tuple[Any, list]:
@@ -9157,11 +9225,21 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
             f"{len(qpcr_results.get('wells') or [])} 孔）"
         )
         notes = notes or qpcr_result_summary_text(qpcr_results)
+    date_value = _reagent_date(payload.get("date"), "实验日期")
+    date_end_value = _reagent_date(payload.get("date_end"), "结束日期")
+    if date_end_value is not None:
+        if date_value is None:
+            raise ApiError("E_USAGE", "date_end 需要同时给出 date 开始日")
+        if date_end_value < date_value:
+            raise ApiError(
+                "E_USAGE", f"date_end 不能早于 date：{date_end_value} < {date_value}"
+            )
     meta = normalize_meta(
         experiment=payload.get("experiment"),
         kind=kind,
-        date=_reagent_date(payload.get("date"), "实验日期")
-        or date.today().isoformat(),
+        # b-1535 attempt-3：新建不默认今天；日期表示真实实验日期（可空）。
+        date=date_value,
+        date_end=date_end_value,
         operator=payload.get("operator"),
         purpose=payload.get("purpose"),
         summary=summary,
@@ -9173,6 +9251,12 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
         photos=payload.get("photos"),
         refs=_record_refs_payload(payload),
         lc50=payload.get("lc50"),
+        # b-1535：标题与四部分自由文本（可选；空值不落键）。
+        title=payload.get("title"),
+        objective_text=payload.get("objective_text"),
+        materials_text=payload.get("materials_text"),
+        results_text=payload.get("results_text"),
+        analysis_text=payload.get("analysis_text"),
     )
     with _write_session(payload.get("path")) as (root, _store):
         channel = get_record_channel(root, key="experiment_records")
@@ -9221,6 +9305,7 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
             "experiment": meta["experiment"],
             "kind": meta["kind"],
             "date": meta["date"],
+            "date_end": meta.get("date_end"),
             "rows": row_count,
             "written": True,
         },
@@ -9251,13 +9336,20 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
             raise ApiError("E_UNSUPPORTED", "该记录通道不支持修订")
         prior = old.get("payload") or {}
         if supplied("date"):
-            date_value = _reagent_date(payload.get("date"), "实验日期") or prior.get("date")
+            # 显式给空串表示清空日期；未给沿用旧版本。
+            date_value = _reagent_date(payload.get("date"), "实验日期")
         else:
             date_value = prior.get("date")
+        date_end_value = (
+            _reagent_date(payload.get("date_end"), "结束日期")
+            if supplied("date_end")
+            else prior.get("date_end")
+        )
         meta = {
             "experiment": payload.get("experiment") if supplied("experiment") else prior.get("experiment"),
             "kind": payload.get("kind") if supplied("kind") else prior.get("kind"),
             "date": date_value,
+            "date_end": date_end_value,
             "operator": payload.get("operator") if supplied("operator") else prior.get("operator"),
             "purpose": payload.get("purpose") if supplied("purpose") else prior.get("purpose"),
             "summary": payload.get("summary") if supplied("summary") else prior.get("summary"),
@@ -9273,6 +9365,20 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
             "refs": _record_refs_payload(payload, prior.get("refs")) if (supplied("refs") or supplied("raw")) else (prior.get("refs") or {}),
             # b-1109 attempt-2：LC50 录入参数未给时沿用旧版本；给对象则覆盖。
             "lc50": payload.get("lc50") if supplied("lc50") else prior.get("lc50"),
+            # b-1535：标题与四部分自由文本，未给时沿用旧版本。
+            "title": payload.get("title") if supplied("title") else prior.get("title"),
+            "objective_text": (
+                payload.get("objective_text") if supplied("objective_text") else prior.get("objective_text")
+            ),
+            "materials_text": (
+                payload.get("materials_text") if supplied("materials_text") else prior.get("materials_text")
+            ),
+            "results_text": (
+                payload.get("results_text") if supplied("results_text") else prior.get("results_text")
+            ),
+            "analysis_text": (
+                payload.get("analysis_text") if supplied("analysis_text") else prior.get("analysis_text")
+            ),
         }
         # b-844：多表修订。给了 tables 以它为准；只给 rows 时是单表；
         # 两者都没给时沿用旧版本的全部表（不能把表 2 之后静默丢掉）。
@@ -9354,6 +9460,7 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
             "experiment": meta["experiment"],
             "kind": meta["kind"],
             "date": meta["date"],
+            "date_end": meta.get("date_end"),
             "rows": row_count,
             "written": True,
         },
@@ -11003,6 +11110,8 @@ _GET_ROUTES = {
     "/api/record": lambda q: experiment_record(
         _param(q, "path"), _param(q, "record_id"), _param(q, "preview")
     ),
+    # b-1535：实验记录归类文件夹（项目根 record_groups.json）。
+    "/api/record-groups": lambda q: record_groups_get(_param(q, "path")),
     "/api/qpcr/state": lambda q: qpcr_state(
         _param(q, "path"), _param(q, "exp")
     ),
@@ -11455,6 +11564,12 @@ def app_rebuild(payload: dict[str, Any]) -> tuple[Any, list]:
     from adapters.updater import UpdateError, rebuild_app
 
     state_png = app_icon_store.png_path(settings_store.state_home())
+    if state_png.is_file():
+        # b-1532：旧版保存的方形自定义图标在重建前就地补圆角透明蒙版。
+        try:
+            app_icon_store.ensure_rounded_png_file(state_png)
+        except Exception:  # noqa: BLE001 - 补蒙版失败不阻塞重建，保持原图
+            pass
     icon = str(state_png) if state_png.is_file() else None
     try:
         result = rebuild_app(icon=icon)
@@ -11565,6 +11680,12 @@ def app_icon_shortcut(payload: dict[str, Any]) -> tuple[Any, list]:
         raise ApiError("E_USAGE", "create 必须为 true")
     home = settings_store.state_home()
     ico_file = app_icon_store.ico_path(home)
+    if ico_file.is_file():
+        # b-1532：旧版保存的方形 ICO 在写入快捷方式前就地补圆角。
+        try:
+            app_icon_store.ensure_rounded_ico_file(ico_file)
+        except Exception:  # noqa: BLE001 - 补蒙版失败不阻塞快捷方式
+            pass
     ico_arg = ico_file if ico_file.is_file() else None
     lnk = app_icon_store.shortcut_path()
     if lnk is None:
@@ -11675,6 +11796,8 @@ _POST_ROUTES = {
     "/api/records/import-instrument/commit": instrument_import_commit,
     "/api/records/revise": experiment_record_revise,
     "/api/records/photo": experiment_record_photo,
+    # b-1535：实验记录归类文件夹写操作（create / rename / delete / assign）。
+    "/api/record-groups": record_groups_post,
     "/api/qpcr/parse": qpcr_parse,
     "/api/qpcr/compute": qpcr_compute,
     "/api/qpcr/project": qpcr_project,

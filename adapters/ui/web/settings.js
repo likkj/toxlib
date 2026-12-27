@@ -1779,6 +1779,17 @@ function renderAppIcon(body) {
   loadState();
 }
 
+/* b-1532：把裁好的方形图按 Apple HIG 圆角形状烘焙进画布（四角透明，主图与 ICO 共用）。 */
+function paintRoundedIcon(ctx, source, sx, sy, sw, sh, size) {
+  const shape = iconCrop.iconShapeRect(size);
+  ctx.clearRect(0, 0, size, size);
+  ctx.save();
+  iconCrop.roundedRectPath(ctx, shape.x, shape.y, shape.width, shape.height, shape.radius);
+  ctx.clip();
+  ctx.drawImage(source, sx, sy, sw, sh, shape.x, shape.y, shape.width, shape.height);
+  ctx.restore();
+}
+
 function openAppIconCropDialog(file, onSave) {
   const url = URL.createObjectURL(file);
   const dialog = el('dialog', { id: 'app-icon-crop-dialog', className: 'dialog app-icon-crop-dialog' });
@@ -1882,15 +1893,13 @@ function openAppIconCropDialog(file, onSave) {
     if (!rect.sw) return;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(
+    paintRoundedIcon(
+      ctx,
       image,
       rect.sx,
       rect.sy,
       rect.sw,
       rect.sh,
-      0,
-      0,
-      iconCrop.PREVIEW_SIZE,
       iconCrop.PREVIEW_SIZE,
     );
   };
@@ -2026,15 +2035,13 @@ function openAppIconCropDialog(file, onSave) {
       const mainCtx = main.getContext('2d');
       mainCtx.imageSmoothingEnabled = true;
       mainCtx.imageSmoothingQuality = 'high';
-      mainCtx.drawImage(
+      paintRoundedIcon(
+        mainCtx,
         image,
         rect.sx,
         rect.sy,
         rect.sw,
         rect.sh,
-        0,
-        0,
-        iconCrop.OUTPUT_SIZE,
         iconCrop.OUTPUT_SIZE,
       );
       const pngBase64 = main.toDataURL('image/png').split(',')[1];
@@ -2386,7 +2393,6 @@ function renderUpdate(body) {
     id: 'about-star-dismiss',
   });
   starDismiss.classList.add('tox-icon');
-  starDismiss.setAttribute('aria-hidden', 'true');
   starDismiss.innerHTML = iconSvg('x', { size: 16 });
   starDismiss.setAttribute('aria-label', app.msg('shell.settings.about.star_dismiss'));
   starDismiss.title = app.msg('shell.settings.about.star_dismiss');

@@ -44,6 +44,8 @@ from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Optional
 
+from core.design.rich_text import rich_text_plain, sanitize_rich_html
+
 #: 记录内容版本（与 manifest 同版本号）。
 SCHEMA_VERSION = "1.0"
 
@@ -87,6 +89,8 @@ META_FIELDS = (
     "experiment",
     "kind",
     "date",
+    #: b-1535 attempt-3：实验日期区间结束日（可选；date 为开始日；单日记录不落该键）。
+    "date_end",
     "operator",
     "purpose",
     "summary",
@@ -98,6 +102,22 @@ META_FIELDS = (
     "instrument",
     "photos",
     "refs",
+    #: b-1535：记录页改版新增的可选文本（标题 + 四部分自由文本）；空值不落键，
+    #: 旧记录无这些字段照样合法。
+    "title",
+    "objective_text",
+    "materials_text",
+    "results_text",
+    "analysis_text",
+)
+
+#: b-1535：记录页四部分自由文本字段（可选，字符串）。
+RECORD_TEXT_FIELDS = (
+    "title",
+    "objective_text",
+    "materials_text",
+    "results_text",
+    "analysis_text",
 )
 
 #: 照片引用的字段（记录层）。
@@ -438,6 +458,7 @@ def normalize_meta(
     experiment: Any = None,
     kind: Any = None,
     date: Any = None,
+    date_end: Any = None,
     operator: Any = None,
     purpose: Any = None,
     summary: Any = None,
@@ -448,14 +469,42 @@ def normalize_meta(
     photos: Any = None,
     refs: Any = None,
     lc50: Any = None,
+    title: Any = None,
+    objective_text: Any = None,
+    materials_text: Any = None,
+    results_text: Any = None,
+    analysis_text: Any = None,
 ) -> dict[str, Any]:
-    """把过程信息归一成固定字段的对象。"""
+    """把过程信息归一成固定字段的对象。
+
+    b-1535 attempt-2：四部分自由文本是富文本正文，落盘前做白名单消毒防 XSS；
+    ``purpose`` 仍是纯文本字段，旧记录 / 列表 / 搜索兼容——未显式给出时从
+    实验目的正文的纯文本派生。
+    """
+    rich_objective = sanitize_rich_html(objective_text)
+    rich_materials = sanitize_rich_html(materials_text)
+    rich_results = sanitize_rich_html(results_text)
+    rich_analysis = sanitize_rich_html(analysis_text)
+    plain_purpose = _optional_text(purpose)
+    if plain_purpose is None and rich_objective:
+        derived = rich_text_plain(rich_objective)
+        plain_purpose = derived or None
+    date_value = normalize_date(date)
+    date_end_value = normalize_date(date_end)
+    if date_end_value is not None:
+        if date_value is None:
+            raise ValueError("date_end 需要同时给出 date 开始日")
+        if date_end_value < date_value:
+            raise ValueError(
+                f"date_end 不能早于 date：{date_end_value} < {date_value}"
+            )
     return {
         "experiment": normalize_experiment(experiment),
         "kind": normalize_kind(kind),
-        "date": normalize_date(date),
+        "date": date_value,
+        "date_end": date_end_value,
         "operator": _optional_text(operator),
-        "purpose": _optional_text(purpose),
+        "purpose": plain_purpose,
         "summary": _optional_text(summary),
         "timepoint": normalize_timepoint(timepoint),
         "notes": _optional_text(notes),
@@ -464,6 +513,11 @@ def normalize_meta(
         "photos": normalize_photos(photos),
         "refs": normalize_refs(refs),
         "lc50": normalize_lc50(lc50),
+        "title": _optional_text(title),
+        "objective_text": rich_objective,
+        "materials_text": rich_materials,
+        "results_text": rich_results,
+        "analysis_text": rich_analysis,
     }
 
 
@@ -554,6 +608,7 @@ __all__ = [
     "normalize_lc50",
     "EXCLUSION_FIELDS",
     "META_FIELDS",
+    "RECORD_TEXT_FIELDS",
     "normalize_date",
     "normalize_experiment",
     "normalize_kind",

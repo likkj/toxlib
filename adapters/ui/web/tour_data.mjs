@@ -597,34 +597,104 @@ export const TOURS = {
     group: '基础操作',
     view: 'records',
     title: '录入数据',
-    description: '为实验新建记录、导入酶标仪数据并保存，保存后的记录不可直接修改。',
+    description: '为实验新建记录、填写四部分记录页与结果数据表、导入酶标仪数据并保存修订。',
     steps: [
       {
-        title: '新建记录',
-        body: ['「新建记录」打开记录表单：上半是过程信息，下半是记录表（数据表）；旧长表文本收在「高级：批量粘贴」里。'],
+        title: '新建记录（四部分记录页）',
+        body: [
+          '在实验的「实验记录」概览标签点「新建记录」，默认在当前标签页打开新建记录标签页（不新增标签）；按住 Ctrl / ⌘ 左键或中键点击才新开一个记录标签。',
+          '记录页分四部分：页头是标题 / 摘要 / 实验日期 / 实验 / 记录类型 / 观察时点 / 操作人；正文依次为 1 实验目的、2 材料与方法、3 实验结果、4 结果分析。',
+        ],
         targets: ['tour-records-create'],
-        missingCallout: '先选中一个实验；记录列表由页面动态渲染。',
+        missingCallout: '先选中一个实验并打开「实验记录」节点；记录概览与「新建记录」按钮由页面动态渲染。',
+      },
+      {
+        title: '记录页页头与四部分',
+        body: [
+          '页头「标题」「摘要」决定记录显示名（优先 title，其次 summary / 日期 / record_id）；「实验日期」是文本输入框：单日写 2026/1/1 或 2026.1.1，区间写 2026.1.1-2026.2.2，非法日期会报错并阻止保存。',
+          '「记录类型」在这里选：常规 / RNA / qPCR / LC50（树里已不再有「RNA 测量录入」「qPCR结果录入」子入口）；实验目的只有一个富文本输入，保存时按正文纯文本派生 purpose。四个正文区各带格式工具栏（H、B 粗体、I 斜体、U 下划线、S 删除线、列表、引用、代码、表格、链接、图片、分隔线、对齐、Ω、上标、下标）。',
+        ],
+        targets: ['tour-records-title', 'tour-records-summary', 'tour-records-date', 'tour-records-kind', 'tour-records-objective', 'tour-records-toolbar'],
+        missingCallout: '先点「新建记录」或概览里的一行打开记录标签页，页头输入框与四部分才会渲染。',
       },
       {
         title: '记录表（数据表）',
         body: [
-          '新建记录表单里默认是网格「数据表」：列按所属实验的设计组带出，可切「列表 / XY / 分组」三种列定义，双击列标题可改名。',
-          '单击选格直接打字或双击编辑；Tab / Enter 移动（末行 Enter 自动加行），Ctrl+V 粘贴 Excel 区域，点行号打开行详情。',
+          '常规记录（记录类型=常规）在「3 实验结果」里显示结构化数据表网格：列按所属实验的设计组带出，可切「列表 / XY / 分组」三种列定义，双击列标题可改名。',
+          '单击选格直接打字或双击编辑；Tab / Enter 移动（末行 Enter 自动加行），Ctrl+V 粘贴 Excel 区域，点行号打开行详情；旧长表文本收在同区「高级」折叠里。',
         ],
         targets: ['tour-records-grid'],
-        missingCallout: '先点「新建记录」打开表单，记录表会出现在表单中部；教程遮罩会挡住按钮，可先关掉教程或另开一次。',
+        missingCallout: '先点「新建记录」打开记录页，数据表网格在记录页「3 实验结果」里；教程遮罩会挡住按钮，可先关掉教程或另开一次。',
       },
       {
         title: '导入酶标仪数据',
-        body: ['已有仪器导出文件时用「导入酶标仪」，解析确认后按块生成记录行。'],
+        body: ['已有仪器导出文件时，在概览页点「导入酶标仪」，解析确认后按块生成一条实验记录。'],
         targets: ['tour-records-import'],
-        missingCallout: '先选中一个实验。',
+        missingCallout: '先选中一个实验并打开「实验记录」概览。',
       },
       {
-        title: '保存后不可改',
-        body: ['记录保存后不直接覆盖；要改就打开原记录，走修订入口另存一版。'],
+        title: '保存与修订',
+        body: [
+          '新建记录点「保存记录」写入项目，保存后当前标签切到新 record_id；记录不就地覆盖：打开旧记录直接可编辑，点「保存修订」走只增不改，产生新版本并切到新 record_id，旧版本仍保留可读。',
+          '记录页底部还有「导出 xlsx」与「关闭标签」；归类文件夹随修订继承。',
+        ],
         targets: ['tour-records-table'],
-        missingCallout: '先至少保存一条记录。',
+        missingCallout: '先至少保存一条记录并在概览列表里看到它。',
+      },
+    ],
+  },
+
+  'record-tabs': {
+    id: 'record-tabs',
+    group: '基础操作',
+    view: 'records',
+    title: '实验记录标签页',
+    description: '认识实验记录概览标签与记录专属标签：替换、Ctrl+左键新开、切回、关闭与修订。',
+    steps: [
+      {
+        title: '概览标签与记录专属标签',
+        body: [
+          '点左侧项目树里的「实验记录」节点，打开的是无 key 的「实验记录」概览标签：这里按记录类型、日期与搜索筛选本实验的全部记录。',
+          '点概览里的一行或树里的一条记录，打开这条记录的专属标签页（key 为 record:<record_id>）；每条记录一个标签，标题显示记录显示名（优先标题，其次摘要 / 日期 / record_id）。',
+        ],
+        targets: ['tour-records-overview', 'tour-records-table'],
+        missingCallout: '先在左侧项目树选中一个实验，再点它的「实验记录」节点打开概览。',
+      },
+      {
+        title: '默认替换当前标签，Ctrl+左键新开',
+        body: [
+          '普通左键点击概览行、树里的记录节点或「新建记录」：同名标签已打开就切过去，没打开就替换当前活动标签，不新增标签。',
+          '按住 Ctrl / ⌘ 左键点击（或中键点击）才强制新开标签；新建记录默认 key 为 record:new，Ctrl 新开时为 record:new:<序号>，可同时保留多个草稿标签。',
+        ],
+        targets: ['tour-records-create', 'tour-editor-tabs'],
+        missingCallout: '先打开「实验记录」概览；标签栏位于主区上方。',
+      },
+      {
+        title: '已开记录切回与草稿保留',
+        body: [
+          '再次普通点击已打开的记录（概览行或树记录节点），直接切到已有的那个标签，不会重复开标签。',
+          '切走再切回记录标签时，未保存的输入（页头字段、四部分富文本、网格 / RNA / qPCR / LC50 结构化状态）按标签 key 留在内存草稿里，切回即恢复。',
+        ],
+        targets: ['tour-records-table', 'tour-records-overview', 'tour-editor-tabs'],
+        missingCallout: '先打开「实验记录」概览并至少有一条记录可点。',
+      },
+      {
+        title: '关闭记录标签',
+        body: [
+          '记录页底部的「关闭标签」（records-form-cancel）关闭当前记录标签，不保存；关闭前表单立即收起，可能切到相邻标签。',
+          '误关后可从标签头部「其他选项 → 重新打开关闭的标签页」按原 view + key 重建标签；未保存的内存草稿不随历史恢复。',
+        ],
+        targets: ['tour-editor-tabs', 'tour-tab-header'],
+        missingCallout: '标签栏与标签页头部在项目工作台顶部始终可见。',
+      },
+      {
+        title: '保存修订：产生新版本并切到新 record_id',
+        body: [
+          '打开旧记录直接可编辑（预填当前版本）；保存走「保存修订」只增不改：旧版本逐字节保留，概览列表默认只显示当前版本。',
+          '保存成功后当前标签 key 从旧 id 或 record:new 切到新 record_id，标题同步更新，页面刷新为新版本记录页；旧 id 仍可按记录读取。',
+        ],
+        targets: ['tour-records-overview', 'tour-records-table'],
+        missingCallout: '先在概览里看到至少一条当前版本记录（保存 / 修订后会出现）。',
       },
     ],
   },
@@ -782,7 +852,7 @@ export const TOURS = {
       },
       {
         title: '选中急性示例实验',
-        body: ['示例项目打开后自动选中「急性毒性 LC50 预试」：树里按目的展开设计、急性设计、LC50 录入。'],
+        body: ['示例项目打开后自动选中「急性毒性 LC50 预试」：树里按目的展开设计与急性设计；LC50 录入在「实验记录」新建记录的记录类型里选。'],
         targets: ['tour-tree-sample-acute'],
         missingCallout: '示例项目尚未打开或树未展开。',
       },
@@ -801,7 +871,7 @@ export const TOURS = {
       {
         title: '继续做急性设计与录入',
         body: [
-          '树里打开「急性设计」填浓度与判据，再到「实验记录 → LC50 录入」录结果。',
+          '树里打开「急性设计」（设计节点下）填浓度与判据，再到「实验记录」新建记录，把记录类型选为 LC50 录入受试数与死亡数。',
           '这两段的细节见「急性设计」与「实验记录」教程。',
         ],
         targets: ['tour-tree-sample-acute'],
@@ -874,7 +944,7 @@ export const TOURS = {
       },
       {
         title: '选中 qPCR 示例实验',
-        body: ['示例项目打开后自动选中「qPCR 基因表达（Vtg）」：树里展开设计、试剂计划、板、RNA 与 qPCR。'],
+        body: ['示例项目打开后自动选中「qPCR 基因表达（Vtg）」：树里展开设计、试剂计划、板，分析节点下挂 qPCR 分析。'],
         targets: ['tour-tree-sample-qpcr'],
         missingCallout: '示例项目尚未打开或树未展开。',
       },
@@ -894,7 +964,7 @@ export const TOURS = {
         title: '分组与 QC',
         body: [
           '分组聚合给出 ΔCt / ΔΔCt 与相对表达量，QC 与口径提示判断哪些孔可用。',
-          'RNA 与 qPCR 结果的录入见「RNA 结果录入」「实验记录」教程。',
+          'RNA 与 qPCR 结果的录入：在「实验记录」新建记录，把记录类型选为 RNA / qPCR（树里不再有这两个子入口）。',
         ],
         targets: ['tour-qpcr-qc'],
         missingCallout: '先选中示例 qPCR 实验并录入记录。',
@@ -939,7 +1009,7 @@ export const TOURS = {
       {
         title: '设计与记录',
         body: [
-          '设计组仍在「实验设计」页改；观察数据在「实验记录」里按长表录入。',
+          '设计组仍在「实验设计」页改；观察数据在「实验记录」新建记录，用四部分记录页与结果区数据表网格录入。',
           '需要统计时去分析页建表勾记录；细节见对应标签页教程。',
         ],
         targets: ['tour-overview-summary'],
@@ -985,7 +1055,7 @@ export const TOURS = {
       {
         title: '继续录观察数据',
         body: [
-          '树里打开「慢性设计」补齐时间点，再在「实验记录」按长表录入观察数据。',
+          '树里打开「慢性设计」（设计节点下）补齐时间点，再到「实验记录」新建记录，用四部分记录页录入观察数据。',
           '细节见「实验设计」「实验记录」教程。',
         ],
         targets: ['tour-tree-sample-chronic'],
@@ -1561,34 +1631,52 @@ export const TOURS = {
     group: '标签页教程',
     view: 'records',
     title: '实验记录',
-    description: '实验记录页可新建记录、按条件筛选已存记录并查看记录详情。',
+    description: '实验记录页用概览标签加每条记录专属标签页，支持筛选、树归类与四部分记录页。',
     steps: [
       {
-        title: '新建记录',
-        body: ['「新建记录」打开记录表单：上半是过程信息，下半是记录表（数据表）；旧长表文本收在「高级：批量粘贴」里。'],
-        targets: ['tour-records-create'],
-        missingCallout: '先选中一个实验；记录列表由页面动态渲染。',
+        title: '记录概览与标签页',
+        body: [
+          '点左侧项目树里的「实验记录」节点打开「实验记录」概览标签（无 key）：按记录类型、日期与搜索筛选本实验的全部记录；点一行或树里的一条记录，打开该记录的专属标签页（record:<record_id>）。',
+          '普通左键点击会切到已打开的标签，未打开就替换当前活动标签；只有 Ctrl / ⌘ 左键或中键点击才新开标签。',
+        ],
+        targets: ['tour-records-overview', 'tour-records-filter'],
+        missingCallout: '先选中一个实验并点树里的「实验记录」节点；记录概览与筛选由页面动态渲染。',
+      },
+      {
+        title: '树里的记录与归类文件夹',
+        body: [
+          '展开「实验记录」节点：下面平铺该实验的全部记录（显示名优先 title → summary → date → record_id）；右击「实验记录」节点可「新建归类」，右击记录可归入 / 移出归类，右击归类文件夹可重命名 / 删除（删除归类后记录回未分类，不删记录）。',
+          '原树里的「RNA 测量录入」「qPCR结果录入」子入口已删除，改在记录页页头的「记录类型」里选 RNA / qPCR / LC50。',
+        ],
+        targets: ['tour-explorer'],
+        missingCallout: '先在左侧资源管理器展开项目与实验节点；归类文件夹与记录节点随项目记录动态渲染。',
+      },
+      {
+        title: '标题、摘要、实验日期与记录类型',
+        body: [
+          '打开一条记录进入独立标签页（新建默认替换当前标签）：页头「标题」「摘要」决定显示名（优先 title，其次 summary / 日期 / record_id）。',
+          '「实验日期」是文本输入框：单日可写 2026/1/1 或 2026.1.1，区间写 2026.1.1-2026.2.2（减号只作起止连接符）；非法日期或结束早于开始会报错并阻止保存，新建不默认今天。「记录类型」在页头选：常规（结构化网格）/ RNA / qPCR / LC50。',
+        ],
+        targets: ['tour-records-title', 'tour-records-summary', 'tour-records-date', 'tour-records-kind'],
+        missingCallout: '先点「新建记录」或概览里的一行打开记录标签页，页头输入框才会渲染。',
+      },
+      {
+        title: '四部分记录页与富文本工具栏',
+        body: [
+          '记录页正文分四部分：1 实验目的 / 2 材料与方法 / 3 实验结果 / 4 结果分析，各自是富文本正文主体并带格式工具栏（H 标题、B 粗体、I 斜体、U 下划线、S 删除线、文字颜色、背景高亮、有序 / 无序列表、引用、代码、表格、链接、图片、分隔线、对齐、Ω、上标、下标）。',
+          '「1 实验目的」只有一个富文本输入，保存时按正文纯文本派生 purpose；「2 材料与方法」另带方法、仪器与关联引用（板 / 试剂 / 化合物 / 记录）。',
+        ],
+        targets: ['tour-records-objective', 'tour-records-toolbar', 'tour-records-materials'],
+        missingCallout: '先点「新建记录」或概览里的一行打开记录标签页，四部分与富文本工具栏才会渲染。',
       },
       {
         title: '记录表（数据表）',
         body: [
-          '新建记录表单里默认是网格「数据表」：列按所属实验的设计组带出，可切「列表 / XY / 分组」三种列定义，双击列标题可改名。',
-          '单击选格直接打字或双击编辑；Tab / Enter 移动（末行 Enter 自动加行），Ctrl+V 粘贴 Excel 区域，点行号打开行详情。',
+          '照片字段归「3 实验结果」：可点按钮添加或拖拽照片，照片复制进项目只存引用；「4 结果分析」放分析正文与备注。',
+          '结构化录入仍在「3 实验结果」：常规记录是数据表网格（列按设计组带出，可切「列表 / XY / 分组」三种列定义，双击列标题改名，Ctrl+V 粘贴 Excel 区域，点行号看行详情）；记录类型为 RNA / qPCR / LC50 时显示对应批量表格 / 录入面板 / 两块宽表。旧长表文本收在同区「高级」折叠里；结构化数据落盘为七列长表，供分析页勾选记录消费。',
         ],
-        targets: ['tour-records-grid'],
-        missingCallout: '先点「新建记录」打开表单，记录表会出现在表单中部；教程遮罩会挡住按钮，可先关掉教程或另开一次。',
-      },
-      {
-        title: '筛选',
-        body: ['按记录类型、日期与关键词筛选；列表随当前实验过滤。'],
-        targets: ['tour-records-filter'],
-        missingCallout: '先选中一个实验。',
-      },
-      {
-        title: '已存记录',
-        body: ['保存后的记录不直接覆盖；需要修改时走修订入口重存一版。'],
-        targets: ['tour-records-table'],
-        missingCallout: '先选中一个实验并至少存一条记录。',
+        targets: ['tour-records-grid', 'tour-records-photo', 'tour-records-results'],
+        missingCallout: '先点「新建记录」打开记录标签页，数据表网格与照片字段在「3 实验结果」里；教程遮罩会挡住按钮，可先关掉教程或另开一次。',
       },
     ],
   },
@@ -1674,6 +1762,7 @@ export const TOUR_ORDER = [
   'base-plate',
   'base-design',
   'base-record',
+  'record-tabs',
   'base-table',
   'base-solution',
   'base-delete',

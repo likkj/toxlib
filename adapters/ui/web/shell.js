@@ -230,6 +230,9 @@ const shell = {
   calcVersion: '',
   navToken: 0,
   treeNodes: null, // b-490：树最近一次构建的模型，命令面板复用它列实验与板
+  /* b-1535：记录归类（record_groups.json 读回）与记录列表（树平铺记录用）。 */
+  recordGroups: { groups: [], assignments: {} },
+  recordsItems: [],
   palette: {
     open: false,
     opener: null,
@@ -703,6 +706,44 @@ function tabTourForView(view) {
   return null;
 }
 
+/** b-1532：右栏名词索引 sticky 头（标题/教程 + 过滤输入）在父 details 触底后仍保持置顶，
+ * 通过补偿位移继续贴在滚动容器顶部，直到滚完整个右栏。 */
+let rightTermsPinFrame = 0;
+function syncRightTermsSticky() {
+  const body = document.querySelector('.right-panel-body');
+  const host = $('right-terms-host');
+  if (!body || !host) return;
+  const details = host.querySelector('details.view-glossary');
+  const summary = details ? details.querySelector('summary') : null;
+  const filter = details ? details.querySelector('.glossary-filter') : null;
+  if (!summary) return;
+  summary.style.transform = '';
+  if (filter) filter.style.transform = '';
+  if (details && details.open === false) return;
+  const bodyRect = body.getBoundingClientRect();
+  if (!(bodyRect.height > 0)) return;
+  const bodyPadTop = parseFloat(getComputedStyle(body).paddingTop) || 0;
+  const top = bodyRect.top + bodyPadTop;
+  const pinOne = (node, target) => {
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    const delta = Math.max(0, Math.round(target - rect.top));
+    if (delta > 0) node.style.transform = `translateY(${delta}px)`;
+  };
+  pinOne(summary, top);
+  if (filter) pinOne(filter, top + 30);
+}
+function scheduleRightTermsSticky() {
+  if (rightTermsPinFrame || typeof requestAnimationFrame !== 'function') {
+    if (typeof requestAnimationFrame !== 'function') syncRightTermsSticky();
+    return;
+  }
+  rightTermsPinFrame = requestAnimationFrame(() => {
+    rightTermsPinFrame = 0;
+    syncRightTermsSticky();
+  });
+}
+
 /** 名词索引标题右侧的当前页教程按钮（b-1048）：不改 glossaryHtml 纯函数输出。 */
 function attachGlossaryTourButton(summary, tour) {
   const title = document.createElement('span');
@@ -747,6 +788,8 @@ function renderRightTerms(view) {
   const tour = html && summary ? tabTourForView(view) : null;
   if (summary && tour) attachGlossaryTourButton(summary, tour);
   bindGlossarySearch(host);
+  if (details) details.addEventListener('toggle', scheduleRightTermsSticky);
+  scheduleRightTermsSticky();
   const empty = $('right-terms-empty');
   if (empty) empty.hidden = Boolean(html);
   renderRightInfo(view);
@@ -793,6 +836,8 @@ function viewHost() {
     renderAssetList,
     renderTrashList,
     renderRecordList: (recordKind) => renderRecordsView(viewHost(), recordKind),
+    /* b-1535：记录页（新建 / 打开旧记录同一渲染器，按 tab.key 路由）。 */
+    renderRecordPage: (tab) => renderRecordsView(viewHost(), tab),
     /* b-617：记录录入网格的删列 / 删行 / 粘贴标题确认复用宿主确认面板。 */
     askConfirm: app.askConfirm,
     renderRecent,
@@ -802,6 +847,10 @@ function viewHost() {
     selectExperiment,
     /* b-613：分析页把运行结果开成新标签页，复用外壳既有的标签机制。 */
     activateView,
+    /* b-1535：记录页保存后更新标签身份 / 关闭记录标签 / 刷新树。 */
+    refreshTabs: renderTabs,
+    closeTab: (id) => closeTab(id),
+    refreshTree,
   };
 }
 
@@ -1272,7 +1321,33 @@ async function collectTreeData() {
       }
     }),
   );
-  return { platesByExp, latestCalc };
+  /* b-1535：树里实验记录节点下平铺全部记录 + 归类文件夹。 */
+  let recordsByExp = {};
+  let recordGroups = { groups: [], assignments: {} };
+  try {
+    const [recordsBody, groupsBody] = await Promise.all([
+      app.api(app.withQuery('/api/records', { path: app.state.project, exp: 'all' })),
+      app.api(app.withQuery('/api/record-groups', { path: app.state.project })),
+    ]);
+    const items = (recordsBody && recordsBody.data) || [];
+    shell.recordsItems = Array.isArray(items) ? items : [];
+    recordsByExp = {};
+    shell.recordsItems.forEach((item) => {
+      if (!item || !item.experiment) return;
+      if (!recordsByExp[item.experiment]) recordsByExp[item.experiment] = [];
+      recordsByExp[item.experiment].push(item);
+    });
+    if (groupsBody && groupsBody.data) {
+      recordGroups = {
+        groups: groupsBody.data.groups || [],
+        assignments: groupsBody.data.assignments || {},
+      };
+    }
+  } catch (error) {
+    // 记录 / 归类读取失败不阻断树渲染（树退回无记录状态）。
+  }
+  shell.recordGroups = recordGroups;
+  return { platesByExp, latestCalc, recordsByExp, recordGroups };
 }
 
 /** 当前活动视图对应的树节点 id（b-1048）：按当前实验 / 板上下文推导，不改选中态。 */
@@ -1312,7 +1387,7 @@ async function refreshTree() {
      b-978 的「新建实验 → 从示例开始」要在 0 实验项目的「实验」分组上右键，
      清空森林会掐掉这条入口（browser_check check_sample_copy_dialog 实测）。 */
   treeEmpty.hidden = Boolean((app.state.exps || []).length);
-  const { platesByExp, latestCalc } = await collectTreeData();
+  const { platesByExp, latestCalc, recordsByExp, recordGroups } = await collectTreeData();
   if (latestCalc) $('status-calc').textContent = `calc_version ${latestCalc}`;
   if (!shell.projects.length && !(await loadProjects()).length) {
     /* 注册表不可用时退化为当前项目单节点，树仍可用。 */
@@ -1341,6 +1416,8 @@ async function refreshTree() {
       platesByExp,
       experimentTypes: app.state.experimentTypes,
       labels: app.state.labels,
+      recordsByExp,
+      recordGroups,
     },
     { contributions: treeContributions, context: treeContext },
   );
@@ -1417,6 +1494,8 @@ const TREE_GROUP_KINDS = new Set([
   'exposure_group',
   /* b-1512：实验父节点只负责展开 / 折叠，实验概览改由首位子节点打开。 */
   'experiment',
+  /* b-1535：记录归类文件夹节点只负责展开 / 折叠。 */
+  'record_group',
 ]);
 
 /** 树节点激活的宿主上下文（b-522）：节点 → 视图的分派来自描述符。 */
@@ -1538,6 +1617,72 @@ function collapseTree() {
   refreshTree();
   persistTree();
 }
+
+/* b-1535：实验记录归类文件夹（右击「实验记录」节点新建；右击记录节点归入 / 移出）。 */
+function promptNewRecordGroup(node) {
+  if (!node || !node.expId) return;
+  app.openRenameDialog('record_group_new', node.expId, '');
+}
+function promptRenameRecordGroup(node) {
+  if (!node || !node.groupId) return;
+  app.openRenameDialog('record_group', node.groupId, node.label || '');
+}
+async function postRecordGroup(payload) {
+  const body = await app.api('/api/record-groups', app.postOptions({
+    path: app.state.project,
+    ...payload,
+  }));
+  await refreshTree();
+  return body && body.data;
+}
+async function createRecordGroup(expId, name) {
+  return postRecordGroup({ action: 'create', experiment: expId, name });
+}
+async function renameRecordGroup(groupId, name) {
+  return postRecordGroup({ action: 'rename', group_id: groupId, name });
+}
+async function deleteRecordGroup(groupId) {
+  return postRecordGroup({ action: 'delete', group_id: groupId });
+}
+async function assignRecordToGroup(recordId, groupId) {
+  return postRecordGroup({ action: 'assign', record_id: recordId, group_id: groupId || '' });
+}
+app.registerRenameHandler('record_group_new', (target, value) => createRecordGroup(target.id, value));
+app.registerRenameHandler('record_group', (target, value) => renameRecordGroup(target.id, value));
+registerContextMenuItem({
+  id: 'tree.records.new_group',
+  kind: 'records_entry',
+  label: 'records.group.new',
+  fallback: '新建归类',
+  token: 'project',
+  run: (node) => promptNewRecordGroup(node),
+});
+registerContextMenuItem({
+  id: 'tree.record_group.rename',
+  kind: 'record_group',
+  label: 'shell.action.rename',
+  fallback: '重命名',
+  token: 'project',
+  run: (node) => promptRenameRecordGroup(node),
+});
+registerContextMenuItem({
+  id: 'tree.record_group.delete',
+  kind: 'record_group',
+  label: 'records.group.delete',
+  fallback: '删除归类',
+  token: 'project',
+  run: (node) => {
+    if (!node || !node.groupId) return;
+    app.askConfirm(
+      '删除这个归类文件夹？其中的记录回到未分类，记录本身不会删除。',
+      async () => {
+        app.closeConfirm();
+        await deleteRecordGroup(node.groupId);
+      },
+      { okText: term('records.group.delete', '删除归类'), focusCancel: true },
+    );
+  },
+});
 
 registerContextMenuItem({
   id: 'tree.project.new_experiment',
@@ -1716,7 +1861,32 @@ function showContextMenu(node, event) {
     closeContextMenu();
     return;
   }
-  const actions = contextItemsFor(node.kind);
+  let actions = contextItemsFor(node.kind);
+  /* b-1535：记录节点右键——按实验归类动态列出「归入归类」/「移出归类」。 */
+  if (node.kind === 'record_entry' && node.recordId) {
+    const groups = ((shell.recordGroups && shell.recordGroups.groups) || [])
+      .filter((group) => group.experiment === node.expId)
+      .slice()
+      .sort((a, b) => (a.order || 0) - (b.order || 0));
+    const assignments = (shell.recordGroups && shell.recordGroups.assignments) || {};
+    const current = assignments[node.recordId] || '';
+    actions = actions.concat(
+      groups.map((group) => ({
+        label: `归入「${group.name}」`,
+        fallback: `归入「${group.name}」`,
+        token: 'project',
+        run: () => assignRecordToGroup(node.recordId, group.id),
+      })),
+      current
+        ? [{
+            label: 'records.group.unassign',
+            fallback: '移出归类',
+            token: 'project',
+            run: () => assignRecordToGroup(node.recordId, ''),
+          }]
+        : [],
+    );
+  }
   const menu = $('tree-menu');
   menu.innerHTML = '';
   if (!actions.length) {
@@ -5279,6 +5449,11 @@ function toggleRightPanel(force) {
 function bindRightPanelResizer() {
   const resizer = $('right-panel-resizer');
   const panel = $('right-panel');
+  const body = document.querySelector('.right-panel-body');
+  if (body) body.addEventListener('scroll', scheduleRightTermsSticky, { passive: true });
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', scheduleRightTermsSticky);
+  }
   if (!resizer || !panel) return;
   let dragging = false;
   let startX = 0;

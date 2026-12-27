@@ -150,6 +150,15 @@ def build_record_workbook(
     payload = payload or {}
     workbook = Workbook()
     workbook.remove(workbook.active)
+    # b-1535 attempt-3：日期区间口径随导出保留在文档属性（不新增 sheet / 不改表格行）。
+    record_date = str(payload.get("date") or "").strip()
+    record_date_end = str(payload.get("date_end") or "").strip()
+    if record_date:
+        workbook.properties.title = str(payload.get("record_id") or "")
+        workbook.properties.subject = "experiment record"
+        workbook.properties.description = (
+            f"date={record_date}" + (f"; date_end={record_date_end}" if record_date_end else "")
+        )
 
     used: set[str] = set()
     created = 0

@@ -179,11 +179,8 @@ _REAGENT_STEP = ("reagent_plan", "shell.tree.reagent_plan", STEP_HOST_TOP)
 #: 不声明就不出现板节点，也就没有「0 块板」这种孤儿 tooltip；前端只按
 #: ``tree_steps`` 渲染，不写「板为空就隐藏」的临时判断，也不判 purpose 字面串。
 _PLATE_STEP = ("plates", "shell.tree.plates", STEP_HOST_TOP)
-#: 实验记录节点下的两个录入子项（b-639 / b-769 显式 host）：只有显式登记它们的目的
-#: （目前是 qPCR）才会在树里出现。``rna_entry`` / ``qpcr_entry`` 以 ``_entry`` 结尾，
-#: 前端去掉后缀作为记录层录入面板键（rna / qpcr）。
-_RNA_ENTRY_STEP = ("rna_entry", "shell.tree.rna_entry", STEP_HOST_RECORDS)
-_QPCR_ENTRY_STEP = ("qpcr_entry", "shell.tree.qpcr_entry", STEP_HOST_RECORDS)
+#: b-1535：树里「实验记录」节点下的 RNA 测量录入 / qPCR结果录入 两个子入口移除，
+#: 改为在记录页的「记录类型」里选择（rna / qpcr 仍在 kind 闭集里）。
 #: 分析节点下的子项（b-643）：分析消费实验记录的数据。
 _QPCR_ANALYSIS_STEP = ("qpcr_analysis", "shell.tree.qpcr", STEP_HOST_ANALYSIS)
 #: 急性设计子树（b-773 · 6-2）：急性专属设计字段与判据检查入口，挂在「设计」步骤下。
@@ -269,8 +266,6 @@ REGISTRY: dict[str, ExperimentType] = {
             _DESIGN_STEP,
             _REAGENT_STEP,
             _PLATE_STEP,
-            _RNA_ENTRY_STEP,
-            _QPCR_ENTRY_STEP,
             _QPCR_ANALYSIS_STEP,
         ),
         design_fields=_GENERAL_DESIGN_FIELDS + ("reagent_refs",),

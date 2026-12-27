@@ -41,6 +41,7 @@ from typing import Any, Optional
 from core.design.adapters.long_table import decode_long_table, encode_long_table
 from core.design.experiment_record import (
     RECORD_REF_FIELD,
+    RECORD_TEXT_FIELDS,
     REF_FIELDS,
     SCHEMA_VERSION,
     describe_rows,
@@ -48,6 +49,7 @@ from core.design.experiment_record import (
     normalize_meta,
     normalize_rows,
 )
+from core.design.rich_text import rich_text_plain
 from core.design.preprocess import (
     normalize_formulas,
     normalize_variables,
@@ -205,6 +207,7 @@ def write_experiment_record(
         experiment=(meta or {}).get("experiment"),
         kind=(meta or {}).get("kind"),
         date=(meta or {}).get("date"),
+        date_end=(meta or {}).get("date_end"),
         operator=(meta or {}).get("operator"),
         purpose=(meta or {}).get("purpose"),
         summary=(meta or {}).get("summary"),
@@ -215,6 +218,12 @@ def write_experiment_record(
         photos=(meta or {}).get("photos"),
         refs=(meta or {}).get("refs"),
         lc50=(meta or {}).get("lc50") if lc50 is None else lc50,
+        # b-1535：标题与四部分自由文本（可选；空值不落键）。
+        title=(meta or {}).get("title"),
+        objective_text=(meta or {}).get("objective_text"),
+        materials_text=(meta or {}).get("materials_text"),
+        results_text=(meta or {}).get("results_text"),
+        analysis_text=(meta or {}).get("analysis_text"),
     )
     table_specs = _normalize_tables_input(tables, rows)
     table_map = {
@@ -266,7 +275,7 @@ def write_experiment_record(
     # b-585：新字段可空；空值不写进 record.json（method / instrument 为 None、
     # photos 为空数组时省略）。其它过程信息字段保持既有形状（含 null）。
     stored_meta = dict(normalized_meta)
-    for field in ("method", "instrument"):
+    for field in ("method", "instrument") + RECORD_TEXT_FIELDS:
         if not stored_meta.get(field):
             stored_meta.pop(field, None)
     if not stored_meta.get("photos"):
@@ -274,6 +283,9 @@ def write_experiment_record(
     # b-812：老记录 / 非慢性记录不带 timepoint，保持 record.json 形状不变。
     if stored_meta.get("timepoint") is None:
         stored_meta.pop("timepoint", None)
+    # b-1535 attempt-3：date_end 可选；单日 / 旧记录不落键，record.json 形状不变。
+    if stored_meta.get("date_end") is None:
+        stored_meta.pop("date_end", None)
     # b-1109 attempt-2：lc50 录入参数可选——未给出时不落键（老记录 / 其他 kind 形状不变）。
     if stored_meta.get("lc50") is None:
         stored_meta.pop("lc50", None)
@@ -326,9 +338,13 @@ def write_experiment_record(
         "experiment": normalized_meta["experiment"],
         "record_kind": normalized_meta["kind"],
         "date": normalized_meta["date"],
+        # b-1535 attempt-3：区间结束日（只有日期区间记录才写进 manifest）。
+        **({"date_end": normalized_meta["date_end"]} if normalized_meta.get("date_end") else {}),
         "operator": normalized_meta["operator"],
         "purpose": normalized_meta["purpose"],
         "summary": normalized_meta["summary"],
+        # b-1535：标题进 manifest，list / 树节点据此展示（空值不落键）。
+        **({"title": normalized_meta["title"]} if normalized_meta.get("title") else {}),
         # b-812：时点抄进 manifest，记录列表据此一眼看出「第几天」。
         "timepoint": normalized_meta["timepoint"],
         "created_at": created_at,
@@ -537,7 +553,7 @@ def revise_experiment_record(
         raise StorageError(f"记录不存在，不能修订：{record_id!r}")
     if current != record_id:
         raise StaleRevision(record_id, current)
-    return write_experiment_record(
+    new_id = write_experiment_record(
         root,
         meta,
         rows,
@@ -548,6 +564,11 @@ def revise_experiment_record(
         exclusions=exclusions,
         lc50=lc50,
     )
+    # b-1535：修订换 id 时把旧版本的归类继承给新版本。
+    from .record_groups import inherit_record_group
+
+    inherit_record_group(root, record_id, new_id)
+    return new_id
 
 
 def _ref_count(payload: Optional[dict[str, Any]]) -> int:
@@ -592,9 +613,14 @@ def list_experiment_records(
                 "experiment": manifest.get("experiment"),
                 "kind": manifest.get("record_kind"),
                 "date": manifest.get("date"),
+                # b-1535 attempt-3：区间结束日（旧记录 / 单日记录为 None，键恒在保持 CLI/GUI 同构）。
+                "date_end": manifest.get("date_end"),
                 "operator": manifest.get("operator"),
-                "purpose": manifest.get("purpose"),
+                # 旧记录 / 只写了实验目的正文的记录：列表与搜索的 purpose 回落到正文纯文本。
+                "purpose": manifest.get("purpose")
+                or (rich_text_plain((record.get("payload") or {}).get("objective_text")) or None),
                 "summary": manifest.get("summary"),
+                "title": manifest.get("title"),
                 "timepoint": manifest.get("timepoint"),
                 "created_at": manifest.get("created_at"),
                 "updated_at": manifest.get("updated_at"),

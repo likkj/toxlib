@@ -7,6 +7,55 @@ export const OUTPUT_SIZE = 1024;
 export const PREVIEW_SIZE = 64;
 export const ICO_SIZES = [16, 32, 48, 64, 128, 256];
 
+/* b-1532：导出时烘焙透明圆角（对齐 make_appicon.py 的 Apple HIG 网格：
+ * 1024 画布内 824 形状居中、圆角 185；四角透明）。 */
+export const ICON_SHAPE = 824;
+export const ICON_RADIUS = 185;
+export const ICON_INSET = (OUTPUT_SIZE - ICON_SHAPE) / 2;
+
+/** 按画布尺寸等比换算的形状矩形（x/y/width/height/radius）。 */
+export function iconShapeRect(size) {
+  const scale = (Number(size) || 0) / OUTPUT_SIZE;
+  return {
+    x: ICON_INSET * scale,
+    y: ICON_INSET * scale,
+    width: ICON_SHAPE * scale,
+    height: ICON_SHAPE * scale,
+    radius: ICON_RADIUS * scale,
+  };
+}
+
+/** 在 2D 上下文上构造圆角矩形路径（不依赖 roundRect，老 WebView 也可用）。 */
+export function roundedRectPath(ctx, x, y, width, height, radius) {
+  const r = Math.max(0, Math.min(Number(radius) || 0, width / 2, height / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + width - r, y);
+  ctx.arcTo(x + width, y, x + width, y + r, r);
+  ctx.lineTo(x + width, y + height - r);
+  ctx.arcTo(x + width, y + height, x + width - r, y + height, r);
+  ctx.lineTo(x + r, y + height);
+  ctx.arcTo(x, y + height, x, y + height - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
+
+/** 纯几何判定：点 (x, y) 是否落在图标圆角形状内（测试与裁剪用）。 */
+export function iconShapeContains(x, y, size = OUTPUT_SIZE) {
+  const shape = iconShapeRect(size);
+  const cx = shape.x + shape.width / 2;
+  const cy = shape.y + shape.height / 2;
+  const halfW = shape.width / 2;
+  const halfH = shape.height / 2;
+  const dx = Math.abs(Number(x) - cx) - (halfW - shape.radius);
+  const dy = Math.abs(Number(y) - cy) - (halfH - shape.radius);
+  if (dx > shape.radius || dy > shape.radius) return false;
+  const outside = Math.hypot(Math.max(dx, 0), Math.max(dy, 0));
+  if (dx > 0 && dy > 0) return outside <= shape.radius;
+  return Math.abs(Number(x) - cx) <= halfW && Math.abs(Number(y) - cy) <= halfH;
+}
+
 export function clampZoom(zoom) {
   const value = Number(zoom);
   if (!Number.isFinite(value)) return MIN_ZOOM;

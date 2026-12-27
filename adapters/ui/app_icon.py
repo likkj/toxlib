@@ -15,6 +15,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Any, Optional
 
@@ -23,6 +24,11 @@ from adapters.storage.dir_manifest.atomic import write_atomic
 ICON_FILENAME = "app-icon.png"
 ICO_FILENAME = "app-icon.ico"
 ICO_SIZES: tuple[int, ...] = (16, 32, 48, 64, 128, 256)
+#: b-1532：与前端 icon_crop.mjs / make_appicon.py 同口径的 Apple HIG 圆角网格。
+ICON_CANVAS = 1024
+ICON_SHAPE = 824
+ICON_RADIUS = 185
+ICON_INSET = (ICON_CANVAS - ICON_SHAPE) / 2
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_MAIN_PNG_BYTES = 5 * 1024 * 1024
 MAX_ICO_BYTES = 2 * 1024 * 1024
@@ -60,6 +66,227 @@ def png_info(data: bytes) -> Optional[tuple[int, int]]:
     if width <= 0 or height <= 0:
         return None
     return int(width), int(height)
+
+
+# --------------------------------------------------------------------------- #
+# b-1532：旧方形图标兼容——纯标准库 PNG 解码 + 圆角透明蒙版（不依赖 Pillow）
+# --------------------------------------------------------------------------- #
+def _png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError("不是 PNG")
+    chunks: list[tuple[bytes, bytes]] = []
+    pos = 8
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        kind = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
+        if len(body) != length:
+            raise ValueError("PNG 截断")
+        chunks.append((kind, body))
+        pos += 12 + length
+        if kind == b"IEND":
+            break
+    return chunks
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    body = kind + payload
+    return struct.pack(">I", len(payload)) + body + struct.pack(
+        ">I", zlib.crc32(body) & 0xFFFFFFFF
+    )
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def decode_png_rgba(data: bytes) -> tuple[int, int, bytearray]:
+    """解码 8 位非隔行 PNG（灰度 / RGB / 灰度+alpha / RGBA）为 RGBA 字节。"""
+    chunks = _png_chunks(data)
+    if not chunks or chunks[0][0] != b"IHDR" or len(chunks[0][1]) != 13:
+        raise ValueError("PNG 缺少 IHDR")
+    width, height, bit_depth, color_type, compression, filter_type, interlace = (
+        struct.unpack(">IIBBBBB", chunks[0][1])
+    )
+    if bit_depth != 8 or compression != 0 or filter_type != 0 or interlace != 0:
+        raise ValueError("只支持 8 位非隔行 PNG")
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
+    if channels is None:
+        raise ValueError("不支持的 PNG 色彩类型")
+    idat = b"".join(body for kind, body in chunks if kind == b"IDAT")
+    raw = zlib.decompress(idat)
+    stride = width * channels
+    if len(raw) < height * (stride + 1):
+        raise ValueError("PNG 数据不完整")
+    pixels = bytearray(height * stride)
+    prev = bytearray(stride)
+    pos = 0
+    for y in range(height):
+        kind = raw[pos]
+        pos += 1
+        line = bytearray(raw[pos : pos + stride])
+        pos += stride
+        if kind == 1:
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 255
+        elif kind == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif kind == 3:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif kind == 4:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                up_left = prev[i - channels] if i >= channels else 0
+                line[i] = (line[i] + _paeth(left, prev[i], up_left)) & 255
+        elif kind != 0:
+            raise ValueError("未知 PNG 行滤镜")
+        pixels[y * stride : (y + 1) * stride] = line
+        prev = line
+    if color_type == 6:
+        return width, height, pixels
+    rgba = bytearray(width * height * 4)
+    for index in range(width * height):
+        base = index * channels
+        out = index * 4
+        if color_type == 2:
+            rgba[out : out + 3] = pixels[base : base + 3]
+            rgba[out + 3] = 255
+        elif color_type == 0:
+            grey = pixels[base]
+            rgba[out : out + 4] = bytes((grey, grey, grey, 255))
+        else:  # color_type == 4
+            grey, alpha = pixels[base], pixels[base + 1]
+            rgba[out : out + 4] = bytes((grey, grey, grey, alpha))
+    return width, height, rgba
+
+
+def encode_png_rgba(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    """把 RGBA 字节编码为确定性 PNG（滤镜 0）。"""
+    stride = width * 4
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        rows.extend(rgba[y * stride : (y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _rounded_coverage(px: float, py: float, width: int, height: int) -> float:
+    """像素中心到圆角形状边界的抗锯齿覆盖率（0..1）。"""
+    inset_x = width * ICON_INSET / ICON_CANVAS
+    inset_y = height * ICON_INSET / ICON_CANVAS
+    shape_w = width - 2 * inset_x
+    shape_h = height - 2 * inset_y
+    radius = shape_w * (ICON_RADIUS / ICON_SHAPE)
+    cx, cy = width / 2.0, height / 2.0
+    dx = abs(px - cx) - (shape_w / 2.0 - radius)
+    dy = abs(py - cy) - (shape_h / 2.0 - radius)
+    outside = (max(dx, 0.0) ** 2 + max(dy, 0.0) ** 2) ** 0.5
+    if dx > 0 and dy > 0:
+        dist = outside - radius
+    elif dx > 0:
+        dist = dx - radius
+    elif dy > 0:
+        dist = dy - radius
+    else:
+        dist = max(dx, dy)
+    return max(0.0, min(1.0, 0.5 - dist))
+
+
+def png_corners_transparent(rgba: bytes | bytearray, width: int, height: int) -> bool:
+    for x, y in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)):
+        if rgba[(y * width + x) * 4 + 3] != 0:
+            return False
+    return True
+
+
+def mask_png_rounded(data: bytes) -> bytes:
+    """给方形 PNG 套上透明圆角蒙版；四角已透明的图标原样返回。"""
+    width, height, rgba = decode_png_rgba(data)
+    if png_corners_transparent(rgba, width, height):
+        return data
+    for y in range(height):
+        py = y + 0.5
+        row_base = y * width * 4
+        for x in range(width):
+            coverage = _rounded_coverage(x + 0.5, py, width, height)
+            if coverage >= 1.0:
+                continue
+            idx = row_base + x * 4 + 3
+            alpha = rgba[idx]
+            if alpha == 0:
+                continue
+            rgba[idx] = int(round(alpha * coverage))
+    return encode_png_rgba(width, height, rgba)
+
+
+def ensure_rounded_png_file(path: Path | str) -> Path:
+    """旧版保存的方形自定义图标在重建前就地补圆角（失败保持原样）。"""
+    target = Path(path)
+    try:
+        data = target.read_bytes()
+        masked = mask_png_rounded(data)
+    except (OSError, ValueError, struct.error, zlib.error):
+        return target
+    if masked != data:
+        write_atomic(target, masked)
+    return target
+
+
+def _ico_frames(data: bytes) -> list[tuple[int, bytes]]:
+    if len(data) < 6:
+        raise ValueError("ICO 过短")
+    reserved, kind, count = struct.unpack("<HHH", data[:6])
+    if reserved != 0 or kind != 1:
+        raise ValueError("不是 ICO 容器")
+    frames: list[tuple[int, bytes]] = []
+    for index in range(count):
+        base = 6 + index * 16
+        if base + 16 > len(data):
+            raise ValueError("ICO 目录截断")
+        width, _height, _c, _r, _p, _b, size, offset = struct.unpack(
+            "<BBBBHHII", data[base : base + 16]
+        )
+        frames.append((width or 256, data[offset : offset + size]))
+    return frames
+
+
+def mask_ico_rounded(data: bytes) -> bytes:
+    """给 ICO 每帧 PNG 套上圆角蒙版（无法解码的帧原样保留）。"""
+    frames = _ico_frames(data)
+    masked: list[tuple[int, bytes]] = []
+    for size, blob in frames:
+        try:
+            blob = mask_png_rounded(blob)
+        except (ValueError, struct.error, zlib.error):
+            pass
+        masked.append((size, blob))
+    return build_ico(masked)
+
+
+def ensure_rounded_ico_file(path: Path | str) -> Path:
+    """旧版保存的方形 ICO 在创建/更新快捷方式前就地补圆角（失败保持原样）。"""
+    target = Path(path)
+    try:
+        data = target.read_bytes()
+        masked = mask_ico_rounded(data)
+    except (OSError, ValueError, struct.error, zlib.error):
+        return target
+    if masked != data:
+        write_atomic(target, masked)
+    return target
 
 
 def decode_base64(value: Any, *, max_bytes: int, label: str) -> bytes:

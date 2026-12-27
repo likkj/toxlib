@@ -159,9 +159,59 @@ function hostedChildrenOf(exp, experimentTypes, labels, hostKind, prefix) {
     .map((step) => hostedNode(exp, step, labels, hostKind, prefix));
 }
 
-/** 实验记录节点的子项（录入类，b-639）。 */
-function recordsChildNodes(exp, experimentTypes, labels, prefix) {
-  return hostedChildrenOf(exp, experimentTypes, labels, HOST_RECORDS, prefix);
+/** b-1535：记录显示名优先级 title → summary → date → record_id。 */
+export function recordNodeLabel(item) {
+  const source = item || {};
+  return String(source.title || source.summary || source.date || source.record_id || '');
+}
+
+/** b-1535：一条记录 → 树节点（点击打开该记录的独立标签页）。 */
+function recordNode(exp, item, prefix) {
+  const recordId = String(item.record_id || '');
+  return {
+    id: `${prefix}exp:${exp.exp_id}:records:record:${recordId}`,
+    kind: 'record_entry',
+    expId: exp.exp_id,
+    recordId,
+    label: recordNodeLabel(item),
+    icon: 'pencil',
+    opens: opensFor('record_entry'),
+  };
+}
+
+/** b-1535：实验记录节点的子项 = 该实验全部记录（按归类文件夹分组，未归类平铺）。
+ *  文件夹单层、按实验作用域；没有记录时返回空数组（节点保持普通入口）。 */
+function recordTreeChildren(exp, labels, recordsByExp, recordGroups, prefix) {
+  const records = ((recordsByExp && recordsByExp[exp.exp_id]) || []).slice();
+  const groups = ((recordGroups && recordGroups.groups) || [])
+    .filter((group) => group && group.experiment === exp.exp_id)
+    .slice()
+    .sort((a, b) => (a.order || 0) - (b.order || 0));
+  const assignments = (recordGroups && recordGroups.assignments) || {};
+  const knownGroupIds = new Set(groups.map((group) => group.id));
+  const children = [];
+  const grouped = new Set();
+  groups.forEach((group) => {
+    const members = records.filter((item) => assignments[item.record_id] === group.id);
+    members.forEach((item) => grouped.add(item.record_id));
+    children.push({
+      id: `${prefix}exp:${exp.exp_id}:records:group:${group.id}`,
+      kind: 'record_group',
+      expId: exp.exp_id,
+      groupId: group.id,
+      label: group.name || group.id,
+      icon: 'folder',
+      children: members.length
+        ? members.map((item) => recordNode(exp, item, prefix))
+        : undefined,
+    });
+  });
+  records.forEach((item) => {
+    const assigned = assignments[item.record_id];
+    if (assigned && knownGroupIds.has(assigned) && grouped.has(item.record_id)) return;
+    children.push(recordNode(exp, item, prefix));
+  });
+  return children;
 }
 
 /** 分析节点的子项（b-643）。 */
@@ -175,14 +225,24 @@ function analysisChildNodes(exp, experimentTypes, labels, prefix) {
  * @returns {Array} 根节点数组
  * prefix（b-976）：多项目森林里每个项目的节点命名空间，避免同名实验/板撞 id。
  */
-function buildTreeBase({ project, experiments, platesByExp, experimentTypes, labels, prefix = '' }) {
+function buildTreeBase({
+  project,
+  experiments,
+  platesByExp,
+  experimentTypes,
+  labels,
+  prefix = '',
+  recordsByExp = {},
+  recordGroups = null,
+}) {
   const exps = experiments || [];
   const expNodes = exps.map((exp) => {
     const plateList = (platesByExp && platesByExp[exp.exp_id]) || [];
-    /* b-639：实验记录的子项（RNA 测量录入 / qPCR结果录入）来自该目的的
-       tree_steps；非 qPCR 目的没有这些步骤，记录节点就是普通入口。
-       b-643：qPCR 分析归分析节点，不再放这里。 */
-    const recordsChildren = recordsChildNodes(exp, experimentTypes, labels, prefix);
+    /* b-1535：实验记录节点下平铺该实验全部记录 + 用户归类文件夹
+       （树里的 RNA 测量录入 / qPCR结果录入 子入口已删除）。 */
+    const recordsChildren = recordTreeChildren(
+      exp, labels, recordsByExp, recordGroups, prefix,
+    );
     const analysisChildren = analysisChildNodes(exp, experimentTypes, labels, prefix);
     /* b-863：板入口也由 tree_steps 声明——只有声明了 ``plates`` 步骤的目的才有
        板节点与「N 块板」tooltip；没有板目的不留「0 块板」的孤儿 tooltip。 */
@@ -358,6 +418,8 @@ function buildForestBase({
   platesByExp,
   experimentTypes,
   labels,
+  recordsByExp = {},
+  recordGroups = null,
 }) {
   let activeNode = null;
   const otherNodes = [];
@@ -377,6 +439,8 @@ function buildForestBase({
         experimentTypes,
         labels,
         prefix: treePrefix(path),
+        recordsByExp,
+        recordGroups,
       });
       root.projectPath = path;
       root.active = true;

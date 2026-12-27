@@ -101,34 +101,41 @@ function injectStyle() {
   style.textContent = `
 .live-follow-notice { position: fixed; top: 46px; left: 50%; transform: translateX(-50%);
   z-index: 45; display: flex; align-items: center; gap: 8px; max-width: min(720px, 92vw);
-  padding: 6px 10px; border: 1px solid #e3b341; background: #fff8e1; border-radius: 6px;
-  box-shadow: 0 2px 10px rgba(0,0,0,0.12); font-size: 12px; }
+  padding: 6px 10px; border: 1px solid var(--tox-color-warning-line); background: var(--tox-color-warning-bg);
+  color: var(--tox-color-warning-fg); border-radius: var(--tox-radius-control);
+  box-shadow: var(--tox-shadow-md); font-size: 12px; }
 .live-follow-notice[hidden] { display: none; }
 .live-follow-notice span { flex: 1; min-width: 0; }
 .live-follow-status-button { border: 0; background: transparent; color: inherit; padding: 0;
   font: inherit; text-decoration: underline; cursor: pointer; }
-.live-follow-status-button:hover { color: #fff; }
-.live-follow-status[data-state="connected"] { color: #d7ffe1; }
+.live-follow-status-button:hover { color: var(--tox-color-fg); }
+.live-follow-status[data-state="connected"] { color: var(--tox-color-on-accent); }
 .live-follow-status[data-state="reconnecting"],
-.live-follow-status[data-state="error"] { color: #ffd8d4; }
+.live-follow-status[data-state="error"] { color: var(--tox-color-on-accent-danger); }
 .live-follow-tasks { position: fixed; right: 14px; bottom: 40px; z-index: 40;
   width: min(360px, 92vw); max-height: 46vh; overflow: auto; padding: 8px 10px;
-  border: 1px solid var(--line); border-radius: 8px; background: #fff;
-  box-shadow: 0 4px 16px rgba(0,0,0,0.12); font-size: 12px; }
+  border: 1px solid var(--tox-color-line-soft); border-radius: var(--tox-radius-card);
+  background: var(--tox-color-surface-raised); color: var(--tox-color-fg);
+  box-shadow: var(--tox-shadow-popover); font-size: 12px; }
 .live-follow-tasks[hidden] { display: none; }
 .live-follow-tasks-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .live-follow-tasks-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex;
   flex-direction: column; gap: 6px; }
-.live-follow-task-row { border-top: 1px solid var(--line); padding-top: 6px; }
+.live-follow-task-row { border-top: 1px solid var(--tox-color-line-soft); padding-top: 6px; }
 .live-follow-task-row:first-child { border-top: 0; padding-top: 0; }
 .live-follow-task-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.live-follow-task-badge { border-radius: 4px; padding: 0 5px; font-size: 11px; background: #eef3fa; }
-.live-follow-task-row[data-status="running"] .live-follow-task-badge { background: #e6f4ff; }
-.live-follow-task-row[data-status="done"] .live-follow-task-badge { background: #e8f7ec; }
-.live-follow-task-row[data-status="failed"] .live-follow-task-badge { background: #fdecea; }
-.live-follow-task-row[data-status="stale"] .live-follow-task-badge { background: #f1f1f1; color: var(--muted); }
-.live-follow-task-meta { color: var(--muted); font-size: 11px; }
-`;
+.live-follow-task-badge { border-radius: var(--tox-radius-option); padding: 0 5px; font-size: 11px;
+  background: var(--tox-color-surface-muted); color: var(--tox-color-muted); }
+.live-follow-task-row[data-status="running"] .live-follow-task-badge {
+  background: var(--tox-color-accent-soft); color: var(--tox-color-accent-strong); }
+.live-follow-task-row[data-status="done"] .live-follow-task-badge {
+  background: var(--tox-color-success-soft); color: var(--tox-color-success-fg); }
+.live-follow-task-row[data-status="failed"] .live-follow-task-badge {
+  background: var(--tox-color-danger-bg); color: var(--tox-color-danger); }
+.live-follow-task-row[data-status="stale"] .live-follow-task-badge {
+  background: var(--tox-color-surface-muted); color: var(--tox-color-muted); }
+.live-follow-task-meta { color: var(--tox-color-muted); font-size: 11px; }
+  `;
   document.head.appendChild(style);
 }
 

@@ -847,9 +847,16 @@ export function renderTab() {
     .join('');
   return `<div class="agent-panel-root agent-panel-chat" data-ap-root data-tour="tour-agent-root">
   <header class="agent-panel-chat-header" data-tour="tour-agent-header">
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">${agentIcon('refresh-cw')}</button>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-tour" title="新手引导" aria-label="新手引导" data-tour="tour-agent-guide">${agentIcon('circle-help')}</button>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-settings" title="Agent 设置" aria-label="Agent 设置" data-tour="tour-agent-settings-entry">${agentIcon('settings')}</button>
+    <div class="agent-panel-chat-statusline">
+      <span class="agent-panel-dot" data-ap-dot data-state="idle" aria-hidden="true"></span>
+      <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
+    </div>
+    <div class="agent-panel-chip" data-ap-chip data-ap-mode="live" hidden data-tour="tour-agent-linked-context"></div>
+    <div class="agent-panel-chat-header-actions">
+      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">${agentIcon('refresh-cw')}</button>
+      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-tour" title="新手引导" aria-label="新手引导" data-tour="tour-agent-guide">${agentIcon('circle-help')}</button>
+      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-settings" title="Agent 设置" aria-label="Agent 设置" data-tour="tour-agent-settings-entry">${agentIcon('settings')}</button>
+    </div>
   </header>
   <section class="agent-panel-sessions agent-panel-chat-drawer" data-ap-sessions hidden aria-label="历史会话" data-tour="tour-agent-sessions">
     <div class="agent-panel-chat-drawer-head">
@@ -875,10 +882,6 @@ export function renderTab() {
     <div class="agent-panel-warn agent-panel-model-warning" data-ap-model-warning hidden></div>
   </div>
   <main class="agent-panel-chat-main">
-    <div class="agent-panel-chat-statusline">
-      <span class="agent-panel-dot" data-ap-dot data-state="idle" aria-hidden="true"></span>
-      <span class="agent-panel-chat-meta" data-ap-status data-ap-meta data-state="idle">就绪</span>
-    </div>
     <div class="agent-panel-events-wrap" data-ap-events-wrap>
       <section class="agent-panel-events" data-ap-events aria-live="polite" aria-label="消息" data-tour="tour-agent-events"><div class="agent-panel-chat-sticky-user" data-ap-sticky-user aria-hidden="true" hidden></div></section>
       <nav class="agent-panel-nav-sidebar" data-ap-nav aria-label="会话导航">
@@ -959,7 +962,6 @@ export function renderTab() {
       <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-tab-undo-btn" data-ap-action="undo-close-tab" title="撤销关闭" aria-label="撤销关闭">撤销关闭</button>
     </div>
     <div class="agent-panel-notice" data-ap-notice role="status" aria-live="polite" hidden></div>
-    <div class="agent-panel-chip" data-ap-chip data-ap-mode="live" hidden data-tour="tour-agent-linked-context"></div>
     <div class="agent-panel-tab-menu" data-ap-tab-menu role="menu" aria-label="标签操作菜单" hidden></div>
   </footer>
   <dialog class="dialog agent-panel-context-dialog" data-ap-context-panel aria-label="上下文用量" data-tour="tour-agent-context-dialog">

@@ -548,7 +548,10 @@ class BuiltinRecordQueryService:
                 item_date = str(item.get("date") or "")
                 if not item_date:
                     continue
-                if since and item_date < str(since):
+                # b-1535 attempt-3：日期区间按「与 [since, until] 有交集」匹配：
+                # 开始日 <= until 且 结束日（date_end 缺失取开始日）>= since。
+                item_end = str(item.get("date_end") or item_date)
+                if since and item_end < str(since):
                     continue
                 if until and item_date > str(until):
                     continue

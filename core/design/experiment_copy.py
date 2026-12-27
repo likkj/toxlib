@@ -40,6 +40,7 @@ _META_KEYS = (
     "experiment",
     "kind",
     "date",
+    "date_end",
     "operator",
     "purpose",
     "summary",
@@ -49,6 +50,13 @@ _META_KEYS = (
     "instrument",
     "photos",
     "refs",
+    # b-1535：记录页新增字段（标题 / 四部分富文本正文 / LC50 参数）在复制与项目包导入时一并保留。
+    "title",
+    "objective_text",
+    "materials_text",
+    "results_text",
+    "analysis_text",
+    "lc50",
 )
 _RECORD_PAYLOAD_KEYS = ("variables", "formulas", "exclusions")
 

@@ -82,6 +82,8 @@ ANALYSIS_DIR = "analysis"
 EXPERIMENTS_DIR = "experiments"
 REAGENTS_DIR = "library/reagents"
 COMPOUNDS_DIR = "library/compounds"
+#: b-1535：记录归类文件夹 sidecar（项目根）；随实验成员进包。
+RECORD_GROUPS_FILE = "record_groups.json"
 
 
 class PackageError(StorageError):
@@ -240,6 +242,9 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
             continue
         experiments.append(exp)
         exp_files = [f"{EXPERIMENTS_DIR}/{exp_id}.toxj"]
+        # b-1535：记录归类 sidecar 随实验成员进包（导出可还原，导入侧合并）。
+        if (root_path / RECORD_GROUPS_FILE).is_file():
+            exp_files.append(RECORD_GROUPS_FILE)
         for rel in _library_file_rels(
             root_path,
             exp,
@@ -1156,6 +1161,9 @@ def commit_import(
     }
     # 记录照片的 AssetRef 在全部对象落盘成功后统一登记（失败回滚时不会留下悬空引用）。
     photo_asset_refs: list[AssetRef] = []
+    # b-1535：收集旧→新 实验 / 记录映射，落盘成功后合并记录归类。
+    group_exp_map: dict[str, str] = {}
+    group_record_map: dict[str, str] = {}
     try:
         for member in [item for item in members.values() if item["type"] == "experiment" and item["key"] in closure]:
             source_id = str(member["id"])
@@ -1186,6 +1194,12 @@ def commit_import(
             )
             if plan.blocking:
                 raise PackageError("; ".join(item.message for item in plan.blocking))
+            group_exp_map[source_id] = requested
+            for record in plan.records:
+                src_rid = str(record.get("source_record_id") or "")
+                dst_rid = str(record.get("record_id") or "")
+                if src_rid and dst_rid:
+                    group_record_map[src_rid] = dst_rid
             shared_compound_ids.update(plan.compound_ids)
             shared_reagent_ids.update(plan.reagent_ids)
             for item in plan.compounds:
@@ -1310,6 +1324,47 @@ def commit_import(
     except BaseException:
         _rollback(target, store, created)
         raise
+
+    # b-1535：把包内 record_groups.json 的归类按新实验 / 记录 id 合并进目标项目。
+    groups_source = unpacked_path / RECORD_GROUPS_FILE
+    if groups_source.is_file() and group_record_map:
+        from . import record_groups as groups_store
+
+        source_groups = groups_store.normalize_record_groups(_read_json(groups_source))
+        target_groups = groups_store.read_record_groups(target)
+        existing_ids = {g["id"] for g in target_groups["groups"]}
+        group_id_map: dict[str, str] = {}
+        import secrets as _secrets
+
+        def _fresh_gid() -> str:
+            while True:
+                candidate = f"g-{_secrets.token_hex(5)}"
+                if candidate not in existing_ids:
+                    existing_ids.add(candidate)
+                    return candidate
+
+        for group in source_groups["groups"]:
+            new_exp = group_exp_map.get(group["experiment"])
+            if not new_exp:
+                continue
+            new_gid = _fresh_gid()
+            group_id_map[group["id"]] = new_gid
+            same_exp = [g for g in target_groups["groups"] if g["experiment"] == new_exp]
+            target_groups["groups"].append(
+                {
+                    "id": new_gid,
+                    "experiment": new_exp,
+                    "name": group["name"],
+                    "order": max((g["order"] for g in same_exp), default=-1) + 1,
+                }
+            )
+        for old_rid, old_gid in source_groups["assignments"].items():
+            new_rid = group_record_map.get(old_rid)
+            new_gid = group_id_map.get(old_gid)
+            if new_rid and new_gid:
+                target_groups["assignments"][new_rid] = new_gid
+        if group_id_map:
+            groups_store.write_record_groups(target, target_groups)
 
     if photo_asset_refs:
         project = store.load()

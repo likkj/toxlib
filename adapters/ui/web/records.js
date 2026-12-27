@@ -96,6 +96,23 @@ import {
   wideTableFromRows,
 } from './probit_entry.mjs';
 import { resultTabKey, resultTabOpenOptions, resultTabTitle } from './analysis.js';
+/* b-1535 attempt-2：四部分富文本正文（白名单消毒 + 工具栏）。 */
+import {
+  formatDateDisplay,
+  formatDateRangeDisplay,
+  formatDateRangeList,
+  isIsoDate,
+  parseRecordDateInput,
+} from './record_date.mjs';
+import {
+  RICH_TOOLS,
+  escapeHtmlAttr,
+  escapeHtmlText,
+  readRichEditorValue,
+  richTextPlain,
+  sanitizeRichHtml,
+  storedRichToEditorHtml,
+} from './rich_text.mjs';
 
 const KINDS = ['general', 'rna', 'qpcr', 'lc50'];
 const COLUMNS = [
@@ -152,10 +169,37 @@ const state = {
   preprocessTimer: null,
   preprocessSeq: 0,
   seq: 0,
+  /* b-1535：当前记录标签页 key（''=概览；record:<id> / record:new:<seq>）。 */
+  tabKey: '',
+  formDetail: null,
+  /* b-1535 attempt-2：表单是否已完成一次渲染（加载中不写草稿快照，避免空模板覆写缓存）。 */
+  formReady: false,
 };
 
 let built = false;
 let searchTimer = null;
+/* b-1535：每条记录一个标签页；切标签会重渲染同一 section，未保存草稿按 tab key
+   缓存在内存里（切回来恢复，不丢输入）。 */
+const tabCache = new Map();
+let newRecordSeq = 0;
+/* b-1535：记录页渲染令牌。openForm 内含多个 await；切标签 / 关闭时令牌递增，
+   过期续体不再写 DOM / 绑监听器（否则会把监听器绑到下一个标签的表单上）。 */
+let renderToken = 0;
+const FORM_SCALAR_IDS = [
+  'records-form-date',
+  'records-form-timepoint',
+  'records-form-operator',
+  'records-form-title',
+  'records-form-summary',
+  'records-form-objective-text',
+  'records-form-materials-text',
+  'records-form-results-text',
+  'records-form-analysis-text',
+  'records-form-notes',
+  'records-form-method',
+  'records-form-instrument',
+  'records-form-rows',
+];
 /* b-737：导入弹层的点击 / 输入代理只绑一次（照 pubchem-guide 的 ensureDialog 模式）。 */
 let instrumentDialogBound = false;
 const INSTRUMENT_DIALOG_ID = 'instrument-import-dialog';
@@ -179,6 +223,420 @@ function node(tag, cls, textValue) {
   if (cls) el.className = cls;
   if (textValue !== undefined) el.textContent = textValue;
   return el;
+}
+
+/** b-1535 attempt-3：输入框下方说明取 labels definition/help（不重复标题）；没有就隐藏。 */
+function fieldDescription(host, code) {
+  const labels = (host.app && host.app.state && host.app.state.labels) || {};
+  const entry = labels[code] || {};
+  const desc = String(entry.definition || entry.help || '').trim();
+  const title = String(entry.zh || '').trim();
+  if (!desc || desc === title) return '';
+  return desc;
+}
+
+/** b-1535 attempt-3：实验日期文本校验（单日任意非减号分隔 / 减号区间）。 */
+function updateDateError(host, text) {
+  const errEl = host.$('records-form-date-error');
+  const input = host.$('records-form-date');
+  if (errEl) {
+    errEl.textContent = text || '';
+    errEl.hidden = !text;
+  }
+  if (input) {
+    if (text) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+}
+
+function validateDateField(host) {
+  const input = host.$('records-form-date');
+  const raw = input ? input.value : '';
+  const parsed = parseRecordDateInput(raw);
+  if (!parsed.error) {
+    updateDateError(host, '');
+    return parsed;
+  }
+  const base = message(host, 'records.date.invalid');
+  const detail = `${base}：${raw.trim() || '（空）'}（${parsed.error}）`;
+  updateDateError(host, detail);
+  return { ...parsed, message: detail };
+}
+
+function parseCurrentDateIso(host) {
+  const input = host.$('records-form-date');
+  const parsed = parseRecordDateInput(input ? input.value : '');
+  return parsed.error ? '' : parsed.date;
+}
+
+/** b-1535 attempt-2：富文本 contenteditable 与普通 input/textarea 统一读写。 */
+function fieldValue(el) {
+  if (!el) return null;
+  if (el.classList && el.classList.contains('rich-content')) return el.innerHTML;
+  return el.value;
+}
+
+function setFieldValue(el, value) {
+  if (!el) return;
+  if (el.classList && el.classList.contains('rich-content')) {
+    el.innerHTML = storedRichToEditorHtml(value == null ? '' : value);
+    return;
+  }
+  el.value = value == null ? '' : String(value);
+}
+
+function isRichEditor(el) {
+  return Boolean(el && el.classList && el.classList.contains('rich-content'));
+}
+
+/** b-1535 attempt-2：给每个富文本正文挂工具栏（H/B/I/U/S/A/列表/引用/代码/表格/
+ *  链接/图片/分隔线/对齐/Ω/上标/下标）。工具栏按钮不占静态 DOM id，用 data-rich-* 标识。 */
+function mountRichEditors(host, root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  const richTable = '<table><thead><tr><th>列1</th><th>列2</th><th>列3</th></tr></thead>'
+    + '<tbody><tr><td><br></td><td><br></td><td><br></td></tr>'
+    + '<tr><td><br></td><td><br></td><td><br></td></tr></tbody></table>';
+  root.querySelectorAll('.rich-editor').forEach((shell) => {
+    const editor = shell.querySelector('.rich-content');
+    const toolbar = shell.querySelector('.rich-toolbar');
+    if (!editor || !toolbar) return;
+    editor.dataset.placeholder = label(host, 'rich.placeholder', '在这里输入正文…');
+    toolbar.setAttribute('aria-label', label(host, 'rich.toolbar', '格式工具栏'));
+    let savedRange = null;
+    const saveRange = () => {
+      if (typeof window === 'undefined' || !window.getSelection) return;
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount) return;
+      const range = sel.getRangeAt(0);
+      if (editor.contains(range.commonAncestorContainer)) savedRange = range.cloneRange();
+    };
+    const restoreRange = () => {
+      editor.focus();
+      if (!savedRange || typeof window === 'undefined' || !window.getSelection) return;
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(savedRange);
+    };
+    ['keyup', 'mouseup', 'input', 'focus'].forEach((type) => editor.addEventListener(type, saveRange));
+    const afterCommand = () => {
+      saveRange();
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const runCommand = (spec) => {
+      restoreRange();
+      const cmd = spec.cmd;
+      /* 行内格式用语义标签（<b>/<i>/<u>/<strike>）；对齐用 style 保留 text-align。 */
+      try {
+        document.execCommand('styleWithCSS', false, String(cmd).startsWith('justify'));
+      } catch (err) { /* ignore */ }
+      if (cmd === 'heading' || cmd === 'quote' || cmd === 'code') {
+        const target = { heading: 'h2', quote: 'blockquote', code: 'pre' }[cmd];
+        const current = String(document.queryCommandValue('formatBlock') || '')
+          .toLowerCase().replace(/[<>]/g, '');
+        document.execCommand('formatBlock', false, current === target ? 'p' : target);
+      } else if (cmd === 'table') {
+        document.execCommand('insertHTML', false, richTable);
+      } else if (cmd === 'hr') {
+        document.execCommand('insertHorizontalRule', false);
+      } else if (cmd === 'symbol') {
+        document.execCommand('insertText', false, 'Ω');
+      } else if (cmd === 'link') {
+        openPanel('link');
+        return;
+      } else if (cmd === 'image') {
+        openPanel('image');
+        return;
+      } else {
+        document.execCommand(cmd, false);
+      }
+      afterCommand();
+    };
+    RICH_TOOLS.forEach((spec) => {
+      const labelText = label(host, spec.code, spec.glyph || spec.code);
+      if (spec.color) {
+        const wrap = node('label', 'rich-btn rich-color-btn' + (spec.className ? ` ${spec.className}` : ''));
+        wrap.title = labelText;
+        wrap.appendChild(node('span', 'rich-color-glyph', spec.glyph));
+        const color = node('input');
+        color.type = 'color';
+        color.value = spec.color === 'foreColor' ? '#111111' : '#ffff00';
+        color.setAttribute('aria-label', labelText);
+        color.title = labelText;
+        color.dataset.richColor = spec.color;
+        color.addEventListener('input', () => {
+          restoreRange();
+          try { document.execCommand('styleWithCSS', false, true); } catch (err) { /* ignore */ }
+          document.execCommand(spec.color, false, color.value);
+          afterCommand();
+        });
+        wrap.appendChild(color);
+        toolbar.appendChild(wrap);
+        return;
+      }
+      const btn = node('button', 'rich-btn' + (spec.className ? ` ${spec.className}` : ''), spec.glyph || spec.code);
+      btn.type = 'button';
+      btn.dataset.richCmd = spec.cmd;
+      btn.title = labelText;
+      btn.setAttribute('aria-label', labelText);
+      btn.addEventListener('mousedown', (event) => event.preventDefault());
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        saveRange();
+        runCommand(spec);
+      });
+      toolbar.appendChild(btn);
+    });
+    /* 链接 / 图片：点按钮展开小块 URL 输入（不用阻塞式 window.prompt）。 */
+    const panel = node('div', 'rich-url-panel');
+    panel.hidden = true;
+    const urlInput = node('input', 'rich-url-input');
+    urlInput.type = 'text';
+    urlInput.placeholder = 'https://';
+    urlInput.setAttribute('aria-label', label(host, 'rich.link', '插入链接'));
+    const insertBtn = node('button', 'secondary mini-btn', label(host, 'rich.insert', '插入'));
+    insertBtn.type = 'button';
+    insertBtn.dataset.richUrlOk = '1';
+    const cancelBtn = node('button', 'secondary mini-btn', label(host, 'rich.cancel', '取消'));
+    cancelBtn.type = 'button';
+    panel.append(urlInput, insertBtn, cancelBtn);
+    shell.appendChild(panel);
+    let urlKind = '';
+    const openPanel = (kind) => {
+      urlKind = kind;
+      urlInput.value = '';
+      panel.hidden = false;
+      urlInput.focus();
+    };
+    const closePanel = () => {
+      urlKind = '';
+      panel.hidden = true;
+    };
+    const confirmUrl = () => {
+      const url = urlInput.value.trim();
+      if (!url) return;
+      let selectedText = '';
+      if (savedRange) selectedText = String(savedRange.toString() || '').trim();
+      const raw = urlKind === 'image'
+        ? `<img src="${url.replace(/"/g, '&quot;')}" alt="">`
+        : `<a href="${url.replace(/"/g, '&quot;')}">${escapeHtmlText(selectedText || url)}</a>`;
+      const safe = sanitizeRichHtml(raw);
+      closePanel();
+      if (!safe) return;
+      restoreRange();
+      document.execCommand('insertHTML', false, safe);
+      afterCommand();
+    };
+    insertBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      confirmUrl();
+    });
+    cancelBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      closePanel();
+      restoreRange();
+    });
+    urlInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        confirmUrl();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        closePanel();
+        restoreRange();
+      }
+    });
+  });
+}
+
+/** b-1535：记录显示名优先级 title → summary → date → record_id。 */
+export function recordDisplayName(item) {
+  const source = item || {};
+  return String(
+    source.title
+      || source.summary
+      || formatDateRangeList(source.date, source.date_end)
+      || source.record_id
+      || '',
+  );
+}
+
+function activeRecordTab(host) {
+  const shell = host && host.shell;
+  if (!shell || !Array.isArray(shell.tabs)) return null;
+  return shell.tabs.find((tab) => tab.id === shell.activeTabId) || null;
+}
+
+function isNewRecordTabKey(key) {
+  return key === 'record:new' || String(key || '').startsWith('record:new:');
+}
+
+function eventForcesNewTab(event) {
+  return Boolean(
+    event && (event.ctrlKey || event.metaKey || (event.button === 1 && event.type === 'auxclick')),
+  );
+}
+
+/** 打开（或切到）一条记录的标签页：默认 chooseTab 行为（已开切过去、未开替换当前活动标签）；
+ *  只有 Ctrl / Meta / 中键（opts.forceNew）才强制新开标签（b-1535 attempt-3）。 */
+function openRecordTab(host, recordId, options) {
+  const opts = options || {};
+  const item = (state.items || []).find((entry) => entry.record_id === recordId) || null;
+  const key = `record:${recordId}`;
+  const title = (item && recordDisplayName(item)) || recordId;
+  if (typeof host.activateView === 'function') {
+    host.activateView('records', {
+      forceNew: Boolean(opts.forceNew),
+      key,
+      title,
+    });
+  }
+}
+
+/** 新建记录标签：默认 chooseTab 行为（固定 key `record:new`：已开切过去，未开替换当前活动标签）；
+ *  Ctrl / 中键强制新开时用唯一 key `record:new:<seq>` 允许多个草稿标签（b-1535 attempt-3）。 */
+function openNewRecordTab(host, options) {
+  const opts = options || {};
+  const forceNew = Boolean(opts.forceNew);
+  let key = 'record:new';
+  if (forceNew) {
+    newRecordSeq += 1;
+    key = `record:new:${newRecordSeq}`;
+  }
+  const title = label(host, 'records.form.title');
+  if (typeof host.activateView === 'function') {
+    host.activateView('records', { forceNew, key, title });
+  } else {
+    openForm(host, null, null, null);
+  }
+}
+
+/** 保存后把当前记录标签切到新 record_id（key / title 同步）。 */
+function updateActiveRecordTab(host, oldKey, newKey, title) {
+  const tab = activeRecordTab(host);
+  if (tab && tab.view === 'records' && tab.key) {
+    tab.key = newKey;
+    if (title) tab.title = title;
+    if (oldKey && oldKey !== newKey) tabCache.delete(oldKey);
+  }
+  state.tabKey = newKey;
+  if (typeof host.refreshTabs === 'function') host.refreshTabs();
+}
+
+function snapshotFormState(host) {
+  if (!state.formOpen || !state.formReady) return null;
+  const scalars = {};
+  FORM_SCALAR_IDS.forEach((id) => {
+    const el = host.$(id);
+    if (el) scalars[id] = fieldValue(el);
+  });
+  const kindSelect = host.$('records-form-kind');
+  const expSelect = host.$('records-form-experiment');
+  const refs = {};
+  ['plates', 'reagents', 'entities', 'records'].forEach((field) => {
+    refs[field] = selectedRefValues(host, `records-form-ref-${field}`);
+  });
+  return {
+    editingId: state.editingId,
+    detail: state.formDetail || state.detail,
+    kind: kindSelect ? kindSelect.value : '',
+    experiment: expSelect ? expSelect.value : '',
+    scalars,
+    refs,
+    formPhotos: state.formPhotos,
+    formTables: state.formTables,
+    activeTable: state.activeTable,
+    grid: state.grid,
+    rnaGrid: state.rnaGrid,
+    qpcr: state.qpcr,
+    lc50: state.lc50,
+    editingRows: state.editingRows,
+    formVariables: state.formVariables,
+    formFormulas: state.formFormulas,
+    formRefSamples: state.formRefSamples,
+    gridExperiment: state.gridExperiment,
+    droppedFormulaCount: state.droppedFormulaCount,
+  };
+}
+
+function closeRecordPage(host) {
+  const tab = activeRecordTab(host);
+  if (tab && tab.view === 'records' && tab.key && typeof host.closeTab === 'function') {
+    /* 关闭记录标签：丢弃该标签草稿并先收起表单（closeTab 会切到相邻标签，
+       可能是非记录视图；表单 DOM 必须立即置 hidden）。 */
+    tabCache.delete(tab.key);
+    closeForm(host);
+    state.tabKey = '';
+    host.closeTab(tab.id);
+    return;
+  }
+  closeForm(host);
+}
+
+async function openRecordPage(host, recordId, snapshot) {
+  const pageToken = renderToken;
+  const box = host.$('records-form');
+  if (!box) return;
+  box.hidden = false;
+  box.innerHTML = '';
+  box.appendChild(node('p', 'hint', label(host, 'records.loading')));
+  try {
+    const body = await host.app.api(
+      host.app.withQuery('/api/record', {
+        path: host.app.state.project,
+        record_id: recordId,
+        preview: state.previewLimit,
+      }),
+    );
+    if (pageToken !== renderToken) return;
+    state.detail = body.data;
+    state.refMaps = await loadRefMaps(host);
+    if (pageToken !== renderToken) return;
+    const item = (body.data && body.data.record) || {};
+    updateActiveRecordTab(host, state.tabKey, `record:${recordId}`, recordDisplayName(item) || recordId);
+    await openForm(host, body.data, null, snapshot || null);
+  } catch (err) {
+    box.innerHTML = '';
+    box.appendChild(
+      node('p', 'hint', message(host, 'records.msg.load_failed', { message: err.message || '' })),
+    );
+  }
+}
+
+/** b-1535：记录标签页渲染入口（new/旧记录共用同一记录页结构）。 */
+async function renderRecordPage(host, tab) {
+  const key = (tab && tab.key) || '';
+  /* 同一记录标签切走别的视图再切回来：DOM 与未保存输入都还在，不重渲染。 */
+  if (state.formOpen && state.tabKey === key) return;
+  const prevKey = state.tabKey;
+  if (prevKey && prevKey !== key && state.formOpen) {
+    const snap = snapshotFormState(host);
+    if (snap) tabCache.set(prevKey, snap);
+  }
+  state.tabKey = key;
+  const cached = tabCache.get(key);
+  if (cached) {
+    /* 保留缓存条目直到恢复完成（中途切走时 overview 不会用空模板覆盖它）。 */
+    await renderRecordPageFromCache(host, tab, cached);
+    return;
+  }
+  if (isNewRecordTabKey(key)) {
+    await openForm(host, null, null, null);
+    return;
+  }
+  const recordId = key.slice('record:'.length);
+  await openRecordPage(host, recordId, null);
+}
+
+/** b-1535：切回记录标签时若内存里有未保存草稿就恢复（不丢输入）。 */
+async function renderRecordPageFromCache(host, tab, snapshot) {
+  const key = (tab && tab.key) || '';
+  state.tabKey = key;
+  const detail = snapshot && snapshot.detail ? snapshot.detail : null;
+  if (isNewRecordTabKey(key) || !snapshot || !snapshot.editingId) {
+    await openForm(host, null, null, snapshot);
+  } else {
+    await openForm(host, detail, null, snapshot);
+  }
 }
 
 function kindOptions(host, select, allowRna) {
@@ -1003,7 +1461,7 @@ function ensure(host) {
   if (!section || built) return section;
   section.setAttribute('aria-label', label(host, 'shell.view.records'));
   section.innerHTML = `
-    <div class="view-head">
+    <div class="view-head" data-tour="tour-records-overview">
       <h2 id="records-title"></h2>
       <p class="hint" id="records-hint"></p>
       <div class="row">
@@ -1076,10 +1534,12 @@ function ensure(host) {
   $('#records-filter-until').previousElementSibling.textContent = label(host, 'records.until');
   $('#records-filter-q').previousElementSibling.textContent = label(host, 'records.search');
   const hints = section.querySelectorAll('.field .hint');
-  hints[0].textContent = label(host, 'records.kind');
-  hints[1].textContent = label(host, 'records.since');
-  hints[2].textContent = label(host, 'records.until');
-  hints[3].textContent = label(host, 'records.search');
+  ['records.kind', 'records.since', 'records.until', 'records.search'].forEach((code, index) => {
+    if (!hints[index]) return;
+    const desc = fieldDescription(host, code);
+    hints[index].textContent = desc;
+    hints[index].hidden = !desc;
+  });
   $('#records-empty-text').textContent = label(host, 'records.empty');
   $('#records-empty-hint').textContent = message(host, 'records.empty.hint');
   $('#records-empty-create').textContent = label(host, 'records.action.create');
@@ -1091,10 +1551,28 @@ function ensure(host) {
 
 function bind(host) {
   const $ = (id) => host.$(String(id).replace(/^#/, ''));
-  $('#records-create').addEventListener('click', () => openForm(host));
-  $('#records-empty-create').addEventListener('click', () => openForm(host));
+  /* b-1535 attempt-3：新建记录默认走 chooseTab（未开替换当前标签，已开切过去）；
+     只有 Ctrl / Meta 点击才新开标签（record:new:<seq>）。 */
+  $('#records-create').addEventListener('click', (event) => {
+    openNewRecordTab(host, { forceNew: eventForcesNewTab(event) });
+  });
+  $('#records-empty-create').addEventListener('click', (event) => {
+    openNewRecordTab(host, { forceNew: eventForcesNewTab(event) });
+  });
   $('#records-import-instrument').addEventListener('click', () => openInstrumentImport(host));
   $('#records-reload').addEventListener('click', () => loadList(host));
+  const dateInput = $('#records-form-date');
+  if (dateInput) {
+    const checkDate = () => {
+      const parsed = validateDateField(host);
+      if (parsed.error) setFormStatus(host, parsed.message, true);
+      else if (host.$('records-form-status') && !host.$('records-form-status').hidden) {
+        setFormStatus(host, '', false);
+      }
+    };
+    dateInput.addEventListener('input', checkDate);
+    dateInput.addEventListener('change', checkDate);
+  }
   $('#records-filter-kind').addEventListener('change', (event) => {
     state.kind = event.target.value;
     loadList(host);
@@ -1115,9 +1593,16 @@ function bind(host) {
   const body = $('#records-body');
   const activateRow = (event) => {
     const row = event.target.closest('tr[data-record-id]');
-    if (row) openDetail(host, row.dataset.recordId);
+    /* b-1535 attempt-3：点概览行走默认 chooseTab（已开切过去、未开替换当前活动标签）；
+       Ctrl / Meta / 中键才新开标签。 */
+    if (row) openRecordTab(host, row.dataset.recordId, { forceNew: eventForcesNewTab(event) });
   };
   body.addEventListener('click', activateRow);
+  body.addEventListener('auxclick', (event) => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    activateRow(event);
+  });
   body.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
@@ -1137,9 +1622,12 @@ function bind(host) {
     }
   });
   $('#records-form').addEventListener('click', (event) => {
-    if (event.target.closest('#records-form-cancel')) closeForm(host);
+    if (event.target.closest('#records-form-cancel')) closeRecordPage(host);
     if (event.target.closest('#records-form-save')) saveForm(host);
     if (event.target.closest('#records-form-photo')) chooseRecordPhoto(host);
+    if (event.target.closest('#records-detail-export')) {
+      if (state.editingId) exportRecord(host, state.editingId);
+    }
   });
   bindPhotoDrop(host, $('#records-form'));
   /* b-1452：草稿写回接线 —— ui-inspector 前端收到 report 响应的 pending_apply 后
@@ -1227,7 +1715,7 @@ function renderList(host) {
     row.tabIndex = 0;
     row.dataset.recordId = item.record_id;
     const cells = [
-      item.date || '—',
+      formatDateRangeList(item.date, item.date_end) || '—',
       item.timepoint == null ? '—' : `D${item.timepoint}`,
       label(host, `records.kind.${item.kind}`, item.kind || '—'),
       item.operator || '—',
@@ -1254,9 +1742,12 @@ function closeDetail(host) {
 }
 
 function closeForm(host) {
+  renderToken += 1;
   const box = host.$('records-form');
   state.formOpen = false;
+  state.formReady = false;
   state.editingId = null;
+  state.formDetail = null;
   state.grid = null;
   state.formTables = [];
   state.activeTable = 0;
@@ -1604,7 +2095,7 @@ function renderDetail(host, maps) {
     'secondary mini-btn',
     label(host, 'records.action.export'),
   );
-  exportBtn.id = 'records-detail-export';
+  exportBtn.id = 'records-export-legacy';
   head.appendChild(exportBtn);
   const close = node('button', 'secondary mini-btn', label(host, 'records.action.close'));
   close.id = 'records-detail-close';
@@ -1614,7 +2105,7 @@ function renderDetail(host, maps) {
   const dl = node('dl', 'meta-list');
   addMeta(dl, label(host, 'records.experiment'), record.experiment);
   addMeta(dl, label(host, 'records.kind'), label(host, `records.kind.${record.kind}`, record.kind));
-  addMeta(dl, label(host, 'records.date'), record.date);
+  addMeta(dl, label(host, 'records.date'), formatDateRangeList(record.date, record.date_end));
   addMeta(
     dl,
     label(host, 'records.timepoint'),
@@ -1831,12 +2322,16 @@ function createGridState(value) {
   };
 }
 
-async function openForm(host, detail, preferredKind) {
+async function openForm(host, detail, preferredKind, snapshot) {
+  const token = ++renderToken;
   const box = host.$('records-form');
   if (!box) return;
   closeDetail(host);
   const editing = detail && detail.record ? detail : null;
+  /* closeDetail 已把 state.detail 清空；打开的表单详情单独留一份（草稿快照恢复用）。 */
+  state.formDetail = editing;
   state.formOpen = true;
+  state.formReady = false;
   state.editingId = editing ? editing.record.record_id : null;
   emitUiEvent('dialog.changed', { id: 'records-form', open: true });
   const headerLine = COLUMNS.map(([, code]) => label(host, code)).join('\t');
@@ -1844,8 +2339,9 @@ async function openForm(host, detail, preferredKind) {
   const selectedExp = editing ? editing.record.experiment || '' : host.app.state.exp || '';
   box.hidden = true;
   box.innerHTML = `
-    <h3 id="records-form-title"></h3>
+    <h3 id="records-form-heading"></h3>
     <p class="hint" id="records-form-hint"></p>
+    <div class="record-page-head" id="records-page-head">
     <div class="row">
       <div class="field">
         <label for="records-form-experiment"></label>
@@ -1854,13 +2350,14 @@ async function openForm(host, detail, preferredKind) {
       </div>
       <div class="field">
         <label for="records-form-kind"></label>
-        <select id="records-form-kind"></select>
+        <select id="records-form-kind" data-tour="tour-records-kind"></select>
         <p class="hint"></p>
       </div>
       <div class="field">
         <label for="records-form-date"></label>
-        <input id="records-form-date" type="date" />
+        <input id="records-form-date" type="text" autocomplete="off" spellcheck="false" data-tour="tour-records-date" />
         <p class="hint"></p>
+        <p class="field-error" id="records-form-date-error" role="alert" hidden></p>
       </div>
       <div class="field">
         <label for="records-form-timepoint"></label>
@@ -1872,22 +2369,38 @@ async function openForm(host, detail, preferredKind) {
         <input id="records-form-operator" type="text" />
         <p class="hint"></p>
       </div>
-      <div class="field">
-        <label for="records-form-purpose"></label>
-        <input id="records-form-purpose" type="text" />
-        <p class="hint"></p>
-      </div>
+    </div>
+    <div class="field">
+      <label for="records-form-title"></label>
+      <input id="records-form-title" type="text" data-tour="tour-records-title" />
+      <p class="hint"></p>
     </div>
     <div class="field">
       <label for="records-form-summary"></label>
-      <input id="records-form-summary" type="text" />
+      <input id="records-form-summary" type="text" data-tour="tour-records-summary" />
       <p class="hint"></p>
     </div>
-    <div class="field">
-      <label for="records-form-notes"></label>
-      <textarea id="records-form-notes" rows="2"></textarea>
-      <p class="hint"></p>
-    </div>
+    <section class="record-section" id="records-section-objective" data-tour="tour-records-objective">
+      <h4 id="records-section-objective-title"></h4>
+      <div class="field rich-field">
+        <label for="records-form-objective-text"></label>
+        <div class="rich-editor" data-rich-editor="records-form-objective-text" data-tour="tour-records-toolbar">
+          <div class="rich-toolbar" role="toolbar"></div>
+          <div id="records-form-objective-text" class="rich-content" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="true"></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+    </section>
+    <section class="record-section" id="records-section-materials" data-tour="tour-records-materials">
+      <h4 id="records-section-materials-title"></h4>
+      <div class="field rich-field">
+        <label for="records-form-materials-text"></label>
+        <div class="rich-editor" data-rich-editor="records-form-materials-text">
+          <div class="rich-toolbar" role="toolbar"></div>
+          <div id="records-form-materials-text" class="rich-content" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="true"></div>
+        </div>
+        <p class="hint"></p>
+      </div>
     <div class="row">
       <div class="field">
         <label for="records-form-method"></label>
@@ -1899,25 +2412,6 @@ async function openForm(host, detail, preferredKind) {
         <input id="records-form-instrument" type="text" />
         <p class="hint"></p>
       </div>
-    </div>
-    <div class="field" id="records-photo-field">
-      <label for="records-form-photo"></label>
-      <div class="row">
-        <button type="button" id="records-form-photo" class="secondary mini-btn"></button>
-        <span id="records-form-photo-list" class="hint"></span>
-      </div>
-      <div id="records-photo-drop" class="records-photo-drop" tabindex="0">
-        <span id="records-photo-drop-hint"></span>
-      </div>
-      <p class="hint" id="records-form-photo-hint"></p>
-      <details class="record-grid-advanced">
-        <summary id="records-form-photo-advanced"></summary>
-        <div class="field">
-          <label for="records-form-photo-path"></label>
-          <input id="records-form-photo-path" type="text" spellcheck="false" />
-          <p class="hint"></p>
-        </div>
-      </details>
     </div>
     <div class="row">
       <div class="field">
@@ -1976,6 +2470,36 @@ async function openForm(host, detail, preferredKind) {
         </div>
         <p class="hint"></p>
       </div>
+    </div>
+    </section>
+    <section class="record-section" id="records-section-results" data-tour="tour-records-results">
+      <h4 id="records-section-results-title"></h4>
+      <div class="field rich-field">
+        <label for="records-form-results-text"></label>
+        <div class="rich-editor" data-rich-editor="records-form-results-text">
+          <div class="rich-toolbar" role="toolbar"></div>
+          <div id="records-form-results-text" class="rich-content" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="true"></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+    <div class="field" id="records-photo-field" data-tour="tour-records-photo">
+      <label for="records-form-photo"></label>
+      <div class="row">
+        <button type="button" id="records-form-photo" class="secondary mini-btn"></button>
+        <span id="records-form-photo-list" class="hint"></span>
+      </div>
+      <div id="records-photo-drop" class="records-photo-drop" tabindex="0">
+        <span id="records-photo-drop-hint"></span>
+      </div>
+      <p class="hint" id="records-form-photo-hint"></p>
+      <details class="record-grid-advanced">
+        <summary id="records-form-photo-advanced"></summary>
+        <div class="field">
+          <label for="records-form-photo-path"></label>
+          <input id="records-form-photo-path" type="text" spellcheck="false" />
+          <p class="hint"></p>
+        </div>
+      </details>
     </div>
     <div class="field" id="records-grid-wrap">
       <label for="records-grid"></label>
@@ -2115,8 +2639,26 @@ async function openForm(host, detail, preferredKind) {
       </div>
       <button type="button" id="records-grid-import" class="secondary mini-btn"></button>
     </details>
-    <div class="row">
+    </section>
+    <section class="record-section" id="records-section-analysis" data-tour="tour-records-analysis">
+      <h4 id="records-section-analysis-title"></h4>
+      <div class="field rich-field">
+        <label for="records-form-analysis-text"></label>
+        <div class="rich-editor" data-rich-editor="records-form-analysis-text">
+          <div class="rich-toolbar" role="toolbar"></div>
+          <div id="records-form-analysis-text" class="rich-content" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="true"></div>
+        </div>
+        <p class="hint"></p>
+      </div>
+    <div class="field">
+      <label for="records-form-notes"></label>
+      <textarea id="records-form-notes" rows="2"></textarea>
+      <p class="hint"></p>
+    </div>
+    </section>
+    <div class="row record-page-actions">
       <button type="button" id="records-form-save"></button>
+      <button type="button" id="records-detail-export" class="secondary"></button>
       <button type="button" id="records-form-cancel" class="secondary"></button>
     </div>
     <div id="records-form-status" class="notice" role="status" hidden></div>`;
@@ -2127,8 +2669,12 @@ async function openForm(host, detail, preferredKind) {
     ['records-form-date', 'records.date'],
     ['records-form-timepoint', 'records.timepoint'],
     ['records-form-operator', 'records.operator'],
-    ['records-form-purpose', 'records.purpose'],
+    ['records-form-title', 'records.title'],
     ['records-form-summary', 'records.summary'],
+    ['records-form-objective-text', 'records.objective_text'],
+    ['records-form-materials-text', 'records.materials_text'],
+    ['records-form-results-text', 'records.results_text'],
+    ['records-form-analysis-text', 'records.analysis_text'],
     ['records-form-notes', 'records.notes'],
     ['records-form-method', 'records.method'],
     ['records-form-instrument', 'records.instrument'],
@@ -2145,11 +2691,26 @@ async function openForm(host, detail, preferredKind) {
     if (labelEl) labelEl.textContent = label(host, code);
     const hint = field ? field.querySelector('.hint') : control.parentElement.querySelector('.hint');
     if (hint) {
-      hint.textContent = code === 'records.rows'
-        ? label(host, 'records.rows.hint')
-        : label(host, code);
+      /* b-1535 attempt-3：下方说明是对输入内容的描述（labels definition/help），不重复标题；
+         没有描述就隐藏。 */
+      const hintCode = code === 'records.rows' ? 'records.rows.hint' : code;
+      const desc = fieldDescription(host, hintCode);
+      hint.textContent = desc;
+      hint.hidden = !desc;
     }
   });
+  /* b-1535：记录页四部分标题。 */
+  [
+    ['records-section-objective-title', 'records.section.objective'],
+    ['records-section-materials-title', 'records.section.materials'],
+    ['records-section-results-title', 'records.section.results'],
+    ['records-section-analysis-title', 'records.section.analysis'],
+  ].forEach(([id, code]) => {
+    const heading = $('#' + id);
+    if (heading) heading.textContent = label(host, code);
+  });
+  /* b-1535 attempt-2：给四个富文本正文挂工具栏。 */
+  mountRichEditors(host, box);
   setupRefControls(host);
   /* b-617：录入网格的可见文案。 */
   $('#records-grid').previousElementSibling.textContent = label(host, 'records.grid.title');
@@ -2210,7 +2771,9 @@ async function openForm(host, detail, preferredKind) {
   }
   const importAdvanced = $('#records-qpcr-import-advanced');
   if (importAdvanced) importAdvanced.textContent = label(host, 'path.advanced');
-  $('#records-form-cancel').textContent = label(host, 'records.action.cancel');
+  $('#records-form-cancel').textContent = label(host, 'records.action.close_tab');
+  const exportBtn = $('#records-detail-export');
+  if (exportBtn) exportBtn.textContent = label(host, 'records.action.export');
   $('#records-form-photo').textContent = label(host, 'records.action.photo');
   const photoPathField = $('#records-form-photo-path');
   if (photoPathField) {
@@ -2280,15 +2843,18 @@ async function openForm(host, detail, preferredKind) {
       table: Number(item.table) > 0 ? Number(item.table) : 1,
     }));
   await experimentOptions(host, $('#records-form-experiment'), selectedExp);
+  if (token !== renderToken) return;
   syncKindOptions(host, selectedExp, editing ? editing.record.kind || 'general' : preferredKind || 'general');
   /* b-643 / b-769：四个关联引用下拉的候选（板 / 记录只列该实验的）。 */
   const refOptions = await loadRefOptions(host, selectedExp);
+  if (token !== renderToken) return;
   ['plates', 'reagents', 'entities', 'records'].forEach((field) => {
     fillRefSelect(host, field, refOptions[field], []);
   });
   /* b-623：新建记录按所选实验的设计组带出列（组编号 + 组标签）。编辑旧记录
      保留它自己的列与数据，不按设计重排。 */
   const designInfo = await experimentInfo(host, state.gridExperiment);
+  if (token !== renderToken) return;
   if (!editing) {
     state.grid.value = gridFromGroups(designInfo.groups, {
       rows: designInfo.biological,
@@ -2342,16 +2908,23 @@ async function openForm(host, detail, preferredKind) {
   box.hidden = false;
   if (editing) {
     const record = editing.record;
-    $('#records-form-title').textContent = label(host, 'records.form.edit_title');
+    $('#records-form-heading').textContent = label(host, 'records.form.edit_title');
     $('#records-form-hint').textContent = message(host, 'records.form.revise_hint');
     $('#records-form-save').textContent = label(host, 'records.action.revise');
     $('#records-form-kind').value = record.kind || 'general';
-    $('#records-form-date').value = record.date || '';
+    $('#records-form-date').value = formatDateRangeDisplay(record.date, record.date_end);
+    updateDateError(host, '');
     $('#records-form-timepoint').value =
       record.timepoint == null ? '' : String(record.timepoint);
     $('#records-form-operator').value = record.operator || '';
-    $('#records-form-purpose').value = record.purpose || '';
+    $('#records-form-title').value = record.title || '';
     $('#records-form-summary').value = record.summary || '';
+    /* 实验目的只有一个富文本正文：旧记录只有 purpose 时用它回填（purpose 仍保留兼容）。 */
+    setFieldValue($('#records-form-objective-text'),
+      record.objective_text || record.purpose || '');
+    setFieldValue($('#records-form-materials-text'), record.materials_text || '');
+    setFieldValue($('#records-form-results-text'), record.results_text || '');
+    setFieldValue($('#records-form-analysis-text'), record.analysis_text || '');
     $('#records-form-notes').value = record.notes || '';
     $('#records-form-method').value = record.method || '';
     $('#records-form-instrument').value = record.instrument || '';
@@ -2373,7 +2946,7 @@ async function openForm(host, detail, preferredKind) {
       .join('\n');
     $('#records-form-rows').value = rowsText ? `${headerLine}\n${rowsText}` : `${headerLine}\n`;
   } else {
-    $('#records-form-title').textContent = label(host, 'records.form.title');
+    $('#records-form-heading').textContent = label(host, 'records.form.title');
     $('#records-form-hint').textContent = message(host, 'records.form.hint');
     $('#records-form-save').textContent = label(host, 'records.action.save');
     /* b-639：树子项带 preferredKind 时直接选中对应录入面板；选项里没有就回落通用。 */
@@ -2382,9 +2955,51 @@ async function openForm(host, detail, preferredKind) {
     kindSelect.value = [...kindSelect.options].some((option) => option.value === wanted)
       ? wanted
       : 'general';
-    $('#records-form-date').value = todayIso();
+    /* b-1535 attempt-3：日期表示真实实验日期，新建不默认今天。 */
+    $('#records-form-date').value = '';
+    updateDateError(host, '');
     $('#records-form-timepoint').value = '';
     $('#records-form-rows').value = headerLine + '\n';
+  }
+  /* b-1535：切回记录标签时恢复内存里的未保存草稿（标量 + 结构化状态一起）。 */
+  if (snapshot) {
+    Object.keys(snapshot.scalars || {}).forEach((id) => {
+      const el = $('#' + id);
+      if (el) setFieldValue(el, snapshot.scalars[id]);
+    });
+    const kindSnapshot = snapshot.kind || '';
+    const kindSelect = $('#records-form-kind');
+    if (kindSelect && kindSnapshot
+      && [...kindSelect.options].some((option) => option.value === kindSnapshot)) {
+      kindSelect.value = kindSnapshot;
+    }
+    const expSnapshot = snapshot.experiment || '';
+    const expSelect = $('#records-form-experiment');
+    if (expSelect && expSnapshot
+      && [...expSelect.options].some((option) => option.value === expSnapshot)) {
+      expSelect.value = expSnapshot;
+    }
+    ['plates', 'reagents', 'entities', 'records'].forEach((field) => {
+      fillRefSelect(host, field, refOptions[field], (snapshot.refs || {})[field] || []);
+    });
+    if (Array.isArray(snapshot.formPhotos)) state.formPhotos = snapshot.formPhotos;
+    if (Array.isArray(snapshot.formTables) && snapshot.formTables.length) {
+      state.formTables = snapshot.formTables;
+      state.activeTable = snapshot.activeTable || 0;
+      state.grid = (state.formTables[state.activeTable] && state.formTables[state.activeTable].grid)
+        || snapshot.grid || state.grid;
+    }
+    if (snapshot.rnaGrid) state.rnaGrid = snapshot.rnaGrid;
+    if (snapshot.qpcr) state.qpcr = snapshot.qpcr;
+    if (snapshot.lc50) state.lc50 = snapshot.lc50;
+    state.editingRows = snapshot.editingRows || null;
+    if (Array.isArray(snapshot.formVariables)) state.formVariables = snapshot.formVariables;
+    if (Array.isArray(snapshot.formFormulas)) state.formFormulas = snapshot.formFormulas;
+    if (Array.isArray(snapshot.formRefSamples)) state.formRefSamples = snapshot.formRefSamples;
+    if (snapshot.gridExperiment) state.gridExperiment = snapshot.gridExperiment;
+    state.droppedFormulaCount = snapshot.droppedFormulaCount || 0;
+    syncKindPanels(host);
+    if (state.grid && typeof syncTsvText === 'function') syncTsvText(host);
   }
   renderPhotoList(host);
   setupGrid(host);
@@ -2393,6 +3008,7 @@ async function openForm(host, detail, preferredKind) {
   setupLc50Panel(host);
   renderPreprocess(host);
   schedulePreprocess(host, true);
+  state.formReady = true;
 }
 
 function trimTrailing(values) {
@@ -2498,7 +3114,7 @@ async function addPhotoFromPath(host, filePath) {
       path: app.state.project,
       file: filePath,
       sample_id: 'record',
-      measured_date: host.$('records-form-date').value || undefined,
+      measured_date: parseCurrentDateIso(host) || undefined,
     }),
   );
   return addFormPhoto(host, (saved.data && saved.data.photo) || saved.data);
@@ -2517,7 +3133,7 @@ async function addPhotoBytes(host, file) {
       path: app.state.project,
       data_base64: data,
       sample_id: 'record',
-      measured_date: host.$('records-form-date').value || undefined,
+      measured_date: parseCurrentDateIso(host) || undefined,
     }),
   );
   return addFormPhoto(host, (saved.data && saved.data.photo) || saved.data);
@@ -3635,11 +4251,8 @@ function renderGrid(host) {
         td.tabIndex = -1;
         const disabled = disabledMap.get(statsCellKey(rowIndex, columnIndex, sub));
         if (disabled) {
-          /* 原始值保留、只做视觉标记（不删数据）；悬停看理由。 */
+          /* 原始值保留、只做视觉标记（不删数据）；悬停看理由。配色走 .record-grid-cell-disabled token。 */
           td.classList.add('record-grid-cell-disabled');
-          td.style.backgroundColor = '#fde2e2';
-          td.style.color = '#b91c1c';
-          td.style.textDecoration = 'line-through';
           td.title = disabled.reason
             ? message(host, 'records.grid.disabled_title_reason', { reason: disabled.reason })
             : label(host, 'records.grid.disabled_title');
@@ -3786,6 +4399,8 @@ function startGridEdit(host, cell, initial) {
   );
   if (!target) return;
   const current = initial !== undefined ? initial : cellAt(state.grid.value.rows[cell.row], cell.col, cell.sub);
+  /* b-1538：清空文本前冻结单元格宽度，编辑态与显示态列宽一致（长文本格也不回缩）。 */
+  target.style.width = `${target.getBoundingClientRect().width}px`;
   target.textContent = '';
   const input = node('input', 'record-grid-input');
   input.type = 'text';
@@ -3801,6 +4416,7 @@ function startGridEdit(host, cell, initial) {
     state.grid.editing = null;
     state.grid.value = setCellValue(state.grid.value, cell, text);
     target.textContent = text;
+    target.style.width = '';
     paintGridSelection(host);
     markGridDirty(host);
   });
@@ -4426,7 +5042,10 @@ function applyDraftPlan(host, plan) {
   }
   Object.keys(plan.scalars || {}).forEach((field) => {
     const input = host.$(`records-form-${field}`);
-    if (input) input.value = plan.scalars[field];
+    if (!input) return;
+    let value = plan.scalars[field];
+    if (field === 'date' && isIsoDate(value)) value = formatDateDisplay(value);
+    setFieldValue(input, value);
   });
   if (plan.tables) {
     plan.tables.forEach((item, index) => {
@@ -4551,9 +5170,14 @@ function resetFormAfterSave(host) {
   state.activeTable = 0;
   state.grid = state.formTables[0] ? state.formTables[0].grid : state.grid;
   closeRowPopover(host);
-  ['records-form-purpose', 'records-form-summary', 'records-form-notes'].forEach((id) => {
+  ['records-form-summary', 'records-form-notes'].forEach((id) => {
     const field = host.$(id);
     if (field) field.value = '';
+  });
+  ['records-form-objective-text', 'records-form-materials-text',
+    'records-form-results-text', 'records-form-analysis-text'].forEach((id) => {
+    const field = host.$(id);
+    if (field) field.innerHTML = '';
   });
   state.formPhotos = [];
   renderPhotoList(host);
@@ -4720,18 +5344,35 @@ async function saveForm(host) {
     /* 录入时选了板就记进 refs；用户在关联板下拉里的选择优先。 */
     platesValue.push(state.qpcr.plate);
   }
+  /* b-1535 attempt-3：日期文本先解析（单日任意非减号分隔 / 减号区间）；
+     任一段不合法就报错并阻止保存。 */
+  const dateParsed = validateDateField(host);
+  if (dateParsed.error) {
+    setFormStatus(host, dateParsed.message, true);
+    const dateField = host.$('records-form-date');
+    if (dateField && typeof dateField.focus === 'function') dateField.focus();
+    return;
+  }
   const payload = {
     path: app.state.project,
     experiment,
     kind: kindValue,
-    date: host.$('records-form-date').value,
+    date: dateParsed.date,
+    date_end: dateParsed.dateEnd || '',
     /* b-812：观察时点（整数天）；留空即不写该字段。 */
     timepoint: host.$('records-form-timepoint').value === ''
       ? null
       : Number(host.$('records-form-timepoint').value),
     operator: host.$('records-form-operator').value.trim(),
-    purpose: host.$('records-form-purpose').value.trim(),
+    /* b-1535 attempt-2：页头标题 + 四部分富文本正文（空值服务端不落键）；
+       实验目的只有一个富文本输入，purpose 纯文本由正文派生（列表 / 搜索兼容）。 */
+    title: host.$('records-form-title').value.trim(),
+    purpose: richTextPlain(readRichEditorValue(host.$('records-form-objective-text'))).trim(),
     summary: host.$('records-form-summary').value.trim(),
+    objective_text: readRichEditorValue(host.$('records-form-objective-text')),
+    materials_text: readRichEditorValue(host.$('records-form-materials-text')),
+    results_text: readRichEditorValue(host.$('records-form-results-text')),
+    analysis_text: readRichEditorValue(host.$('records-form-analysis-text')),
     notes: notesValue,
     method: host.$('records-form-method').value.trim(),
     instrument: host.$('records-form-instrument').value.trim(),
@@ -4791,10 +5432,34 @@ async function saveForm(host) {
       action: editingId ? 'revise' : 'add',
     });
     const savedId = result && result.data ? result.data.record_id : null;
-    if (editingId) closeForm(host);
-    else resetFormAfterSave(host);
     state.refMaps = null;
-    await loadList(host);
+    /* b-1535：保存后当前记录标签切到新 record_id 并刷新为已保存的记录页
+       （新建与修订同一页面；修订只增不改，旧版本保留）。 */
+    if (savedId) {
+      const tab = activeRecordTab(host);
+      const oldTabKey = state.tabKey;
+      const nextKey = `record:${savedId}`;
+      const displayName = recordDisplayName({
+        ...payload,
+        record_id: savedId,
+      }) || savedId;
+      if (tab && tab.view === 'records' && tab.key) {
+        tab.key = nextKey;
+        tab.title = displayName;
+        if (oldTabKey && oldTabKey !== nextKey) tabCache.delete(oldTabKey);
+        state.tabKey = nextKey;
+        if (typeof host.refreshTabs === 'function') host.refreshTabs();
+      } else {
+        state.tabKey = nextKey;
+      }
+      if (typeof host.refreshTree === 'function') {
+        try { await host.refreshTree(); } catch (err) { /* 树刷新失败不影响保存 */ }
+      }
+      await openRecordPage(host, savedId);
+    } else {
+      closeForm(host);
+      await loadList(host);
+    }
     /* b-1109：LC50 记录保存后立刻跑 probit（logBase / level 取自录入面板），
        结果开新标签页；分析失败不影响记录已落盘。 */
     let analysisData = null;
@@ -4816,20 +5481,12 @@ async function saveForm(host) {
     if (isLc50 && analysisData && analysisData.analysis_id) {
       openLc50Result(host, analysisData.analysis_id, savedId);
       app.showStatus(msg('acute.l722_0', { analysis_id: analysisData.analysis_id }), false);
+    } else if (analysisError) {
+      app.showStatus(msg('records.lc50.analysis_failed', { message: analysisError }), true);
     } else if (editingId) {
-      if (savedId) await openDetail(host, savedId);
-      if (analysisError) {
-        app.showStatus(msg('records.lc50.analysis_failed', { message: analysisError }), true);
-      } else {
-        app.showStatus(message(host, 'records.msg.revised'), false);
-      }
+      app.showStatus(message(host, 'records.msg.revised'), false);
     } else {
-      app.showStatus(
-        analysisError
-          ? msg('records.lc50.analysis_failed', { message: analysisError })
-          : message(host, 'records.msg.saved'),
-        false,
-      );
+      app.showStatus(message(host, 'records.msg.saved'), false);
     }
   } catch (err) {
     setFormStatus(
@@ -5373,27 +6030,43 @@ export function refreshRecordsList(host) {
   return loadList(host);
 }
 
-export function renderRecordsView(host, preferredKind) {
-  /* b-908：默认组列名的显示文本由调用方注入（record_grid 是纯函数模块）。 */
+export function renderRecordsView(host, target) {
+  /* b-1535：target 为标签页对象（view_records.onShow 传 tab）：key=record:* 渲染记录页，
+     key 为空渲染记录概览列表；兼容旧的字符串 preferredKind 直接开新建面板。 */
   setDefaultGroupColumnNames([
     opt('record_grid.group', '1'),
     opt('record_grid.group', '2'),
   ]);
+  renderToken += 1;
   ensure(host);
-  return loadList(host).then(() => {
-    /* b-639：从「实验记录」的子项进入（RNA 测量录入 / qPCR 结果录入）时，
-       加载列表后直接打开对应录入面板；普通入口保持列表。
-       b-1109：LC50 录入迁入记录表单的 kind=lc50 面板，lc50_entry 树子项已移除。 */
-    if (preferredKind) return openForm(host, null, preferredKind);
-    return undefined;
-  });
+  const section = host.$('view-records');
+  if (target && typeof target === 'object') {
+    const key = target.key || '';
+    if (key.startsWith('record:')) {
+      if (section) section.classList.add('records-record-mode');
+      return renderRecordPage(host, target);
+    }
+  }
+  if (state.tabKey && state.formOpen) {
+    const snap = snapshotFormState(host);
+    if (snap) tabCache.set(state.tabKey, snap);
+  }
+  state.tabKey = '';
+  if (section) section.classList.remove('records-record-mode');
+  closeForm(host);
+  if (typeof target === 'string' && target) {
+    return loadList(host).then(() => openForm(host, null, target));
+  }
+  return loadList(host);
 }
 
 /* b-1187：向宿主 UI 状态 hook 提供记录筛选 / 详情 / 表单草稿实际值。 */
 function recordDraftInput(id) {
   if (typeof document === 'undefined') return null;
   const el = document.getElementById(id);
-  return el ? el.value : null;
+  if (!el) return null;
+  if (isRichEditor(el)) return el.innerHTML;
+  return el.value;
 }
 
 /* b-1405（C3 092253）：当前记录/编辑中表单关联的照片 → 只读 {name, path, sha256} 列表。
@@ -5431,8 +6104,14 @@ export function buildRecordsUiState(state) {
       date: recordDraftInput('records-form-date'),
       timepoint: recordDraftInput('records-form-timepoint'),
       operator: recordDraftInput('records-form-operator'),
-      purpose: recordDraftInput('records-form-purpose'),
+      /* b-1535：标题与四部分自由文本。 */
+      title: recordDraftInput('records-form-title'),
       summary: recordDraftInput('records-form-summary'),
+      objective_text: recordDraftInput('records-form-objective-text'),
+      materials_text: recordDraftInput('records-form-materials-text'),
+      results_text: recordDraftInput('records-form-results-text'),
+      analysis_text: recordDraftInput('records-form-analysis-text'),
+      purpose: richTextPlain(recordDraftInput('records-form-objective-text') || ''),
       notes: recordDraftInput('records-form-notes'),
       method: recordDraftInput('records-form-method'),
       instrument: recordDraftInput('records-form-instrument'),
@@ -5509,8 +6188,13 @@ export const DRAFT_SCALAR_FIELDS = Object.freeze([
   'date',
   'timepoint',
   'operator',
+  'title',
   'purpose',
   'summary',
+  'objective_text',
+  'materials_text',
+  'results_text',
+  'analysis_text',
   'notes',
   'method',
   'instrument',
@@ -5555,11 +6239,16 @@ const DEFAULT_RNA_SERIES = Object.freeze([
   '浓度',
 ]);
 const SCALAR_LIMITS = {
-  date: 10,
+  date: 64,
   timepoint: 10,
   operator: 200,
+  title: 400,
   purpose: 1000,
   summary: 4000,
+  objective_text: 200000,
+  materials_text: 400000,
+  results_text: 400000,
+  analysis_text: 400000,
   notes: 8000,
   method: 200,
   instrument: 200,
@@ -5606,8 +6295,12 @@ function scalarText(value, field, labelName) {
   if (value.length > SCALAR_LIMITS[field]) {
     return { error: `${labelName}（${field}）超过长度上限 ${SCALAR_LIMITS[field]}` };
   }
-  if (field === 'date' && value !== '' && !DATE_RE.test(value)) {
-    return { error: 'date 需为 YYYY-MM-DD 或空串' };
+  if (field === 'date' && value !== '') {
+    const isoOk = DATE_RE.test(value);
+    const parsed = parseRecordDateInput(value);
+    if (!isoOk && parsed.error) {
+      return { error: 'date 需为空、YYYY-MM-DD，或可识别的日期文本（如 2026.1.1 / 2026.1.1-2026.2.2）' };
+    }
   }
   if (field === 'timepoint' && value !== '' && !DIGITS_RE.test(value)) {
     return { error: 'timepoint 需为空串或非负整数' };
