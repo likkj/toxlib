@@ -1,9 +1,10 @@
-/* notify-hub 插件前端入口（b-1261，1.1.0）。
+/* notify-hub 插件前端入口（b-1261 1.1.0；b-1512 通知中心改挂状态栏右下角）。
  *
  * 通过宿主 /plugin_api.mjs 公开接口接线（不直连 notify-hub 端口、不拼外部 URL）：
- *   - registerRightPanelTab：右栏「通知」页签（id 'notify-hub'，order 3）——只读展示
- *     最近 5 条本地历史与时间戳（加载中 / 暂无通知 / 读取失败三态）；激活且可见时
- *     5s 轮询，隐藏或切走页签不轮询并清理定时器；无发送表单 / 测试提醒入口；
+ *   - registerSlot：状态栏最右下角内置挂载点 statusbar.end（slot id 'notify-hub.statusbar'）——
+ *     铃铛按钮 + 右下角固定弹层（仿 Windows 通知中心，可滚动），按实验分组展示本地历史，
+ *     每组默认前 3 条 + 「+N 个通知」展开该组全部；支持刷新与全部清除（POST history/clear）；
+ *     弹层打开且页面可见时 5s 轮询，关闭 / 隐藏清理定时器；点击铃铛开合、点击外部或 Esc 关闭；
  *   - registerSettingsPanel：设置左栏「核心插件」→ 通知中心（notify-hub）设置面板（id 'notify-hub.settings'）——
  *     通知来源开关（旁边说明关闭方式）、router 语义开关、可折叠的事件自动通知与连接配置；
  *   - 全部请求走同源 /api/plugins/notify-hub/* 后端代理，只用 createElement /
@@ -12,18 +13,21 @@
 
 import {
   api,
-  getUiState,
-  registerRightPanelTab,
+  readOnlyState,
   registerSettingsPanel,
+  registerSlot,
   subscribeUiEvents,
 } from '/plugin_api.mjs';
 
 const PLUGIN_ID = 'notify-hub';
-const TAB_ID = 'notify-hub';
+const SLOT_ID = 'notify-hub.statusbar';
+const SLOT_HOST = 'statusbar.end';
 const SETTINGS_PANEL_ID = 'notify-hub.settings';
 const BASE = '/api/plugins/notify-hub';
 const POLL_MS = 5000;
-const HISTORY_LIMIT = 5;
+const HISTORY_LIMIT = 50;
+const GROUP_PREVIEW = 3;
+const UNGROUPED_KEY = '__ungrouped__';
 
 const TOPICS = [
   ['analysis.completed', '分析完成'],
@@ -49,12 +53,15 @@ const STATUS_LABELS = {
 };
 
 const ui = {
+  open: false,
   historyStatus: 'loading',
   historyError: '',
   messages: [],
   historySeq: 0,
   pollTimer: null,
-  tabAbort: null,
+  abort: null,
+  expandedGroups: new Set(),
+  clearing: false,
 };
 
 function escapeHtml(value) {
@@ -83,10 +90,9 @@ function formatTime(ts, fallback) {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
-function tabRoot() {
+function slotRoot() {
   if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
-  const scoped = document.querySelector('[data-right-view="notify-hub"] [data-notify-hub-root]');
-  return scoped || document.querySelector('[data-notify-hub-root]');
+  return document.querySelector('[data-notify-hub-root]');
 }
 
 function ensureStyle() {
@@ -99,33 +105,31 @@ function ensureStyle() {
   document.head.appendChild(link);
 }
 
-/* 设置面板与右栏页签共用插件样式：模块加载即注入（幂等），不依赖先访问右栏「通知」页签。 */
+/* 设置面板与状态栏通知中心共用插件样式：模块加载即注入（幂等）。 */
 ensureStyle();
 
-/* ---------------- 右栏「通知」页签：只读最近 5 条历史 ---------------- */
-function renderTab() {
-  return `<div class="notify-hub-panel" data-notify-hub-root>
-  <section class="notify-hub-card" aria-label="最近通知">
-    <div class="notify-hub-row notify-hub-row-between">
-      <h4 class="notify-hub-title">最近通知</h4>
-      <button type="button" class="notify-hub-btn" data-notify-hub-action="refresh">刷新</button>
+/* ---------------- 状态栏右下角通知中心：铃铛 + 固定弹层 ---------------- */
+function renderStatusbar() {
+  return `<div class="notify-hub-panel notify-hub-statusbar" data-notify-hub-root>
+  <button type="button" class="notify-hub-bell" data-notify-hub-action="toggle" aria-label="通知" title="通知" aria-expanded="false" aria-haspopup="dialog"><svg class="notify-hub-bell-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6v-5a7 7 0 0 0-5.5-6.84V3a1.5 1.5 0 0 0-3 0v1.16A7 7 0 0 0 5 11v5l-2 2v1h18v-1l-2-2Z"/></svg></button>
+  <section class="notify-hub-popover" data-notify-hub-popover role="dialog" aria-label="通知" hidden>
+    <div class="notify-hub-popover-head">
+      <h4 class="notify-hub-title">通知</h4>
+      <div class="notify-hub-popover-actions">
+        <button type="button" class="notify-hub-btn" data-notify-hub-action="refresh">刷新</button>
+        <button type="button" class="notify-hub-btn" data-notify-hub-action="clear">全部清除</button>
+      </div>
     </div>
-    <div class="notify-hub-meta" data-notify-hub-summary>最近 ${HISTORY_LIMIT} 条本地通知（含时间戳）</div>
-    <ul class="notify-hub-messages" data-notify-hub-list role="list" aria-live="polite"></ul>
+    <div class="notify-hub-meta" data-notify-hub-summary>最近 ${HISTORY_LIMIT} 条本地通知（按实验分组）</div>
+    <div class="notify-hub-list" data-notify-hub-list role="list" aria-live="polite"></div>
   </section>
-  <div class="notify-hub-meta" data-notify-hub-hint>通知来源与关闭方式：设置 → 左侧栏「核心插件」→ 通知中心（notify-hub）（来源开关旁可关闭）。</div>
 </div>`;
 }
 
 function isPanelActive() {
+  if (!ui.open) return false;
   if (typeof document !== 'undefined' && document.hidden) return false;
-  try {
-    const snapshot = getUiState();
-    const layout = (snapshot && snapshot.layout) || {};
-    return Boolean(layout.rightPanelOpen) && layout.rightPanelTab === TAB_ID;
-  } catch (_) {
-    return false;
-  }
+  return true;
 }
 
 function stopPolling() {
@@ -146,9 +150,37 @@ function startPolling() {
   }, POLL_MS);
 }
 
+function experimentLabel(expId) {
+  if (!expId) return '未分组';
+  try {
+    const snapshot = readOnlyState();
+    const exps = (snapshot && snapshot.exps) || [];
+    const hit = exps.find((item) => item && item.exp_id === expId);
+    if (hit && (hit.title || hit.exp_id)) return String(hit.title || hit.exp_id);
+  } catch (_) {
+    /* 只读快照不可用时回退 exp_id */
+  }
+  return String(expId);
+}
+
+function groupMessages(messages) {
+  const groups = [];
+  const index = new Map();
+  messages.forEach((msg) => {
+    const expId = msg && msg.exp_id ? String(msg.exp_id) : '';
+    const key = expId || UNGROUPED_KEY;
+    if (!index.has(key)) {
+      index.set(key, groups.length);
+      groups.push({ key, expId, items: [] });
+    }
+    groups[index.get(key)].items.push(msg);
+  });
+  return groups;
+}
+
 function renderMessage(doc, msg) {
-  const item = doc.createElement('li');
-  item.className = 'notify-hub-msg';
+  const item = doc.createElement('div');
+  item.className = 'notify-hub-msg notify-hub-msg-card';
   const head = doc.createElement('div');
   head.className = 'notify-hub-msg-head';
   const kindLabel = KIND_LABELS[msg.kind] || String(msg.kind || '通知');
@@ -160,22 +192,60 @@ function renderMessage(doc, msg) {
   meta.className = 'notify-hub-msg-time';
   const source = msg.source || msg.component || 'toxlib';
   const status = STATUS_LABELS[msg.status] || String(msg.status || '');
-  meta.textContent = `${source} · ${formatTime(msg.ts, msg.created_at)} · ${status}`;
+  meta.textContent = `${formatTime(msg.ts, msg.created_at)} · ${source} · ${status}`;
   item.appendChild(head);
   item.appendChild(body);
   item.appendChild(meta);
   return item;
 }
 
+function renderGroup(doc, group) {
+  const wrap = doc.createElement('div');
+  wrap.className = 'notify-hub-group';
+  wrap.setAttribute('data-notify-hub-group', group.key);
+  const head = doc.createElement('div');
+  head.className = 'notify-hub-group-head';
+  const title = doc.createElement('span');
+  title.className = 'notify-hub-group-title';
+  title.textContent = experimentLabel(group.expId);
+  const count = doc.createElement('span');
+  count.className = 'notify-hub-group-count';
+  count.textContent = `${group.items.length} 条`;
+  head.appendChild(title);
+  head.appendChild(count);
+  wrap.appendChild(head);
+  const expanded = ui.expandedGroups.has(group.key);
+  const visible = expanded ? group.items : group.items.slice(0, GROUP_PREVIEW);
+  visible.forEach((msg) => wrap.appendChild(renderMessage(doc, msg)));
+  if (group.items.length > GROUP_PREVIEW) {
+    const more = doc.createElement('button');
+    more.type = 'button';
+    more.className = 'notify-hub-btn notify-hub-more';
+    more.setAttribute('data-notify-hub-action', 'expand-group');
+    more.setAttribute('data-notify-hub-group', group.key);
+    more.textContent = expanded
+      ? '收起'
+      : `+${group.items.length - GROUP_PREVIEW} 个通知`;
+    wrap.appendChild(more);
+  }
+  return wrap;
+}
+
 function paintHistory() {
-  const root = tabRoot();
+  const root = slotRoot();
   if (!root) return;
   const list = root.querySelector('[data-notify-hub-list]');
   if (!list) return;
   const doc = list.ownerDocument || document;
   while (list.firstChild) list.removeChild(list.firstChild);
+  const summary = root.querySelector('[data-notify-hub-summary]');
+  if (summary) {
+    summary.textContent = ui.messages.length
+      ? `最近 ${ui.messages.length} 条本地通知（按实验分组）`
+      : `最近 ${HISTORY_LIMIT} 条本地通知（按实验分组）`;
+  }
   const appendState = (text, extraClass) => {
-    const item = doc.createElement('li');
+    const item = doc.createElement('div');
     item.className = `notify-hub-meta${extraClass ? ` ${extraClass}` : ''}`;
     item.textContent = text;
     list.appendChild(item);
@@ -192,9 +262,18 @@ function paintHistory() {
     appendState('暂无通知');
     return;
   }
-  ui.messages.forEach((msg) => {
-    list.appendChild(renderMessage(doc, msg));
+  groupMessages(ui.messages).forEach((group) => {
+    list.appendChild(renderGroup(doc, group));
   });
+}
+
+function syncPopover() {
+  const root = slotRoot();
+  if (!root) return;
+  const popover = root.querySelector('[data-notify-hub-popover]');
+  const bell = root.querySelector('[data-notify-hub-action="toggle"]');
+  if (popover) popover.hidden = !ui.open;
+  if (bell) bell.setAttribute('aria-expanded', ui.open ? 'true' : 'false');
 }
 
 async function refreshHistory(showLoading) {
@@ -221,25 +300,82 @@ async function refreshHistory(showLoading) {
   }
 }
 
-function bindTabControls() {
-  if (ui.tabAbort) ui.tabAbort.abort();
-  const controller = new AbortController();
-  ui.tabAbort = controller;
-  const root = tabRoot();
-  if (!root) return;
-  const refreshBtn = root.querySelector('[data-notify-hub-action="refresh"]');
-  if (refreshBtn) {
-    refreshBtn.addEventListener('click', () => refreshHistory(true), {
-      signal: controller.signal,
+async function clearHistory() {
+  if (ui.clearing) return;
+  ui.clearing = true;
+  try {
+    await api(`${BASE}/history/clear`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
     });
+    ui.expandedGroups.clear();
+    await refreshHistory(false);
+  } catch (error) {
+    ui.historyStatus = 'error';
+    ui.historyError = error && error.message ? error.message : String(error);
+    paintHistory();
+  } finally {
+    ui.clearing = false;
   }
 }
 
-function activateTab() {
-  ensureStyle();
-  bindTabControls();
+function openNoticePanel() {
+  ui.open = true;
+  syncPopover();
   refreshHistory(true);
   startPolling();
+}
+
+function closeNoticePanel() {
+  ui.open = false;
+  stopPolling();
+  syncPopover();
+}
+
+function toggleNoticePanel() {
+  if (ui.open) closeNoticePanel();
+  else openNoticePanel();
+}
+
+function bindStatusbarControls(el) {
+  ensureStyle();
+  if (ui.abort) ui.abort.abort();
+  const controller = new AbortController();
+  ui.abort = controller;
+  const opts = { signal: controller.signal };
+  const root = (el && typeof el.querySelector === 'function'
+    && el.querySelector('[data-notify-hub-root]')) || el || slotRoot();
+  if (!root) return;
+  root.addEventListener('click', (event) => {
+    const target = event.target && typeof event.target.closest === 'function'
+      ? event.target.closest('[data-notify-hub-action]')
+      : null;
+    if (!target) return;
+    const action = target.getAttribute('data-notify-hub-action');
+    if (action === 'toggle') toggleNoticePanel();
+    else if (action === 'refresh') refreshHistory(true);
+    else if (action === 'clear') clearHistory();
+    else if (action === 'expand-group') {
+      const key = target.getAttribute('data-notify-hub-group') || '';
+      if (ui.expandedGroups.has(key)) ui.expandedGroups.delete(key);
+      else ui.expandedGroups.add(key);
+      paintHistory();
+    }
+  }, opts);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('pointerdown', (event) => {
+      if (!ui.open) return;
+      if (root.contains(event.target)) return;
+      closeNoticePanel();
+    }, opts);
+    /* Esc 关闭弹层：捕获阶段监听，避免焦点所在元素的按键处理在冒泡阶段吞掉事件。 */
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && ui.open) closeNoticePanel();
+    }, { capture: true, signal: controller.signal });
+  }
+  syncPopover();
+  paintHistory();
 }
 
 /* ---------------- 设置左栏「核心插件」→ 通知中心（notify-hub）设置面板 ---------------- */
@@ -636,12 +772,11 @@ function bindSettingsPanel(el, ctx) {
 }
 
 /* ---------------- 注册（入口顶层，带插件来源上下文） ---------------- */
-registerRightPanelTab({
-  id: TAB_ID,
-  label: '通知',
-  order: 3,
-  render: renderTab,
-  onActivate: activateTab,
+registerSlot({
+  id: SLOT_ID,
+  host: SLOT_HOST,
+  render: renderStatusbar,
+  mounted: bindStatusbarControls,
 });
 
 registerSettingsPanel({
@@ -652,7 +787,7 @@ registerSettingsPanel({
   mounted: bindSettingsPanel,
 });
 
-/* 宿主 UI 事件：窗口 / 视图变化时若右栏已切走或关闭，立刻清理轮询定时器。 */
+/* 宿主 UI 事件：窗口 / 视图变化时若弹层已关闭或页面隐藏，立刻清理轮询定时器。 */
 subscribeUiEvents((event) => {
   if (!event || !event.kind) return;
   if (event.kind === 'window.changed' || event.kind === 'view.changed') {
@@ -670,4 +805,4 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
   });
 }
 
-export { PLUGIN_ID, TAB_ID, SETTINGS_PANEL_ID, POLL_MS, HISTORY_LIMIT, TOPICS };
+export { PLUGIN_ID, SLOT_ID, SETTINGS_PANEL_ID, POLL_MS, HISTORY_LIMIT, TOPICS };

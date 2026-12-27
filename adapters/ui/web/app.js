@@ -3,6 +3,7 @@
  * 本文件管板编辑器（b-377 内部原样），外壳与导航在 shell.js。 */
 'use strict';
 
+import { iconSvg, hasIcon } from './icons.mjs';
 import {
   parseWell,
   wellName,
@@ -69,6 +70,7 @@ export const state = {
   onRequestInitProject: null,
   onProblem: null,
   onProblemAction: null,
+  onReportProblem: null,
   onRequestView: null,
   onRequestSettings: null,
   onContextChanged: null,
@@ -221,7 +223,16 @@ export async function api(url, options) {
   if (writing) emitUiEvent('api.write', { url: urlText, method, phase: 'start' });
   let resp;
   try {
-    resp = await fetch(url, options);
+    try {
+      resp = await fetch(url, options);
+    } catch (cause) {
+      /* b-1516：fetch 拒绝（连不上本地服务 / 网络断开）统一标注 kind=network 供 classifyProblem 归类。 */
+      const err = new Error((cause && cause.message) || msg('shell.app.request_failed'));
+      err.kind = 'network';
+      err.name = (cause && cause.name) || 'TypeError';
+      err.cause = cause;
+      throw err;
+    }
   } finally {
     if (writing) emitUiEvent('api.write', { url: urlText, method, phase: 'end' });
   }
@@ -252,7 +263,12 @@ export async function api(url, options) {
     });
     return body;
   }
-  if (!resp.ok) throw new Error(msg('shell.app.network_error', { status: resp.status }));
+  if (!resp.ok) {
+    const err = new Error(msg('shell.app.network_error', { status: resp.status }));
+    err.kind = 'network';
+    err.status = resp.status;
+    throw err;
+  }
   return resp.text();
 }
 
@@ -298,10 +314,118 @@ function refreshProblemCount() {
   const badge = $('problems-count');
   if (badge) badge.textContent = String(count);
   const status = $('status-problems');
-  if (status) status.textContent = msg('shell.app.problem_count', { count });
+  if (status) {
+    status.textContent = msg('shell.app.problem_count', { count });
+    /* b-1512：状态栏极简——问题数为 0 时隐藏，>0 才显示。 */
+    status.hidden = count === 0;
+  }
 }
 
-/** 问题面板条目：错误码 + 中文说明 + 修复动作 + 可点动作。 */
+/* ---------------- b-1516：错误分类（底部问题面板按类别提示） ---------------- */
+const PROBLEM_BUG_CODES = new Set(['E_INTERNAL', 'E_NOTIFY_INTERNAL']);
+const PROBLEM_CONFIG_CODES = new Set([
+  'E_SHARED_LIBRARY_UNSET', 'E_PLUGIN', 'E_DIALOG_UNAVAILABLE',
+  'E_UPDATE_NOT_INSTALLED', 'E_UPDATE_STAGED', 'E_URL_NOT_ALLOWED',
+  'E_WINDOW_NOT_FOUND', 'E_CAPTURE_DENIED', 'E_BROWSER_UNAVAILABLE',
+  'E_OUTPUT_DIR_NOT_FOUND', 'E_ANALYSIS_UNAVAILABLE', 'E_EXTERNAL_SPAWN',
+  'E_TOOL_UNKNOWN', 'E_AGENT_CWD_UNRESOLVED', 'E_CLI_NOT_FOUND',
+  'E_HERMES_NOT_FOUND', 'E_NODE_NOT_FOUND', 'E_NVM_NOT_FOUND',
+  'E_NPM_NOT_FOUND', 'E_PROVIDER_DISABLED', 'E_PROXY_INVALID',
+]);
+const PROBLEM_INPUT_CODES = new Set([
+  'E_USAGE', 'E_CALC_INVALID', 'E_ALIAS_DUPLICATE', 'E_ALIAS_FORMAT',
+  'E_SEGMENT_COUNT', 'E_GROUP_OVERLAP', 'E_DUPLICATE', 'E_FORMULA',
+  'E_NO_DATA', 'E_IMPORT_PARSE', 'E_TYPE_UNKNOWN', 'E_UNSUPPORTED',
+  'E_FEEDBACK_EMPTY', 'E_FEEDBACK_IMAGE', 'E_KEYBINDING_CONFLICT',
+  'E_KEYBINDING_INVALID',
+]);
+const PROBLEM_DATA_CODES = new Set([
+  'E_IO', 'E_NOT_FOUND', 'E_FORBIDDEN', 'E_READ_ONLY', 'E_PROJECT_LOCKED',
+  'E_PROJECT_NOT_FOUND', 'E_PROJECT_EXISTS', 'E_COPY_CONFLICT', 'E_CONFLICT',
+  'E_SCHEMA_INVALID', 'E_SCHEMA_MAJOR', 'E_BOARD_INTEGRITY', 'E_STALE_REVISION',
+  'E_RUN_IMMUTABLE', 'E_ANALYSIS_STORAGE', 'E_ANALYSIS_FAILED',
+  'E_ANALYSIS_INTEGRITY',
+]);
+const PROBLEM_NETWORK_CODES = new Set([
+  'E_UPDATE_MANIFEST', 'E_UPDATE_DOWNLOAD', 'E_UPDATE_CHECKSUM', 'E_UPDATE_PROXY',
+  'E_HUB_UNREACHABLE', 'E_HUB_HTTP', 'E_HUB_BAD_JSON', 'E_HUB_SERVICE_MISMATCH',
+  'E_DOWNLOAD_FAILED', 'E_CONTEXT_FAILED', 'E_SEND_FAILED',
+]);
+
+/** 纯函数：把问题归类为 network / input / config / data / bug（未知 E_ 码归 bug）。 */
+export function classifyProblem(problem) {
+  const info = problem && typeof problem === 'object' ? problem : {};
+  const code = String(info.code || '');
+  const kind = String(info.kind || '');
+  const message = String(info.message || '');
+  const name = String(info.name || '');
+  if (kind === 'network') return 'network';
+  if (PROBLEM_BUG_CODES.has(code)) return 'bug';
+  if (code === 'E_IO' && /未预期错误/.test(message)) return 'bug';
+  if (code && (PROBLEM_CONFIG_CODES.has(code) || code.startsWith('E_THEME_'))) return 'config';
+  if (code && PROBLEM_INPUT_CODES.has(code)) return 'input';
+  if (code && (PROBLEM_DATA_CODES.has(code) || /^E_(EXP|PLATE|RUN|EXTERNAL)_/.test(code))) return 'data';
+  if (code && (PROBLEM_NETWORK_CODES.has(code) || /^E_(WS|DSH_WS)_/.test(code))) return 'network';
+  if (!code) {
+    if (name === 'TypeError' || name === 'ReferenceError' || name === 'RangeError' || name === 'SyntaxError') return 'bug';
+    if (/Failed to fetch|NetworkError|Load failed|ERR_|HTTP \d{3}/i.test(message)) return 'network';
+    return 'input';
+  }
+  return 'bug';
+}
+
+function settingsTabForProblem(code) {
+  const c = String(code || '');
+  if (c.startsWith('E_UPDATE_') || c === 'E_WINDOW_NOT_FOUND' || c === 'E_DIALOG_UNAVAILABLE') return 'about';
+  if (c === 'E_PLUGIN') return 'plugins';
+  if (c.startsWith('E_THEME_') || c === 'E_URL_NOT_ALLOWED' || c === 'E_CAPTURE_DENIED' || c === 'E_BROWSER_UNAVAILABLE') return 'general';
+  if (c === 'E_OUTPUT_DIR_NOT_FOUND' || c === 'E_SHARED_LIBRARY_UNSET') return 'storage';
+  if (c === 'E_PROXY_INVALID') return 'network';
+  if (c === 'E_CLI_NOT_FOUND' || c === 'E_HERMES_NOT_FOUND' || c === 'E_NODE_NOT_FOUND'
+    || c === 'E_NVM_NOT_FOUND' || c === 'E_NPM_NOT_FOUND' || c === 'E_ANALYSIS_UNAVAILABLE'
+    || c === 'E_EXTERNAL_SPAWN' || c === 'E_TOOL_UNKNOWN' || c === 'E_AGENT_CWD_UNRESOLVED') return 'dependencies';
+  return 'general';
+}
+
+function problemGuidance(problem, category) {
+  const action = String((problem && problem.action) || '');
+  const code = String((problem && problem.code) || '');
+  if (category === 'network') {
+    return {
+      hint: '连不上本地服务或网络：请确认 toxlib 服务仍在运行，检查 设置 → 网络 后重试。',
+      settingsTab: '',
+      report: false,
+    };
+  }
+  if (category === 'input') {
+    return {
+      hint: action ? `输入/参数有误，请检查当前视图对应字段：${action}` : '输入/参数有误，请检查当前视图对应字段。',
+      settingsTab: '',
+      report: false,
+    };
+  }
+  if (category === 'config') {
+    return {
+      hint: action ? `请打开对应设置检查：${action}` : '请打开对应设置检查对应配置。',
+      settingsTab: settingsTabForProblem(code),
+      report: false,
+    };
+  }
+  if (category === 'data') {
+    return {
+      hint: action ? `请检查项目/实验/板/文件位置或外部工具：${action}` : '请检查项目/实验/板/文件位置或外部工具。',
+      settingsTab: '',
+      report: false,
+    };
+  }
+  return {
+    hint: `这是程序内部错误${code ? `（${code}）` : ''}。点「报告问题」生成反馈，自动带上错误码、当前界面与版本。`,
+    settingsTab: '',
+    report: true,
+  };
+}
+
+/** 问题面板条目：错误码 + 中文说明 + 分类提示 + 修复动作 + 可点动作。 */
 export function pushProblem(problem) {
   const list = $('problems-list');
   if (!list) return;
@@ -312,11 +436,14 @@ export function pushProblem(problem) {
   const key = `${severity}|${code}|${message}`;
   if (problemKeys.has(key)) return;
   problemKeys.add(key);
+  const category = severity === 'error' ? classifyProblem(problem) : '';
+  const guidance = severity === 'error' ? problemGuidance(problem, category) : null;
 
   const items = ensureProblemGroup(severity);
   const item = document.createElement('li');
   item.className = 'problem-item';
   item.dataset.code = code;
+  if (category) item.dataset.category = category;
   const codeEl = document.createElement('span');
   codeEl.className = 'problem-code';
   codeEl.textContent = code || '—';
@@ -325,7 +452,14 @@ export function pushProblem(problem) {
   text.textContent = message;
   item.appendChild(codeEl);
   item.appendChild(text);
-  if (action) {
+  if (guidance) {
+    const hintEl = document.createElement('span');
+    hintEl.className = 'problem-hint';
+    hintEl.textContent = guidance.hint;
+    item.appendChild(hintEl);
+  }
+  const showFix = Boolean(action) && !(guidance && (guidance.settingsTab || guidance.report));
+  if (action && showFix) {
     const hint = document.createElement('span');
     hint.className = 'problem-action';
     hint.textContent = action;
@@ -339,6 +473,35 @@ export function pushProblem(problem) {
       if (state.onProblemAction) state.onProblemAction(code, action);
     });
     item.appendChild(button);
+  }
+  if (guidance && guidance.settingsTab) {
+    const settingsBtn = document.createElement('button');
+    settingsBtn.type = 'button';
+    settingsBtn.className = 'secondary mini-btn problem-settings';
+    settingsBtn.textContent = '前往设置';
+    settingsBtn.title = action || code;
+    settingsBtn.addEventListener('click', () => {
+      if (state.onRequestSettings) state.onRequestSettings(guidance.settingsTab);
+    });
+    item.appendChild(settingsBtn);
+  }
+  if (guidance && guidance.report) {
+    const reportBtn = document.createElement('button');
+    reportBtn.type = 'button';
+    reportBtn.className = 'secondary mini-btn problem-report';
+    reportBtn.textContent = '报告问题';
+    reportBtn.addEventListener('click', () => {
+      if (state.onReportProblem) {
+        state.onReportProblem({
+          code,
+          message,
+          action,
+          category,
+          kind: (problem && problem.kind) || '',
+        });
+      }
+    });
+    item.appendChild(reportBtn);
   }
   items.appendChild(item);
   const empty = $('problems-empty');
@@ -366,13 +529,15 @@ export function handleError(err) {
   const body = err && err.body ? err.body : null;
   const error = body && body.error ? body.error : null;
   const message = (error && error.message) || (err && err.message) || msg('shell.app.request_failed');
+  /* b-1516：顶部 #error-summary 不再承载错误（保留给只读锁横幅）；错误只进状态栏与底部问题面板。 */
   showStatus(message, true);
-  showErrorSummary(message);
-  fieldError(message);
   pushProblem({
     code: error ? error.code : '',
     message,
     action: error ? error.action : '',
+    hint: error ? error.hint : '',
+    kind: err && err.kind ? err.kind : '',
+    name: err && err.name ? err.name : '',
     severity: 'error',
   });
 }
@@ -1098,19 +1263,19 @@ function renderGroups() {
     meta.title = `${prefix}：${(group.prefix_segments || []).join(' · ')}`;
     const edit = document.createElement('button');
     edit.type = 'button';
-    edit.className = 'secondary icon-btn';
+    edit.className = 'secondary';
     edit.textContent = term('shell.board.group_edit');
     edit.setAttribute('aria-label', `${term('shell.board.group_edit_label')} ${group.name}`);
     edit.addEventListener('click', () => editGroup(group));
     const remove = document.createElement('button');
     remove.type = 'button';
-    remove.className = 'secondary icon-btn';
+    remove.className = 'secondary';
     remove.textContent = term('shell.board.group_delete');
     remove.setAttribute('aria-label', `${term('shell.board.group_delete_label')} ${group.name}`);
     remove.addEventListener('click', () => deleteGroup(group));
     const copy = document.createElement('button');
     copy.type = 'button';
-    copy.className = 'secondary icon-btn copy-group';
+    copy.className = 'secondary copy-group';
     copy.textContent = term('shell.board.group_copy');
     copy.dataset.groupId = group.id;
     copy.setAttribute(
@@ -4909,7 +5074,11 @@ function renderExportTree(box, members, onChange) {
       const open = expanded.has(record.id) || (forcing && hasMatch);
       record.childrenEl.hidden = !open;
       const twisty = record.wrap.querySelector('.export-tree-twisty');
-      if (twisty) twisty.textContent = open ? '▾' : '▸';
+      if (twisty) {
+        twisty.classList.add('tox-icon');
+        twisty.setAttribute('aria-hidden', 'true');
+        twisty.innerHTML = iconSvg(open ? 'chevron-down' : 'chevron-right', { size: 14 });
+      }
       record.wrap.hidden = forcing && !hasMatch;
     });
   };
@@ -6530,7 +6699,9 @@ function injectDialogClose(panel) {
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'dialog-close';
-  close.textContent = '×';
+  close.classList.add('tox-icon');
+  close.setAttribute('aria-hidden', 'true');
+  close.innerHTML = iconSvg('x', { size: 16 });
   close.setAttribute('aria-label', term('shell.dialog.close', '关闭'));
   close.title = term('shell.dialog.close', '关闭');
   close.addEventListener('click', () => requestDialogClose(panel));

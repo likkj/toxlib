@@ -941,11 +941,16 @@ class SessionRuntime:
         # b-1265：脱敏/清洗/seq/落盘/广播之后（锁外）才接入 notify.broker；
         # 事件本体与顺序已定，通知失败/缺失静默降级，不影响会话与 SSE。
         try:
+            linked_ctx = self.record.get("linkedContext")
+            exp_hint = ""
+            if isinstance(linked_ctx, dict):
+                exp_hint = str(linked_ctx.get("exp") or "")
             notify_hooks.on_event(
                 event,
                 session_id=self.id,
                 provider=str(event.get("provider") or self.record.get("provider") or ""),
                 session_title=str(self.record.get("title") or ""),
+                exp_id=exp_hint,
             )
         except Exception:  # noqa: BLE001 - 通知接入异常不得外泄
             pass

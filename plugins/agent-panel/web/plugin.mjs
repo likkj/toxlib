@@ -7,8 +7,9 @@
  *    实现在 ./tab.mjs（会话控制 / 模型-推理强度-权限 / events SSE 归一化事件渲染 /
  *    审批问答 interaction/reply / 每 tab 独立状态与单活动 SSE / 离开页签与窗口隐藏只 detach 后台保活）。
  * 2) registerSettingsPanel：设置 → 插件 →「Agent 面板设置」（id 'agent-panel.settings'，
- *    order 20）实现在 ./settings_panel.mjs（内部子页签 通用 / Claude / Codex / dsh / Hermes /
- *    安装与依赖；保存设置；来源候选；plan→确认框→start→进度/取消/错误指引）。
+ *    order 20）实现在 ./settings_panel.mjs（b-1516 起顶层页签 通用 / 提供商 / 安装与依赖，
+ *    「提供商」页内切换 Claude / Codex / dsh / Hermes；保存设置；来源候选；plan→确认框→start→进度/取消/错误指引）。
+ *    模块顶层与设置面板 render/mounted 首行 ensureStyle() 加载 web/style.css（b-1516）。
  *
  * 右栏 render(ctx) 不含 api，所以用导入的 api / getUiState 注入给 tab 模块。
  */
@@ -31,6 +32,7 @@ import {
 import {
   activateTab,
   configureTab,
+  ensureStyle,
   onDocumentVisibility,
   onHostUiEvent,
   onPageHide,
@@ -41,6 +43,9 @@ import {
   releaseSettingsUi,
   renderSettingsPanel,
 } from './settings_panel.mjs';
+
+/* b-1516：模块加载即注入插件 style.css（幂等）——设置页首次进入不必先激活右栏 Agent 页签。 */
+ensureStyle();
 
 /* b-1359：标签持久化走宿主 createPluginViewState（只能在入口顶层调用）。 */
 const viewState = createPluginViewState();

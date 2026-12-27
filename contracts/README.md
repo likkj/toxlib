@@ -19,6 +19,7 @@
 | `analysis.manifest.schema.json` | — | `analysis/<analysis_id>/manifest.json`：分析产物的方法 / 输入记录 / 产物 sha256（b-735；真源 `adapters/analysis/storage.py::write_analysis`） |
 | `trash.manifest.schema.json` | §9 | `trash/<trash_id>/trash.json`：一次实验删除的回收站清单（原路径 + trash 内路径都显式写出；b-799；真源 `adapters/storage/dir_manifest/trash.py`） |
 | `plugin.manifest.schema.json` | — | 插件包根目录 `plugin.json`（P6a；真源 `core/plugins/manifest.py`，不是数据文件契约） |
+| `theme.manifest.schema.json` | — | 风格包根目录 `theme.json`（b-1493；真源 `core/themes/manifest.py`，与插件分目录、独立命名空间，不是数据文件契约） |
 | `seven-column.header.txt` | §6 | 7 列 CSV 逐字表头（UTF-8 无 BOM，末尾一个 LF） |
 
 `schema_version` 不是三类文件同一个版本：`study.toxproj` / `run.manifest` 为 **`"1.0"`**；
@@ -43,7 +44,7 @@ python tests/contracts/check_schemas.py
 - 有 `jsonschema` → `Draft202012Validator` 逐份校验（并 `check_schema` 自检）；
   没有 → 退化为内置最小校验（required / type / enum / pattern / const / 范围），输出带
   `[minimal validator]` 标记。**不安装新依赖**。
-- 全部通过：`contracts OK (12 schemas, 10 examples)`，退出码 0；失败逐条打印路径与错误，退出码 1。
+- 全部通过：`contracts OK (13 schemas, 10 examples)`，退出码 0；失败逐条打印路径与错误，退出码 1。
   其中 `experiment.toxj.v1.example.json` 是旧 schema 1.0 样例（b-387 兼容读入回归）。
 
 ## 不变量（schema 无法表达，实现侧负责）
@@ -53,6 +54,10 @@ python tests/contracts/check_schemas.py
 - 7 列 CSV 是板对象的**单向投影**；`重复` = `replicate_index` 组内序号，不落盘（08 §4、09 §4.4）。
 
 ## 变更日志
+
+- 2026-12-26（b-1493）：新增 `theme.manifest.schema.json` —— 风格包（主题）`theme.json` 契约
+  （真源 `core/themes/manifest.py`；未知字段拒绝、`id` 与目录名一致、`entry` 为包内相对 `.css`、
+  `hostThemeApiVersion` MAJOR 兼容）；计数 12 → 13 schemas（示例仍 10）。
 
 - 2026-12-08（b-799）：新增 `trash.manifest.schema.json` + `examples/trash.manifest.example.json`
   ——实验删除的回收站清单（`kind: "trash_entry"`；原路径 `path` 与 trash 内路径 `trashed`

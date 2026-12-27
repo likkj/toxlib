@@ -41,7 +41,8 @@ export const TOURS = {
       {
         title: '认识工作台',
         body: [
-          'toxlib 是本地实验设计工作台：顶部是标题栏与六个菜单（文件 / 编辑 / 视图 / 实验 / 参考 / 帮助），中间「⌕ 搜索」或 Ctrl+F 打开命令面板，右上三个布局按钮分别切换资源管理器、底部面板与右侧栏。',
+          'toxlib 是本地实验设计工作台：顶部是标题栏与六个菜单（文件 / 编辑 / 视图 / 实验 / 参考 / 帮助）。',
+          '中间「搜索」或 Ctrl+F 打开命令面板；右上三个布局按钮分别切换资源管理器、底部面板与右侧栏。',
           '第一次使用请先看后面的「新手第一步：初始化项目」；指引不会切换或关闭你当前的项目与视图。',
         ],
         targets: ['tour-titlebar', 'tour-menubar', 'tour-palette-open', 'tour-layout-controls'],
@@ -77,8 +78,8 @@ export const TOURS = {
       {
         title: '右侧栏',
         body: [
-          '右侧栏默认收起，打开后页签有运行记录、素材、本页信息（名词索引 / 本页习惯 / 可用分析后端）；启用插件后还会出现通知、Agent 等页签。',
-          '打开方式：活动栏右侧栏图标、右上布局按钮，或「视图 → 右侧栏」；点标题栏右侧 ▸ 可收起。',
+          '右侧栏默认收起，打开后只有「本页信息」（名词索引 / 本页习惯 / 可用分析后端）与插件注册的「Agent」两个页签；运行记录已移到底部面板，通知在状态栏最右下角。',
+          '打开方式：活动栏右侧栏图标、右上布局按钮，或「视图 → 右侧栏」；点右栏页签右侧的收起图标可收起。',
         ],
         targets: ['tour-right-panel-tabs', 'tour-right-panel'],
         missingCallout: '右侧栏没有展开；点活动栏 ▥ 或布局按钮即可打开。',
@@ -90,7 +91,8 @@ export const TOURS = {
         title: '选中文字：名词索引搜索与引用到 Agent',
         body: [
           '在主区正文里用左键拖选文字（或双击选词），松手后出现浮动工具条；也可以右键选中文字打开选区菜单。',
-          '浮动工具条 / 右键菜单的两个消费动作：「在名词索引中搜索」把选中文字填入右栏「本页信息 → 名词索引」搜索框并过滤术语（本步已选中正文文字并回填示例）；「引用到Agent」把选中文字连同当前界面上下文引用到右栏 Agent 页签，是另一条消费路径。',
+          '浮动工具条 / 右键菜单有两个消费动作：「在名词索引中搜索」把选中文字填入右栏「本页信息 → 名词索引」搜索框并过滤术语（本步已选中正文文字并回填示例）。',
+          '「引用到Agent」把选中文字连同当前界面上下文引用到右栏 Agent 页签，是另一条消费路径。',
         ],
         targets: ['tour-editor-views'],
         reveal: 'right-panel',
@@ -101,7 +103,7 @@ export const TOURS = {
       {
         title: '底部面板',
         body: [
-          '底部面板默认收起，分「问题」与「输出」两页：接口错误与警告列在问题页，计算与操作结果写在输出页。',
+          '底部面板默认收起，分「问题」「输出」「运行记录」三页：接口错误与警告列在问题页，计算与操作结果写在输出页，运行记录按当前选中的实验过滤并随切实验刷新。',
           '按 Ctrl+`、点右上布局按钮或「视图 → 底部面板」展开 / 收起；出现错误时也会自动展开。',
         ],
         targets: ['tour-bottom-panel'],
@@ -111,7 +113,8 @@ export const TOURS = {
       {
         title: '状态栏',
         body: [
-          '底部状态栏从左到右：当前项目、面包屑、选区计数（已选 N 孔）、可写 / 只读、问题数、计算器版本、界面版本、保存状态与最近操作提示。',
+          '底部状态栏保持极简：当前项目、面包屑、选区计数、最近操作提示，以及最右下角的通知铃铛（点开按实验分组的通知中心，可滚动、可全部清除）。',
+          '只读标识与问题数只在只读 / 有问题时出现；计算器版本、界面版本与保存时间不再常驻状态栏（版本信息见「设置 → 关于」）。',
         ],
         targets: ['tour-status-bar'],
         missingCallout: '状态栏暂时不可见；请先放大窗口高度。',
@@ -121,7 +124,8 @@ export const TOURS = {
         body: [
           '有项目时从「文件 → 新建项目…」新建另一个项目；也可在命令面板搜索并执行 new-project，或在板编辑器空态点「初始化为项目」。',
           '「新建项目」对话框里：①「项目根」填一个要新建项目的目录（可点「浏览…」选目录；空目录或新建目录，不要选已有 study.toxproj 的目录）；②「项目编号（可选）」留空则按目录名生成；③点「初始化为项目」。',
-          '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目；受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
+          '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目。',
+          '受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
           '如果目录里已有 study.toxproj，会报 E_PROJECT_EXISTS——已有项目请改用「打开文件夹…」或欢迎页最近项目。',
         ],
         targets: ['tour-menu-file'],
@@ -134,7 +138,8 @@ export const TOURS = {
             body: [
               '有项目时从「文件 → 新建项目…」新建另一个项目；也可在命令面板搜索并执行 new-project，或在板编辑器空态点「初始化为项目」。',
               '「新建项目」对话框里：①「项目根」填一个要新建项目的目录（可点「浏览…」选目录；空目录或新建目录，不要选已有 study.toxproj 的目录）；②「项目编号（可选）」留空则按目录名生成；③点「初始化为项目」。',
-              '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目；受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
+              '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目。',
+          '受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
               '如果目录里已有 study.toxproj，会报 E_PROJECT_EXISTS——已有项目请改用「打开文件夹…」或欢迎页最近项目。',
             ],
             targets: ['tour-menu-file'],
@@ -145,7 +150,8 @@ export const TOURS = {
             body: [
               '欢迎页有两种入口：已有项目点「打开文件夹…」选含 study.toxproj 的目录（最近项目列表也能一键打开）；要从头新建点「新建项目…」。',
               '「新建项目」对话框里：①「项目根」填一个要新建项目的目录（可点「浏览…」选目录；空目录或新建目录，不要选已有 study.toxproj 的目录）；②「项目编号（可选）」留空则按目录名生成；③点「初始化为项目」。',
-              '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目；受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
+              '提交后服务端创建 study.toxproj、experiments/、library/、assets/、runs/、.toxlocal/ 并自动打开项目。',
+          '受试物与化合物先给占位值（W_PROJECT_PLACEHOLDER），建好后到「项目信息」补全。',
               '如果目录里已有 study.toxproj，会报 E_PROJECT_EXISTS——已有项目请改用「打开文件夹…」或最近项目。',
             ],
             targets: ['tour-welcome-open', 'tour-welcome-new'],
@@ -174,7 +180,7 @@ export const TOURS = {
       {
         title: '命令面板与帮助入口',
         body: [
-          '顶栏「⌕ 搜索」或 Ctrl+F 打开命令面板（焦点在资源管理器时 Ctrl+F 用于筛选项目树，在输入框 / 对话框内不劫持）：可搜功能、实验与板、运行记录，以及全部教程。',
+          '顶栏「搜索」或 Ctrl+F 打开命令面板（焦点在资源管理器时 Ctrl+F 用于筛选项目树，在输入框 / 对话框内不劫持）：可搜功能、实验与板、运行记录，以及全部教程。',
           '帮助菜单有「新手指引…」（随时重看本指引）与「新手教程…」（全部教程目录）；设置 → 关于可「重新查看教程」；右栏「本页信息」→「本页教程」看当前视图教程。',
         ],
         targets: ['tour-palette-open', 'tour-menu-help'],
@@ -212,7 +218,8 @@ export const TOURS = {
         title: '会话标签：新建与切换',
         body: [
           '输入框上方的标签条切换已打开的会话标签（输入框上方只剩标签行）；点「＋」新建空白会话标签（发送首条消息才启动），点「✎」新建对话，关闭标签只解绑不停止后台会话。',
-          '标签交互：右键弹出菜单（重命名标签… / 显示编号 #N / 左移 / 关闭标签；首标签左移置灰，仅 1 个标签时关闭置灰），双击标签标题内联改名，拖拽排序，中键关闭该标签；「显示编号」开启后在标题前显示 #1、#2…。',
+          '标签交互：右键弹出菜单（重命名标签… / 显示编号 #N / 左移 / 关闭标签；首标签左移置灰，仅 1 个标签时关闭置灰）。',
+          '双击标签标题内联改名，拖拽排序，中键关闭该标签；「显示编号」开启后在标题前显示 #1、#2…。',
           '点「☰」展开历史会话抽屉，可搜索、筛选并恢复旧会话；「↻」刷新当前状态。',
         ],
         targets: ['tour-agent-tabs', 'tour-agent-new-session', 'tour-agent-history', 'tour-agent-sessions'],
@@ -260,8 +267,10 @@ export const TOURS = {
         title: '输入框、底部工具行与发送快捷键',
         body: [
           '输入区是单个带边框容器：顶部附件 chips 行（横向滚动，无附件时整行隐藏；图片显示缩略图 + 文件名 + W×H + 移除 X，非图片显示名称 + 大小 + 移除 X）、中间 textarea、下方工具行。',
-          '输入框下方工具行从左到右：＋附件（pdf/txt/md/csv/xlsx/png/jpg/jpeg，单文件 ≤10MB、单条消息 ≤5 个）、上下文用量圆环、权限模式芯片、模型芯片；最右空闲显示发送箭头，运行中只显示停止方块。',
-          '在输入框 Ctrl+V 粘贴 png/jpg 图片会优先作为附件上传（忽略同时携带的文本，一次多张各成一 chip；纯文本保持默认粘贴），上传期间有中文提示并禁用发送；左键点击图片附件（输入框 chips 或消息气泡）打开预览弹窗（适应窗口 / 1:1、下载、Esc 或点遮罩关闭）。',
+          '输入框下方工具行从左到右：＋附件（pdf/txt/md/csv/xlsx/png/jpg/jpeg，单文件 ≤10MB、单条消息 ≤5 个）、上下文用量圆环、权限模式芯片、模型芯片。',
+          '最右空闲显示发送箭头，运行中只显示停止方块。',
+          '在输入框 Ctrl+V 粘贴 png/jpg 图片会优先作为附件上传（忽略同时携带的文本，一次多张各成一 chip；纯文本保持默认粘贴），上传期间有中文提示并禁用发送。',
+          '左键点击图片附件（输入框 chips 或消息气泡）打开预览弹窗（适应窗口 / 1:1、下载、Esc 或点遮罩关闭）。',
           '键盘：Enter 换行，Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导当前轮，Shift+Tab 切权限模式，Esc 中断 / 停止；输入为空时发送按钮禁用，新建或切换标签后会自动聚焦输入框。',
         ],
         targets: ['tour-agent-input'],
@@ -295,7 +304,8 @@ export const TOURS = {
         title: '界面上下文 linkedContext',
         body: [
           '「界面上下文」芯片位于 footer 最底部（输入框与底部工具行下方），实时显示当前标签页派生出的 linkedContext（设计 / 板 / 分析 / 记录等按视图白名单派生）。',
-          '每条消息按当前所在标签页实时带入界面上下文；点 × 可本会话暂停附带（可恢复）。在主区选中文字后点浮动工具条或右键菜单「引用到Agent」可冻结当前完整上下文并标「已引用」，切页或点取消引用回落实时。界面无法派生时芯片隐藏。',
+          '每条消息按当前所在标签页实时带入界面上下文；点 × 可本会话暂停附带（可恢复）。',
+          '在主区选中文字后点浮动工具条或右键菜单「引用到Agent」可冻结当前完整上下文并标「已引用」，切页或点取消引用回落实时。界面无法派生时芯片隐藏。',
         ],
         targets: ['tour-agent-linked-context', 'tour-agent-input'],
         rightTab: 'agent-panel',
@@ -337,7 +347,7 @@ export const TOURS = {
       {
         title: 'Agent 面板设置与子页签',
         body: [
-          '这里是「设置 → 插件 → 第三方插件 → Agent 面板」的 Agent 面板设置：子页签有 通用 / Claude / Codex / dsh / Hermes / 安装与依赖。',
+          '这里是「设置 → 插件 → 第三方插件 → Agent 面板」的 Agent 面板设置：顶层页签有 通用 / 提供商 / 安装与依赖；「提供商」页内可切换 Claude / Codex / dsh / Hermes。',
           '右上「新手引导」可随时重播本页引导；右栏 Agent 页签的「?」可重播右栏引导。',
         ],
         targets: ['tour-agent-settings-root', 'tour-agent-settings-tabs', 'tour-agent-settings-guide'],
@@ -348,7 +358,8 @@ export const TOURS = {
       {
         title: '通用：provider 与系统提示',
         body: [
-          '通用页设置默认 provider（打开右栏 Agent 时预选）、下载来源模式、代理 URL、允许管理员安装，以及全局系统提示 systemPrompt（对 Claude / Codex / dsh / Hermes 均生效）。',
+          '通用页设置默认 provider（打开右栏 Agent 时预选）、下载来源模式、代理 URL、允许管理员安装。',
+          '下方还有全局系统提示 systemPrompt（对 Claude / Codex / dsh / Hermes 均生效）。',
           '改完点「保存通用设置」；各子页签只保存本页字段。',
         ],
         targets: ['tour-agent-settings-general', 'tour-agent-settings-default-provider', 'tour-agent-settings-system-prompt', 'tour-agent-settings-save-general'],
@@ -359,7 +370,8 @@ export const TOURS = {
       {
         title: '共享环境变量与环境片段',
         body: [
-          '共享环境变量每行 KEY=VALUE，对所有 provider 生效；系统提示 systemPrompt 与 env 均拒绝敏感键（KEY / TOKEN / SECRET / AUTH 等）。',
+          '共享环境变量每行 KEY=VALUE，对所有 provider 生效。',
+          '系统提示 systemPrompt 与 env 均拒绝敏感键（KEY / TOKEN / SECRET / AUTH 等）。',
           '环境片段可保存复用，并按片段范围插入到共享变量或对应 provider 的环境变量文本框。',
         ],
         targets: ['tour-agent-settings-shared-env', 'tour-agent-settings-snippets'],
@@ -414,7 +426,8 @@ export const TOURS = {
       {
         title: '环境变量与保存 / 重探 / 重置',
         body: [
-          'provider 环境变量每行 KEY=VALUE，只允许对应前缀（Claude 为 ANTHROPIC_ / CLAUDE_）且拒绝敏感键名；本插件不自管 API key / 凭据。',
+          'provider 环境变量每行 KEY=VALUE，只允许对应前缀（Claude 为 ANTHROPIC_ / CLAUDE_）且拒绝敏感键名。',
+          '本插件不自管 API key / 凭据。',
           '改完点「保存 Claude 设置」；「重新探测」刷新 CLI 状态；要重置可改回字段或「全部清除」模型列表。',
         ],
         targets: ['tour-agent-claude-env', 'tour-agent-claude-save', 'tour-agent-settings-reprobe'],
@@ -436,7 +449,8 @@ export const TOURS = {
       {
         title: '安装与依赖子页签',
         body: [
-          '安装与依赖页只读检测 Node / npm / 四个 CLI（Claude / Codex / dsh / Hermes）与 CC Switch；「检查更新」「全部升级」先生成只读计划，核对确认框后再执行。',
+          '安装与依赖页只读检测 Node / npm / 四个 CLI（Claude / Codex / dsh / Hermes）与 CC Switch。',
+          '「检查更新」「全部升级」先生成只读计划，核对确认框后再执行。',
           '下载来源可手选并保留其余源做失败回退；本插件不自动安装，取消或过期不会执行任何命令。',
         ],
         targets: ['tour-agent-install-pane', 'tour-agent-settings-tab-install', 'tour-agent-install-check-updates', 'tour-agent-install-upgrade-all'],
@@ -447,7 +461,9 @@ export const TOURS = {
       {
         title: '复制提示词：交给你的 Agent 或自己配置',
         body: [
-          '在安装与依赖页点「复制提示词」打开弹窗：里面是一段给用户自己的 agent 的配置提示词，含 skill 位置（共享源与随包目录的 SKILL.md）、CLI 入口（toxlib.exe / shim，以及 toxlib --help、toxlib agent --help），并要求涉及安装、升级、改配置前先向我确认；toxlib 不自管凭据。',
+          '在安装与依赖页点「复制提示词」打开弹窗：里面是一段给用户自己的 agent 的配置提示词。',
+          '提示词含 skill 位置（共享源与随包目录的 SKILL.md）、CLI 入口（toxlib.exe / shim，以及 toxlib --help、toxlib agent --help）。',
+          '提示词还要求涉及安装、升级、改配置前先向我确认；toxlib 不自管凭据。',
           '可复制提示词让你的 agent 配置，也可自己逐项配置：在弹窗里点「复制提示词」后粘贴给你自己的 agent；Esc、点遮罩或「关闭」可关闭弹窗。',
         ],
         targets: ['tour-agent-install-copy-prompt', 'tour-agent-install-pane', 'tour-agent-settings-tab-install'],

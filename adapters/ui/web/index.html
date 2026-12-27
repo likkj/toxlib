@@ -23,7 +23,7 @@
       <nav class="menubar" aria-label="主菜单" data-tour="tour-menubar"><!-- b-1088：由 shell.js 按 workbench 注册表渲染 6 个顶部菜单与菜单项 --></nav>
     </div>
     <div class="titlebar-center">
-      <button type="button" id="palette-open" class="palette-open-btn" data-tour="tour-palette-open" aria-label="搜索功能、实验、运行与教程" title="搜索（Ctrl+F）">⌕ 搜索</button>
+      <button type="button" id="palette-open" class="palette-open-btn" data-tour="tour-palette-open" aria-label="搜索功能、实验、运行与教程" title="搜索（Ctrl+F）"><span class="tox-icon palette-open-icon" data-icon="search" data-icon-size="16" aria-hidden="true"></span><span class="palette-open-label">搜索</span></button>
     </div>
     <div class="titlebar-right">
       <span id="title-badge" class="badge" hidden="hidden">只读</span>
@@ -77,6 +77,8 @@
         <button type="button" id="explorer-open">打开文件夹…</button>
       </div>
     </aside>
+
+    <div class="explorer-resizer" role="separator" aria-orientation="vertical" aria-label="调整资源管理器宽度"></div>
 
     <main class="editor-area">
       <div id="error-summary" class="error-summary" role="alert" hidden="hidden"></div>
@@ -1192,6 +1194,7 @@
               <button type="button" class="settings-tab" data-settings-tab="plugins" role="tab" aria-selected="false">插件</button>
               <button type="button" class="settings-tab" data-settings-tab="about" role="tab" aria-selected="false">关于</button>
             </nav>
+            <div class="settings-nav-resizer" role="separator" aria-orientation="vertical" aria-label="调整设置导航宽度"></div>
             <div class="settings-main">
               <div id="settings-status" class="settings-status" role="status" aria-live="polite"></div>
               <div data-tour="tour-settings-body" id="settings-body" class="settings-body"></div>
@@ -1225,7 +1228,7 @@
             <div class="analysis-data-bar">
               <div id="analysis-table-switch" class="analysis-table-switch" role="radiogroup" aria-label="表型"></div>
               <div id="analysis-table-tabs" class="analysis-table-tabs"></div>
-              <button type="button" data-tour="tour-analysis-add-table" id="analysis-add-table" class="secondary">＋添加数据表</button>
+              <button type="button" data-tour="tour-analysis-add-table" id="analysis-add-table" class="secondary"><span class="tox-icon" data-icon="plus" data-icon-size="16" aria-hidden="true"></span><span>添加数据表</span></button>
             </div>
             <p id="analysis-unit-line" class="hint"></p>
             <div id="analysis-data-meta" class="analysis-data-meta"></div>
@@ -1293,19 +1296,36 @@
           <div class="panel-tabs" role="tablist" aria-label="面板">
             <button type="button" class="panel-tab active" data-panel-tab="problems" role="tab" aria-selected="true">问题 <span id="problems-count" class="count">0</span></button>
             <button type="button" class="panel-tab" data-panel-tab="output" role="tab" aria-selected="false">输出</button>
+            <button type="button" class="panel-tab" data-panel-tab="runs" role="tab" aria-selected="false">运行记录</button>
           </div>
-          <button type="button" id="panel-toggle" class="icon-btn" aria-label="展开底部面板" aria-expanded="false">▴</button>
+          <button type="button" id="panel-toggle" class="icon-btn" aria-label="展开底部面板" aria-expanded="false"><span class="tox-icon" data-icon="chevron-up" data-icon-size="16" aria-hidden="true"></span></button>
         </div>
         <div class="panel-body">
-          <ul id="problems-list" class="list" aria-live="polite"></ul>
-          <div id="problems-empty" class="empty-state">
-            <p>没有问题</p>
-            <p class="hint">接口错误与警告会列在这里</p>
+          <div class="panel-view" data-panel-view="problems">
+            <ul id="problems-list" class="list" aria-live="polite"></ul>
+            <div id="problems-empty" class="empty-state">
+              <p>没有问题</p>
+              <p class="hint">接口错误与警告会列在这里</p>
+            </div>
           </div>
-          <pre id="output-log" class="output" aria-live="polite"></pre>
-          <div id="output-empty" class="empty-state">
-            <p>还没有输出</p>
-            <p class="hint">计算与操作结果会写在这里</p>
+          <div class="panel-view" data-panel-view="output" hidden="hidden">
+            <pre id="output-log" class="output" aria-live="polite"></pre>
+            <div id="output-empty" class="empty-state">
+              <p>还没有输出</p>
+              <p class="hint">计算与操作结果会写在这里</p>
+            </div>
+          </div>
+          <div class="panel-view" data-panel-view="runs" hidden="hidden">
+            <p class="hint">按时间倒序；每条显示时间 / 状态 / 摘要 / 是否与当前设计一致，计算器版本在悬停提示里。</p>
+            <p id="right-runs-summary" class="hint"></p>
+            <ul id="right-runs-list" class="right-runs-list"></ul>
+            <div id="right-runs-empty" class="empty-state" hidden="hidden">
+              <p id="right-runs-empty-text">当前实验还没有运行记录</p>
+              <div id="right-runs-actions" class="row">
+                <button type="button" id="right-runs-reagent" data-context="calculator">计算试剂</button>
+                <button type="button" id="right-runs-run" class="secondary">运行</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -1316,33 +1336,12 @@
       <div id="right-panel-resizer" class="right-panel-resizer" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度"></div>
       <div class="right-panel-head">
         <div class="right-panel-tabs" role="tablist" aria-label="右侧栏内容" data-tour="tour-right-panel-tabs">
-          <button type="button" class="right-panel-tab" data-right-tab="runs" role="tab" aria-selected="false">运行记录</button>
-          <button type="button" class="right-panel-tab active" data-right-tab="assets" role="tab" aria-selected="true">素材</button>
-          <button type="button" class="right-panel-tab" data-right-tab="terms" role="tab" aria-selected="false">本页信息</button>
+          <button type="button" class="right-panel-tab active" data-right-tab="terms" role="tab" aria-selected="true">本页信息</button>
         </div>
-        <button type="button" id="right-panel-close" class="icon-btn" aria-label="收起右侧栏" title="收起右侧栏">▸</button>
+        <button type="button" id="right-panel-close" class="icon-btn" aria-label="收起右侧栏" title="收起右侧栏"><span class="tox-icon" data-icon="chevron-right" data-icon-size="16" aria-hidden="true"></span></button>
       </div>
       <div class="right-panel-body">
-        <section id="right-tab-runs" class="right-panel-view" data-right-view="runs" role="tabpanel" hidden="hidden">
-          <p class="hint">按时间倒序；每条显示时间 / 状态 / 摘要 / 是否与当前设计一致，计算器版本在悬停提示里。</p>
-          <p id="right-runs-summary" class="hint"></p>
-          <ul id="right-runs-list" class="right-runs-list"></ul>
-          <div id="right-runs-empty" class="empty-state" hidden="hidden">
-            <p id="right-runs-empty-text">当前实验还没有运行记录</p>
-            <div id="right-runs-actions" class="row">
-              <button type="button" id="right-runs-reagent" data-context="calculator">计算试剂</button>
-              <button type="button" id="right-runs-run" class="secondary">运行</button>
-            </div>
-          </div>
-        </section>
-        <section id="right-tab-assets" class="right-panel-view" data-right-view="assets" role="tabpanel">
-          <ul id="right-assets-list" class="right-assets-list"></ul>
-          <div id="right-assets-empty" class="empty-state" hidden="hidden">
-            <p>本项目还没有素材</p>
-            <p class="hint">界面暂不支持添加；可在项目文件里填写</p>
-          </div>
-        </section>
-        <section id="right-tab-terms" class="right-panel-view" data-right-view="terms" role="tabpanel" hidden="hidden">
+        <section id="right-tab-terms" class="right-panel-view" data-right-view="terms" role="tabpanel">
           <div id="right-terms-host" class="right-terms-host"></div>
           <div id="right-terms-empty" class="empty-state" hidden="hidden">
             <p>这个视图没有领域术语</p>
@@ -1366,12 +1365,12 @@
     <span id="status-crumbs" class="status-item status-crumbs"></span>
     <span id="status-selection" class="status-item status-center">已选 0 孔</span>
     <span class="status-right">
-      <span id="status-lock" class="status-item">可写</span>
-      <span id="status-problems" class="status-item">0 个问题</span>
-      <span id="status-calc" class="status-item">calc_version —</span>
-      <span id="status-version" class="status-item">界面版本 __TOXLIB_BUILD__</span>
-      <span id="status-download" class="status-item"></span>
-      <span id="status-saved" class="status-item">最后保存 —</span>
+      <span id="status-lock" class="status-item" hidden="hidden">可写</span>
+      <span id="status-problems" class="status-item" hidden="hidden">0 个问题</span>
+      <span id="status-calc" class="status-item" hidden="hidden">calc_version —</span>
+      <span id="status-version" class="status-item" hidden="hidden">界面版本 __TOXLIB_BUILD__</span>
+      <span id="status-download" class="status-item" hidden="hidden"></span>
+      <span id="status-saved" class="status-item" hidden="hidden">最后保存 —</span>
       <span id="status" class="status-item" role="status" aria-live="polite">就绪</span>
     </span>
   </footer>

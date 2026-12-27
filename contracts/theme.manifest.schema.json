@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tox-workspace.local/contracts/theme.manifest.schema.json",
+  "title": "theme manifest (theme.json)",
+  "description": "风格包根目录的 theme.json。产品侧真源是 core/themes/manifest.py 的 validate_manifest（未知字段一律拒绝，错误带字段路径）；本 schema 供 AI / 人写包时参考，draft 2020-12。entry 是包内相对 POSIX 路径，必须匹配 ^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\\.css$（仅 ASCII 安全字符，无空格 / 中文 / 反斜杠 / 盘符 / .. / 隐藏段），后缀必须是 .css；入口 CSS 必须定义全部 8 个宿主 CSS 变量（--fg / --muted / --line / --accent / --accent-strong / --danger / --focus / --bg），同时提供 light 与 dark 两套（:root 完整、:root[data-appearance=\"light\"] 自身完整覆盖、@media (prefers-color-scheme: dark) 只认根选择器且覆盖 8 变量、[data-appearance=\"dark\"] 覆盖 8 变量），禁止 @import / 外链 / 脚本 / expression() / javascript:。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifestVersion",
+    "id",
+    "name",
+    "version",
+    "hostThemeApiVersion",
+    "entry"
+  ],
+  "properties": {
+    "manifestVersion": { "const": 1 },
+    "id": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "description": "小写字母 / 数字 / _ / -，以字母或数字开头；必须与所在目录名一致。"
+    },
+    "name": { "type": "string", "minLength": 1 },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "description": "SemVer。"
+    },
+    "hostThemeApiVersion": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+      "description": "声明兼容的宿主主题接口版本；MAJOR 必须与宿主一致（沿用插件 host_api_version 的 MAJOR 兼容语义，宿主真源 core/version.py 的 HOST_API_VERSION）。"
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\\.css$",
+      "description": "包内相对 POSIX 路径（如 theme.css 或 styles/main.css）；仅 ASCII 字母 / 数字 / _ / - / . 与 / 分段，后缀必须是小写 .css；不得绝对路径、.. 、隐藏段、空格、中文 / 非 ASCII、反斜杠或盘符。"
+    },
+    "description": { "type": "string" },
+    "author": { "type": "string" },
+    "preview": {
+      "type": "string",
+      "minLength": 1,
+      "description": "可选预览图，包内相对 POSIX 路径，后缀 .png / .jpg / .jpeg / .webp。"
+    },
+    "tokens": {
+      "type": "object",
+      "description": "可选元数据（CSS 里的值为真源）：键为 -- 开头的 CSS 变量名，值为不含分号 / 大括号 / url() 的短字符串。",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120
+      }
+    }
+  }
+}

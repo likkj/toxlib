@@ -4,6 +4,7 @@
  * 注册表提供，settings.json 只存用户覆盖。 */
 
 import * as app from './app.js';
+import { iconSvg } from './icons.mjs';
 import * as commandRegistry from './command_registry.mjs';
 import { getView, hasView, registeredViews } from './view_registry.mjs';
 import * as pluginManager from './plugin_manager.mjs';
@@ -45,6 +46,7 @@ export const panel = {
   version: null,
   updateInfo: null,
   onSaved: null,
+  onUiStateSync: null,
   inited: false,
   pluginRestarting: false,
   pluginSettingsSelected: null,
@@ -359,7 +361,7 @@ export function render() {
 }
 
 function field(code, controlId, hintCode, control) {
-  const box = el('div', { className: 'field' });
+  const box = el('div', { className: 'field field-row' });
   box.appendChild(el('label', { textContent: term(code), htmlFor: controlId }));
   box.appendChild(control);
   box.appendChild(el('p', { className: 'hint', textContent: helpText(hintCode) }));
@@ -419,7 +421,7 @@ function pathRow(code, hintCode, key, section, withClear) {
     });
     row.appendChild(clear);
   }
-  const box = el('div', { className: 'field' });
+  const box = el('div', { className: 'field field-row' });
   box.appendChild(el('label', { textContent: term(code), htmlFor: input.id }));
   box.appendChild(row);
   box.appendChild(el('p', { className: 'hint', textContent: helpText(hintCode) }));
@@ -429,8 +431,13 @@ function pathRow(code, hintCode, key, section, withClear) {
   return box;
 }
 
+function settingsGroupTitle(text) {
+  return el('h3', { className: 'settings-group-title', textContent: text });
+}
+
 function renderGeneral(body) {
   const general = panel.draft.general;
+  body.appendChild(settingsGroupTitle('常规'));
   body.appendChild(
     field(
       'shell.settings.general.reopen',
@@ -510,7 +517,458 @@ function renderGeneral(body) {
       }),
     ),
   );
+  body.appendChild(settingsGroupTitle('主题与外观'));
+  renderThemeSettings().forEach((node) => body.appendChild(node));
+  body.appendChild(settingsGroupTitle('急性判据'));
   body.appendChild(renderAcuteSettings());
+}
+
+/* ---------------- b-1493：风格包与外观（设置 → 通用内；只用 data-* 不新增静态 id） ---------------- */
+const APPEARANCE_CODES = {
+  system: 'shell.settings.general.appearance_system',
+  light: 'shell.settings.general.appearance_light',
+  dark: 'shell.settings.general.appearance_dark',
+};
+
+function themeDocumentElement() {
+  if (typeof document === 'undefined') return null;
+  return document.documentElement || null;
+}
+
+function applyAppearanceToDocument(value) {
+  if (value !== 'system' && value !== 'light' && value !== 'dark') return;
+  const root = themeDocumentElement();
+  if (root && root.dataset) root.dataset.appearance = value;
+}
+
+/* b-1528：主题/外观切换已由 /api/themes/use 落盘，同步宿主内存态，避免 shell.js 的
+   300ms 防抖 ui-state 持久化拿旧 uiState.theme 覆盖服务端刚写入的值。 */
+function syncShellUiState(patch) {
+  if (!patch || typeof panel.onUiStateSync !== 'function') return;
+  panel.onUiStateSync(patch);
+}
+
+function themeStylesheetHref(themeId, url) {
+  /* b-1495：入口 URL 以服务端返回的 manifest.entry 为准（可含子目录）；缺失时回落 theme.css。 */
+  if (typeof url === 'string' && url.startsWith('/themes/')) return url;
+  return `/themes/${encodeURIComponent(themeId)}/theme.css`;
+}
+
+function mountThemeStylesheet(themeId, url) {
+  /* 插入新 <link data-theme-link> 并等 load / error；不改旧 link 与持久化。 */
+  return new Promise((resolve) => {
+    const root = themeDocumentElement();
+    if (!root || typeof document.createElement !== 'function' || !document.head) {
+      resolve(null);
+      return;
+    }
+    const next = document.createElement('link');
+    next.rel = 'stylesheet';
+    next.href = themeStylesheetHref(themeId, url);
+    next.dataset.themeLink = themeId;
+    let settled = false;
+    const done = (okay) => {
+      if (settled) return;
+      settled = true;
+      if (okay) {
+        resolve(next);
+      } else {
+        next.remove();
+        resolve(null);
+      }
+    };
+    next.addEventListener('load', () => done(true));
+    next.addEventListener('error', () => done(false));
+    document.head.appendChild(next);
+  });
+}
+
+async function saveThemeSelection(change) {
+  /* b-1495：先换样式表（load 成功）再持久化，失败时 ui-state 与旧 link 均保持不变。 */
+  const root = themeDocumentElement();
+  const previousTheme = root && root.dataset ? root.dataset.theme || '' : '';
+  const previousAppearance = root && root.dataset ? root.dataset.appearance || '' : '';
+  const oldLink = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+    ? document.querySelector('link[data-theme-link]')
+    : null;
+  let mounted = null;
+  if (change.theme) {
+    mounted = await mountThemeStylesheet(change.theme, change.url || '');
+    if (!mounted) {
+      status(app.msg('shell.theme.switch_failed'), true);
+      return null;
+    }
+    /* b-1528：新样式表就绪后、POST 前先同步宿主 uiState，避免在途的 300ms 防抖写盘把旧 theme 写回服务端。 */
+    syncShellUiState({ theme: change.theme });
+  }
+  if (change.appearance) syncShellUiState({ appearance: change.appearance });
+  try {
+    const payload = change.theme
+      ? { theme: change.theme, ...(change.appearance ? { appearance: change.appearance } : {}) }
+      : { appearance: change.appearance };
+    const body = await app.api('/api/themes/use', app.postOptions(payload));
+    const data = body.data || {};
+    if (change.theme) {
+      if (data.current && data.current !== change.theme) {
+        /* 服务端解析出不同主题（回退 / 规范化）：改挂服务端返回的入口。 */
+        mounted.remove();
+        mounted = await mountThemeStylesheet(data.current, data.url || '');
+        if (!mounted) {
+          status(app.msg('shell.theme.switch_failed'), true);
+          syncShellUiState({ theme: previousTheme });
+          return null;
+        }
+      }
+      if (oldLink && oldLink !== mounted) oldLink.remove();
+      const appliedTheme = data.current || change.theme;
+      if (root && root.dataset) root.dataset.theme = appliedTheme;
+      syncShellUiState({ theme: appliedTheme });
+    }
+    if (change.appearance) {
+      const appliedAppearance = data.appearance || change.appearance;
+      applyAppearanceToDocument(appliedAppearance);
+      syncShellUiState({ appearance: appliedAppearance });
+    }
+    status(app.msg('shell.theme.switched'));
+    return data;
+  } catch (err) {
+    if (mounted) mounted.remove();
+    if (change.theme && previousTheme) syncShellUiState({ theme: previousTheme });
+    if (change.appearance && previousAppearance) syncShellUiState({ appearance: previousAppearance });
+    status(app.msg('shell.theme.switch_failed'), true);
+    return null;
+  }
+}
+
+function fieldWithoutId(code, hintCode, control) {
+  const box = el('div', { className: 'field field-row' });
+  box.appendChild(el('label', { textContent: term(code) }));
+  box.appendChild(control);
+  box.appendChild(el('p', { className: 'hint', textContent: helpText(hintCode) }));
+  return box;
+}
+
+function renderThemeSettings() {
+  const themeSelect = el('select', { className: 'theme-select' });
+  themeSelect.setAttribute('data-theme-select', '');
+  const appearanceSelect = el('select', { className: 'appearance-select' });
+  appearanceSelect.setAttribute('data-appearance-select', '');
+  Object.keys(APPEARANCE_CODES).forEach((value) => {
+    appearanceSelect.appendChild(
+      el('option', { value, textContent: term(APPEARANCE_CODES[value], value) }),
+    );
+  });
+  const rootEl = themeDocumentElement();
+  const currentAppearance = (rootEl && rootEl.dataset && rootEl.dataset.appearance) || 'system';
+  appearanceSelect.value = currentAppearance in APPEARANCE_CODES ? currentAppearance : 'system';
+  appearanceSelect.addEventListener('change', async () => {
+    const previous = (themeDocumentElement() || {}).dataset?.appearance || 'system';
+    const data = await saveThemeSelection({ appearance: appearanceSelect.value });
+    if (!data) appearanceSelect.value = previous;
+  });
+
+  themeSelect.appendChild(
+    el('option', { value: '', textContent: term('shell.settings.general.theme_loading') }),
+  );
+  themeSelect.disabled = true;
+  let usable = [];
+  themeSelect.addEventListener('change', async () => {
+    const previous = (themeDocumentElement() || {}).dataset?.theme || '';
+    const item = usable.find((entry) => entry && entry.id === themeSelect.value);
+    const data = await saveThemeSelection({ theme: themeSelect.value, url: item ? item.url : '' });
+    if (!data) themeSelect.value = previous;
+  });
+
+  const failThemeList = () => {
+    themeSelect.innerHTML = '';
+    themeSelect.appendChild(
+      el('option', { value: '', textContent: term('shell.settings.general.theme_unavailable') }),
+    );
+    themeSelect.disabled = true;
+  };
+
+  /* 主题列表由 shell.js 启动时拉一次放进 app.state.themes（render 不触发请求）。 */
+  const data = app.state && app.state.themes ? app.state.themes : null;
+  const themes = data && Array.isArray(data.themes) ? data.themes : [];
+  usable = themes.filter((item) => item && item.valid);
+  if (!usable.length) {
+    failThemeList();
+  } else {
+    themeSelect.innerHTML = '';
+    usable.forEach((item) => {
+      themeSelect.appendChild(el('option', { value: item.id, textContent: item.name || item.id }));
+    });
+    themeSelect.value = data.current || data.requested || usable[0].id;
+    themeSelect.disabled = false;
+    if (data.appearance && data.appearance in APPEARANCE_CODES) {
+      appearanceSelect.value = data.appearance;
+      applyAppearanceToDocument(data.appearance);
+    }
+  }
+
+  return [
+    fieldWithoutId('shell.settings.general.theme', 'shell.settings.general.theme', themeSelect),
+    fieldWithoutId('shell.settings.general.appearance', 'shell.settings.general.appearance', appearanceSelect),
+    renderThemeManage(),
+  ];
+}
+
+/* ---------------- b-1522：主题管理区（列表 / 切换 / 导入 zip / 删除；class + data-* 无静态 id） ---------------- */
+const THEME_SOURCE_CODES = {
+  builtin: ['shell.settings.general.theme_source_builtin', '内建'],
+  preset: ['shell.settings.general.theme_source_preset', '预置'],
+  user: ['shell.settings.general.theme_source_user', '用户'],
+};
+
+function themeSourceBadge(source) {
+  const entry = THEME_SOURCE_CODES[source];
+  return entry ? term(entry[0], entry[1]) : String(source || '');
+}
+
+function clearChildren(node) {
+  while (node && node.children && node.children.length) node.removeChild(node.children[0]);
+}
+
+async function refreshThemeList() {
+  const body = await app.api('/api/themes');
+  const data = body.data || null;
+  app.state.themes = data;
+  return data;
+}
+
+function installThemeZip(file) {
+  return app.api('/api/themes/install', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip' },
+    body: file,
+  });
+}
+
+function uninstallTheme(themeId) {
+  return app.api('/api/themes/uninstall', app.postOptions({ theme: themeId }));
+}
+
+function confirmUninstallTheme(item) {
+  return new Promise((resolve, reject) => {
+    app.askConfirm(
+      app.msg('shell.theme.uninstall_confirm', { name: item.name || item.id }),
+      () => {
+        app.closeConfirm();
+        uninstallTheme(item.id).then(() => resolve(true), reject);
+      },
+      { onCancel: () => resolve(false), focusCancel: true },
+    );
+  });
+}
+
+async function syncCurrentTheme(data) {
+  /* 删除当前主题后服务端已把 ui-state 重置为默认主题：同步 DOM 的 <html data-theme> 与样式表 link。 */
+  const root = themeDocumentElement();
+  const serverCurrent = data && data.current ? data.current : '';
+  if (!root || !root.dataset || !serverCurrent) return;
+  if (root.dataset.theme === serverCurrent) return;
+  const item = (Array.isArray(data.themes) ? data.themes : []).find((entry) => entry && entry.id === serverCurrent);
+  const oldLink = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+    ? document.querySelector('link[data-theme-link]')
+    : null;
+  const mounted = await mountThemeStylesheet(serverCurrent, item ? item.url || '' : '');
+  if (!mounted) return;
+  if (oldLink && oldLink !== mounted) oldLink.remove();
+  root.dataset.theme = serverCurrent;
+  syncShellUiState({ theme: serverCurrent });
+  const themeSelect = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+    ? document.querySelector('select[data-theme-select]')
+    : null;
+  if (themeSelect) themeSelect.value = serverCurrent;
+}
+
+async function reloadThemesAndSync() {
+  const data = await refreshThemeList();
+  if (data) await syncCurrentTheme(data);
+  return data;
+}
+
+function buildThemeManage(data, handlers) {
+  const actions = handlers || {};
+  const wrap = el('div', { className: 'theme-manage' });
+  const toolbar = el('div', { className: 'theme-manage-toolbar' });
+  const importButton = el('button', {
+    type: 'button',
+    className: 'secondary',
+    textContent: term('shell.settings.general.theme_import', '导入'),
+  });
+  importButton.setAttribute('data-theme-action', 'import');
+  const fileInput = el('input', { type: 'file', accept: '.zip,application/zip', hidden: true });
+  fileInput.setAttribute('data-theme-file', '');
+  const list = el('div', { className: 'theme-manage-list' });
+  const statusNode = el('p', { className: 'theme-manage-status' });
+  statusNode.setAttribute('role', 'status');
+  statusNode.setAttribute('aria-live', 'polite');
+
+  let currentData = data && typeof data === 'object' ? data : { themes: [] };
+
+  const setStatus = (text, isError) => {
+    statusNode.textContent = text || '';
+    statusNode.classList.toggle('error', Boolean(isError));
+  };
+
+  const runUse = (item) => {
+    (async () => {
+      try {
+        const okay = await actions.use(item);
+        if (!okay) {
+          setStatus(app.msg('shell.theme.switch_failed'), true);
+          return;
+        }
+        setStatus(app.msg('shell.theme.switched'), false);
+        currentData = await actions.reload();
+        paint();
+      } catch (err) {
+        app.handleError(err);
+        setStatus((err && err.message) || app.msg('shell.theme.switch_failed'), true);
+      }
+    })();
+  };
+
+  const runInstall = (file) => {
+    (async () => {
+      try {
+        await actions.install(file);
+        setStatus(app.msg('shell.theme.installed', { name: (file && file.name) || '' }), false);
+        currentData = await actions.reload();
+        paint();
+      } catch (err) {
+        app.handleError(err);
+        setStatus((err && err.message) || app.msg('shell.theme.install_failed'), true);
+      }
+    })();
+  };
+
+  const runUninstall = (item) => {
+    (async () => {
+      try {
+        const removed = await actions.uninstall(item);
+        if (!removed) return;
+        setStatus(app.msg('shell.theme.uninstalled', { name: item.name || item.id }), false);
+        currentData = await actions.reload();
+        paint();
+      } catch (err) {
+        app.handleError(err);
+        setStatus((err && err.message) || app.msg('shell.theme.uninstall_failed'), true);
+      }
+    })();
+  };
+
+  const paint = () => {
+    clearChildren(list);
+    currentData = currentData && typeof currentData === 'object' ? currentData : { themes: [] };
+    const themes = Array.isArray(currentData.themes) ? currentData.themes : [];
+    const current = currentData.current || '';
+    if (!themes.length) {
+      list.appendChild(el('p', {
+        className: 'hint',
+        textContent: term('shell.settings.general.theme_unavailable', '主题不可用'),
+      }));
+      return;
+    }
+    themes.forEach((item) => {
+      if (!item || !item.id) return;
+      const source = item.source || 'user';
+      const node = el('div', { className: 'theme-item' });
+      node.setAttribute('data-theme-id', item.id);
+      node.setAttribute('data-theme-source', source);
+      if (item.id === current) node.setAttribute('data-theme-current', 'true');
+      if (!item.valid) node.setAttribute('data-theme-invalid', 'true');
+
+      const main = el('div', { className: 'theme-item-main' });
+      const title = el('div', { className: 'theme-item-title' });
+      title.appendChild(el('span', { className: 'theme-item-name', textContent: item.name || item.id }));
+      const badge = el('span', { className: 'theme-item-source', textContent: themeSourceBadge(source) });
+      badge.setAttribute('data-theme-source-badge', source);
+      title.appendChild(badge);
+      if (item.id === current) {
+        title.appendChild(el('span', {
+          className: 'theme-item-current',
+          textContent: term('shell.settings.general.theme_current', '当前'),
+        }));
+      }
+      main.appendChild(title);
+      const metaParts = [item.id];
+      if (item.version) metaParts.push(item.version);
+      main.appendChild(el('div', { className: 'theme-item-meta', textContent: metaParts.join(' · ') }));
+      if (!item.valid) {
+        main.appendChild(el('div', {
+          className: 'theme-item-error',
+          textContent: String(item.manifest_error || term('shell.settings.general.theme_invalid', '无效主题')),
+        }));
+      }
+      node.appendChild(main);
+
+      const rowActions = el('div', { className: 'theme-item-actions' });
+      const useButton = el('button', {
+        type: 'button',
+        className: 'secondary',
+        textContent: term('shell.settings.general.theme_use', '使用'),
+      });
+      useButton.setAttribute('data-theme-action', 'use');
+      useButton.disabled = !item.valid || item.id === current;
+      useButton.addEventListener('click', () => runUse(item));
+      rowActions.appendChild(useButton);
+      if (source === 'preset' || source === 'user') {
+        const removeButton = el('button', {
+          type: 'button',
+          className: 'danger',
+          textContent: term('shell.settings.general.theme_delete', '删除'),
+        });
+        removeButton.setAttribute('data-theme-action', 'uninstall');
+        removeButton.addEventListener('click', () => runUninstall(item));
+        rowActions.appendChild(removeButton);
+      }
+      node.appendChild(rowActions);
+      list.appendChild(node);
+    });
+  };
+
+  importButton.addEventListener('click', () => {
+    if (typeof fileInput.click === 'function') fileInput.click();
+  });
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    const task = runInstall(file);
+    fileInput.value = '';
+    return task;
+  });
+
+  toolbar.appendChild(importButton);
+  toolbar.appendChild(fileInput);
+  wrap.appendChild(toolbar);
+  wrap.appendChild(list);
+  wrap.appendChild(statusNode);
+  paint();
+  return wrap;
+}
+
+function renderThemeManage() {
+  const box = el('div', { className: 'field' });
+  box.appendChild(el('label', { textContent: term('shell.settings.general.theme_manage', '主题管理') }));
+  box.appendChild(el('p', { className: 'hint', textContent: helpText('shell.settings.general.theme_manage') }));
+  const data = app.state && app.state.themes ? app.state.themes : null;
+  box.appendChild(buildThemeManage(data, {
+    use: async (item) => {
+      const result = await saveThemeSelection({ theme: item.id, url: item.url || '' });
+      if (!result) return false;
+      const themeSelect = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+        ? document.querySelector('select[data-theme-select]')
+        : null;
+      if (themeSelect) themeSelect.value = item.id;
+      return true;
+    },
+    install: (file) => installThemeZip(file),
+    uninstall: (item) => confirmUninstallTheme(item),
+    reload: () => reloadThemesAndSync(),
+  }));
+  return box;
 }
 
 const ACUTE_RULES = [
@@ -1926,8 +2384,10 @@ function renderUpdate(body) {
     type: 'button',
     className: 'about-star-dismiss',
     id: 'about-star-dismiss',
-    textContent: '×',
   });
+  starDismiss.classList.add('tox-icon');
+  starDismiss.setAttribute('aria-hidden', 'true');
+  starDismiss.innerHTML = iconSvg('x', { size: 16 });
   starDismiss.setAttribute('aria-label', app.msg('shell.settings.about.star_dismiss'));
   starDismiss.title = app.msg('shell.settings.about.star_dismiss');
   starAction.addEventListener('click', () => openExternal(UPDATE_REPO_URL));
@@ -3046,6 +3506,7 @@ function init() {
 
 export function initSettings(options) {
   panel.onSaved = options && options.onSaved;
+  panel.onUiStateSync = options && options.onUiStateSync;
   init();
 }
 
@@ -3053,4 +3514,16 @@ export const DEFAULTS_FOR_TESTS = {
   get RESERVED() {
     return panel.reserved;
   },
+};
+
+export const THEME_FOR_TESTS = {
+  saveThemeSelection,
+  mountThemeStylesheet,
+  themeStylesheetHref,
+  buildThemeManage,
+  refreshThemeList,
+  installThemeZip,
+  uninstallTheme,
+  reloadThemesAndSync,
+  syncCurrentTheme,
 };

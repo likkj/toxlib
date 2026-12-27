@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 1,
+  "id": "classic",
+  "name": "Classic 经典",
+  "version": "1.0.0",
+  "hostThemeApiVersion": "1.0.0",
+  "entry": "theme.css",
+  "description": "toxlib 现行经典观感：#f6f8fa 背景、#2f6fb0 主色、6px 圆角；同时提供暗色变体与回退兜底；图标由宿主统一提供（lucide）。",
+  "author": "toxlib",
+  "tokens": {
+    "--bg": "#f6f8fa",
+    "--fg": "#1f2328",
+    "--muted": "#5c6570",
+    "--line": "#d0d7de",
+    "--accent": "#2f6fb0",
+    "--accent-strong": "#1d4f80",
+    "--danger": "#b3261e",
+    "--focus": "#0b63c5"
+  }
+}

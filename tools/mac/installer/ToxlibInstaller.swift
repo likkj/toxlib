@@ -28,12 +28,15 @@
 import CryptoKit
 import Darwin
 import Foundation
+#if canImport(AppKit)
+import AppKit
+#endif
 
 // 安装器自身的版本（只用于 `--version` / `--help` / doctor 的打印，没有任何比较逻辑）。
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.7.3"
+let kInstallerVersion = "1.8.0"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -48,6 +51,21 @@ let kLegacyDataDir = "~/.toxlocal"
 // 项目级 .claude/skills/toxlib 只是软链指向它，所以仓库换版本时再刷新这一份即可。
 let kDefaultSkillSourceDir = "~/.toxlib/skill-source/toxlib"
 let kDefaultScanRoot = "~"
+
+// b-1485：启动位置守卫 / 卸载清理 / 运行中占用预检 / 持久日志共用常量。
+let kInstallerTranslocationMarker = "AppTranslocation"
+let kInstallerAppBundleName = "Toxlib.app"
+let kInstallerBundleIdentifier = "local.toxlib.app"
+let kInstallerLogName = "install.log"
+let kFallbackInstallerLogName = "toxlib-installer.log"
+// b-1489 F1：受保护根——自身及所有子路径一律拒绝删除（大小写不敏感、路径边界安全）。
+// `/` 只拒自身；`/Users` 只拒自身与其它用户家目录（当前用户 $HOME 下非系统路径放行）；
+// `/private` 例外 `/private/tmp`（即 /tmp，临时目录，便于 /tmp 测试与临时安装）；
+// `/Applications` 例外 `/Applications/Toxlib.app`（安装器自有 app 包）。`~user` 在 raw 检查即拒绝。
+let kProtectedUninstallPaths: Set<String> = [
+    "/", "/System", "/Users", "/Applications", "/Library", "/private",
+    "/usr", "/bin", "/sbin", "/opt", "/var", "/etc", "/Volumes", "/home",
+]
 
 // b-1310：安装根 Agent 主目录（CLAUDE.md / AGENTS.md / .claude/settings.json / skill 挂载）。
 // 与 adapters/agent_home.py 共用同一模板与哈希清单契约（Windows 安装器 + 插件 ensure）。
@@ -153,11 +171,13 @@ let kTunaPyPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 let kAliyunPyPI = "https://mirrors.aliyun.com/pypi/simple"
 let kTunaCranRoot = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
 let kUstcCranRoot = "https://mirrors.ustc.edu.cn/CRAN"
-// b-1140：R 目标包（drc 剂量效应 + 混合模型 lme4/pbkrtest/lmerTest/emmeans）。
-// 只在目标机现场从 CRAN 二进制装，不复制包源码；Mac 侧改动本机无法实测（未核）。
-let kRTargetPackages = ["drc", "lme4", "pbkrtest", "lmerTest", "emmeans"]
+// b-1140 / b-1470：R 目标包（drc 剂量效应 + 混合模型 lme4/pbkrtest/lmerTest/emmeans
+// + emmeans 依赖 estimability）；与 r_engine.R_TARGET_PACKAGES / Windows 安装器 / 共享
+// updater 同口径（6 包）。只在目标机现场从 CRAN 二进制装，不复制包源码；Mac 侧改动
+// 本机无法实测（未核）。
+let kRTargetPackages = ["drc", "lme4", "pbkrtest", "lmerTest", "emmeans", "estimability"]
 let kRTargetPackagesR = kRTargetPackages.map { "\"\($0)\"" }.joined(separator: ",")
-let kRProbePackages = kRTargetPackages + ["estimability"]
+let kRProbePackages = kRTargetPackages
 // b-1168：pin 版本化 tag，避免 LatestRelease 随上游滚动后固定资产 404；官方 20261215 SHA256SUMS 校验。
 let kPythonPbsTag = "20261215"
 let kPythonTarballName = "cpython-3.12.16+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
@@ -328,6 +348,21 @@ func sha256Hex(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
+/// b-1470：CRAN 二进制 tgz 的 MD5 校验（镜像 PACKAGES 提供 MD5sum 时用）。
+func md5Hex(_ data: Data) -> String {
+    Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+/// b-1470：缓存 tarball 校验——有 MD5sum 用 MD5，否则用 tar -tzf 做完整性检查。
+func tarballIsValid(_ path: String, expectedMd5: String?) -> Bool {
+    guard fileExists(path) else { return false }
+    if let expected = expectedMd5?.lowercased(), !expected.isEmpty {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
+        return md5Hex(data) == expected
+    }
+    return runCommand("/usr/bin/tar", ["-tzf", path], timeout: 60).ok
+}
+
 func sha256File(_ path: String) -> String? {
     guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
     defer { try? handle.close() }
@@ -338,6 +373,596 @@ func sha256File(_ path: String) -> String? {
         hasher.update(data: chunk)
     }
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+// MARK: - b-1485：启动位置 / 运行中占用 / 卸载计划 / 持久日志（纯函数与只读检查）
+
+/// 安装器侧允许的启动根：配置 app_dir + ~/Applications + /Applications。
+func installerLaunchAllowedRoots(home: String, appDirSetting: String) -> [String] {
+    var roots: [String] = []
+    let configured = expandPath(appDirSetting)
+    if !configured.isEmpty { roots.append(configured) }
+    roots.append(home + "/Applications")
+    roots.append("/Applications")
+    return roots
+}
+
+/// 只读判定 app 启动位置（与 ToxlibLauncher.swift 的 evaluateLaunchLocation 同口径）。
+/// 返回 status: allowed / movable / translocated / rejected。
+func evaluateAppLaunchLocation(
+    appPath: String,
+    home: String,
+    allowedRoots: [String]
+) -> (status: String, bundle: String?) {
+    let components = (appPath as NSString).pathComponents
+    if components.contains(kInstallerTranslocationMarker) {
+        return ("translocated", nil)
+    }
+    var bundlePath: String? = nil
+    if appPath.hasSuffix(".app") {
+        bundlePath = appPath
+    } else {
+        var cursor = appPath
+        while true {
+            let parent = (cursor as NSString).deletingLastPathComponent
+            if parent == cursor || parent.isEmpty || parent == "/" { break }
+            if parent.hasSuffix(".app") {
+                bundlePath = parent
+                break
+            }
+            cursor = parent
+        }
+    }
+    guard let bundle = bundlePath else { return ("rejected", nil) }
+    let expandedBundle = expandPath(bundle)
+    guard expandedBundle.hasPrefix("/") else { return ("rejected", nil) }
+    var bundleIsDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: expandedBundle, isDirectory: &bundleIsDir),
+          bundleIsDir.boolValue else {
+        return ("rejected", nil)
+    }
+    let resolvedBundle = URL(fileURLWithPath: expandedBundle)
+        .standardizedFileURL.resolvingSymlinksInPath().path
+    var canonicalRoots: [String] = []
+    for raw in allowedRoots {
+        let expanded = expandPath(raw)
+        guard expanded.hasPrefix("/") else { continue }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: expanded),
+           let type = attrs[.type] as? FileAttributeType, type == .typeSymbolicLink {
+            continue
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue else {
+            continue
+        }
+        let resolved = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+        canonicalRoots.append(resolved)
+    }
+    for root in canonicalRoots where resolvedBundle == root || resolvedBundle.hasPrefix(root + "/") {
+        return ("allowed", bundle)
+    }
+    return ("movable", bundle)
+}
+
+/// 读取 `com.apple.quarantine` 扩展属性（xattr -p，只读）；没有或读不到返回 nil。
+func quarantineXattr(path: String) -> String? {
+    let target = expandPath(path)
+    guard fileExists(target) else { return nil }
+    let result = runCommand("/usr/bin/xattr", ["-p", "com.apple.quarantine", target], timeout: 10)
+    guard result.status == 0 else { return nil }
+    let value = trim(result.output)
+    return value.isEmpty ? nil : value
+}
+
+/// 读取 Toxlib.app 内 `Contents/Resources/installdir` 指针。
+func installdirPointer(at appPath: String) -> String? {
+    let file = expandPath(appPath) + "/Contents/Resources/installdir"
+    guard let text = try? String(contentsOfFile: file, encoding: .utf8) else { return nil }
+    let value = trim(text)
+    return value.isEmpty ? nil : value
+}
+
+// MARK: 运行中占用预检（M3：只读，绝不 kill）
+
+struct RunningToxlibProcess: Equatable {
+    let pid: Int32
+    let name: String
+    let detail: String
+}
+
+/// 解析 `pgrep -fl` 输出，只保留命令行真正指向本安装根 / 本 app 的进程行（防误伤）。
+func parseRunningToxlibPids(_ output: String, installDir: String, appPath: String) -> [RunningToxlibProcess] {
+    let root = expandPath(installDir)
+    var markers = [
+        root + "/.venv/bin/python",
+        root + "/.python/bin/python3",
+        root + "/adapters/ui",
+    ]
+    let canonicalRoot = URL(fileURLWithPath: root).standardizedFileURL.path
+    if canonicalRoot != root {
+        markers.append(canonicalRoot + "/.venv/bin/python")
+        markers.append(canonicalRoot + "/.python/bin/python3")
+        markers.append(canonicalRoot + "/adapters/ui")
+    }
+    let expandedApp = expandPath(appPath)
+    if !expandedApp.isEmpty { markers.append(expandedApp + "/Contents/MacOS/toxlib") }
+    var processes: [RunningToxlibProcess] = []
+    var seen = Set<Int32>()
+    for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        guard let space = line.firstIndex(of: " ") else { continue }
+        let pidText = String(line[..<space])
+        guard let pid = Int32(pidText), pid > 0 else { continue }
+        let command = String(line[line.index(after: space)...]).trimmingCharacters(in: .whitespaces)
+        guard markers.contains(where: { command.contains($0) }) else { continue }
+        guard !seen.contains(pid) else { continue }
+        seen.insert(pid)
+        let name = ((command as NSString).lastPathComponent.isEmpty ? "toxlib" : ((command.split(separator: " ").first.map(String.init) ?? command) as NSString).lastPathComponent)
+        processes.append(RunningToxlibProcess(pid: pid, name: name, detail: command))
+    }
+    return processes
+}
+
+/// 只读检测 toxlib 是否在运行：NSRunningApplication（bundle id）+ pgrep 路径匹配。
+func runningToxlibProcesses(installDir: String, appPath: String) -> [RunningToxlibProcess] {
+    var processes: [RunningToxlibProcess] = []
+    var seen = Set<Int32>()
+    #if canImport(AppKit)
+    for app in NSRunningApplication.runningApplications(withBundleIdentifier: kInstallerBundleIdentifier) {
+        let pid = app.processIdentifier
+        if pid > 0 && !seen.contains(pid) {
+            seen.insert(pid)
+            processes.append(RunningToxlibProcess(
+                pid: pid,
+                name: app.localizedName ?? "Toxlib.app",
+                detail: app.bundleURL?.path ?? kInstallerBundleIdentifier
+            ))
+        }
+    }
+    #endif
+    let root = expandPath(installDir)
+    let canonicalRoot = URL(fileURLWithPath: root).standardizedFileURL.path
+    let appTarget = expandPath(appPath) + "/Contents/MacOS/toxlib"
+    var bases = [root]
+    if canonicalRoot != root { bases.append(canonicalRoot) }
+    var regexParts: [String] = []
+    for base in bases {
+        let escaped = NSRegularExpression.escapedPattern(for: base)
+        regexParts.append(escaped + "/(\\.venv/bin/python|\\.python/bin/python3|adapters/ui)")
+    }
+    regexParts.append(NSRegularExpression.escapedPattern(for: appTarget))
+    let pattern = regexParts.joined(separator: "|")
+    let result = runCommand("/usr/bin/pgrep", ["-fl", pattern], timeout: 10)
+    if result.status == 0 {
+        for item in parseRunningToxlibPids(result.output, installDir: canonicalRoot, appPath: appPath) {
+            if !seen.contains(item.pid) {
+                seen.insert(item.pid)
+                processes.append(item)
+            }
+        }
+    }
+    return processes
+}
+
+/// 运行中预检入口（安装 stepInstallPackage 前 / 卸载删除前 / preflight / doctor 共用）。
+func preflightRunningProcesses(installDir: String, appPath: String) -> [RunningToxlibProcess] {
+    runningToxlibProcesses(installDir: installDir, appPath: appPath)
+}
+
+/// 中文占用提示（含进程信息与「请关闭后重试」）。
+func runningToxlibNotice(_ processes: [RunningToxlibProcess]) -> String {
+    let items = processes.map { process -> String in
+        var text = "\(process.name)（PID \(process.pid)）"
+        if !process.detail.isEmpty { text += " \(process.detail)" }
+        return text
+    }
+    return "检测到 toxlib 正在运行：" + items.joined(separator: "；") + "。请关闭 toxlib 后重试（安装器不会自动结束进程）。"
+}
+
+// MARK: 持久安装日志（M4）
+
+/// 日志路径：优先 `<installDir>/install.log`（目录存在且可写），否则回落
+/// `<dataDir>/cache/toxlib-installer.log`。写日志失败不影响安装。
+func installerLogPath(installDir: String, dataDir: String) -> String {
+    let preferredDir = expandPath(installDir)
+    let manager = FileManager.default
+    if isDirectory(preferredDir), manager.isWritableFile(atPath: preferredDir) {
+        return preferredDir + "/" + kInstallerLogName
+    }
+    return expandPath(dataDir) + "/cache/" + kFallbackInstallerLogName
+}
+
+/// b-1487 F2：日志只在实际会改盘的 install / uninstall 执行路径启用；
+/// 只读命令（doctor/preflight/selftest/list-skill-targets/scan-projects/scan-dependencies/update）
+/// 与 --dry-run 一律不创建、不修改日志文件。
+func installerLogEnabled(_ command: String?, dryRun: Bool) -> Bool {
+    guard !dryRun else { return false }
+    return command == "install" || command == "uninstall"
+}
+
+/// 追加一行日志（带时间戳）。只写已存在父目录，不重建被卸载删除的目录；失败静默。
+func appendInstallerLog(_ line: String, installDir: String, dataDir: String) {
+    let path = installerLogPath(installDir: installDir, dataDir: dataDir)
+    let parent = (path as NSString).deletingLastPathComponent
+    guard isDirectory(parent) else { return }
+    let timestamp = ISO8601DateFormatter().string(from: Date())
+    let text = "[\(timestamp)] \(line)\n"
+    guard let data = text.data(using: .utf8) else { return }
+    if fileExists(path) {
+        guard let handle = FileHandle(forWritingAtPath: path) else { return }
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
+    } else {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+}
+
+// MARK: 卸载计划（M2）
+
+struct UninstallTarget: Equatable {
+    let path: String
+    let kind: String  // "dir" | "file" | "symlink"
+    let label: String
+}
+
+struct UninstallSkipped: Equatable {
+    let path: String
+    let reason: String
+}
+
+struct UninstallPlan {
+    var targets: [UninstallTarget] = []
+    var skipped: [UninstallSkipped] = []
+    var errors: [String] = []
+}
+
+func normalizeUninstallPath(_ path: String) -> String {
+    let expanded = expandPath(trim(path))
+    if expanded.isEmpty { return "" }
+    return (expanded as NSString).standardizingPath
+}
+
+/// b-1487 F1 / b-1489 F1：任何 normalize / standardize 之前的原始分量检查。
+/// 拒绝空、相对路径、以及 `~user`（`~` 后非 `/`，如 `~root` / `~lijiarui`，Swift / Python 同口径）；
+/// 拒绝任一 `..` / `.` 分量——防 `~/.toxlib/../.ssh`、`inst/../victim` 这类归一后 `..` 被消掉的绕过。
+func uninstallRawPathIsUnsafe(_ path: String) -> Bool {
+    let raw = trim(path)
+    if raw.isEmpty { return true }
+    if raw.hasPrefix("~") {
+        // b-1489 F1：仅允许 `~` 或 `~/...`；`~root` 这类 `~user` 不展开也不放行。
+        if raw != "~" && !raw.hasPrefix("~/") { return true }
+    } else if !raw.hasPrefix("/") {
+        return true
+    }
+    let expanded = expandPath(raw)
+    if !expanded.hasPrefix("/") { return true }
+    let components = expanded.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    if components.contains("..") || components.contains(".") { return true }
+    return false
+}
+
+/// 大小写不敏感比较键（macOS APFS 默认大小写不敏感：`/applications` == `/Applications`）；
+/// 去掉除根 `/` 外的尾部多余斜杠。
+func uninstallProtectionKey(_ path: String) -> String {
+    var key = path.lowercased()
+    if key == "/" { return "/" }
+    while key.count > 1 && key.hasSuffix("/") { key.removeLast() }
+    return key
+}
+
+/// b-1489 F1：路径边界安全的前缀判定——candidate 等于 root 或位于其子树内（两者均为已 lower 的键）。
+func uninstallKeyIsAtOrUnder(_ candidateKey: String, rootKey: String) -> Bool {
+    if rootKey == "/" { return candidateKey == "/" }
+    return candidateKey == rootKey || candidateKey.hasPrefix(rootKey + "/")
+}
+
+/// 已 normalize 路径的受保护判定（b-1489 F1）：`/`、受保护根及其所有子路径、
+/// 其它用户家目录（`/Users/<other>`、`/home/<other>` 及其子路径）、`$HOME` 自身与祖先、
+/// 当前用户家目录下的系统子目录（`~/Library` 自身、`~/Library/Preferences` 子树）；
+/// 全部大小写不敏感、路径边界安全。合法目标（`~/toxlib`、`~/Applications/Toxlib.app`、
+/// `/Applications/Toxlib.app` 自身、`/private/tmp/...`）不误拒。
+func isProtectedNormalizedUninstallPath(_ normalized: String, homeNorm: String) -> Bool {
+    guard normalized.hasPrefix("/") else { return true }
+    let key = uninstallProtectionKey(normalized)
+    if key.isEmpty || key == "/" { return true }
+    let homeKey = uninstallProtectionKey(homeNorm)
+    // $HOME 自身与祖先保持拒绝（路径边界安全）。
+    if homeKey.hasPrefix("/") && homeKey != "/" {
+        if uninstallKeyIsAtOrUnder(homeKey, rootKey: key) { return true }
+    }
+    // `/Users`、`/home`：仅当前用户自家目录下的路径继续判定；其它用户家目录一律拒绝。
+    if uninstallKeyIsAtOrUnder(key, rootKey: "/users") || uninstallKeyIsAtOrUnder(key, rootKey: "/home") {
+        let underCurrentHome = homeKey != "/" && key.hasPrefix(homeKey + "/")
+        if !underCurrentHome { return true }
+    }
+    let toxlibAppKey = "/applications/toxlib.app"
+    for root in kProtectedUninstallPaths {
+        let rootKey = uninstallProtectionKey(root)
+        if rootKey == "/" || rootKey == "/users" || rootKey == "/home" { continue }
+        if uninstallKeyIsAtOrUnder(key, rootKey: rootKey) {
+            // /tmp 在 macOS 上是指向 /private/tmp 的软链：临时目录放行，其余 /private 子树拒绝。
+            if rootKey == "/private" && (key == "/private/tmp" || key.hasPrefix("/private/tmp/")) { continue }
+            // 安装器自有 app 包本身是合法卸载目标；其它 /Applications/* 一律拒绝。
+            if rootKey == "/applications" && key == toxlibAppKey { continue }
+            return true
+        }
+    }
+    if homeKey.hasPrefix("/") && homeKey != "/" {
+        if key == homeKey + "/library" { return true }
+        if uninstallKeyIsAtOrUnder(key, rootKey: homeKey + "/library/preferences") { return true }
+    }
+    return false
+}
+
+/// b-1489 F1：解析软链链（含悬空软链：直接读链接目标；最多 32 层防环）。
+func uninstallResolveSymlinkChain(_ path: String, depth: Int = 0) -> String {
+    if depth > 32 { return path }
+    if uninstallPathIsSymlink(path), let destination = uninstallResolveSymlink(path) {
+        return uninstallResolveSymlinkChain(destination, depth: depth + 1)
+    }
+    let resolved = (URL(fileURLWithPath: path).resolvingSymlinksInPath().path as NSString).standardizingPath
+    if resolved != path, uninstallPathIsSymlink(resolved) {
+        return uninstallResolveSymlinkChain(resolved, depth: depth + 1)
+    }
+    return resolved
+}
+
+/// 解析软链后的落点（b-1487 F1 / b-1489 F1）：对**目标或最近存在的祖先**做
+/// canonical / realpath 解析（含父目录软链），再把不存在的尾段拼回；
+/// 悬空软链按链接目标解析；路径不存在且无软链祖先返回 nil。
+func uninstallResolvedDestination(_ normalized: String) -> String? {
+    guard normalized.hasPrefix("/") else { return nil }
+    let manager = FileManager.default
+    var existing = normalized
+    var tail: [String] = []
+    while true {
+        if manager.fileExists(atPath: existing) || uninstallPathIsSymlink(existing) || existing == "/" {
+            break
+        }
+        let name = (existing as NSString).lastPathComponent
+        let parent = (existing as NSString).deletingLastPathComponent
+        if parent == existing || parent.isEmpty { return nil }
+        if !name.isEmpty { tail.insert(name, at: 0) }
+        existing = parent
+    }
+    var resolved = uninstallResolveSymlinkChain(existing)
+    for part in tail { resolved = (resolved as NSString).appendingPathComponent(part) }
+    resolved = (resolved as NSString).standardizingPath
+    return resolved.isEmpty ? nil : resolved
+}
+
+/// 受保护路径校验（b-1487 F1 / b-1489 F1）：先做原始分量检查（含 `..` / `.` / `~user`
+/// 一律拒绝），再大小写不敏感地按路径边界判定保护根子树 / `$HOME` / 其它用户家目录，
+/// 并对目标或最近存在祖先解析软链后的落点再跑同一保护判定。
+func isProtectedUninstallPath(_ path: String, home: String) -> Bool {
+    if uninstallRawPathIsUnsafe(path) { return true }
+    let normalized = normalizeUninstallPath(path)
+    if !normalized.hasPrefix("/") { return true }
+    let homeNorm = normalizeUninstallPath(home)
+    let homeResolved = uninstallResolvedDestination(homeNorm) ?? homeNorm
+    var homeKeys = [homeNorm]
+    if uninstallProtectionKey(homeResolved) != uninstallProtectionKey(homeNorm) {
+        homeKeys.append(homeResolved)
+    }
+    if homeKeys.contains(where: { isProtectedNormalizedUninstallPath(normalized, homeNorm: $0) }) {
+        return true
+    }
+    if let resolved = uninstallResolvedDestination(normalized),
+       uninstallProtectionKey(resolved) != uninstallProtectionKey(normalized),
+       homeKeys.contains(where: { isProtectedNormalizedUninstallPath(resolved, homeNorm: $0) }) {
+        return true
+    }
+    return false
+}
+
+func uninstallPathIsSymlink(_ path: String) -> Bool {
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+       let type = attrs[.type] as? FileAttributeType, type == .typeSymbolicLink {
+        return true
+    }
+    return (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
+}
+
+func uninstallResolveSymlink(_ path: String) -> String? {
+    guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else {
+        return nil
+    }
+    let absolute: String
+    if destination.hasPrefix("/") {
+        absolute = destination
+    } else {
+        absolute = (path as NSString).deletingLastPathComponent + "/" + destination
+    }
+    return normalizeUninstallPath(absolute)
+}
+
+/// b-1489 F2：真实 home 下的 installer.json / settings.json 是否**确属本次卸载对象**。
+/// 仅在 dataDir 为默认数据根 `~/.toxlib`，或 installer.json 记录的 `install_dir` 与本次
+/// `--install-dir` 一致（展开后大小写不敏感比较）时才返回 true；临时 / 自定义目录卸载
+/// 无法确认归属 → false（跳过并保留，绝不误删真实 home 配置）。
+func uninstallOwnsUserConfig(dataDir: String, home: String, installDir: String, recordedInstallDir: String?) -> Bool {
+    let homeNorm = normalizeUninstallPath(home)
+    let dataNorm = normalizeUninstallPath(dataDir)
+    let defaultDataNorm = normalizeUninstallPath(homeNorm + "/.toxlib")
+    if !dataNorm.isEmpty && uninstallProtectionKey(dataNorm) == uninstallProtectionKey(defaultDataNorm) {
+        return true
+    }
+    guard let recorded = recordedInstallDir, !trim(recorded).isEmpty else { return false }
+    if uninstallRawPathIsUnsafe(recorded) || uninstallRawPathIsUnsafe(installDir) { return false }
+    let recordedNorm = normalizeUninstallPath(recorded)
+    let installNorm = normalizeUninstallPath(installDir)
+    if recordedNorm.isEmpty || installNorm.isEmpty { return false }
+    return uninstallProtectionKey(recordedNorm) == uninstallProtectionKey(installNorm)
+}
+
+/// 构建卸载计划（纯逻辑 + 只读 fs 元数据，不执行删除）：
+/// 默认删除 installDir、Toxlib.app、指向本安装的 CLI shim 软链、指向共享源的 skill 软链、
+/// 数据根（含 state/cache/r_portable/skill-source）、确认为自有共享源的 skill 目录、
+/// 安装器配置 installer.json 与应用设置 settings.json（后两者仅在确属本次卸载对象时列入）；
+/// 受保护 / 非自有路径写入 errors/skipped。
+func buildUninstallPlan(
+    home: String,
+    installDir: String,
+    appDir: String,
+    dataDir: String,
+    skillSourceDir: String,
+    skillSourceOwned: Bool,
+    skillLinks: [String],
+    configPath: String,
+    settingsPath: String,
+    recordedInstallDir: String? = nil
+) -> UninstallPlan {
+    var plan = UninstallPlan()
+    let homeNorm = normalizeUninstallPath(home)
+    // b-1487 F1：受保护校验必须在任何 normalizeUninstallPath 之前对原始入参做
+    // （`..` 一旦先 standardize 就被吞掉；大小写与软链落点也在校验内处理）。
+    let installProtected = isProtectedUninstallPath(installDir, home: homeNorm)
+    let appDirUnsafe = uninstallRawPathIsUnsafe(appDir)
+    let dataProtected = isProtectedUninstallPath(dataDir, home: homeNorm)
+    let installNorm = normalizeUninstallPath(installDir)
+    let appNorm = normalizeUninstallPath(appDir)
+    let dataNorm = normalizeUninstallPath(dataDir)
+    let skillNorm = normalizeUninstallPath(skillSourceDir)
+    let configNorm = normalizeUninstallPath(configPath)
+    let settingsNorm = normalizeUninstallPath(settingsPath)
+    var plannedPaths = Set<String>()
+    var plannedDirs: [String] = []
+
+    func covered(_ path: String) -> Bool {
+        plannedDirs.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    func addTarget(_ path: String, kind: String, label: String) {
+        let normalized = normalizeUninstallPath(path)
+        guard !normalized.isEmpty else { return }
+        if plannedPaths.contains(normalized) || covered(normalized) { return }
+        plannedPaths.insert(normalized)
+        plan.targets.append(UninstallTarget(path: normalized, kind: kind, label: label))
+        if kind == "dir" { plannedDirs.append(normalized) }
+    }
+
+    // 1. 安装根（installProtected 来自原始入参，先于 normalize）
+    if installNorm.isEmpty || installProtected {
+        plan.errors.append("拒绝卸载：安装根是受保护路径或非法路径：\(installDir)")
+    } else if fileExists(installNorm) || uninstallPathIsSymlink(installNorm) {
+        let kind = uninstallPathIsSymlink(installNorm) ? "symlink" : "dir"
+        addTarget(installNorm, kind: kind, label: "安装根（源码 / .venv / .python）")
+    }
+
+    // 2. Toxlib.app（只删 app 目录本身，不删 appDir 里的其它应用）
+    let appBundle = appNorm + "/" + kInstallerAppBundleName
+    if appNorm.isEmpty || appNorm == "/" || !appNorm.hasPrefix("/") || appDirUnsafe {
+        plan.errors.append("拒绝卸载：app 目录非法：\(appDir)")
+    } else if isProtectedUninstallPath(appBundle, home: homeNorm) {
+        plan.errors.append("拒绝卸载：app 目标是受保护路径：\(appBundle)")
+    } else if fileExists(appBundle) || uninstallPathIsSymlink(appBundle) {
+        let kind = uninstallPathIsSymlink(appBundle) ? "symlink" : "dir"
+        addTarget(appBundle, kind: kind, label: "Toxlib.app 应用包")
+    }
+
+    // 3. CLI shim：仅当是软链且指向本安装的 tools/mac/toxlib
+    let shim = homeNorm + "/.local/bin/toxlib"
+    let expectedShimTarget = normalizeUninstallPath(installNorm + "/tools/mac/toxlib")
+    if uninstallPathIsSymlink(shim),
+       let resolved = uninstallResolveSymlink(shim),
+       normalizeUninstallPath(resolved) == expectedShimTarget,
+       !isProtectedUninstallPath(shim, home: homeNorm) {
+        addTarget(shim, kind: "symlink", label: "CLI shim 软链（指向本安装）")
+    } else if fileExists(shim) || uninstallPathIsSymlink(shim) {
+        plan.skipped.append(UninstallSkipped(path: shim, reason: "不是指向本安装的软链（保留）"))
+    }
+
+    // 4. 项目级 / 全局 skill 软链：仅删软链本身且必须指向当前共享源
+    for rawLink in skillLinks {
+        let link = normalizeUninstallPath(rawLink)
+        guard !link.isEmpty else { continue }
+        if uninstallRawPathIsUnsafe(rawLink) {
+            plan.skipped.append(UninstallSkipped(path: link, reason: "路径含非法分量（保留）"))
+            continue
+        }
+        guard uninstallPathIsSymlink(link) else {
+            plan.skipped.append(UninstallSkipped(path: link, reason: "不是软链（保留）"))
+            continue
+        }
+        guard let resolved = uninstallResolveSymlink(link),
+              normalizeUninstallPath(resolved) == skillNorm else {
+            plan.skipped.append(UninstallSkipped(path: link, reason: "未指向当前 skill 共享源（保留）"))
+            continue
+        }
+        guard link.hasSuffix("/.claude/skills/toxlib") else {
+            plan.skipped.append(UninstallSkipped(path: link, reason: "不是 .claude/skills/toxlib 形状（保留）"))
+            continue
+        }
+        if isProtectedUninstallPath(link, home: homeNorm) || link == installNorm || link.hasPrefix(installNorm + "/") {
+            plan.skipped.append(UninstallSkipped(path: link, reason: "受保护路径（保留）"))
+            continue
+        }
+        addTarget(link, kind: "symlink", label: "skill 软链（仅移除链接，保留共享源）")
+    }
+
+    // 5. 数据根（用户拍板：默认删除 ~/.toxlib 数据根；dataProtected 来自原始入参）
+    if dataProtected {
+        plan.errors.append("拒绝删除受保护的数据根：\(dataDir)")
+    } else if fileExists(dataNorm) || uninstallPathIsSymlink(dataNorm) {
+        if dataNorm == installNorm || installNorm.hasPrefix(dataNorm + "/") {
+            plan.errors.append("拒绝删除包含安装根的数据根：\(dataDir)")
+        } else if !covered(dataNorm) {
+            let kind = uninstallPathIsSymlink(dataNorm) ? "symlink" : "dir"
+            addTarget(dataNorm, kind: kind, label: "数据根（状态 / 缓存 / R library / skill 共享源）")
+        }
+    }
+
+    // 6. skill 共享源：仅删实体副本、有 SKILL.md、且确认为安装器自有路径
+    if uninstallRawPathIsUnsafe(skillSourceDir) {
+        plan.errors.append("拒绝卸载：skill 共享源路径含非法分量：\(skillSourceDir)")
+    } else if fileExists(skillNorm) || uninstallPathIsSymlink(skillNorm) {
+        if covered(skillNorm) {
+            // 已包含在数据根 / 安装根删除范围内
+        } else if uninstallPathIsSymlink(skillNorm) {
+            plan.skipped.append(UninstallSkipped(path: skillNorm, reason: "共享源是软链（非安装器实体副本，保留）"))
+        } else if !skillSourceOwned {
+            plan.skipped.append(UninstallSkipped(path: skillNorm, reason: "非安装器自有共享源（保留）"))
+        } else if !fileExists(skillNorm + "/SKILL.md") {
+            plan.skipped.append(UninstallSkipped(path: skillNorm, reason: "缺少 SKILL.md，未确认是 toxlib skill（保留）"))
+        } else if isProtectedUninstallPath(skillSourceDir, home: homeNorm) {
+            plan.errors.append("拒绝删除受保护的 skill 共享源：\(skillSourceDir)")
+        } else {
+            addTarget(skillNorm, kind: "dir", label: "skill 共享源副本")
+        }
+    }
+
+    // 7. 安装器配置（b-1489 F2：确认确属本次卸载对象才删）
+    let userConfigOwned = uninstallOwnsUserConfig(
+        dataDir: dataDir, home: home, installDir: installDir, recordedInstallDir: recordedInstallDir
+    )
+    if !trim(configPath).isEmpty && uninstallRawPathIsUnsafe(configPath) {
+        plan.errors.append("拒绝删除受保护的安装器配置：\(configPath)")
+    } else if fileExists(configNorm) && !covered(configNorm) {
+        let name = (configNorm as NSString).lastPathComponent
+        if isProtectedUninstallPath(configPath, home: homeNorm) || name != "installer.json" {
+            plan.errors.append("拒绝删除受保护的安装器配置：\(configPath)")
+        } else if !userConfigOwned {
+            plan.skipped.append(UninstallSkipped(path: configNorm, reason: "不属于本次卸载对象（保留）"))
+        } else {
+            addTarget(configNorm, kind: "file", label: "安装器配置（installer.json）")
+        }
+    }
+
+    // 8. 应用设置（settings.json；b-1489 F2 同口径归属门控）
+    if !trim(settingsPath).isEmpty && uninstallRawPathIsUnsafe(settingsPath) {
+        plan.errors.append("拒绝删除受保护的 settings：\(settingsPath)")
+    } else if fileExists(settingsNorm) && !covered(settingsNorm) {
+        let name = (settingsNorm as NSString).lastPathComponent
+        if isProtectedUninstallPath(settingsPath, home: homeNorm) || name != "settings.json" {
+            plan.errors.append("拒绝删除受保护的 settings：\(settingsPath)")
+        } else if !userConfigOwned {
+            plan.skipped.append(UninstallSkipped(path: settingsNorm, reason: "不属于本次卸载对象（保留）"))
+        } else {
+            addTarget(settingsNorm, kind: "file", label: "应用设置（settings.json）")
+        }
+    }
+    return plan
 }
 
 // MARK: - 纯函数（tests/mac/test_installer_contract.py 里有一份同规则的镜像单测）
@@ -539,13 +1164,28 @@ struct CommandResult {
     var ok: Bool { status == 0 }
 }
 
+// b-1470：R 包验收探针的完整结果（版本表 + ``! 包名: 载入错误`` 诊断）。
+struct PackageVerification {
+    let versions: [String: String]
+    let diagnostics: [String: String]
+
+    var ok: Bool { kRTargetPackages.allSatisfy { versions[$0] != nil } }
+
+    var diagnosticsText: String {
+        diagnostics.keys.sorted()
+            .map { "\($0): \(diagnostics[$0] ?? "")" }
+            .joined(separator: "；")
+    }
+}
+
 let kSearchPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 func runCommand(
     _ executable: String,
     _ arguments: [String],
     environment extra: [String: String] = [:],
-    workingDirectory: String? = nil
+    workingDirectory: String? = nil,
+    timeout: Double? = nil
 ) -> CommandResult {
     let display = ([executable] + arguments).map { argument in
         argument.contains(" ") ? "'\(argument)'" : argument
@@ -576,6 +1216,11 @@ func runCommand(
     process.standardOutput = outputHandle
     process.standardError = outputHandle
 
+    // b-1470：可选超时——超时先 terminate，5s 未退再 SIGKILL，避免 waitUntilExit 无限阻塞。
+    let done = DispatchSemaphore(value: 0)
+    if timeout != nil {
+        process.terminationHandler = { _ in done.signal() }
+    }
     do {
         try process.run()
     } catch {
@@ -583,10 +1228,29 @@ func runCommand(
         try? FileManager.default.removeItem(atPath: outputPath)
         return CommandResult(status: 127, output: "启动失败：\(error.localizedDescription)", command: display)
     }
-    process.waitUntilExit()
+    var timedOut = false
+    if let timeout = timeout {
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            process.terminate()
+            if done.wait(timeout: .now() + 5) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 5)
+            }
+        }
+    } else {
+        process.waitUntilExit()
+    }
     try? outputHandle.close()
     let output = (try? String(contentsOfFile: outputPath, encoding: .utf8)) ?? ""
     try? FileManager.default.removeItem(atPath: outputPath)
+    if timedOut {
+        return CommandResult(
+            status: 124,
+            output: "超时（\(Int(timeout ?? 0))s）已终止：\(display)\n" + output,
+            command: display
+        )
+    }
     return CommandResult(status: process.terminationStatus, output: output, command: display)
 }
 
@@ -1030,6 +1694,20 @@ func configPath() -> String {
     expandPath("~/.toxlib/installer.json")
 }
 
+/// b-1489 F2：只读读取 installer.json 里记录的 install_dir（用于判断配置是否属本次卸载对象）；
+/// 文件不存在 / 非字符串 / 空串返回 nil。
+func recordedConfigInstallDir(at path: String) -> String? {
+    let expanded = expandPath(path)
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: expanded)),
+          let raw = try? JSONSerialization.jsonObject(with: data),
+          let object = raw as? [String: Any],
+          let value = object["install_dir"] as? String,
+          !trim(value).isEmpty else {
+        return nil
+    }
+    return value
+}
+
 // MARK: - 应用设置（settings.json）合并（b-1084）
 
 /// 运行时 settings.json 路径（与 Python ``adapters.ui.settings`` 同口径）。
@@ -1302,7 +1980,8 @@ func printHelp() {
                           → 装 skill 共享源 + 项目级链接 → 验收
       update              已停用：请用 toxlib update 或 app「设置 → 关于 → 检查更新」
       doctor              只做体检并打印，不改任何东西
-      uninstall           只打印删除步骤（**不自动删数据**）
+      uninstall           清理 toxlib 安装与数据根（默认删数据；先打印计划并确认；
+                          加 --yes 免确认，--dry-run 只打印计划不删除）
       list-skill-targets  列出探测到的项目级 .claude 与 agent 配置目录
       scan-projects       探测项目级 .claude（加 --json 输出机器可读）
       scan-dependencies   探测本机 Python / R 候选并标注版本适用性（JSON）
@@ -1334,7 +2013,7 @@ func printHelp() {
                           （所有项目都会加载；不推荐，默认不建）
       --no-skill          不装 skill（不复制共享源、不建任何链接）
       --json              scan-projects 输出 JSON
-      --yes               非交互
+      --yes               非交互（uninstall 时免确认）
       --dry-run           把将要执行的步骤全打出来，不落盘、不下载、不改系统
       --force             （已弃用；安装器不再做更新，保留只为兼容旧脚本）
       --version           打印版本
@@ -1404,16 +2083,36 @@ final class Installer {
         }
     }
 
+    var logsEnabled: Bool { installerLogEnabled(options.command, dryRun: dryRun) }
+    /// b-1487 F1：卸载计划校验通过前不写日志，避免非法 installDir（含 `..` / 受保护路径）被写入。
+    var logSuppressed = false
+
+    /// b-1487 F2：所有日志写出的唯一入口——只读命令与 --dry-run 直接丢弃。
+    func logInstaller(_ line: String) {
+        guard logsEnabled, !logSuppressed else { return }
+        appendInstallerLog(line, installDir: installDir, dataDir: dataDir)
+    }
+
     func failUsage(_ message: String) {
         FileHandle.standardError.write(("toxlib-installer: " + message + "\n").data(using: .utf8)!)
+        logInstaller("[ERROR] \(message)")
     }
 
     func section(_ title: String) {
-        print("\n== \(title) ==")
+        let message = "\n== \(title) =="
+        print(message)
+        logInstaller("== \(title) ==")
     }
 
     func plan(_ message: String) {
         print("[dry-run] " + message)
+        logInstaller("[dry-run] \(message)")
+    }
+
+    /// 安装 / 卸载前只读占用检测；命中返回中文提示（不 kill 进程）。
+    func runningBusyNotice() -> String? {
+        let processes = preflightRunningProcesses(installDir: installDir, appPath: appPath)
+        return processes.isEmpty ? nil : runningToxlibNotice(processes)
     }
 
     // MARK: install / update
@@ -1437,6 +2136,11 @@ final class Installer {
     func runInstall() -> Int32 {
         do {
             try checkPlatform()
+            // b-1485 M4：数据根 cache 提前就绪，供日志在 installDir 尚不存在时回落写入（dry-run 不落盘）。
+            if !dryRun && !options.skillOnly {
+                try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
+            }
+            logInstaller("install 开始（installDir=\(installDir)，dataDir=\(dataDir)）")
             if options.skillOnly {
                 section("只跑 skill 步骤（--skill-only）")
                 for finding in preflightFindings() {
@@ -1453,7 +2157,9 @@ final class Installer {
             print("最新版本：\(manifest.version)（\(manifest.tagName)，schema \(manifest.schema)）")
             // 预检只打印（CLI 不因此改变退出码；GUI 会在开跑前用 preflight 子命令阻断并发问）。
             for finding in preflightFindings() {
-                print("[\(finding.level)] 预检：\(finding.message)")
+                let line = "[\(finding.level)] 预检：\(finding.message)"
+                print(line)
+                logInstaller(line)
             }
             try stepInstallPackage(manifest)
             try stepPython()
@@ -1483,6 +2189,7 @@ final class Installer {
                 }
             }
             printSummary(manifest)
+            logInstaller("install 结束：\(skillFailures.isEmpty ? "成功" : "有 skill 失败项")")
             return skillFailures.isEmpty ? 0 : 1
         } catch {
             failUsage("安装失败：\(error)")
@@ -1513,6 +2220,13 @@ final class Installer {
 
     func stepInstallPackage(_ manifest: Manifest) throws {
         section("1/6 安装包：下载、校验、解包")
+        // b-1485 M3：覆盖解包前只读占用预检（不 kill 进程）；命中即中止且非零退出。
+        if dryRun {
+            plan("运行中占用预检（只读：NSRunningApplication + pgrep 按安装根匹配；不杀进程）")
+        } else if let notice = runningBusyNotice() {
+            logInstaller("[FAIL] \(notice)")
+            throw InstallerError(message: notice)
+        }
         guard let asset = selectAsset(manifest.assets) else {
             let names = manifest.assets.map { $0.name }.joined(separator: ", ")
             throw InstallerError(message: "清单里没有 mac/arm64 资产（有：\(names)）")
@@ -1848,7 +2562,7 @@ final class Installer {
             let install = runCommand(brew, ["install", "r"], environment: [
                 "HOMEBREW_NO_AUTO_UPDATE": "1",
                 "HOMEBREW_NO_ENV_HINTS": "1",
-            ])
+            ], timeout: 1800)
             if !install.ok {
                 throw InstallerError(message: "brew install r 失败：\(tailText(install.output, lines: 30))")
             }
@@ -1877,12 +2591,14 @@ final class Installer {
 
         if isExecutable(rShimPath),
            kRTargetPackages.allSatisfy({ fileExists(rLibraryDir + "/" + $0) }) {
-            if let versions = verifyPackages(rShimPath) {
-                let summary = kRTargetPackages.map { "\($0) \(versions[$0] ?? "")" }.joined(separator: ", ")
+            let verification = verifyPackagesDetailed(rShimPath)
+            if let verification = verification, verification.ok {
+                let summary = kRTargetPackages.map { "\($0) \(verification.versions[$0] ?? "")" }.joined(separator: ", ")
                 print("[ OK ] 复用 \(rPortableDir)（\(summary)）")
                 return
             }
-            print("[WARN] 现有 r_portable 校验失败，重建 library")
+            let diagText = (verification?.diagnosticsText).flatMap { $0.isEmpty ? nil : $0 } ?? "无诊断"
+            print("[WARN] 现有 r_portable 校验失败（加载错误：\(diagText)），重建 library")
         }
 
         try FileManager.default.createDirectory(atPath: rLibraryDir, withIntermediateDirectories: true)
@@ -1891,7 +2607,7 @@ final class Installer {
             throw InstallerError(message: "找不到 R 主程序：\(rBin)")
         }
 
-        let rLibHome = trim(runCommand(realRscript, ["--vanilla", "-e", "cat(R.home(\"lib\"))"]).output)
+        let rLibHome = trim(runCommand(realRscript, ["--vanilla", "-e", "cat(R.home(\"lib\"))"], timeout: 60).output)
         guard !rLibHome.isEmpty, isDirectory(rLibHome) else {
             throw InstallerError(message: "R.home(\"lib\") 不可用：\(rLibHome)")
         }
@@ -1919,9 +2635,14 @@ final class Installer {
         for (offset, package) in resolution.packages.enumerated() {
             let fileName = "\(package.name)_\(package.version).tgz"
             let dest = cacheDir + "/cran/" + fileName
-            if fileExists(dest) {
+            // b-1470：缓存不再只凭 fileExists 复用；MD5sum（镜像提供）或 tar 完整性校验失败则删除重下。
+            if fileExists(dest), tarballIsValid(dest, expectedMd5: package.md5) {
                 tarballs.append(dest)
                 continue
+            }
+            if fileExists(dest) {
+                print("[WARN] 缓存 tarball 校验失败，删除后重新下载：\(fileName)")
+                try? FileManager.default.removeItem(atPath: dest)
             }
             var mirrors = [Mirror(label: "主源", url: joinURL(base: resolution.contrib, name: fileName))]
             if let backupContrib = backupContrib {
@@ -1932,25 +2653,96 @@ final class Installer {
             } catch {
                 throw InstallerError(message: "下载 \(fileName) 失败：\(error)")
             }
+            guard tarballIsValid(dest, expectedMd5: package.md5) else {
+                try? FileManager.default.removeItem(atPath: dest)
+                throw InstallerError(message: "下载 \(fileName) 校验失败（MD5 / tar 完整性）")
+            }
             tarballs.append(dest)
             print("  [\(offset + 1)/\(resolution.packages.count)] \(fileName)")
         }
 
-        print("R CMD INSTALL → \(rLibraryDir)")
-        let install = runCommand(rBin, ["CMD", "INSTALL", "--library=\(rLibraryDir)"] + tarballs)
-        guard install.ok else {
-            throw InstallerError(message: "R CMD INSTALL 失败：\(tailText(install.output, lines: 40))")
-        }
-        print("[ OK ] \(resolution.packages.count) 个包已安装")
-
-        let patched = try patchLibraries(rLibHome: rLibHome)
-        print("[ OK ] 已修补 \(patched) 个 .so 的 dylib 引用并重签")
-
         try writeRShim(realRscript: realRscript)
-        guard let versions = verifyPackages(rShimPath) else {
-            throw InstallerError(message: "R 包验收失败：\(rShimPath) 加载目标包（\(kRTargetPackages.joined(separator: ", "))）不成功")
+
+        func installTarballs() -> CommandResult {
+            print("R CMD INSTALL → \(rLibraryDir)")
+            return runCommand(
+                rBin,
+                ["CMD", "INSTALL", "--library=\(rLibraryDir)"] + tarballs,
+                timeout: 1800
+            )
         }
-        let summary = kRTargetPackages.map { "\($0) \(versions[$0] ?? "")" }.joined(separator: ", ")
+
+        func brokenPrivateDependencies(_ diagnostics: [String: String]) -> [String] {
+            let targets = Set(kRTargetPackages)
+            return diagnostics.keys.sorted().filter { name in
+                guard !targets.contains(name) else { return false }
+                let entry = rLibraryDir + "/" + name
+                return fileExists(entry) || isDirectory(entry)
+            }
+        }
+
+        func patchAndVerify() throws -> PackageVerification? {
+            let patched = try patchLibraries(rLibHome: rLibHome)
+            print("[ OK ] 已修补 \(patched) 个 .so 的 dylib 引用并重签")
+            return verifyPackagesDetailed(rShimPath)
+        }
+
+        var install = installTarballs()
+        var verification: PackageVerification? = nil
+        if install.ok {
+            print("[ OK ] \(resolution.packages.count) 个包已安装")
+            verification = try patchAndVerify()
+            if let verification = verification, verification.ok {
+                let summary = kRTargetPackages.map { "\($0) \(verification.versions[$0] ?? "")" }.joined(separator: ", ")
+                print("[ OK ] R 包：\(summary)（\(rShimPath)）")
+                return
+            }
+        }
+
+        // b-1470：安装失败或验收加载失败 → 按诊删除私有库坏依赖（或清空私有库重建；不触碰
+        // R 自身库），用已缓存 tgz 在同一 contrib 重跑 R CMD INSTALL 最多 1 次。
+        var diagText = verification?.diagnosticsText ?? ""
+        var broken = verification.map { brokenPrivateDependencies($0.diagnostics) } ?? []
+        if !install.ok, verification == nil {
+            if let probe = verifyPackagesDetailed(rShimPath) {
+                verification = probe
+                diagText = probe.diagnosticsText
+                broken = brokenPrivateDependencies(probe.diagnostics)
+            }
+        }
+        if !install.ok {
+            print("[WARN] R CMD INSTALL 失败（\(tailText(install.output, lines: 8))），清理私有库后同 contrib 重试一次")
+        }
+        if !broken.isEmpty {
+            for dep in broken {
+                let entry = rLibraryDir + "/" + dep
+                print("[WARN] 删除私有库坏依赖目录以便重装：\(entry)")
+                try? FileManager.default.removeItem(atPath: entry)
+            }
+        } else if fileExists(rLibraryDir) {
+            print("[WARN] 无具体坏依赖诊断，清理私有库 \(rLibraryDir) 后同 contrib 重装（不触碰 R 自身库）")
+            try? FileManager.default.removeItem(atPath: rLibraryDir)
+            try? FileManager.default.createDirectory(atPath: rLibraryDir, withIntermediateDirectories: true)
+        }
+        install = installTarballs()
+        guard install.ok else {
+            let diag = diagText.isEmpty ? "无" : diagText
+            throw InstallerError(
+                message: "R CMD INSTALL 重试失败：\(tailText(install.output, lines: 40))；加载错误：\(diag)"
+            )
+        }
+        print("[ OK ] \(resolution.packages.count) 个包已安装（重试）")
+        let finalVerification = try patchAndVerify()
+        guard let finalVerification = finalVerification, finalVerification.ok else {
+            let diag = (finalVerification?.diagnosticsText).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (diagText.isEmpty ? "无" : diagText)
+            let brokenNames = finalVerification.map { brokenPrivateDependencies($0.diagnostics) } ?? []
+            let closure = brokenNames.isEmpty ? "" : "；依赖诊断（坏依赖）：\(brokenNames.joined(separator: ", "))"
+            throw InstallerError(
+                message: "R 包验收失败：\(rShimPath) 加载目标包（\(kRTargetPackages.joined(separator: ", "))）不成功；加载错误：\(diag)\(closure)"
+            )
+        }
+        let summary = kRTargetPackages.map { "\($0) \(finalVerification.versions[$0] ?? "")" }.joined(separator: ", ")
         print("[ OK ] R 包：\(summary)（\(rShimPath)）")
     }
 
@@ -1975,6 +2767,7 @@ final class Installer {
     struct CranPackage {
         let name: String
         let version: String
+        let md5: String?
     }
 
     struct CranResolution {
@@ -2014,10 +2807,14 @@ final class Installer {
         skip <- union(rownames(installed.packages(priority = "base")),
                       rownames(installed.packages(lib.loc = .Library, priority = "recommended")))
         pkgs <- setdiff(pkgs, skip)
-        info <- ap[pkgs, c("Package", "Version"), drop = FALSE]
+        cols <- c("Package", "Version")
+        if ("MD5sum" %in% colnames(ap)) {
+          cols <- c(cols, "MD5sum")
+        }
+        info <- ap[pkgs, cols, drop = FALSE]
         writeLines(paste0("#CONTRIB#", contrib), con = out)
         write.table(info, file = out, sep = "\\t", quote = FALSE, row.names = FALSE,
-                    col.names = FALSE, append = TRUE)
+                    col.names = FALSE, append = TRUE, na = "")
         """
         do {
             try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
@@ -2031,7 +2828,7 @@ final class Installer {
 
         var failures: [String] = []
         for root in roots {
-            let result = runCommand(realRscript, ["--vanilla", scriptPath, root.url, outPath])
+            let result = runCommand(realRscript, ["--vanilla", scriptPath, root.url, outPath], timeout: 300)
             guard result.ok else {
                 failures.append("\(root.label) \(root.url)：\(tailText(result.output, lines: 10))")
                 continue
@@ -2047,9 +2844,10 @@ final class Installer {
                     contrib = String(line.dropFirst("#CONTRIB#".count))
                     continue
                 }
-                let fields = line.split(separator: "\t").map(String.init)
+                let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map { trim(String($0)) }
                 if fields.count >= 2 {
-                    packages.append(CranPackage(name: fields[0], version: fields[1]))
+                    let md5 = fields.count >= 3 && !fields[2].isEmpty ? fields[2] : nil
+                    packages.append(CranPackage(name: fields[0], version: fields[1], md5: md5))
                 }
             }
             if let contrib = contrib, !packages.isEmpty {
@@ -2076,12 +2874,12 @@ final class Installer {
         var blasPath: String? = nil
         var gccDir: String? = nil
         if let brew = findBrew() {
-            let openblas = trim(runCommand(brew, ["--prefix", "openblas"]).output)
+            let openblas = trim(runCommand(brew, ["--prefix", "openblas"], timeout: 30).output)
             if !openblas.isEmpty {
                 let candidate = openblas + "/lib/libopenblas.0.dylib"
                 if fileExists(candidate) { blasPath = candidate }
             }
-            let gcc = trim(runCommand(brew, ["--prefix", "gcc"]).output)
+            let gcc = trim(runCommand(brew, ["--prefix", "gcc"], timeout: 30).output)
             if !gcc.isEmpty {
                 let candidate = gcc + "/lib/gcc/current/libgfortran.5.dylib"
                 if fileExists(candidate) { gccDir = gcc + "/lib/gcc/current" }
@@ -2125,7 +2923,7 @@ final class Installer {
                 guard relative.hasSuffix(".so") else { continue }
                 let soPath = rLibraryDir + "/" + relative
                 seen += 1
-                let listing = runCommand(otool, ["-L", soPath])
+                let listing = runCommand(otool, ["-L", soPath], timeout: 120)
                 guard listing.ok else {
                     throw InstallerError(message: "otool -L 失败：\(soPath)\n\(tailText(listing.output, lines: 5))")
                 }
@@ -2136,14 +2934,14 @@ final class Installer {
                     guard let oldPath = line.split(separator: " ").first.map(String.init) else { continue }
                     guard oldPath.hasPrefix("/") || oldPath.hasPrefix("@rpath") else { continue }
                     guard let newPath = replacement(for: oldPath), newPath != oldPath else { continue }
-                    let change = runCommand(installNameTool, ["-change", oldPath, newPath, soPath])
+                    let change = runCommand(installNameTool, ["-change", oldPath, newPath, soPath], timeout: 120)
                     guard change.ok else {
                         throw InstallerError(message: "install_name_tool 失败：\(soPath)\n\(oldPath) → \(newPath)\n\(tailText(change.output, lines: 5))")
                     }
                     changed = true
                 }
                 if changed {
-                    let sign = runCommand(codesign, ["--force", "--sign", "-", soPath])
+                    let sign = runCommand(codesign, ["--force", "--sign", "-", soPath], timeout: 120)
                     if !sign.ok {
                         print("[WARN] codesign 失败：\(soPath)")
                     }
@@ -2172,25 +2970,62 @@ final class Installer {
         print("[ OK ] 写 shim：\(rShimPath)")
     }
 
-    func verifyPackages(_ rscript: String) -> [String: String]? {
+    /// b-1470：探针完整版——失败时输出 `! 包名: 载入错误` 并递归 DESCRIPTION 闭包列出坏依赖。
+    func verifyPackagesDetailed(_ rscript: String) -> PackageVerification? {
         let probeR = kRProbePackages.map { "\"\($0)\"" }.joined(separator: ",")
         let code = """
+        base <- c('', 'R', 'base', 'compiler', 'datasets', 'graphics', 'grDevices', 'grid', 'methods', 'parallel', 'splines', 'stats', 'stats4', 'tcltk', 'tools', 'translations', 'utils')
+        probe_diag <- function(p, seen) {
+          if (p %in% seen) return(invisible(NULL))
+          seen <- c(seen, p)
+          err <- tryCatch({ suppressWarnings(suppressPackageStartupMessages(loadNamespace(p))); '' }, error = function(e) conditionMessage(e))
+          if (nzchar(err)) cat('! ', p, ': ', gsub('[\\r\\n]+', ' ', substr(err, 1, 200)), '\\n', sep = '')
+          d <- tryCatch(suppressWarnings(packageDescription(p)), error = function(e) NULL)
+          if (is.null(d) || length(d) == 0 || (length(d) == 1 && is.na(d))) return(invisible(NULL))
+          vals <- unlist(lapply(c('Depends', 'Imports', 'LinkingTo'), function(f) { v <- d[[f]]; if (is.null(v) || length(v) == 0 || is.na(v)) '' else v }))
+          if (length(vals) == 0) return(invisible(NULL))
+          parts <- trimws(sub('[(].*$', '', trimws(unlist(strsplit(vals, ',')))))
+          parts <- parts[nzchar(parts)]
+          parts <- setdiff(parts, c(base, seen))
+          for (q in parts) probe_diag(q, seen)
+        }
         for (p in c(\(probeR))) {
           ok <- suppressWarnings(suppressPackageStartupMessages(requireNamespace(p, quietly = TRUE)))
           v <- if (ok) as.character(tryCatch(packageVersion(p), error = function(e) "")) else ""
           cat(p, "=", if (nzchar(v)) v else "missing", "\\n", sep = "")
+          if (!ok) {
+            d0 <- tryCatch(suppressWarnings(packageDescription(p)), error = function(e) NULL)
+            if (!(is.null(d0) || length(d0) == 0 || (length(d0) == 1 && is.na(d0)))) {
+              tryCatch(probe_diag(p, character(0)), error = function(e) NULL)
+            }
+          }
         }
         """
-        let result = runCommand(rscript, ["--vanilla", "-e", code])
+        let result = runCommand(rscript, ["--vanilla", "-e", code], timeout: 120)
         guard result.ok else { return nil }
         var versions: [String: String] = [:]
-        for line in trim(result.output).split(separator: "\n") {
+        var diagnostics: [String: String] = [:]
+        for rawLine in trim(result.output).split(separator: "\n") {
+            let line = trim(String(rawLine))
+            if line.hasPrefix("!") {
+                let rest = trim(String(line.dropFirst()))
+                if let colon = rest.firstIndex(of: ":") {
+                    let name = trim(String(rest[..<colon]))
+                    let message = trim(String(rest[rest.index(after: colon)...]))
+                    if !name.isEmpty, !message.isEmpty { diagnostics[name] = message }
+                }
+                continue
+            }
             let parts = line.split(separator: "=", maxSplits: 1).map { trim(String($0)) }
             guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, parts[1] != "missing" else { continue }
             versions[parts[0]] = parts[1]
         }
-        guard kRTargetPackages.allSatisfy({ versions[$0] != nil }) else { return nil }
-        return versions
+        return PackageVerification(versions: versions, diagnostics: diagnostics)
+    }
+
+    func verifyPackages(_ rscript: String) -> [String: String]? {
+        guard let verification = verifyPackagesDetailed(rscript), verification.ok else { return nil }
+        return verification.versions
     }
 
     func verifyDrc(_ rscript: String) -> String? {
@@ -2377,6 +3212,31 @@ final class Installer {
                 }
             } else if fileExists(cliTarget) {
                 add("FAIL", "\(cliTarget) 已存在且不是软链；安装会在 CLI shim 步骤中止，不覆盖")
+            }
+
+            // b-1485 M3：只读占用预检（命中 → FAIL，GUI 可见并阻断；安装步骤也会再查一次）。
+            if let notice = runningBusyNotice() {
+                add("FAIL", notice)
+            }
+
+            // b-1485 M1 配套：启动位置 / 隔离属性 / installdir 指针只读提示（只 WARN，不改变 FAIL 语义）。
+            if fileExists(appPath) || isSymlink(appPath) {
+                let allowedRoots = installerLaunchAllowedRoots(home: NSHomeDirectory(), appDirSetting: appDir)
+                let location = evaluateAppLaunchLocation(
+                    appPath: appPath, home: NSHomeDirectory(), allowedRoots: allowedRoots
+                )
+                if location.status == "translocated" {
+                    add("WARN", "Toxlib.app 正处于 AppTranslocation 临时目录：请把它移到 ~/Applications 后重新打开")
+                } else if location.status != "allowed" {
+                    add("WARN", "Toxlib.app 不在允许的启动位置（\(appPath)）；请放到 ~/Applications、/Applications 或配置的 app_dir")
+                }
+                if let quarantine = quarantineXattr(path: appPath) {
+                    add("WARN", "Toxlib.app 带 com.apple.quarantine 隔离属性（\(quarantine)）：首次打开可能被 Gatekeeper 拦，可执行 xattr -dr com.apple.quarantine \"\(appPath)\"")
+                }
+                if let pointer = installdirPointer(at: appPath),
+                   canonicalPath(pointer) != canonicalPath(installDir) {
+                    add("WARN", "Toxlib.app 内 installdir 指针（\(pointer)）与当前安装根（\(installDir)）不一致；重装 / 重建应用会修正")
+                }
             }
         }
 
@@ -2877,11 +3737,14 @@ final class Installer {
             check("R 版本", !version.isEmpty, version.isEmpty ? "Rscript 无法执行" : version)
         }
         if isExecutable(rShimPath) {
-            if let versions = verifyPackages(rShimPath) {
-                let summary = kRTargetPackages.map { "\($0) \(versions[$0] ?? "")" }.joined(separator: ", ")
+            let verification = verifyPackagesDetailed(rShimPath)
+            if let verification = verification, verification.ok {
+                let summary = kRTargetPackages.map { "\($0) \(verification.versions[$0] ?? "")" }.joined(separator: ", ")
                 check("R 包", true, "\(summary)（\(rShimPath)）")
             } else {
-                check("R 包", false, "目标 R 包不全（需 \(kRTargetPackages.joined(separator: ", "))）：\(rShimPath) 加载失败")
+                let diag = verification?.diagnosticsText ?? ""
+                let extra = diag.isEmpty ? "" : "；加载错误：\(diag)"
+                check("R 包", false, "目标 R 包不全（需 \(kRTargetPackages.joined(separator: ", "))）：\(rShimPath) 加载失败\(extra)")
             }
         } else {
             check("R 包", false, "\(rShimPath) 不存在/不可执行")
@@ -2889,6 +3752,42 @@ final class Installer {
 
         let appExecutable = appPath + "/Contents/MacOS/toxlib"
         check("Toxlib.app", isExecutable(appExecutable), appPath)
+
+        // b-1485 M1 配套 / M3：启动位置、隔离属性、installdir 指针与运行中占用（全只读，仅 WARN）。
+        if fileExists(appPath) || isSymlink(appPath) {
+            let allowedRoots = installerLaunchAllowedRoots(home: NSHomeDirectory(), appDirSetting: appDir)
+            let location = evaluateAppLaunchLocation(
+                appPath: appPath, home: NSHomeDirectory(), allowedRoots: allowedRoots
+            )
+            check(
+                "Toxlib.app 启动位置",
+                location.status == "allowed",
+                "\(appPath)（\(location.status)；允许根：\(allowedRoots.joined(separator: ", "))）",
+                warnOnly: true
+            )
+            if let quarantine = quarantineXattr(path: appPath) {
+                check(
+                    "Toxlib.app 隔离属性",
+                    false,
+                    "com.apple.quarantine=\(quarantine)（首次打开可能被 Gatekeeper 拦；xattr -dr com.apple.quarantine \"\(appPath)\"）",
+                    warnOnly: true
+                )
+            } else {
+                check("Toxlib.app 隔离属性", true, "无 com.apple.quarantine", warnOnly: true)
+            }
+            if let pointer = installdirPointer(at: appPath) {
+                check(
+                    "installdir 指针",
+                    canonicalPath(pointer) == canonicalPath(installDir),
+                    "\(pointer)（安装根 \(installDir)）",
+                    warnOnly: true
+                )
+            } else {
+                check("installdir 指针", false, "\(appPath)/Contents/Resources/installdir 缺失", warnOnly: true)
+            }
+        }
+        let busy = preflightRunningProcesses(installDir: installDir, appPath: appPath)
+        check("运行中占用", busy.isEmpty, busy.isEmpty ? "未检测到 toxlib 运行中" : runningToxlibNotice(busy), warnOnly: true)
 
         let cliTarget = NSHomeDirectory() + "/.local/bin/toxlib"
         let cliOK: Bool
@@ -2925,18 +3824,95 @@ final class Installer {
     // MARK: uninstall / list / selftest
 
     func runUninstall() -> Int32 {
-        section("uninstall（只打印，不删除任何东西）")
-        print("安装器不会自动删数据。确认后手动执行：")
-        print("  rm -rf \"\(installDir)\"")
-        print("  rm -rf \"\(appPath)\"")
-        print("  rm -f \"\(NSHomeDirectory())/.local/bin/toxlib\"")
-        for path in config.skillLinks {
-            print("  rm -f \"\(path)\"")
+        // b-1487 F1/F2：先校验卸载计划；校验通过前不写日志（非法 installDir 可能指向受保护目录）。
+        logSuppressed = true
+        section("uninstall（清理 toxlib 安装与数据）")
+        let home = NSHomeDirectory()
+        let sharedOwned = config.skillSourceExplicit
+            || isDefaultSkillSourcePath(skillSourceDir, dataDir: config.dataDir)
+            || isDefaultSkillSourcePath(skillSourceDir)
+        let planConfigPath = configPath()
+        let plan = buildUninstallPlan(
+            home: home,
+            installDir: installDir,
+            appDir: appDir,
+            dataDir: dataDir,
+            skillSourceDir: skillSourceDir,
+            skillSourceOwned: sharedOwned,
+            skillLinks: config.skillLinks,
+            configPath: planConfigPath,
+            settingsPath: defaultSettingsPath(),
+            recordedInstallDir: recordedConfigInstallDir(at: planConfigPath)
+        )
+        if !plan.errors.isEmpty {
+            for error in plan.errors {
+                print("[FAIL] \(error)")
+                logInstaller("[FAIL] \(error)")
+            }
+            print("卸载中止：存在受保护 / 非法目标，未删除任何文件。")
+            return 1
         }
-        print("  rm -rf \"\(skillSourceDir)\"   # skill 共享源（删后各项目里的链接会失效）")
-        print("  rm -f \"\(configPath())\"   # 安装器配置（可选）")
-        print("数据目录保留（含 R library 与项目状态）：\(dataDir)")
-        return 0
+        logSuppressed = false
+        logInstaller("== uninstall（清理 toxlib 安装与数据） ==")
+        logInstaller("uninstall 开始（installDir=\(installDir)，dataDir=\(dataDir)，dryRun=\(dryRun)，yes=\(options.assumeYes)）")
+        if !plan.skipped.isEmpty {
+            print("以下路径保留（不删）：")
+            for item in plan.skipped {
+                print("  [跳过] \(item.path)：\(item.reason)")
+                logInstaller("跳过（保留）：\(item.path)（\(item.reason)）")
+            }
+        }
+        if plan.targets.isEmpty {
+            print("没有需要清理的 toxlib 安装文件（已干净）。")
+            return 0
+        }
+        print("卸载计划（默认同时删除数据根；不删除用户项目目录或其它非自带文件）：")
+        for target in plan.targets {
+            let verb = target.kind == "symlink" ? "移除软链" : "删除"
+            print("  [\(verb)] \(target.path)  — \(target.label)")
+        }
+        if dryRun {
+            print("\n[dry-run] 只打印卸载计划，未删除任何东西。")
+            return 0
+        }
+        // 保留确认步骤：--yes 免确认；默认要求输入 y，否则取消且不删任何文件。
+        if !options.assumeYes {
+            print("\n确认执行以上卸载？输入 y 继续，其它任意输入取消：", terminator: "")
+            let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            guard answer == "y" || answer == "yes" else {
+                print("已取消：未删除任何文件。")
+                logInstaller("uninstall 已取消（未确认）")
+                return 0
+            }
+        }
+        // b-1485 M3：执行删除前只读占用预检；命中则提示并退出，不删除任何文件、不 kill 进程。
+        let busyProcesses = preflightRunningProcesses(installDir: installDir, appPath: appPath)
+        if !busyProcesses.isEmpty {
+            let notice = runningToxlibNotice(busyProcesses)
+            print("[FAIL] \(notice)")
+            logInstaller("[FAIL] \(notice)")
+            return 1
+        }
+        var failures = 0
+        for target in plan.targets {
+            do {
+                try FileManager.default.removeItem(atPath: target.path)
+                let line = "已删除（\(target.label)）：\(target.path)"
+                print("[ OK ] \(line)")
+                logInstaller(line)
+            } catch {
+                failures += 1
+                let line = "删除失败：\(target.path)（\(error.localizedDescription)）"
+                print("[FAIL] \(line)")
+                logInstaller("[FAIL] \(line)")
+            }
+        }
+        if failures == 0 {
+            print("\n卸载完成。")
+            return 0
+        }
+        print("\n卸载完成，但有 \(failures) 项删除失败。")
+        return 1
     }
 
     func runListSkillTargets() -> Int32 {
@@ -3111,6 +4087,93 @@ final class Installer {
         } catch {
             expect(false, "项目探测自检：\(error)")
         }
+
+        // b-1485 M1/M2/M3 纯函数自检（不依赖真实安装）。
+        let trExec = "/private/var/folders/x/AppTranslocation/ABC/d/Toxlib.app/Contents/MacOS/toxlib"
+        expect(
+            evaluateAppLaunchLocation(appPath: trExec, home: "/Users/u", allowedRoots: ["/Applications"]).status == "translocated",
+            "启动位置：AppTranslocation → translocated"
+        )
+        let tmpHome = NSTemporaryDirectory() + "toxlib-guard-\(UUID().uuidString)"
+        let userApps = tmpHome + "/Applications"
+        do {
+            try FileManager.default.createDirectory(atPath: userApps + "/Toxlib.app", withIntermediateDirectories: true)
+            let allowed = evaluateAppLaunchLocation(
+                appPath: userApps + "/Toxlib.app", home: tmpHome,
+                allowedRoots: installerLaunchAllowedRoots(home: tmpHome, appDirSetting: "~/Applications")
+            )
+            expect(allowed.status == "allowed", "启动位置：~/Applications 下 → allowed")
+            try FileManager.default.createDirectory(atPath: tmpHome + "/Downloads/Toxlib.app", withIntermediateDirectories: true)
+            let movable = evaluateAppLaunchLocation(
+                appPath: tmpHome + "/Downloads/Toxlib.app", home: tmpHome,
+                allowedRoots: [userApps]
+            )
+            expect(movable.status == "movable", "启动位置：允许根之外 → movable")
+            let missingBundle = evaluateAppLaunchLocation(
+                appPath: "/Users/u/Toxlib.app/Contents/MacOS/toxlib", home: "/Users/u",
+                allowedRoots: ["/Users/u/Applications"]
+            )
+            expect(missingBundle.status == "rejected", "启动位置：bundle 不存在 / 无法规范化 → rejected")
+            let notBundle = evaluateAppLaunchLocation(
+                appPath: tmpHome + "/bin/toxlib", home: tmpHome,
+                allowedRoots: [userApps]
+            )
+            expect(notBundle.status == "rejected", "启动位置：无 .app 祖先路径 → rejected")
+        } catch {
+            expect(false, "启动位置自检：\(error)")
+        }
+        expect(isProtectedUninstallPath("/", home: "/Users/u"), "卸载保护：/")
+        expect(isProtectedUninstallPath("/Users/u", home: "/Users/u"), "卸载保护：$HOME")
+        expect(isProtectedUninstallPath("relative/path", home: "/Users/u"), "卸载保护：相对路径")
+        expect(isProtectedUninstallPath("/Users/u/../u", home: "/Users/u"), "卸载保护：含 ..")
+        expect(isProtectedUninstallPath("/applications", home: "/Users/u"), "卸载保护：大小写变体 /applications")
+        expect(isProtectedUninstallPath("/users/u", home: "/Users/u"), "卸载保护：大小写变体 $HOME")
+        expect(isProtectedUninstallPath("/Users/u/.toxlib/../.ssh", home: "/Users/u"), "卸载保护：~/.toxlib/../.ssh 含 ..")
+        expect(isProtectedUninstallPath("~/toxlib/../victim", home: "/Users/u"), "卸载保护：~ 路径含 ..")
+        expect(!isProtectedUninstallPath("/Users/u/toxlib", home: "/Users/u"), "卸载保护：正常安装根放行")
+        // b-1489 F1：受保护根子树 / 其它用户家目录 / ~user / 合法目标不误拒。
+        for protected in [
+            "/Library/Preferences", "/System/Library", "/usr/local",
+            "/Applications/Affinity for China.app", "/var/root", "/etc/hosts",
+            "/private/etc", "/opt/homebrew", "/Users/other/toxlib", "/home/other/x",
+            "/library/preferences", "/SYSTEM/LIBRARY",
+        ] {
+            expect(isProtectedUninstallPath(protected, home: "/Users/u"), "卸载保护：子树受保护 \(protected)")
+        }
+        for allowed in ["/Users/u/Applications/Toxlib.app", "/Applications/Toxlib.app"] {
+            expect(!isProtectedUninstallPath(allowed, home: "/Users/u"), "卸载保护：合法目标放行 \(allowed)")
+        }
+        let selftestRealHome = NSHomeDirectory()
+        expect(!isProtectedUninstallPath("~/toxlib", home: selftestRealHome), "卸载保护：合法目标放行 ~/toxlib")
+        expect(uninstallRawPathIsUnsafe("~root"), "卸载保护：~user 原始检查拒绝 ~root")
+        expect(uninstallRawPathIsUnsafe("~lijiarui"), "卸载保护：~user 原始检查拒绝 ~lijiarui")
+        expect(isProtectedUninstallPath("~root", home: "/Users/u"), "卸载保护：~root 整体拒绝")
+        expect(uninstallOwnsUserConfig(dataDir: "/Users/u/.toxlib", home: "/Users/u", installDir: "/tmp/i", recordedInstallDir: nil),
+               "配置归属：默认数据根归本次卸载")
+        expect(!uninstallOwnsUserConfig(dataDir: "/tmp/data", home: "/Users/u", installDir: "/tmp/inst", recordedInstallDir: "/Users/u/toxlib"),
+               "配置归属：临时目录且记录不匹配 → 不删真实 home 配置")
+        expect(uninstallOwnsUserConfig(dataDir: "/tmp/data", home: "/Users/u", installDir: "/tmp/inst", recordedInstallDir: "~/../tmp/inst") == false,
+               "配置归属：记录含 .. → 不信任")
+        expect(uninstallOwnsUserConfig(dataDir: "/tmp/data", home: "/Users/u", installDir: "/Users/u/toxlib", recordedInstallDir: "/Users/u/toxlib/"),
+               "配置归属：记录 install_dir 与本次一致 → 归本次卸载")
+        let procLines = [
+            "123 \(tmpHome)/toxlib/.venv/bin/python -m adapters.ui",
+            "456 /usr/bin/other --flag",
+        ]
+        expect(parseRunningToxlibPids(procLines.joined(separator: "\n"), installDir: tmpHome + "/toxlib", appPath: "").count == 1,
+               "占用预检：只匹配本安装根进程")
+        expect(
+            installerLogPath(installDir: tmpHome + "/missing", dataDir: tmpHome + "/data") == tmpHome + "/data/cache/" + kFallbackInstallerLogName,
+            "日志：安装根不可用回落数据根 cache"
+        )
+        expect(installerLogEnabled("install", dryRun: false), "日志门控：实际 install 启用")
+        expect(installerLogEnabled("uninstall", dryRun: false), "日志门控：实际 uninstall 启用")
+        expect(!installerLogEnabled("install", dryRun: true), "日志门控：install --dry-run 不写")
+        expect(!installerLogEnabled("uninstall", dryRun: true), "日志门控：uninstall --dry-run 不写")
+        for readOnly in ["doctor", "preflight", "selftest", "list-skill-targets", "scan-projects", "scan-dependencies", "update"] {
+            expect(!installerLogEnabled(readOnly, dryRun: false), "日志门控：\(readOnly) 只读不写")
+        }
+        try? FileManager.default.removeItem(atPath: tmpHome)
 
         print("")
         print(failures == 0 ? "selftest：全部通过" : "selftest：\(failures) 项失败")

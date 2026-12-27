@@ -99,6 +99,13 @@ declareSlotHost({
   kind: 'static',
   selector: '#tab-header-end',
 });
+/* b-1512：状态栏最右下角的内置挂载点（仿 Windows 通知中心）：region 追加在
+ * .status-right 之后；通知铃铛与右下角弹层由插件自渲染。 */
+declareSlotHost({
+  id: 'statusbar.end',
+  kind: 'static',
+  selector: '#status-bar',
+});
 
 /* ---------------- 只读 projection ---------------- */
 

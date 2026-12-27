@@ -1,5 +1,84 @@
 # 29 · Windows 首装下载器
 
+> **2026-12-25 · v1.30｜b-1481：第一批借鉴 W1–W4（clash-verge-rev 对照，W5 DPI 暂不动）。**
+> W1：WebView2 Runtime 只读检测（winreg 查 `EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`
+> 的 `pv`，覆盖 HKLM 64 位 / WOW6432Node / HKCU；已装记版本，缺失记 `[WARN]` + 官方引导链接，
+> 不自动下载、不阻断安装）；W2：卸载器执行前 Restart Manager 占用预检（`<root>\toxlib.exe`、
+> `_internal`、`.venv\Scripts\python.exe` 等，命中 GUI 可见提示 / CLI 中文错误非零退出，提示
+> 「请关闭 toxlib 后重试」，绝不杀进程，API 失败降级）；W3：安装成功写/刷新 HKCU ARP 卸载项
+> `Uninstall\toxlib`（卸载器按 `InstallLocation` 匹配才删，不匹配跳过并日志说明）；W4：安装器
+> GUI 新增「复制日志」「打开日志目录」按钮（可见反馈、失败不崩），卸载器 GUI 新增「复制日志」。
+> 不改 DPI awareness、不新增依赖/下载。详见 §4/§11/§13/§20/变更日志 v1.30。
+> 本批不重建安装器、不上传、不改 Mac/updater/pack_dist、不 commit；已发布 1.7.3 sha 不变。
+
+> **2026-12-25 · v1.29｜b-1480：b-1477 复审失败项 F1/F2/F3 修复。**
+> F1：GUI 取消后点「重试」永久失效——`retry_installation()` 与 `start()` 启动 worker 前
+> `ctx.cancel_event.clear()`，补离屏行为测试（取消位/`worker_done`/`close_button` 复位、
+> 不重复弹窗）；F2：卸载器 `--windowed` 下 stdout/stderr 为 None 时字体日志改写
+> `<root>\install.log`（退系统临时目录 `toxlib-uninstaller.log`），回退 `TkDefaultFont`
+> 在界面显示可见 WARN；F3：修正 §4.1 存量迁移口径（预检命中直接停止；预检未命中/清理失败
+> 才 WARN 降级）并修正「摊平」错字。详见 §4.1/§11/§19/变更日志 v1.29。
+> 本批不重建安装器、不上传、不改 Mac/updater、不 commit；已发布 1.7.3 sha 不变。
+
+> **2026-12-25 · v1.28｜b-1477：薄壳占用预检/清理降级 + CJK 安全界面字体。**
+> 按用户拍板方案 A+C+B 修复 Windows 首装下载器两处缺陷：① 步骤 4/6 薄壳破坏性操作前用
+> Restart Manager（ctypes）预检占用（提示进程/PID/路径，不杀进程，API 失败降级不阻塞；命中即停止）；
+> 预检未命中时新根级薄壳与 `installdir.txt` 先落位，再尽力清理旧 `<root>\toxlib`（占用有界重试后 WARN
+> 降级不阻断）；rmtree 只读容错、`_retry_io` 等待日志、错误显示真实 `exc.filename` 与占用
+> 提示、GUI 错误弹窗新增「重试」（保留「安装失败，请点「关闭」退出。」）；② 日志/帮助/
+> URL 文本框与卸载器列表运行时选 CJK 安全字体并日志记录「界面字体」。详见 §4/§4.1/§11/§19。
+> 本批不重建安装器、不上传、不改 Mac/updater、不 commit；已发布 1.7.3 sha 不变。
+
+> **2026-12-24 · v1.27｜b-1472：修正共享 `adapters/updater.py` macOS dylib 补丁时机与覆盖范围。**
+> 按 b-1471 复审失败清单 F1/F2：Windows 首装下载器本体与 b-1467 行为不变，只改双端软件内更新共用
+> 的 `ensure_r_packages` / `_install_missing_r_packages` / `_patch_macos_r_library`——macOS 分支
+> 在 `install.packages` `rc==0` 后、**post-probe 之前**执行 `install_name_tool` + `codesign`（F1：
+> 需重写 `libRblas.dylib` 等引用的二进制不再在探针处失败并被回滚）；补丁对象改为安装前后私有库
+> `.so` 指纹差分出的本轮新增/变更包目录（F2：覆盖 `install.packages(dependencies=...)` 新装的传递
+> 依赖，如 `RcppEigen/libs/RcppEigen.so`），未变化旧包不重复处理、不扫描 R 自身库；补丁异常只
+> warning，永不抛异常与返回 dict 键不变；非 darwin 行为不变。详见 `23_Mac安装与更新.md` v1.45
+> 与变更日志；本批不构建/不打包/不发布/不 commit，Mac 实机行为〔未核〕。
+
+> **2026-12-24 · v1.26｜b-1470：共享 `adapters/updater.py` 与 Mac 安装器对齐 b-1467 口径。**
+> Windows 首装下载器本身不改（保持 b-1467 行为）；本次把双端软件内更新共用的
+> `ensure_r_packages` 与 Mac Swift 安装器补齐为同一语义：探针失败输出 `! 包名: 载入错误` +
+> DESCRIPTION 闭包诊断、版本解析跳过 `!` 行；`_install_missing_r_packages` 每镜像安装后立即复检，
+> `rc==0` 仍缺时删除私有库坏依赖目录并显式重装、同镜像重试 1 次（`repaired` 去重），切镜像/超时前
+> 按快照清理本轮半装并补回被回滚的目标包；失败 warnings 增加 `加载错误：` 与闭包诊断并保留
+> `R 包补装后仍缺：` 前缀；`R_TARGET_PACKAGES` 6 包含 `estimability`（与 Windows 安装器 /
+> `r_engine` 对齐）；Mac 分支按 R major.minor + macosx flavor 解析 `mac.binary` 仓库并对新增 .so
+> 做 `install_name_tool` + `codesign`（缺 Xcode CLT 只 warning）。Swift 安装器的 `stepR`/`doctor`
+> 同批补诊断、坏依赖清理 + 同 contrib 重试 1 次、CRAN tgz MD5sum/tar 校验与 `runCommand` 超时。
+> Windows 隔离真实 R 4.6.2 + CRAN 实测 updater 自愈通过〔实测〕；Mac 实机行为〔未核〕。详见
+> `23_Mac安装与更新.md` v1.44 与变更日志；本批不构建/不打包/不发布。
+
+> **2026-12-24 · v1.25｜b-1467：drc「解包成功但探针 missing」根因（坏依赖阻塞）与自愈。**
+> 根因（隔离真实 R 4.6.2 实测）：探针 `requireNamespace()` 失败被 suppress 吞成 `missing`；当目标包
+> 已装依赖在库中损坏/缺文件（实测 `car` 缺 `R/car.rdb` → `loadNamespace('drc')` 报
+> `unable to load R code in package 'car'`），`install.packages` 只看已装 DESCRIPTION 认为依赖已满足、
+> 只下载 drc 且解包+MD5 成功，post-probe 仍 `drc=missing`（其余目标包正常），C2 回滚删掉本轮新增 drc，
+> 两镜像循环仍失败（与对方日志签名一致）。修复：①探针失败时输出 `! 包名: 载入错误` 并递归该包
+> DESCRIPTION 的 Depends/Imports/LinkingTo 闭包，版本解析跳过 `!` 行；②post-probe `rc==0` 且诊断出
+> 非目标坏依赖时，删除私有库坏依赖目录并显式加入下一轮安装清单（R 自身默认库里的坏副本不删，装新副本
+> 进私有库前置覆盖），当前镜像最多重试 1 次；③回滚后重算下一轮待装目标，补回本轮请求过但被回滚删除的
+> 其它目标包；失败 reason 增加 `加载错误：`。保持 b-1464 回退复用 / A / C1 / C2 不回退。对方机器具体
+> 哪个依赖损坏、如何损坏〔未核〕（本机无其库快照）；隔离复现/修复实测证据见执行报告。需重建
+> `toxlib-installer.exe` 才对外生效。详见 §5 / §15.1 / §15.2 与变更日志。
+
+> **2026-12-24 · v1.24｜b-1464：R 包回退复用 / 失败诊断 / estimability 纳入目标 / 切镜像清半装。**
+> 按 b-1463 调查与用户拍板四项改动：① 回退复用——探针把私有库前置到 `.libPaths()` 首位（同名包
+> 优先），但不再强求 `find.package` 路径必须以私有库开头；所选 R 自身默认库（`R_HOME/library` 与
+> R 自身用户库，子进程 env 仍清掉用户 `R_LIBS*`）已装的目标包在 pre/post-probe 与经 shim 最终
+> 验收同样算可加载，只把缺失包装进 `<数据根>\r_portable\library`，不复制/修改 R 自身库、不改 shim
+> 的 `R_LIBS` 拼接。② 失败诊断——reason 同时保留 remaining + 探针输出 + 安装输出尾并附
+> `_r_install_failure_hint` 可操作中文提示；`rc==0` 但 post-probe 仍缺时额外日志输出安装输出尾
+> （≥800 字符）；updater `_install_missing_r_packages` 同口径在 `rc==0` 时也收集安装输出尾，补装
+> 后仍缺的警告附输出。③ `estimability` 纳入 `R_TARGET_PACKAGES`（`R_PROBE_PACKAGES` 同口径），
+> `r_engine` 常量同步；updater 常量与 `tests/updater` 不在本轮范围，未改（见 §5）。④ 切镜像清半装
+> ——每镜像安装前对私有库直接子项做快照，该轮失败后切下一镜像前删本轮新增条目 + 仍缺目标包目录 +
+> `00LOCK*`，保留快照前已有好包、不触碰 R 自身库。不涉及发布/打包；需重建 `toxlib-installer.exe`
+> 才对外生效。详见 §5 / §14 / §15.1 / §15.2。
+
 > **2026-12-21 · v1.22｜b-1218：发布号 1.5.2 同步。** 本批将 b-1213 的 Tcl/Tk 环境变量继承
 > 冲突修复与依赖 / 环境兜底、b-1216 的 skill 自动同步与 Windows CLI 环境注册随 `1.5.2` 发布；
 > 四处版本真源同步 `1.5.2`（`core/version.py` / `pyproject.toml` / Mac `kInstallerVersion` /
@@ -348,7 +427,7 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 | 1/6 安装包 | 读 `<source>/versions.json` → 选 windows/x64 → 下载 → 校验 size + sha256 → zip 路径预检 → 解包 | `<root>`（源码树） | 退 1 |
 | 2/6 Python | 下载（或从 `--python-archive` / 缓存复用校验通过的）python-build-standalone **Windows x64** `install_only_stripped.tar.gz`（版本化多源 + 大小/sha256 校验）→ 解到 `<root>\.python` → `uv venv` → `uv pip install -e .[analysis] pywebview==6.2.1`（TUNA→aliyun）→ `import webview,numpy,matplotlib` 自检 | `<root>\.python`、`<root>\.venv` | 退 1 |
 | 3/6 R+目标包 | CRAN 官方 `R-4.6.2-win.exe`（R_INSTALLER_MD5 校验）静默 `/VERYSILENT /CURRENTUSER /DIR="<root>\r_portable" /COMPONENTS="main,x64" /NORESTART`；b-1192：`_install_drc_to_library` 先以显式私有库探针判定缺失/不可加载包（删损坏目录与 `00LOCK*`），`install.packages(c(...missing), lib="<root>/r_portable/library", repos=…)`；按 CRAN 镜像捕获超时切备用镜像（杀进程树 + 心跳），`rc==0` 后仍须探针可加载才算成功 | `<root>\r_portable`，目标包进 R **自带 library**；复用外部 R 时进 `<数据根>\r_portable\library` + `R_LIBS` shim | 退 1 |
-| 4/6 薄壳 | 把预构建的 onedir 产物**摊平**到安装根：`<root>\toxlib.exe` + `<root>\_internal\` + 根级 `<root>\installdir.txt`（b-1120 A1，与 `<root>\uninstaller.exe` 同级）；清旧布局 `<root>\toxlib\` 子目录，旧单文件残留由新产物原地覆盖（不先删） | `<root>\toxlib.exe`、`<root>\_internal\`、`<root>\installdir.txt` | 退 1 |
+| 4/6 薄壳 | 把预构建的 onedir 产物**摊平**到安装根：`<root>\toxlib.exe` + `<root>\_internal\` + 根级 `<root>\installdir.txt`（b-1120 A1，与 `<root>\uninstaller.exe` 同级）；b-1477：破坏性操作前用 Restart Manager（ctypes）预检占用（命中即提示进程/PID/路径并停，不杀进程），**预检未命中后先把新根级薄壳完整落位、写指针，再尽力清理旧布局 `<root>\toxlib\`**（遇占用按 `_retry_io` 有界重试，仍失败只记非致命 WARN、步骤仍成功；只读文件先清只读重试一次；错误显示真实失败路径与占用提示）；旧单文件残留由新产物原地覆盖（不先删） | `<root>\toxlib.exe`、`<root>\_internal\`、`<root>\installdir.txt` | 退 1（仅根级薄壳/指针失败；旧目录清理降级不阻断） |
 | 5/6 CLI | Windows 不需要 shell shim，直接用 `<root>\.venv\Scripts\toxlib.exe` | 同上 | 退 1 |
 | 6/6 skill | 复制 `<root>\tools\mac\skill\toxlib` → 共享源 `%USERPROFILE%\.toxlib\skill-source\toxlib`；安装根 ensure Agent 主目录（b-1310）；项目级用 **junction（`mklink /J`，30s 超时可取消）或复制** | 共享源 + `<root>\CLAUDE.md`、`<root>\AGENTS.md`、`<root>\.claude\settings.json`、`<root>\.claude\skills\toxlib`、`<root>\.agents\skills\toxlib` + `<项目>\.claude\skills\toxlib` | 记失败，核心安装已完成并报 `InstallerNonFatalError`（整体退 1，文案区分非核心失败） |
 
@@ -364,6 +443,57 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 `confirmToken`（TTL 900s）与 `settings set` 改不了 agent-panel 配置的提醒，模板哈希随之变化
 （旧安装根未手改模板会被刷新，手改保留）。更新器不删除/覆盖 `.claude/` 与
 `CLAUDE.md`/`AGENTS.md`，`pack_dist.py` 与公开快照不携带这些生成文件。
+
+**薄壳占用与清理降级（b-1477）**：
+
+- **预检（方案 A）**：`step_shell` 在破坏性操作前通过标准库 ctypes 调 `rstrtmgr.dll`
+  （`RmStartSession` / `RmRegisterResources` / `RmGetList` / `RmEndSession`）检查根级
+  `toxlib.exe`、`_internal` 与旧布局 `<root>\toxlib` 目录内文件的占用进程（只注册文件路径，
+  Restart Manager 不接受目录；最多 `BUSY_CHECK_MAX_FILES=2000` 个）。命中时日志与错误弹窗
+  给出「检测到 toxlib 正在运行/文件被占用：进程 <name>（PID <pid>）占用 <path>，请关闭后点
+  「重试」或重新运行安装器」，**绝不自动 taskkill / 杀进程**；API 不可用、非 Windows 或
+  任意异常一律降级为空结果，不阻塞安装。
+- **清理降级（方案 B）**：先把新 `_internal`（staging → `os.replace`，保留异常回滚）与
+  `toxlib.exe.new → os.replace` 落位并写 `installdir.txt`，再尝试删除旧布局 `<root>\toxlib`；
+  旧目录清理遇占用按 `_retry_io` 有界重试，仍失败只记 `[WARN] 旧目录 … 仍有占用未清除：…，
+  关闭占用程序后可手动删除或下次安装重试`，步骤 4 仍成功（返回值键不变）。旧快捷方式默认
+  不改写，日志提示可改指新根级 exe；`--shortcuts desktop` 仍由 `_maybe_create_shortcut`
+  指向根级 `<root>\toxlib.exe`。
+- **加固（方案 C）**：旧目录 `shutil.rmtree(..., onexc=...)` 捕 `PermissionError` 先
+  `os.chmod(path, stat.S_IWRITE)` 再重试一次；`_retry_io` 等待期间每 5s 输出一条「文件被
+  占用，正在等待释放：<路径>」（总 60s 预算不变）；薄壳失败文案保留前缀「安装薄壳失败：」，
+  优先用 `exc.filename` 显示真实失败路径并附占用进程/关闭提示。
+- **GUI 重试（方案 C）**：错误弹窗保留「安装失败，请点「关闭」退出。」文案契约，新增
+  「重试」按钮；用户关闭占用程序后点重试会等后台线程退出、重置状态并重跑同一套幂等步骤
+  （已有环境复用 / 已装 R 包跳过；重试跳过「更新已有安装」确认）。
+- **界面字体**：日志区 / 帮助窗 / 高级区 URL 文本框与卸载器列表改用运行时 CJK 安全字体
+  ——Tk 根创建后用 `tkinter.font.families()` 按顺序选 `Microsoft YaHei UI` →
+  `Microsoft YaHei` → `微软雅黑` → `SimSun` → `宋体` → `NSimSun` → `新宋体` →
+  `Noto Sans CJK SC`，显式设 `font=`，并在安装日志记录「界面字体：<family>」；全不命中回退
+  命名默认字体 `TkDefaultFont` 并记 WARN。不引入 `SetProcessDpiAwareness`、不新增依赖。
+
+**WebView2 检测（b-1481 W1）**：`step_shell` 之后 `log_webview2_status(ctx)` 只读调用
+`detect_webview2_runtime()`：用标准库 `winreg` 按顺序读 HKLM 64 位 / `WOW6432Node` / HKCU 的
+`SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}` 的 `pv`，
+**pv 非空且非 `0.0.0.0` 视为已装**（日志记「WebView2 Runtime：已安装（版本 <pv>）」）；可读取
+但无有效 pv 判缺失（`[WARN]` + 官方引导链接 `https://go.microsoft.com/fwlink/p/?LinkId=2124703`）；
+非 Windows / winreg 不可用 / 全部位置读取异常判未知（只记提示，不报错）。**不自动下载、不阻断
+安装、不新增无固定 sha 的下载依赖**。
+
+**ARP 卸载项（b-1481 W3）**：安装末尾（复制卸载器之后、非核心失败判定之前）调用
+`register_arp_uninstall_entry(ctx.root, log=ctx.log)` 写/刷新
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\toxlib`：`DisplayName=toxlib`、
+`DisplayVersion` 取 `<root>\core\version.py` 的 `TOOL_VERSION_NUMBER`（缺失回退
+`INSTALLER_VERSION`）、`InstallLocation=<root>`、`DisplayIcon=<root>\toxlib.exe`、
+`UninstallString="<root>\uninstaller.exe"`、`QuietUninstallString="<root>\uninstaller.exe" --yes`、
+`NoModify=1`、`NoRepair=1`。安装根尚无 `uninstaller.exe` 时跳过并日志提示；写入失败只记
+`[WARN]` 不使安装失败；非 Windows 安全跳过。重装/更新路径同函数刷新。
+
+**GUI 日志按钮（b-1481 W4）**：安装器进度页新增「复制日志」（复制日志区全文到剪贴板，
+在日志区下方提示「日志已复制到剪贴板」）与「打开日志目录」（用 `os.startfile` 打开安装根/默认
+日志目录，失败只在界面提示「打开日志目录失败：…；请手动打开该目录查看日志」，绝不崩）；卸载器
+GUI 新增「复制日志」（复制清单文本到剪贴板并在状态栏反馈）。不引入新依赖、不加
+`SetProcessDpiAwareness`。
 
 ### 4.1 复用已有安装（b-1074 补充）
 
@@ -397,7 +527,11 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 仍读 exe 同级；旧布局的 `<root>\toxlib\installdir.txt` 随子目录一起清掉）。
 
 **存量迁移坑**：旧 b-930 子目录布局 `<root>\toxlib\toxlib.exe` 仍被启动器/更新器/卸载器
-兼容识别；新版安装器直接清掉 `<root>\toxlib\` 并摊平到根级，旧 b-930 之前根级单文件
+兼容识别；新版安装器在破坏性操作前先用 Restart Manager 预检占用（b-1477）：**预检命中**
+旧目录占用时直接报错停止安装（提示占用进程/PID/路径，请关闭后点「重试」或重新运行安装器），
+不会先落位新根级壳；**预检未命中**（API 失败/竞态）进入清理后，先摊平新根级壳（`_internal`、
+`toxlib.exe` 与 `<root>\installdir.txt` 就位），再尽力删除 `<root>\toxlib\`——旧目录清理失败
+才 WARN 残留、不阻断安装，并提示旧快捷方式可改指新 exe。旧 b-930 之前根级单文件
 `<root>\toxlib.exe` 由新产物原地覆盖（不再先删，避免误删新布局）。存量用户不重装时，
 更新器在应用前也会自动迁移旧子目录布局（见 §12.4）。
 
@@ -405,29 +539,58 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 
 - **R 用 CRAN 官方 Windows 安装器**（Inno Setup）。`/CURRENTUSER` = 免管理员（注册表写
   HKCU）；`/DIR` 指定 `<root>\r_portable`；Windows 的 R 可重定位。
-- **目标包 `c("drc","lme4","pbkrtest","lmerTest","emmeans")` 装进 R 自带的 library**
-  （`<root>\r_portable\library`），**不是**私有 library。理由：
+- **目标包 `c("drc","lme4","pbkrtest","lmerTest","emmeans","estimability")` 装进 R 自带的 library**
+  （`<root>\r_portable\library`），**不是**私有 library。b-1464（C1）把 `estimability`（emmeans
+  的必需依赖）纳入目标清单，`R_PROBE_PACKAGES` 与之同口径，missing / 重装 / 验收清单均含它
+  （`adapters/analysis/r_engine.py` 常量同步；b-1467 同步了 Windows 安装器；b-1470 把共享
+  `adapters/updater.py` 的 `R_TARGET_PACKAGES` / `tests/updater` 契约也改为 6 包，并补齐与安装器
+  同语义的诊断/坏依赖自愈/同镜像重试/半装清理）。理由：
   `adapters/analysis/r_engine.py` 探测 drc 时**不设 `R_LIBS`**（`_probe_drc` 直接跑
   `Rscript --vanilla probe_drc.R`），装私有 library 会「加载不到 drc」。Rscript 候选路径
   正是 `executable_dir()/r_portable/bin/x64/Rscript.exe`。
-- **只装缺失包**（b-1140；b-1192 起以探针为真值）：`_install_drc_to_library` 以
-  `_probe_r_packages(library=<私有库>)` 判缺失/不可加载（R 代码显式 `.libPaths(c(lib, ...))` +
-  `find.package` 路径必须位于私有库，子进程环境清掉用户 `R_LIBS/R_LIBS_USER/R_LIBS_SITE`），
-  对缺失包删除对应目录与 `00LOCK*` 后 `install.packages` 只传缺失包名；
-  `rc==0` 后仍要再次探针全部可加载才算成功，否则按失败切下一个 CRAN 镜像（超时/非零退出
-  同样切镜像，超时杀进程树并保留已输出内容，安装中每 30s 输出心跳日志）。探针本身超时/
-  启动异常/非零退出抛 `InstallerError`（「R 包探针失败…」），不再伪装成「5 个包全缺」。
+- **只装缺失包 · 回退复用（b-1140；b-1192 起以探针为真值；b-1464 改回退复用口径）**：
+  `_install_drc_to_library` 以 `_probe_r_packages(library=<私有库>)` 判缺失/不可加载：R 代码把
+  私有库前置到 `.libPaths(c(.probe_lib, .libPaths()))` 首位（同名包优先），但**不再**要求
+  `find.package()` 路径必须以私有库开头——私有库没有时回退认所选 R 自身默认库
+  （`R_HOME/library` 与 R 自身用户库），子进程环境仍清掉用户 `R_LIBS/R_LIBS_USER/R_LIBS_SITE`
+  避免环境变量干扰。因此本机 R 默认库已有目标包时 pre-probe 即可跳过安装、post-probe 与经
+  shim 的最终验收同样算可加载，只把缺失包装进私有库，**不复制/移动/修改 R 自身库文件，不改
+  shim 的 `R_LIBS` 拼接语义**。对缺失包删除对应目录与 `00LOCK*` 后 `install.packages` 只传
+  缺失包名；`rc==0` 后仍要再次探针全部可加载才算成功。探针本身超时/启动异常/非零退出抛
+  `InstallerError`（「R 包探针失败…」），不再伪装成「5 个包全缺」。
+- **切镜像清半装与失败诊断（b-1464）**：每个 CRAN 镜像尝试安装前对私有库直接子项做快照；该轮
+  失败（`rc!=0` / 超时 / 探针异常 / post-probe 有 remaining）后、切下一镜像前删除本轮安装新增
+  的条目 + 仍缺目标包目录 + `library/00LOCK*`（保留快照前已存在的好包；不清理 R 自身库）。
+  失败 reason 同时保留 remaining + 探针输出尾（`_tail(post_detail, 600)`）+ 安装输出尾
+  （`_tail(out, 600)`），并附 `_r_install_failure_hint(out, repo)` 可操作提示（`not available`
+  → 换镜像 `TOXLIB_CRAN_REPO` / 改选官方 R；`cannot open URL` 等 → 查网络/代理；`had non-zero
+  exit status` / `Rtools` → 源码编译需 Rtools 或换镜像取二进制；`there is no package called` →
+  查依赖闭包）；`rc==0` 但 post-probe 仍缺时额外 `ctx.log` 安装输出尾（800 字符）。updater
+  `_install_missing_r_packages` 同口径：`rc==0` 也收集安装输出尾，补装后仍缺的警告附输出。
+- **坏依赖诊断与自愈（b-1467）**：探针逐包失败时输出 `! 包名: 载入错误` 并递归该包 DESCRIPTION 的
+  Depends/Imports/LinkingTo 闭包（`requireNamespace` 失败不再只报 missing）；`_probe_r_packages_full`
+  额外返回诊断表，版本行解析跳过 `!` 行。post-probe `rc==0` 但仍缺且诊断出非目标坏依赖时：私有库里有
+  对应目录就删除（重装），R 自身默认库里的坏副本不删、改为显式把该依赖加入安装清单装进私有库前置覆盖；
+  记录已修复依赖（`repaired`）防循环，当前镜像最多重试 1 次。失败 reason 在 A 字段基础上增加
+  `加载错误：`；回滚后下一轮/下一镜像待装清单会补回本轮请求过、已被回滚删除的目标包（避免只装仍缺包
+  而漏掉刚装好又被回滚的包）。
 - `install.packages` 的 `dependencies` **只取 `c("Depends","Imports","LinkingTo")`，不要
   `TRUE`**——后者会多拉 Suggests（本仓 b-596 实测 +52 包 / +220.80MiB）。闭包规模：
   `drc 4.0-0` 闭包 73 包已含 `lme4 2.1-0` + `pbkrtest 0.5.5`，再加 `lmerTest 3.2-1` +
   `emmeans 2.0.5` + `estimability 2.0.0` 仅 +3 包约 4.6MB（b-1135 CRAN 元数据核实）；
   **不 pin 版本号**，记录实际装到的版本。
-- **updater 自动补包**（b-1140）：更新成功后 `ensure_r_packages` 对既有
-  `r_portable/library` 逐包探活；只缺什么补什么（全部已在则不起 `install.packages`），
+- **updater 自动补包**（b-1140；b-1470 对齐 b-1467）：更新成功后 `ensure_r_packages` 对既有
+  `r_portable/library` 逐包探活（6 包含 `estimability`）；只缺什么补什么（全部已在则不起
+  `install.packages`），探针失败输出 `! 包名: 载入错误` + DESCRIPTION 闭包、`rc==0` 仍缺时清理
+  私有库坏依赖并显式重装、同镜像重试 1 次，切镜像/超时按快照清半装并补回被回滚目标包；Mac 分支
+  解析 `mac.binary` 并在 `rc==0` 后、post-probe 前对本轮新增/变更包目录（安装前后私有库 `.so`
+  指纹差分，含传递依赖；b-1472）的全部 `.so` 做 `install_name_tool` + `codesign`（缺 CLT 仅 warning）。
   补装失败只写 `warnings` 与更新日志中的 `r_packages` 事件，**不拖垮更新、不触发回滚**；
   源码覆写/回滚仍不碰 `r_portable` 内容（只增不改）。
-- Mac 的私有 library + sh shim + dylib 补丁 + codesign **一概不需要**；Mac 安装器同目标
-  包清单（`kRTargetPackages`），但 Swift 改动本机无法实测，**标未核**。
+- Mac 的私有 library + sh shim + dylib 补丁 + codesign **由 Mac Swift 安装器与共享 updater
+  Mac 分支处理**；Mac 安装器同目标包清单（`kRTargetPackages`，b-1470 六包含 `estimability`），
+  同批补 `verifyPackagesDetailed` / 坏依赖清理+重试 / CRAN tgz 校验 / `runCommand` 超时，Swift
+  源码仅完成 Mac `/tmp` 编译检查与静态测试，**Mac 实机安装与更新行为标未核**。
 - 参考项目标注（b-1136，参考日期 2026-12-18，仅运行时依赖 / 公式参考，不复制源码）：
   lme4（https://github.com/lme4/lme4，GPL (>=2)）、lmerTest
   （https://github.com/runehaubo/lmerTestR，GPL (>=2)）、pbkrtest
@@ -571,6 +734,35 @@ b-936（GUI 向导化：打开不再自动开装）补充验证（2026-12-13，�
 - **首装按 Mac 口径默认全装**：`.[analysis]`（约 354MB）+ R（约 365MB）+ 目标 R 包闭包
   （drc 树约 161MB；b-1140 新增 lmerTest/emmeans/estimability 仅 +3 包约 4.6MB 下载 /
   约 10–15MB 磁盘），磁盘占用较大；没有做「可选不装 R / 不装分析」的开关。
+- **薄壳文件占用（b-1477）**：Restart Manager 预检为只读、尽力而为——API 失败、非 Windows
+  或杀软/只读/ACL 等非进程占用场景会降级，靠 `_retry_io` 有界重试兜底；旧布局清理失败只
+  WARN 不阻断（旧 `<root>\toxlib` 残留需用户关闭占用程序后手动删除或下次安装重试）；根级
+  `toxlib.exe`/`_internal` 被独占占用仍会失败（错误文案给出真实失败路径与占用进程）。
+  预检与真正写之间存在竞态，仍可能走到重试与错误提示。旧桌面快捷方式默认不改写（日志提示
+  可改指新 exe）。
+- **界面字体（b-1477）**：候选按 `tkinter.font.families()` 运行时探测，全不命中回退
+  `TkDefaultFont` 并记 WARN；字体大小统一为 10，可能略改日志行高，不影响 `wrap="word"`。
+  **卸载器日志出口（b-1480）**：`uninstaller.exe` 以 PyInstaller `--windowed` 构建，
+  `sys.stdout`/`sys.stderr` 均为 None，b-1477 的 `_log_ui_font` 当时直接 return（发布构建里
+  既无「界面字体」记录也无回退 WARN）。b-1480 起：有 stdio 时仍写 stdout/stderr；无 stdio
+  时追加到 `<root>\install.log`（随卸载清理），安装根不可写时退到系统临时目录
+  `toxlib-uninstaller.log`；回退 `TkDefaultFont` 时卸载器界面顶部显示红色可见 WARN
+  （`[WARN] 未找到候选 CJK 字体，界面回退 TkDefaultFont（已写入 <路径>）`）。不改卸载语义。
+- **WebView2 Runtime（b-1481 W1）**：只检测不安装——缺失时仅 `[WARN]` 给出微软官方引导链接
+  `https://go.microsoft.com/fwlink/p/?LinkId=2124703`，不自动下载（bootstrapper 无固定 sha256
+  可 pin）、不阻断安装；真实未安装 WebView2 的 Windows 10 上 pywebview 的具体表现未在本批取证〔未核〕。
+- **卸载器占用预检（b-1481 W2）**：与安装器同为只读 Restart Manager 检测（API 失败 / 非 Windows
+  降级为空、不阻塞），仅覆盖关键待删路径（根级 `toxlib.exe`、`_internal` 内文件（上限
+  `BUSY_CHECK_MAX_FILES=2000`）、`.venv\Scripts\python.exe` 与旧布局 `toxlib\toxlib.exe`），
+  「预检通过→真正删除」之间存在竞态，仍可能出现个别文件删除失败并由既有失败重试兜底；**绝不
+  自动结束/强杀进程**，只提示用户关闭后重试。
+- **ARP 卸载项（b-1481 W3）**：仅写 HKCU（与免管理员口径一致），不写 HKLM；若安装根
+  `uninstaller.exe` 缺失则跳过注册；手工删除安装目录会留下僵尸 ARP 条目，需重装或手工清理
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\toxlib`；卸载器仅在
+  `InstallLocation` 与当前 root 一致时才删键，不一致跳过并在日志说明（不误删其它安装根的条目）。
+- **GUI 日志按钮（b-1481 W4）**：打开日志目录使用系统文件管理器，失败只在界面反馈；「打开
+  日志目录」打开安装根（默认日志目录），未单独解析 `--log-file` 的自定义目录。本批仍不加
+  `SetProcessDpiAwareness`（W5 留后续）。
 - **1.0.0 起默认源是 GitHub Releases**：公网首装可用；老自架 Tailscale 源只作已装 0.12.0
   用户的迁移桥，之后冻结。
 
@@ -821,6 +1013,16 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   - `~/.toxlib/installer.json` 与安装器创建的桌面 `toxlib.lnk`（优先按配置记录的
     `shortcut`；否则校验 .lnk 目标指向 `<root>\toxlib.exe`（A1）或旧
     `<root>\toxlib\toxlib.exe`）。
+- **执行前占用预检（b-1481 W2）**：卸载执行前用纯标准库 ctypes Restart Manager 只读检查
+  `<root>\toxlib.exe`、`<root>\_internal` 内文件（上限 2000）、`<root>\.venv\Scripts\python.exe`
+  与旧布局 `toxlib\toxlib.exe` 的占用进程：命中时 GUI 用可见状态文案 + 弹窗提示，CLI（`--yes`）
+  中文错误并非零退出（返回 1），提示「请关闭 toxlib 后重试」，**绝不自动结束/强杀进程**；
+  API 不可用 / 非 Windows / 异常一律降级为空结果，不阻塞卸载。
+- **ARP 卸载项清理（b-1481 W3）**：卸载成功后（CLI 无失败项 / GUI 成功收尾）调用
+  `remove_arp_uninstall_entry`，先读
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\toxlib` 的 `InstallLocation` 与当前
+  root 比对：一致才删键；不一致跳过并日志说明；键缺失跳过；读/删失败只记 `[WARN]` 不影响卸载。
+  GUI 新增「复制日志」按钮（复制清单文本到剪贴板并状态栏反馈）。
 - **自删**：运行中的 `uninstaller.exe` 无法直接删除，退出时启动隐藏 PowerShell 等待本
   进程退出后删除 `uninstaller.exe`，若安装根已空则移除安装根。
 - **安全与失败**：所有目标先做存在性与越界校验（`assert_within` / 拒绝驱动器根、用户
@@ -840,7 +1042,8 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   适用候选。Python 复用：只走 `uv venv --python <选中解释器> <root>\.venv` 建隔离环境并
   装依赖，跳过 PBS 下载；R 复用：drc 装进 `<数据根>\r_portable\library`，写
   `<数据根>\r_portable\bin\x64\Rscript.cmd`（设 `R_LIBS` 后 exec 真 Rscript），不改
-  系统 R；已有安装根环境仍优先复用。用户可选「下载官方 Python 3.12 / R 4.6.2」或换候选；
+  系统 R；b-1464：本机 R 自身默认库已有目标包按回退复用直接认可，只装缺失包；
+  已有安装根环境仍优先复用。用户可选「下载官方 Python 3.12 / R 4.6.2」或换候选；
   下载分支保留原 sha256 / MD5 校验与镜像。CLI 对应 `--python` / `--rscript` /
   `--download-python` / `--download-r`。
 - **落盘**：`installer.json` 记录 `dependencies`（mode/executable/version/source、
@@ -867,13 +1070,20 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   成功执行后才按版本表判缺失。`detect_existing_environment` 捕获后写
   `probe_errors` 并记日志（区分探针超时/不可用与包缺失）；`step_r` 让它上抛为明确失败，
   不再伪装成「缺 5 个包 + 空 detail」。
-- 探针隔离：`library` 给出时探针 R 代码执行 `.libPaths(c(lib, .libPaths()))`，并用
-  `find.package(p)` 归一化路径前缀断言位于私有库；子进程 env 去掉
-  `R_LIBS/R_LIBS_USER/R_LIBS_SITE`。
+- 探针隔离（b-1464 修订）：`library` 给出时探针 R 代码执行
+  `.libPaths(c(lib, .libPaths()))`（私有库前置优先），**不再**用 `find.package` 路径前缀
+  断言必须位于私有库——私有库没有时回退认所选 R 自身默认库（`R_HOME/library` 与 R 自身
+  用户库）；子进程 env 仍去掉 `R_LIBS/R_LIBS_USER/R_LIBS_SITE`。pre-probe / post-probe /
+  经 shim 最终验收同一口径；不复制/修改 R 自身库，不改 shim 的 `R_LIBS` 拼接。
+  b-1467：包目录存在但载入失败时探针输出 `! 包名: 原因`（含递归 DESCRIPTION 闭包查出的坏依赖），
+  不再只报 missing；`_probe_r_packages_full` 返回诊断表，`_probe_r_packages` 保持三元返回；
+  `_r_broken_dependency_names` 只取非目标依赖用于修复。
 - 以探针可加载性为真值：`_install_drc_to_library` 不再 `is_dir()` 存在即跳过；missing
   包删除目标目录与 `library/00LOCK*` 后强装；安装 `rc==0` 后再次探针仍缺/不可加载则
   记失败并切换下一个 CRAN 镜像。`step_r` 跳过决策改与 `detect_existing_environment`
-  的 `r_packages_ok` 同口径。
+  的 `r_packages_ok` 同口径。b-1464：`estimability` 纳入 `R_TARGET_PACKAGES`，缺失/重装/
+  验收清单含它；失败 reason 同时保留 remaining + 探针输出尾 + 安装输出尾并附
+  `_r_install_failure_hint` 可操作提示；`rc==0` 但仍缺时日志额外输出安装输出尾（800 字符）。
 - `_write_r_shim`：Windows `.cmd` 先尝试 8.3 短路径消除非 ASCII，再按系统 ANSI 代码页
   （`mbcs`）写字节（不再 UTF-8）；真实 Rscript 验证中文路径 `R_LIBS`/`.libPaths()` 正确。
   非 Windows 仍写 UTF-8 sh shim。
@@ -884,7 +1094,11 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   `taskkill /PID <pid> /T /F`，POSIX 进程组），并尽量回收超时前已输出内容附在错误里。
   `_run_capture` / `_run` 透传 `heartbeat_interval` / `heartbeat_fn`。
 - R 包安装：按 CRAN 镜像捕获 `InstallerError`（超时/启动失败）并尝试下一镜像；安装期间
-  每 30s 心跳日志。
+  每 30s 心跳日志。b-1464：每个镜像安装前对私有库直接子项做快照，该轮失败（`rc!=0` / 超时 /
+  探针异常 / post-probe 有 remaining）后、切下一镜像前删除本轮新增条目 + 仍缺目标包目录 +
+  `library/00LOCK*`，保留快照前已存在的好包、不触碰 R 自身库（`_rollback_r_install_round`）。
+  b-1467：post-probe `rc==0` 且探针诊断出坏依赖时先修依赖并同镜像重试 1 次（每个镜像最多 2 次
+  安装尝试，坏依赖去重）；回滚后待装清单重算为本轮仍缺 + 本轮请求过且不在快照里的目标包。
 - 下载：`_download_chunked` 增加 `stall_timeout`（默认 `DOWNLOAD_STALL_TIMEOUT=120s`，
   `TOXLIB_DOWNLOAD_STALL_TIMEOUT` 覆盖；socket 读超时也压到不超过它），连续无字节增长抛
   可重试 `TimeoutError` 并切镜像；`fetch_manifest(..., cancel_event=...)` 响应取消。
@@ -1102,8 +1316,230 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   启动自愈生效与开发态跳过、legacy_swap 分支清 pycache）。不升版本（仍 1.5.2），
   安装器未改，未打包 / 发布。
 
+## 19. b-1477：薄壳占用预检/清理降级与 CJK 安全字体
+
+- **问题 1（旧布局薄壳 WinError 5）**：根因见 b-1476 调查——步骤 4/6 原先先对旧
+  `<root>\toxlib` 直接 `shutil.rmtree`、再装根级薄壳，旧 `_internal\ffi-8.dll` 被占用时
+  60s 盲重试后报错还误指根级 `toxlib.exe`。本批按用户拍板方案 A+C+B 修复：
+  - A 占用预检（Restart Manager ctypes，注册文件路径覆盖根级 `toxlib.exe`、`_internal`、
+    旧 `<root>\toxlib` 及目录内文件；命中日志+弹窗提示进程/PID/路径，停在该步不破坏目标；
+    API 失败降级不阻塞；绝不杀进程）；
+  - B 清理降级（新 `_internal`/`toxlib.exe` 先落位并写指针，再尽力清理旧目录；占用失败
+    有界重试后 WARN 不阻断，`step_shell` 返回既有键 `toxlib/toxlib_dir/internal/installdir`；
+    旧快捷方式提示日志，`--shortcuts desktop` 始终指向根级 exe）；
+  - C 加固（rmtree `onexc` 清只读重试一次；`_retry_io` 每 5s 等待日志且 60s 预算不变；
+    失败文案保留「安装薄壳失败：」前缀，优先显示 `exc.filename` 并附占用进程/关闭提示；
+    GUI 错误弹窗保留「安装失败，请点「关闭」退出。」并新增「重试」重跑幂等步骤）。
+    **b-1480 修正**：取消后点「重试」曾因未清 `ctx.cancel_event` 立即再抛「已取消（用户请求
+    停止）」并重复弹窗；现 `retry_installation()` 与 `start()` 真正启动 worker 前调用
+    `ctx.cancel_event.clear()`（线程安全、幂等），并补取消→重试离屏行为测试（取消位复位、
+    `worker_done`/`close_button` 状态复位、不重复弹窗）。
+- **问题 2（日志中文笔画重叠）**：日志 `ScrolledText` 未设字体继承 `TkFixedFont`，在部分
+  机器回退到西文等宽字体导致中文度量不匹配。新增 `CJK_FONT_CANDIDATES` /
+  `_pick_cjk_font_family` / `_resolve_cjk_font` / `_cjk_font_option`，对 installer 的
+  帮助窗、URL 文本框、日志区与 uninstaller 的 `list_box` 显式设字体，并在安装日志记录
+  「界面字体：<family>」；全不命中回退 `TkDefaultFont` + WARN（卸载器窗口化日志出口见
+  §11「界面字体（b-1477）」与 b-1480 修正：写 `<root>\install.log` / 临时目录 + 界面可见 WARN）。
+- **测试**：新增 `tests/tools/test_win_installer_b1477.py`（14 条离线用例：mock Restart
+  Manager 预检命中/降级、清理降级 WARN 与新壳先落位顺序、只读 rmtree、等待日志节流、
+  错误实际路径与占用提示、字体纯函数/源码契约/离屏 Tk 子进程）；更新
+  `tests/tools/test_win_launcher_pointer.py` 旧目录断言为条件断言（残留须有 WARN）。
+  定向 pytest：test_win_launcher_pointer / b1205 / b1192 / b1464 / b1467 /
+  improvements / dependency_installer + 新文件均通过（注：仓库 `.venv` 无 pytest，本机用
+  同版本 3.12 的 Miniforge python 执行）。
+- **边界**：保持纯标准库、不 import 项目代码、不新增第三方依赖、无
+  `SetProcessDpiAwareness`、保留 step_shell 单参数签名与返回键、b1205/b1192 源码契约；
+  本批不重建 `dist/toxlib-installer.exe`、不上传 Release、不改 Mac 代码 / updater /
+  pack_dist、不 git commit/push；已发布 1.7.3 sha `73e1147e…` 不变，需后续发布批重建才
+  对外生效。对方机器实际占用进程与字体族仍未在对方机器取证〔未核〕。
+
+## 20. b-1481：第一批借鉴 W1–W4（clash-verge-rev 对照，W5 DPI 暂不动）
+
+- **W1 WebView2 Runtime 检测（非阻塞）**：`installer.py` 新增
+  `WEBVIEW2_CLIENT_GUID` / `WEBVIEW2_DOWNLOAD_URL` / `WEBVIEW2_REGISTRY_LOCATIONS`、
+  `_webview2_version_from_pv`、`_winreg_pv_reader`、`detect_webview2_runtime`、
+  `format_webview2_log`、`log_webview2_status`。`run_steps` 在 `step_shell(ctx)` 后记录：
+  已装记版本号；缺失记 `[WARN]` 并给微软官方引导链接
+  `https://go.microsoft.com/fwlink/p/?LinkId=2124703`；未知（非 Windows / winreg 不可用 /
+  读取异常）只记提示。**不自动下载、不阻断安装、不新增无固定 sha 的下载依赖**。
+- **W2 卸载器占用预检**：`uninstaller.py` 复制小型只读 Restart Manager helper（不 import
+  installer）：`_restart_manager_file_holders`、`_collect_busy_check_files`、
+  `_uninstall_busy_target_groups`、`detect_busy_holders`、`format_busy_hint`。覆盖关键待删
+  路径：`<root>\toxlib.exe`、`<root>\_internal` 内文件（上限 `BUSY_CHECK_MAX_FILES=2000`）、
+  `<root>\.venv\Scripts\python.exe`、旧布局 `<root>\toxlib\toxlib.exe`。`--yes` 命中打印中文
+  错误并返回 1；GUI 在点「卸载」时用状态文案 + 弹窗可见提示并阻断；文案含进程名 / PID / 路径
+  与「请关闭 toxlib 后重试」；**绝不自动结束/强杀进程**；API 失败/异常降级不阻塞。
+- **W3 ARP 卸载项注册**：`installer.py` 新增 `ARP_UNINSTALL_SUBKEY` /
+  `_ArpRegistryStore`、`_arp_install_version`、`build_arp_uninstall_values`、
+  `register_arp_uninstall_entry`；`run_steps` 在复制卸载器后写/刷新
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\toxlib`（值见 §4「ARP 卸载项」），
+  `DisplayVersion` 取安装根 `core/version.py` 的 `TOOL_VERSION_NUMBER` 或回退
+  `INSTALLER_VERSION`；写失败记 `[WARN]` 不使安装失败；非 Windows 安全跳过。`uninstaller.py`
+  新增 `_ArpRegistryStore` / `remove_arp_uninstall_entry`：卸载成功收尾时先比对
+  `InstallLocation` 与当前 root，匹配才删，不匹配/缺失跳过并日志说明，失败只 WARN。
+- **W4 Win GUI 复制日志/打开日志**：`installer.py` 进度页新增「复制日志」「打开日志目录」按钮
+  （`_open_directory` helper，`os.startfile` 失败返回 False 不崩；日志区下方可见反馈），
+  `uninstaller.py` GUI 新增「复制日志」（剪贴板 + 状态栏反馈）。不引入新依赖、不加
+  `SetProcessDpiAwareness`。
+- **测试**：新增 `tests/tools/test_win_installer_b1481.py`（14 条离线用例：WebView2 已装/
+  缺失/未知纯函数与日志文案；卸载器关键路径收集/上限/命中阻断不删不杀/API 异常降级/GUI 可见
+  提示；ARP 值/刷新/失败 WARN/非 Windows 跳过/按 InstallLocation 删除/不匹配跳过/卸载集成；
+  `_open_directory` helper、源码契约、安装器与卸载器离屏 Tk 复制/打开日志按钮）。
+  定向 pytest（launcher_pointer / b1205 / b1192 / b1464 / b1467 / improvements /
+  dependency_installer / b1477 / uninstaller / layout_a1 / b1481）全部通过。
+- **边界**：保持纯标准库、不 import 项目代码、不新增第三方依赖、无 `SetProcessDpiAwareness`、
+  保留 step_shell 单参数签名与返回键、b1205/b1192 源码契约、不杀进程、W1 不下载不阻断；
+  本批不重建 `dist/toxlib-installer.exe`（内含 `uninstaller.exe`）、不上传 Release、不改 Mac/
+  updater/pack_dist、不 git commit/push；已发布 1.7.3 sha `73e1147e…` 不变。
+  **未核**：真实未安装 WebView2 的机器上 pywebview 行为；真实 PyInstaller 产物下的按钮/剪贴板
+  与 `os.startfile` 行为（仅离屏 Tk + 模拟 `_open_directory` 验证）；真实机器上被占用的
+  Restart Manager 命中与 ARP 注册表项在系统「应用和功能」里的显示（本批测试均用假 store /
+  mock RM，不写真实 HKCU）。
+
 ## 变更日志
 
+- **2026-12-25 · b-1483（仍 1.7.3，不升版本）**：按用户拍板「复审完后依旧覆盖上传」，以主分支
+  `90e3304`（含 b-1477 薄壳 A+C+B/Restart Manager 预检/CJK 字体/GUI 重试 + b-1480 F1–F3 fix +
+  b-1481 W1–W4 WebView2 检测/卸载器占用预检/ARP 注册/GUI 日志按钮）只重建 1.7.3 Windows 安装器
+  （`build-launcher.py` + `build-installer.py`，`installer.py --version` / PE FileVersion /
+  ProductVersion 均 1.7.3，新 sha256
+  `7232b0050cff175ffd6292284957d94b57d235d728ed1e40c2f7276ddc7f6e69`，51911404 字节），以
+  `gh release upload --clobber` 仅覆盖上传 GitHub Release v1.7.3 的 `toxlib-installer.exe`；
+  未改版本号、未重打 tar/zip、未改 versions.json 与 Release body、未动 Mac 安装器资产、未新增标签。
+  【破坏面·已有】Release v1.7.3 的 `toxlib-installer.exe` 被再次覆盖，b-1474 的旧资产 sha
+  `73e1147e0ce1062aa5e20d774cb79d7c4b8a30ffbc0489d4cb9a01489a1f0ef3` 失效；tar/zip/versions.json/
+  Release body/Mac 安装器（`ToxlibInstaller.app.zip` `a0cda93a…`）不受影响。
+  【破坏面·下游】用户需重新下载新安装器；后续 1.7.4 发布时这些改动已在主分支 `90e3304`。
+  【破坏面·命名】资产名保持 `toxlib-installer.exe`；候选目录沿用
+  `<DATA>/tmp/toxlib-1.7.3/release-candidates/release`；不新增标签。
+
+- **2026-12-25 · v1.30（b-1481，仍 1.7.3，不升版本）**：按 b-1478 clash-verge-rev 对照结论
+  执行第一批借鉴 W1–W4（W5 DPI 暂不动）：① W1 WebView2 Runtime 只读检测（HKLM 64 位 /
+  WOW6432Node / HKCU 的 EdgeUpdate Clients `{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}` 的 `pv`；
+  已装记版本，缺失 `[WARN]` + 官方引导链接，未知不报错；不下载不阻断）并在 `run_steps`
+  `step_shell` 后记日志；② W2 卸载器执行前 Restart Manager 占用预检（toxlib.exe / _internal /
+  .venv python.exe 等，命中 GUI 可见提示 / CLI 中文错误非零退出，提示「请关闭 toxlib 后重试」，
+  不杀进程，API 失败降级）；③ W3 安装成功写/刷新 HKCU ARP 卸载项 `Uninstall\toxlib`
+  （DisplayName/DisplayVersion/InstallLocation/DisplayIcon/UninstallString/QuietUninstallString/
+  NoModify/NoRepair；写失败 WARN），卸载器按 InstallLocation 匹配才删、不匹配跳过并日志说明；
+  ④ W4 安装器 GUI 新增「复制日志」「打开日志目录」、卸载器 GUI 新增「复制日志」。新增
+  `tests/tools/test_win_installer_b1481.py`（14 条离线/离屏用例），docs29 §4/§11/§13/§20 同步。
+  【破坏面·已有】保留 b1477/b1480 既有契约与测试：b1205 弹窗后缀「安装失败，请点「关闭」退出。」、
+  无 `SetProcessDpiAwareness`、`run_gui` 切片无 `detect_existing_environment(`、step_shell
+  单参数签名与返回键 `toxlib/toxlib_dir/internal/installdir`、`test_win_launcher_pointer`
+  条件断言、uninstaller 卸载计划（ROOT_DIR_NAMES / 数据目录默认不删 / 受保护路径 / 自删）、
+  updater.py 未改；已发布 1.7.3 sha 不变。
+  【破坏面·下游】后续 publish 批需重建 `dist/toxlib-installer.exe`（内含 `uninstaller.exe`）
+  并覆盖上传 Release v1.7.3，W1–W4 才随发布会话对用户生效；docs29 已同步；不重打 tar/zip、
+  不动 versions.json、不 commit/push。
+  【破坏面·命名】新增 `WEBVIEW2_*`、`ARP_UNINSTALL_SUBKEY`/`ARP_DISPLAY_NAME`、
+  `detect_webview2_runtime`/`log_webview2_status`/`format_webview2_log`、
+  `register_arp_uninstall_entry`/`build_arp_uninstall_values`/`_ArpRegistryStore`、
+  `_open_directory`；卸载器新增 `BUSY_CHECK_MAX_FILES`、`ARP_UNINSTALL_SUBKEY`、
+  `detect_busy_holders`/`format_busy_hint`/`_restart_manager_file_holders`/
+  `remove_arp_uninstall_entry`/`_log_uninstall_message`，均不撞既有标识符；注册表键名 `toxlib`
+  两端一致；保留既有常量与文案前缀。本批只改代码/测试/docs29：不重建、不上传、不 commit/push。
+
+- **2026-12-25 · v1.29（b-1480，仍 1.7.3，不升版本）**：修 b-1479 复审清单三项——
+  ① F1（med）：`retry_installation()` 与 `start()` 在真正启动 worker 前
+  `ctx.cancel_event.clear()`（线程安全、幂等），取消→点「重试」不再立即再抛「已取消（用户
+  请求停止）」并重复弹窗；`tests/tools/test_win_installer_b1477.py` 新增离屏 Tk 行为测试
+  （开始→取消→失败弹窗点重试：两次 run_steps 均见取消位未置位、失败弹窗仅 1 次、重试运行中
+  `取消` 可用/`关闭` 禁用、完成后 `关闭` 可用、成功提示 1 次、退出码 0）。
+  ② F2（low）：`uninstaller.exe` 为 PyInstaller `--windowed` 构建，`sys.stdout/stderr` 为
+  None 时 `_log_ui_font` 原直接 return；现写 `<root>\install.log`（随卸载清理），安装根
+  不可写退系统临时目录 `toxlib-uninstaller.log`，回退 `TkDefaultFont` 时界面顶部显示红色
+  可见 WARN（含日志路径）；新增 stdout/stderr=None 模拟、临时目录回退、stdio 优先与离屏 Tk
+  WARN 测试；不改卸载语义。
+  ③ F3（low）：docs29 §4.1 存量迁移改为「预检命中直接停止并提示关闭后重试；预检未命中/清理
+  失败才先摊平新根级壳后 WARN 残留、不阻断安装」，并修正「摊平」错字，§11/§19 同步卸载器
+  日志出口口径。
+  【破坏面·已有】保留 b1205 弹窗后缀/无 `SetProcessDpiAwareness`/`run_gui` 无
+  `detect_existing_environment(`、step_shell 单参数签名与返回键、`test_win_launcher_pointer`
+  条件断言、updater 未改；已发布 1.7.3 sha 不变。
+  【破坏面·下游】后续 publish 批需重建 `dist/toxlib-installer.exe` 并覆盖上传 Release
+  v1.7.3（卸载器也打进该 exe，改动需随同重建），docs29 已同步；不重打 tar/zip、不动
+  versions.json。
+  【破坏面·命名】新增 `UI_FONT_LOG_NAME` / `UI_FONT_TEMP_LOG_NAME` /
+  `UI_FONT_FALLBACK_WARN`、`_log_ui_font(..., root=None)` 新可选参数、测试侧
+  `_TK_CHILD_ENV`/`_delegate_tk_case`/`_tk_find_all`/`_tk_find_button`/`_NoStdio`，均不撞
+  既有标识符；保留既有常量与「安装失败，请点「关闭」退出。」文案后缀，未新增环境变量。
+  本批只改代码/测试/docs29：不重建、不上传、不 commit/push。
+
+- **2026-12-25 · v1.28（b-1477）**：Windows 首装下载器两处缺陷修复——① 薄壳步骤按用户拍板
+  方案 A+C+B：Restart Manager（纯标准库 ctypes）破坏性操作前占用预检（进程/PID/路径提示，
+  不杀进程，API 失败降级不阻塞）、新根级薄壳先落位+指针就位后再尽力清理旧 `<root>\toxlib`
+  （占用有界重试后 WARN 降级不阻断，旧快捷方式提示日志）、rmtree 只读容错 / `_retry_io`
+  每 5s 等待日志 / 失败文案显示真实 `exc.filename` + 占用提示（保留「安装薄壳失败：」前缀）、
+  GUI 错误弹窗保留「安装失败，请点「关闭」退出。」并新增「重试」重跑幂等步骤；② 日志/
+  帮助窗/URL 文本框与卸载器列表运行时选 CJK 安全字体并记「界面字体：<family>」，全不命中
+  回退 `TkDefaultFont` + WARN（不加 `SetProcessDpiAwareness`）。新增
+  `tests/tools/test_win_installer_b1477.py`，更新 `test_win_launcher_pointer.py` 旧目录断言。
+  本批只改代码与文档：不重建 `dist/toxlib-installer.exe`、不上传、不改 Mac/updater/
+  pack_dist、不 commit/push；已发布 1.7.3 sha `73e1147e…` 不变。
+  【破坏面·已有】b1205 弹窗/DPI/无 `detect_existing_environment` 契约、b1192 等 step_shell
+  monkeypatch 签名/返回键、旧布局兼容与 updater 迁移均保持；旧目录断言改为条件断言。
+  【破坏面·下游】后续 publish 批需重建并覆盖上传 Release v1.7.3，docs29 已同步，不重打
+  tar/zip、不动 versions.json。
+  【破坏面·命名】新增 `_restart_manager_file_holders` / `_detect_shell_file_holders` /
+  `_pick_cjk_font_family` / `CJK_FONT_CANDIDATES` 等不撞名标识，保留既有常量、错误前缀与
+  弹窗文案后缀，测试缝沿用 `TOXLIB_INSTALLER_` 前缀（未新增环境变量）。
+
+- **2026-12-24 · b-1474（仍 1.7.3，不升版本）**：按用户拍板「先修 Mac 同类 bug 再统一上传」，以主分支
+  `fa9fbd1`（含 b-1467 Windows R 包坏依赖诊断/自愈 + b-1470/b-1472 共享 updater 与 Mac Swift 修复）
+  重建 1.7.3 Windows 安装器（`build-launcher.py` + `build-installer.py`，`--version` / PE
+  FileVersion / ProductVersion 均 1.7.3，新 sha256
+  `73e1147e0ce1062aa5e20d774cb79d7c4b8a30ffbc0489d4cb9a01489a1f0ef3`，51866114 字节；b-1467 修复
+  由此进入对外安装器）与 Mac 安装器（新 sha256
+  `a0cda93a384194ce1cde49164beb2f9f89cb909b539cd5f2720d2745217b13dc`，414726 字节），以
+  `gh release upload --clobber` 仅覆盖上传 GitHub Release v1.7.3 的 `toxlib-installer.exe` /
+  `ToxlibInstaller.app.zip`；未改版本号、未重打 tar/zip、未改 versions.json 与 Release body、未新增标签。
+  【破坏面·已有】Release v1.7.3 两个安装器资产被再次覆盖，b-1466 的旧 sha（Win `0dd40a6b…`、
+  Mac `e6cc5d35…`）失效；tar/zip/versions.json/bridge 8788 清单不受影响。
+  【破坏面·下游】用户需重新下载新安装器；后续 1.7.4 发布时这些改动已在主分支 `fa9fbd1`。
+  【破坏面·命名】资产名保持 `toxlib-installer.exe` / `ToxlibInstaller.app.zip`；候选目录沿用
+  `<DATA>/tmp/toxlib-1.7.3/release-candidates/release`；不新增标签。
+- **2026-12-24 · v1.27（b-1472）**：不改 Windows 首装下载器本体（b-1467 行为不变）；修正双端共享
+  `adapters/updater.py` 的 macOS dylib 补丁——① 时机：`install.packages` `rc==0` 后、post-probe
+  之前执行（原在 post-probe 成功之后，需 dylib 重写的 CRAN 二进制会先探针失败并被回滚）；② 覆盖：
+  安装前对私有 `library` 做 `.so` 指纹快照（`_r_library_so_state`），安装后差分
+  （`_changed_r_library_packages`）得到本轮新增/变更包目录（含传递依赖），对其全部 `.so` 补丁，
+  未变化旧包不重复处理、不触碰 R 自身库；③ 补丁异常仅 warning，永不抛异常/返回键不变。
+  `tests/updater/test_updater_r_repair_b1470.py` 增 5 条离线用例并适配缺工具用例；Mac 实机〔未核〕。
+  本批不构建/不打包/不发布/不 commit。
+- **2026-12-24 · v1.26（b-1470）**：不改 Windows 首装下载器本体；双端共享的
+  `adapters/updater.py`（`ensure_r_packages`）对齐 b-1467：探针 `! 包名: 载入错误` + DESCRIPTION
+  闭包、版本解析跳过 `!` 行、每镜像 post-probe 前移、`rc==0` 仍缺清理私有库坏依赖+显式重装+同镜像
+  重试 1 次、切镜像/超时快照清理半装并补回被回滚目标、失败 warnings 带 `加载错误：`、`R_TARGET_PACKAGES`
+  6 包（含 `estimability`）、Mac 分支 `mac.binary` 仓库解析 + `install_name_tool`/`codesign` 补丁（缺
+  CLT 仅 warning；永不抛异常与返回 dict 键不变）。Mac Swift 安装器同批补 `verifyPackagesDetailed`
+  诊断、`stepR` 坏依赖清理+同 contrib 重试 1 次、`kRTargetPackages` 6 包、CRAN tgz MD5sum/tar
+  校验、`runCommand` 超时；Mac `/tmp` 编译检查通过〔实测〕、Mac 实机行为〔未核〕。同步
+  `tests/updater/test_updater.py` 契约与新增离线/静态测试、`docs/23` v1.44 与 README；本批不构建/
+  不打包/不发布/不 commit。
+- **2026-12-24 · v1.25（b-1467）**：定位并修复 drc「解包成功但探针 missing」——探针 `requireNamespace`
+  失败被 suppress 吞掉；已装坏依赖（实测 `car` 缺 `R/car.rdb`，`loadNamespace('drc')` 报
+  `unable to load R code in package 'car'`）让 `install.packages` 跳过依赖只解包 drc，post-probe 仍
+  `drc=missing` 且 C2 回滚删 drc 后两镜像循环失败。探针失败输出 `! 包名: 原因` 并递归依赖闭包；
+  `_probe_r_packages_full` 返回诊断；安装器删除私有库坏依赖目录/显式重装到私有库覆盖并同镜像重试 1 次；
+  回滚后重算待装目标；失败 reason 增加 `加载错误：`。新增 `tests/tools/test_win_installer_b1467.py`
+  （7 条离线用例）；保持 b-1464 回退复用 / A / C1 / C2。对方机器坏的是哪个依赖〔未核〕。本批不构建/
+  不打包/不发布/不 commit；需重建 `toxlib-installer.exe` 才对外生效。
+- **2026-12-24 · b-1466（仍 1.7.3，不升版本）**：按用户拍板以含 b-1464 修复的 `eb07d84` 重建
+  1.7.3 Windows 安装器（`tools/win/launcher/build-launcher.py` + `tools/win/installer/build-installer.py`，
+  `--version` / PE FileVersion / ProductVersion 均 1.7.3，sha256 0dd40a6b…）并覆盖上传 GitHub
+  Release v1.7.3 的 `toxlib-installer.exe`；同批重建 Mac 安装器 `ToxlibInstaller.app.zip` 并覆盖
+  上传。b-1464 的 R 包回退复用 / 失败诊断 / estimability / 切镜像清半装改动由此进入 1.7.3 对外
+  安装器资产；未改版本号、未重打 tar/zip、未改 versions.json 与 Release body。
+- **2026-12-24 · v1.24（b-1464）**：R 包回退复用（私有库前置优先 + 认所选 R 自身默认库，探针
+  不再强制 `find.package` 位于私有库；不改 shim `R_LIBS` 拼接与 R 自身库）、失败诊断 A（reason
+  保留 remaining + 探针输出 + 安装输出尾 + `_r_install_failure_hint` 提示；`rc==0` 仍缺时日志
+  安装输出尾 ≥800 字符；updater 同口径收集 `rc==0` 输出）、C1 `estimability` 纳入
+  `R_TARGET_PACKAGES`（`r_engine` 同步；updater 常量与 `tests/updater` 未改）、C2 切镜像
+  快照差分清理本轮新增/仍缺/锁目录；新增 `tests/tools/test_win_installer_b1464.py`，更新
+  `tests/tools/test_win_installer_b1192.py` 的探针前缀断言与真实 R 探针断言。影响面：Windows
+  首装下载器与 updater 诊断；需重建 `toxlib-installer.exe` 随下一版发布（本批不构建/不打包/
+  不发布/不 commit）。
 - **2026-12-21 · v1.22（b-1218）**：发布号 1.5.1 → 1.5.2 同步（`INSTALLER_VERSION` 与四处
   真源）；本批将 b-1213（Tcl/Tk 环境变量继承冲突修复与依赖 / 环境兜底）与 b-1216（skill
   自动同步、Windows CLI 环境注册与 `--skill-only`）随 1.5.2 发布；新增 1.5.2 升级矩阵；

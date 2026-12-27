@@ -11,6 +11,7 @@
  * 这里按 host 路由，**不再硬编码 kind 集合**；某目的不声明某个 kind 就不出现，
  * 所以「按目的显隐」由服务端声明决定，前端不判断实验目的字面串。 */
 import * as app from './app.js';
+import { iconSvg, hasIcon } from './icons.mjs';
 
 import { viewForTreeKind } from './views_all.mjs';
 import { evaluateContext } from './views.mjs';
@@ -30,16 +31,16 @@ function opensFor(kind) {
 
 /* 树步骤图标按 kind（与实验目的无关；未知 kind 用点）。 */
 const STEP_ICONS = {
-  design: '≡',
-  acute_design: '☠',
-  chronic_design: '⏳',
-  reagent_plan: '⚗',
-  plates: '▦',
-  rna: '⌁',
-  qpcr: '≋',
-  rna_entry: '⌁',
-  qpcr_entry: '≋',
-  qpcr_analysis: '≋',
+  design: 'clipboard-list',
+  acute_design: 'skull',
+  chronic_design: 'hourglass',
+  reagent_plan: 'flask-conical',
+  plates: 'layout-grid',
+  rna: 'dna',
+  qpcr: 'chart-spline',
+  rna_entry: 'dna',
+  qpcr_entry: 'chart-spline',
+  qpcr_analysis: 'chart-spline',
 };
 
 /* 描述符没给步骤时的降级：只显示「设计」一步（例如 /api/experiment-types 不可用）。 */
@@ -47,16 +48,16 @@ const DEFAULT_STEPS = [{ kind: 'design', label_code: 'shell.tree.design', host: 
 
 /* 树节点图标按实验目的（b-387）；旧 type 键保留作兼容。 */
 const TYPE_ICON = {
-  acute_toxicity: '☠',
-  antioxidant_capacity: '◐',
-  qpcr: '≋',
-  other: '▣',
-  chronic_toxicity: '⏳',
-  bca: '◐',
-  mda: '◐',
-  sod: '◐',
-  gpx: '◐',
-  cat: '◐',
+  acute_toxicity: 'skull',
+  antioxidant_capacity: 'activity',
+  qpcr: 'chart-spline',
+  other: 'shapes',
+  chronic_toxicity: 'hourglass',
+  bca: 'activity',
+  mda: 'activity',
+  sod: 'activity',
+  gpx: 'activity',
+  cat: 'activity',
 };
 
 function term(labels, code, fallback) {
@@ -100,7 +101,7 @@ function stepNode(exp, step, labels, extra, prefix) {
       kind: step.kind,
       expId: exp.exp_id,
       label: term(labels, step.label_code, step.kind),
-      icon: STEP_ICONS[step.kind] || '·',
+      icon: STEP_ICONS[step.kind] || 'circle-small',
       opens: opensFor(step.kind),
     },
     extra || {},
@@ -126,7 +127,7 @@ function plateNode(exp, plate, prefix) {
     expId: exp.exp_id,
     plateId: plate.id,
     label: plate.name || plate.id,
-    icon: '▦',
+    icon: 'layout-grid',
     tooltip: [plate.id, app.msg('tree.l117_0', { groups: plate.groups }), app.msg('tree.l117_1', { wells: plate.wells })].join(' · '),
   };
 }
@@ -192,11 +193,21 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
       expId: exp.exp_id,
       file: exp.file,
       label: exp.title || exp.exp_id,
-      icon: TYPE_ICON[exp.type] || '▣',
+      icon: TYPE_ICON[exp.type] || 'shapes',
       tour: SAMPLE_EXPERIMENT_TOURS[exp.exp_id],
       /* 顺序（b-639）：设计 / 计算试剂 → 板 → 实验记录（带子项）→ 分析；
          b-863：板的位置由注册表 tree_steps 的顺序决定。 */
       children: [
+        /* b-1512：实验概览是实验子树首位固定子节点；实验父节点只展开 / 折叠。
+           标签复用 shell.view.overview（zh 实验概览），不新增 label code。 */
+        {
+          id: `${prefix}exp:${exp.exp_id}:overview`,
+          kind: 'overview_entry',
+          expId: exp.exp_id,
+          label: term(labels, 'shell.view.overview', '实验概览'),
+          icon: 'info',
+          opens: opensFor('overview_entry'),
+        },
         ...stepNodes,
         /* 实验记录（b-583）：对所有实验目的都可用，固定挂在每个实验节点下。
            b-639 起它的录入子项按目的显隐（来自 tree_steps）。 */
@@ -205,7 +216,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
           kind: 'records_entry',
           expId: exp.exp_id,
           label: term(labels, 'shell.tree.records', 'records'),
-          icon: '✎',
+          icon: 'pencil',
           opens: opensFor('records_entry'),
           children: recordsChildren.length ? recordsChildren : undefined,
         },
@@ -216,7 +227,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
           kind: 'analysis_entry',
           expId: exp.exp_id,
           label: term(labels, 'shell.tree.analysis', 'analysis'),
-          icon: '∑',
+          icon: 'sigma',
           opens: opensFor('analysis_entry'),
           children: analysisChildren.length ? analysisChildren : undefined,
         },
@@ -235,7 +246,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
     id: `${prefix}reagents:solution`,
     kind: 'solution_entry',
     label: term(labels, 'shell.tree.solution', '溶液配制'),
-    icon: '⚗',
+    icon: 'flask-conical',
     opens: opensFor('solution_entry'),
   };
   /* 环境暴露入口（b-1051）：已迁到项目同级顶层「环境暴露」分组，不再挂在试剂下。 */
@@ -246,7 +257,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
           id: `${prefix}reagent:${index}`,
           kind: 'reagent',
           label: reagentLabel(value),
-          icon: '·',
+          icon: 'circle-small',
           opens: opensFor('reagent'),
         }))
       : [
@@ -255,7 +266,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
             kind: 'empty',
             emptyFor: 'reagents',
             label: term(labels, 'shell.tree.reagents_empty', '暂无试剂'),
-            icon: '·',
+            icon: 'circle-small',
           },
         ],
   );
@@ -264,7 +275,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
         id: `${prefix}asset:${index}`,
         kind: 'asset',
         label: reagentLabel(value),
-        icon: '·',
+        icon: 'circle-small',
         opens: opensFor('asset'),
       }))
     : [
@@ -273,7 +284,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
           kind: 'empty',
           emptyFor: 'assets',
           label: term(labels, 'shell.tree.assets_empty', '暂无素材'),
-          icon: '·',
+          icon: 'circle-small',
         },
       ];
 
@@ -282,7 +293,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
       id: `${prefix}project`,
       kind: 'project',
       label: (project && project.study_id) || '',
-      icon: '▾',
+      icon: 'chevron-down',
       tour: project && project.sample ? SAMPLE_PROJECT_TOUR : undefined,
       tooltip: `${term(labels, 'shell.tree.project', '项目根')}：${(project && project.root) || ''}`,
       children: [
@@ -290,28 +301,28 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
           id: `${prefix}info`,
           kind: 'info',
           label: term(labels, 'shell.tree.project_info', '项目信息'),
-          icon: 'ⓘ',
+          icon: 'info',
           opens: opensFor('info'),
         },
         {
           id: `${prefix}group:experiments`,
           kind: 'experiments',
           label: term(labels, 'shell.tree.experiments', '实验'),
-          icon: '🧫',
+          icon: 'test-tube-diagonal',
           children: expNodes,
         },
         {
           id: `${prefix}group:reagents`,
           kind: 'reagents',
           label: term(labels, 'shell.tree.reagents', '试剂'),
-          icon: '⚗',
+          icon: 'flask-conical',
           children: reagentChildren,
         },
         {
           id: `${prefix}group:assets`,
           kind: 'assets',
           label: term(labels, 'shell.tree.assets', '素材'),
-          icon: '▤',
+          icon: 'image',
           children: assetChildren,
         },
         {
@@ -319,7 +330,7 @@ function buildTreeBase({ project, experiments, platesByExp, experimentTypes, lab
           id: `${prefix}trash`,
           kind: 'trash',
           label: term(labels, 'shell.tree.trash', '回收站'),
-          icon: '🗑',
+          icon: 'trash-2',
           opens: opensFor('trash'),
         },
       ],
@@ -382,7 +393,7 @@ function buildForestBase({
       active: false,
       sample: Boolean(item.sample),
       label: item.name || path,
-      icon: item.sample ? '🧪' : '▤',
+      icon: item.sample ? 'test-tube-diagonal' : 'folder',
       muted: !exists,
       disabled: !exists,
       disabledReason: !exists ? term(labels, 'shell.tree.project_missing', '项目目录不存在') : undefined,
@@ -397,7 +408,7 @@ function buildForestBase({
       id: 'projects:others',
       kind: 'projects_other',
       label: `${term(labels, 'shell.tree.other_projects', '其他项目')}（${otherNodes.length}）`,
-      icon: '▤',
+      icon: 'folder',
       children: otherNodes,
     });
   }
@@ -406,41 +417,41 @@ function buildForestBase({
     id: 'shared:entities',
     kind: 'entities_entry',
     label: term(labels, 'shell.tree.entities', '化合物库'),
-    icon: '⚗',
+    icon: 'flask-conical',
     opens: opensFor('entities_entry'),
   };
   const exposureGroup = {
     id: 'shared:exposure',
     kind: 'exposure_group',
     label: term(labels, 'shell.tree.exposure_group', '环境暴露'),
-    icon: '◎',
+    icon: 'circle-dot',
     children: [
       {
         id: 'shared:exposure:register',
         kind: 'exposure_register_entry',
         label: term(labels, 'shell.tree.exposure_register', '环境暴露登记'),
-        icon: '＋',
+        icon: 'plus',
         opens: opensFor('exposure_register_entry'),
       },
       {
         id: 'shared:exposure:database',
         kind: 'exposure_entry',
         label: term(labels, 'shell.tree.exposure_database', '环境暴露数据库'),
-        icon: '▤',
+        icon: 'folder',
         opens: opensFor('exposure_entry'),
       },
       {
         id: 'shared:exposure:convert',
         kind: 'exposure_convert_entry',
         label: term(labels, 'shell.tree.exposure_convert', '环境暴露换算'),
-        icon: '⇄',
+        icon: 'arrow-left-right',
         opens: opensFor('exposure_convert_entry'),
       },
       {
         id: 'shared:exposure:reference',
         kind: 'exposure_ref_entry',
         label: term(labels, 'shell.tree.exposure_ref', '环境暴露引用'),
-        icon: '⇥',
+        icon: 'book-open',
         opens: opensFor('exposure_ref_entry'),
       },
     ],
@@ -450,7 +461,7 @@ function buildForestBase({
       id: 'projects',
       kind: 'projects',
       label: term(labels, 'shell.tree.projects', '项目'),
-      icon: '🗂',
+      icon: 'folder-open',
       children,
     },
     entitiesEntry,
@@ -546,7 +557,7 @@ export function applyTreeContributions(nodes, contributions, options = {}) {
       id: item.id,
       kind: item.kind,
       label: contributedEntryLabel(item, labels),
-      icon: item.icon || '·',
+      icon: item.icon || 'circle-small',
     };
     const iconUrl = iconUrlFor(item);
     if (iconUrl) {
@@ -745,7 +756,13 @@ export function renderTree(container, nodes, options) {
 
       const twisty = document.createElement('span');
       twisty.className = 'tree-twisty';
-      twisty.textContent = hasChildren ? (isOpen ? '▾' : '▸') : ' ';
+      if (hasChildren) {
+        twisty.classList.add('tox-icon');
+        twisty.setAttribute('aria-hidden', 'true');
+        twisty.innerHTML = iconSvg(isOpen ? 'chevron-down' : 'chevron-right', { size: 14 });
+      } else {
+        twisty.textContent = ' ';
+      }
       if (hasChildren) {
         twisty.addEventListener('click', (event) => {
           event.stopPropagation();
@@ -761,8 +778,12 @@ export function renderTree(container, nodes, options) {
         img.src = node.iconUrl;
         img.alt = '';
         icon.appendChild(img);
+      } else if (hasIcon(node.icon)) {
+        icon.classList.add('tox-icon');
+        icon.setAttribute('aria-hidden', 'true');
+        icon.innerHTML = iconSvg(node.icon, { size: 16 });
       } else {
-        icon.textContent = node.icon || '·';
+        icon.textContent = node.icon || '';
       }
 
       const label = document.createElement('span');

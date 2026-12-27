@@ -4,7 +4,7 @@
 
 96 孔板与 7 列 CSV · 试剂与溶液 · 仪器读数与 qPCR · 统计、剂量反应与作图 · CLI 与 AI 助手协作 · 插件扩展
 
-当前版本 1.7.3 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
+当前版本 1.8.0 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
 
 [核心流程](#核心流程) · [核心能力](#核心能力) · [插件生态](#插件生态) · [快速开始](#快速开始) · [进阶使用](#进阶使用) · [技术栈](#技术栈) · [数据与限制](#数据与限制) · [文档与许可](#文档与许可)
 
@@ -108,7 +108,8 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 
 **命令行与自动化**
 
-- 图形界面是六区工作台（标题栏 + 菜单栏 / 活动栏 / 资源管理器 / 多标签主区 / 底部面板 / 状态栏，外加欢迎视图）；命令行 `toxlib`（或 `python -m adapters.cli`）共 22 组、113 个叶子命令（含安装与依赖 CLI 化的 `agent` 组），两者读写同一份项目数据。
+- 图形界面是六区工作台（标题栏 + 菜单栏 / 活动栏 / 资源管理器 / 多标签主区 / 底部面板 / 状态栏，外加欢迎视图）；命令行 `toxlib`（或 `python -m adapters.cli`）共 23 组、119 个叶子命令（含安装与依赖 CLI 化的 `agent` 组与风格包 `theme` 组），两者读写同一份项目数据。
+- 1.8.0 起界面按 lap 风格设计系统重做（三层背景、低对比分隔线、`--tox-*` 语义 token、宿主统一 lucide 图标），六区外框尺寸 / 25 视图 / 8 设置页签不变；右侧栏只保留「本页信息 + Agent」两页签，底栏含 问题 / 输出 / 运行记录 三页签，通知中心为状态栏最右下角铃铛弹层（按实验分组、全部清除），状态栏极简，实验概览为树中实验子节点，设置左栏与左侧资源管理器均可拖拽并持久化；报错统一在底部问题面板标红并按类别引导（bug 类可一键打开预填反馈对话框）；导览卡片放大并分段。
 - 全局选项 `--project PATH`（或环境变量 `TOXLIB_PROJECT`，必填，CLI 不从当前目录猜项目）、`--json`、`--out`、`--quiet`、`--dry-run`、`--force`、`--format {json,md,html,csv,png}`、`--version`。
 - 统一输出 `{ok, data, error, warnings}` 信封；退出码 0 成功 / 1 业务或闸门失败 / 2 用法错误。
 - `external run -- CMD…` 在受管工作目录跑外部 CLI（`--timeout` / `--expect` / `--workdir` / `--keep`）；`feedback submit` / `list` / `resolve` / `export` 本机记录、标记与打包使用反馈。
@@ -128,9 +129,9 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 </table>
 
 <details>
-<summary>22 组命令清单与典型调用</summary>
+<summary>23 组命令清单与典型调用</summary>
 
-`project` / `experiment` / `trash` / `compound` / `reagent` / `solution` / `plate` / `run` / `rules` / `assay` / `plugin` / `ui` / `agent` / `settings` / `external` / `analysis` / `feedback` / `exposure` / `acute` / `record` / `qpcr` / `update`。
+`project` / `experiment` / `trash` / `compound` / `reagent` / `solution` / `plate` / `run` / `rules` / `assay` / `plugin` / `theme` / `ui` / `agent` / `settings` / `external` / `analysis` / `feedback` / `exposure` / `acute` / `record` / `qpcr` / `update`。
 
 ```bash
 python -m adapters.cli project init demo --study-id demo --purpose "示例研究"
@@ -240,7 +241,7 @@ python -m adapters.cli analysis run --project demo --method describe --record re
 
 ### Agent 面板与 `toxlib agent`
 
-右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。1.7.1 起工具调用卡与思考过程默认折叠（思考过程流式输出并在折叠标题显示进展），b-1459 起 Claude TodoWrite 调用渲染为常显待办清单卡片（逐次调用各一张，标题「待办」+ 已完成/总数，非折叠工具卡），插话不再误报回合出错且手动中断显示「已中断」，AskUserQuestion 对齐 dashboard（显式工具清单、选项预览、必答校验、多选字符串回传、停止结算 pending），上下文用量在回合结束与打开弹窗时刷新，置顶 user 条随视口聚焦消息切换并可点击跳转，界面上下文带入当前记录照片路径与项目素材；1.7.2 起输入框输入 `/` 弹出 slash 命令补全菜单（`/context` `/compact` `/fork`，键盘 / 鼠标选中只插入命令不自动发送）。1.7.3 起：正文可选文字（`.editor-views` 选区弹出浮动工具条 / 右键菜单：在名词索引中搜索 / 引用到 Agent / 复制），引用到 Agent 冻结为 `quote` 上下文快照（chip 标「已引用」可取消，切页回落实时；不自动预填 / 发送）；历史会话面板对齐 claudian（状态中文、当前 / 已打开 / 运行中标注、待输入徽标、行主区点击恢复、hover 在新标签打开、非 live 恢复自动加载历史、复用原会话不重复建行、限高紧凑单行副标题与标签序号、右上角删除小叉、已归档行取消归档）；新手引导扩为 12 步（第 6 步真实选中文字示范回填名词索引）；Claude `--permission-prompt-tool=stdio` 恢复 AskUserQuestion、`CLAUDE_CODE_ENABLE_TASKS=0` 暴露 TodoWrite。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
+右侧栏 Agent（内置插件 `agent-panel`）支持 Claude / Codex / dsh / Hermes 四种会话后端：模型 / 权限 / Effort 选择与会话内实时更新、消息附件（`pdf / txt / md / csv / xlsx / png / jpg / jpeg`，单文件 ≤10MB、每条 ≤5 个；图片可 Ctrl+V 粘贴、缩略图与预览弹窗缩放 / 下载；附件只落本机插件状态目录，各后端不支持的类型会明确报错）、会话标签（重命名 / 拖动排序 / 右键菜单 / 中键关闭）、历史搜索与归档置顶、对话目录与悬浮导航、Ask 问答 dock、队列三操作（立即引导 / 编辑 / 丢弃）、上下文用量与手动压缩 / 整会话分叉、新手引导与「复制提示词」（设置页安装与依赖卡片可一键复制给已安装的 agent 配置）。1.7.1 起工具调用卡与思考过程默认折叠（思考过程流式输出并在折叠标题显示进展），b-1459 起 Claude TodoWrite 调用渲染为常显待办清单卡片（逐次调用各一张，标题「待办」+ 已完成/总数，非折叠工具卡），插话不再误报回合出错且手动中断显示「已中断」，AskUserQuestion 对齐 dashboard（显式工具清单、选项预览、必答校验、多选字符串回传、停止结算 pending），上下文用量在回合结束与打开弹窗时刷新，置顶 user 条随视口聚焦消息切换并可点击跳转，界面上下文带入当前记录照片路径与项目素材；1.7.2 起输入框输入 `/` 弹出 slash 命令补全菜单（`/context` `/compact` `/fork`，键盘 / 鼠标选中只插入命令不自动发送）。1.7.3 起：正文可选文字（`.editor-views` 选区弹出浮动工具条 / 右键菜单：在名词索引中搜索 / 引用到 Agent / 复制），引用到 Agent 冻结为 `quote` 上下文快照（chip 标「已引用」可取消，切页回落实时；不自动预填 / 发送）；历史会话面板对齐 claudian（状态中文、当前 / 已打开 / 运行中标注、待输入徽标、行主区点击恢复、hover 在新标签打开、非 live 恢复自动加载历史、复用原会话不重复建行、限高紧凑单行副标题与标签序号、右上角删除小叉、已归档行取消归档）；1.8.0 起 Agent 面板设置页按 Claudian 重排为 通用 / 提供商 / 安装与依赖 顶层页签（提供商页内单色图标切换 Claude / Codex / dsh / Hermes，各 provider 头卡 / 安装方式 / 模型 / 权限 / 环境变量 / 保存），样式在模块加载即注入；新手引导扩为 12 步（第 6 步真实选中文字示范回填名词索引）；Claude `--permission-prompt-tool=stdio` 恢复 AskUserQuestion、`CLAUDE_CODE_ENABLE_TASKS=0` 暴露 TodoWrite。安装与依赖页只读检测 Node / npm / Claude / Codex / dsh / Hermes / CC Switch；建议先生成只读计划、核对确认后再执行。同样的探测、检查更新、计划与任务操作可用 `toxlib agent probe|updates|plan|start|cancel|job|upgrade-all|enable|disable`（对应插件动作，先 `toxlib --help` 确认本版含 `agent` 组）。
 
 ### 外部命令与反馈
 
@@ -249,7 +250,7 @@ python -m adapters.cli analysis run --project demo --method describe --record re
 
 ### 设置与网络
 
-8 个页签——通用 / 快捷键 / 存储位置 / 依赖与环境 / 运行 / 网络 / 插件 / 关于；35 条命令注册表可改键、导入导出；存储位置迁移只复制不删除旧目录。本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供（默认启用、可停用）。
+8 个页签——通用 / 快捷键 / 存储位置 / 依赖与环境 / 运行 / 网络 / 插件 / 关于；通用页含风格包「主题管理」（列出内建 / 预置 / 用户主题并支持切换、导入 zip、删除预置与用户主题，内建不可删）；随包预置主题 Shimmering Focus（MIT）与 Primary（GPL-3.0）首次启动时 seed 到用户主题目录（可删且不复活；已 seed 的旧副本不会自动覆盖，需重新导入 zip）；35 条命令注册表可改键、导入导出；存储位置迁移只复制不删除旧目录。本机服务无 token 鉴权（仅回环 + POST 同源校验，本机信任模型），不要暴露到公网；右侧栏 Agent 面板由内置插件 `agent-panel` 提供（默认启用、可停用）。
 
 > [!NOTE]
 > 实时跟随是单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突仍是 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。
@@ -312,9 +313,10 @@ toxlib 以 Python 实现、界面为原生前端，运行期第三方依赖只�
 
 ## 文档与许可
 
-公开仓库随附 4 份文档与许可证，按需查阅。
+公开仓库随附 5 份文档与许可证，按需查阅。
 
 - **插件制作** — [插件制作指南](docs/插件制作指南.md)：插件 manifest、后端 / 前端扩展点、HTTP/SSE 路由、状态目录与测试示例。
+- **主题制作** — [主题（风格包）制作指南](docs/主题制作指南.md)：风格包 manifest / CSS token 与亮暗、校验与安全边界、zip 安装 / 预置主题 / Obsidian 主题转换。
 - **化合物库导入** — [化合物库 PubChem 导入引导](docs/architecture/化合物库PubChem导入引导.md)：从 PubChem 导出并导入化合物库的分平台步骤（含截图）。
 - **代理与离线更新** — [网络代理与本地版本包说明](docs/architecture/网络代理与本地版本包说明.md)：设置 → 网络三档代理、本地版本包与手动下载更新。
 - **Windows 安装** — [Windows 首装下载器](docs/architecture/29_Windows首装下载器.md)：Windows 首装下载器、依赖选择、R 包验收与软件内更新。

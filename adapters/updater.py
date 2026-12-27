@@ -132,9 +132,10 @@ PYWEBVIEW_VERSION = "6.2.1"
 IS_WINDOWS = os.name == "nt"
 TUNA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 ALIYUN_PYPI = "https://mirrors.aliyun.com/pypi/simple"
-#: R 目标包（b-1140，与 r_engine.R_TARGET_PACKAGES / 双端安装器同清单）与 CRAN 镜像。
-R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans")
-R_PROBE_PACKAGES = R_TARGET_PACKAGES + ("estimability",)
+#: R 目标包（b-1140；b-1470 加 estimability 为 6 包，与 r_engine.R_TARGET_PACKAGES /
+#: Windows 安装器 / Mac Swift 安装器同清单）与 CRAN 镜像。
+R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans", "estimability")
+R_PROBE_PACKAGES = R_TARGET_PACKAGES
 TUNA_CRAN = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
 USTC_CRAN = "https://mirrors.ustc.edu.cn/CRAN"
 
@@ -170,6 +171,7 @@ UPDATE_SOURCE_ROOTS = (
     "core",
     "plugins",
     "contracts",
+    "themes",
     "tests",
     "docs",
     "tools",
@@ -1687,23 +1689,69 @@ def _run(
     )
 
 
-def _r_package_probe_code(packages: tuple[str, ...] = R_PROBE_PACKAGES) -> str:
-    """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。"""
+def _r_package_probe_code(
+    packages: tuple[str, ...] = R_PROBE_PACKAGES,
+    library: Path | str | None = None,
+) -> str:
+    """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。
+
+    b-1470（与 b-1467 Windows 安装器同语义）：包目录存在但载入失败时，额外输出
+    ``! 包名: 错误原因``，并递归该包 DESCRIPTION 的 Depends/Imports/LinkingTo 闭包，
+    把导致失败的依赖也列成 ``! 依赖: 原因``；解析侧把 ``!`` 行与版本行分开。
+    """
     names = ",".join("'" + str(name) + "'" for name in packages)
-    return (
+    base_names = (
+        "'', 'R', 'base', 'compiler', 'datasets', 'graphics', 'grDevices', "
+        "'grid', 'methods', 'parallel', 'splines', 'stats', 'stats4', 'tcltk', "
+        "'tools', 'translations', 'utils'"
+    )
+    diag = (
+        ".probe_diag <- function(p, seen) { "
+        "if (p %in% seen) return(invisible(NULL)); "
+        "seen <- c(seen, p); "
+        "err <- tryCatch({ suppressWarnings(suppressPackageStartupMessages("
+        "loadNamespace(p))); '' }, error = function(e) conditionMessage(e)); "
+        "if (nzchar(err)) cat('! ', p, ': ', "
+        "gsub('[\\r\\n]+', ' ', substr(err, 1, 200)), '\\n', sep = ''); "
+        "d <- tryCatch(suppressWarnings(packageDescription(p)), "
+        "error = function(e) NULL); "
+        "if (is.null(d) || length(d) == 0 || (length(d) == 1 && is.na(d))) "
+        "return(invisible(NULL)); "
+        "vals <- unlist(lapply(c('Depends', 'Imports', 'LinkingTo'), function(f) { "
+        "v <- d[[f]]; if (is.null(v) || length(v) == 0 || is.na(v)) '' else v })); "
+        "if (length(vals) == 0) return(invisible(NULL)); "
+        "parts <- trimws(sub('\\\\(.*$', '', trimws(unlist(strsplit(vals, ','))))); "
+        "parts <- parts[nzchar(parts)]; "
+        f"parts <- setdiff(parts, c({base_names}, seen)); "
+        "for (q in parts) .probe_diag(q, seen) }; "
+    )
+    loop = (
         f"for (p in c({names})) {{ "
         "ok <- suppressWarnings(suppressPackageStartupMessages("
         "requireNamespace(p, quietly = TRUE))); "
         "v <- if (ok) as.character(tryCatch(packageVersion(p), "
         "error = function(e) NULL)) else NULL; "
-        "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = '') }"
+        "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = ''); "
+        "if (!ok) { d0 <- tryCatch(suppressWarnings(packageDescription(p)), "
+        "error = function(e) NULL); "
+        "if (!(is.null(d0) || length(d0) == 0 || (length(d0) == 1 && is.na(d0)))) "
+        "tryCatch(.probe_diag(p, character(0)), error = function(e) NULL) } }"
     )
+    if library is not None:
+        lib_text = str(library).replace("\\", "/").replace('"', '\\"')
+        return (
+            f".probe_lib <- '{lib_text}'; "
+            ".libPaths(c(.probe_lib, .libPaths())); "
+            + diag
+            + loop
+        )
+    return diag + loop
 
 
 def _parse_r_package_versions(text: str) -> dict[str, str]:
     versions: dict[str, str] = {}
     for line in (text or "").splitlines():
-        if "=" not in line:
+        if "=" not in line or line.lstrip().startswith("!"):
             continue
         name, _, value = line.partition("=")
         name = name.strip()
@@ -1711,6 +1759,32 @@ def _parse_r_package_versions(text: str) -> dict[str, str]:
         if name and value and value != "missing":
             versions[name] = value
     return versions
+
+
+def _parse_r_probe_diagnostics(text: str) -> dict[str, str]:
+    """解析探针 ``! 包名: 错误原因`` 诊断行（b-1470，与 b-1467 同语义）。"""
+    diagnostics: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("!"):
+            continue
+        name, sep, message = stripped[1:].strip().partition(":")
+        name = name.strip()
+        message = message.strip()
+        if sep and name and message:
+            diagnostics[name] = message
+    return diagnostics
+
+
+def _r_probe_diagnostics_text(diagnostics: dict[str, str]) -> str:
+    """把探针诊断拼成单行中文/原文摘要（b-1470）。"""
+    return "；".join(f"{name}: {message}" for name, message in diagnostics.items())
+
+
+def _r_broken_dependency_names(diagnostics: dict[str, str], targets) -> list[str]:
+    """诊断里载入失败且不是目标包自身的包名 = 需要修复/重装的依赖（b-1470）。"""
+    target_set = set(targets)
+    return [name for name in diagnostics if name not in target_set]
 
 
 def _locate_r_runtime(
@@ -1744,18 +1818,399 @@ def _locate_r_runtime(
     return None, None
 
 
-def _probe_r_packages_for_update(
-    rscript: Path, *, timeout: float = 120.0
-) -> tuple[dict[str, str], str]:
-    command = [str(rscript), "--vanilla", "-e", _r_package_probe_code()]
+def _probe_r_packages_full(
+    rscript: Path, *, library: Path | str | None = None, timeout: float = 120.0
+) -> tuple[dict[str, str], str, dict[str, str]]:
+    """探测目标 R 包并返回 ``(版本表, 错误文本, 诊断表)``（b-1470）。
+
+    诊断表来自探针 ``! 包名: 错误原因`` 行（含递归 DESCRIPTION 闭包查出的坏依赖）。
+    """
+    command = [
+        str(rscript),
+        "--vanilla",
+        "-e",
+        _r_package_probe_code(library=library),
+    ]
     try:
         proc = _run(command, env=_subprocess_env(), timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
-        return {}, str(exc)
+        return {}, str(exc), {}
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[-400:]
-        return {}, f"退出码 {proc.returncode}：{detail}"
-    return _parse_r_package_versions(proc.stdout or ""), ""
+        return {}, f"退出码 {proc.returncode}：{detail}", {}
+    text = proc.stdout or ""
+    return (
+        _parse_r_package_versions(text),
+        "",
+        _parse_r_probe_diagnostics(text),
+    )
+
+
+def _probe_r_packages_for_update(
+    rscript: Path, *, timeout: float = 120.0
+) -> tuple[dict[str, str], str]:
+    """兼容包装：保持原 2-tuple ``(版本表, 错误文本)``（b-1470）。"""
+    versions, error, _diagnostics = _probe_r_packages_full(rscript, timeout=timeout)
+    return versions, error
+
+
+def _is_macos(platform: str | None = None) -> bool:
+    return (platform or sys.platform) == "darwin"
+
+
+def _remove_r_library_entry(
+    entry: Path, warnings: list[str] | None, label: str
+) -> None:
+    """删除私有库内的一个直接子项（仅限私有库；b-1470）。"""
+    if warnings is not None:
+        warnings.append(f"{label}：{entry}")
+    try:
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink()
+    except OSError:
+        pass
+
+
+def _snapshot_r_library(library: Path) -> set[str]:
+    """私有库直接子项名称快照（b-1470：切镜像/超时前按差分清本轮新增）。"""
+    try:
+        return {entry.name for entry in library.iterdir()}
+    except OSError:
+        return set()
+
+
+def _r_library_so_state(
+    library: Path,
+) -> dict[str, tuple[tuple[str, int, int], ...]]:
+    """私有库直接子包目录 → 其下全部 .so 的 (相对路径, mtime_ns, 大小) 指纹（b-1472）。
+
+    安装前后差分用：本轮 ``install.packages`` 新增或重新写入的包目录（含传递依赖）
+    才有变化；只读私有 library，不碰 R 自身库。
+    """
+    state: dict[str, tuple[tuple[str, int, int], ...]] = {}
+    try:
+        entries = list(library.iterdir())
+    except OSError:
+        return state
+    for entry in entries:
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        items: list[tuple[str, int, int]] = []
+        try:
+            for so in sorted(entry.rglob("*.so")):
+                try:
+                    stat = so.stat()
+                except OSError:
+                    continue
+                items.append(
+                    (
+                        so.relative_to(entry).as_posix(),
+                        stat.st_mtime_ns,
+                        stat.st_size,
+                    )
+                )
+        except OSError:
+            continue
+        state[entry.name] = tuple(items)
+    return state
+
+
+def _changed_r_library_packages(
+    library: Path, before: dict[str, tuple[tuple[str, int, int], ...]]
+) -> list[str]:
+    """本轮新增/变更且带 ``.so`` 的私有库包名（b-1472：补丁覆盖传递依赖，跳过未变化旧包）。"""
+    after = _r_library_so_state(library)
+    return [
+        name
+        for name, items in sorted(after.items())
+        if items and before.get(name) != items
+    ]
+
+
+def _rollback_r_install_round(
+    library: Path,
+    snapshot: set[str],
+    packages: list[str],
+    warnings: list[str] | None,
+) -> None:
+    """切下一镜像前清理本轮半装：新增条目 + 仍缺目标目录 + ``00LOCK*``。
+
+    只动私有库 ``library`` 的直接子项；不触碰 R 自身库。
+    """
+    try:
+        entries = list(library.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name in snapshot:
+            continue
+        _remove_r_library_entry(entry, warnings, "切镜像前清理本轮新增的半装条目")
+    for name in packages:
+        target = library / name
+        if target.exists() or target.is_symlink():
+            _remove_r_library_entry(target, warnings, "切镜像前删除仍缺的目标 R 包目录")
+    try:
+        locks = list(library.glob("00LOCK*"))
+    except OSError:
+        locks = []
+    for entry in locks:
+        _remove_r_library_entry(entry, warnings, "切镜像前清理 R 包锁目录")
+
+
+def _macos_tool(name: str) -> Optional[str]:
+    """定位 macOS 工具：PATH 优先，再试 /usr/bin（b-1470）。"""
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = f"/usr/bin/{name}"
+    if Path(candidate).is_file():
+        return candidate
+    return None
+
+
+def _macos_brew() -> Optional[str]:
+    found = _macos_tool("brew")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _brew_prefix(brew: str, formula: str, timeout: float = 30.0) -> str:
+    try:
+        proc = _run(
+            [brew, "--prefix", formula], env=_subprocess_env(), timeout=timeout
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def _resolve_macos_binary_contrib(
+    rscript: Path,
+    repo: str,
+    packages: list[str],
+    *,
+    timeout: float = 180.0,
+) -> Optional[str]:
+    """按 R major.minor + macosx flavor 解析 CRAN macOS 二进制仓库（b-1470）。
+
+    与 Swift 安装器 resolveCranPackages 同口径：依次试 sonoma/ventura/big-sur-arm64
+    的 ``contrib/<major.minor>``，要求待装包都在该仓库；解析失败返回 ``None``（调用方
+    退回默认 repos 安装，不拖垮更新）。
+    """
+    names = ", ".join(f'"{name}"' for name in packages)
+    repo_text = repo.replace("'", "\\'")
+    code = (
+        f"pkgs <- c({names}); "
+        "ver <- paste(R.version$major, "
+        "strsplit(R.version$minor, '.', fixed=TRUE)[[1]][1], sep='.'); "
+        "flavors <- c('sonoma-arm64','ventura-arm64','big-sur-arm64'); "
+        "for (fl in flavors) { "
+        f"cand <- paste0('{repo_text}', '/bin/macosx/', fl, '/contrib/', ver); "
+        "ap <- tryCatch(available.packages(contriburl=cand, type='mac.binary'), "
+        "error=function(e) NULL); "
+        "if (!is.null(ap) && all(pkgs %in% rownames(ap))) { "
+        "cat('#CONTRIB#', cand, '\\n', sep=''); quit(save='no', status=0) } }; "
+        "quit(save='no', status=1)"
+    )
+    try:
+        proc = _run(
+            [str(rscript), "--vanilla", "-e", code],
+            env=_subprocess_env(),
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("#CONTRIB#"):
+            url = line[len("#CONTRIB#") :].strip()
+            return url or None
+    return None
+
+
+def _patch_macos_r_library(
+    rscript: Path,
+    library: Path,
+    package_names: list[str],
+    *,
+    warnings: list[str] | None = None,
+    timeout: float = 300.0,
+) -> int:
+    """对新增 R 包 .so 做 install_name_tool + codesign 补丁（b-1470；b-1472 改由调用方传入
+    本轮新增/变更的私有库包名，含传递依赖）。
+
+    与 Swift patchLibraries 同规则：libR/libRlapack → ``R.home("lib")``；
+    libRblas → brew openblas 或 R 自带；libgfortran/libquadmath → brew gcc。
+    缺工具/失败只记 warning，不破坏 ``ensure_r_packages`` 永不抛异常契约。
+    """
+
+    def warn(message: str) -> None:
+        if warnings is not None:
+            warnings.append(message)
+
+    otool = _macos_tool("otool")
+    install_name_tool = _macos_tool("install_name_tool")
+    codesign = _macos_tool("codesign")
+    if not (otool and install_name_tool and codesign):
+        warn(
+            "缺少 otool / install_name_tool / codesign（需 Xcode Command Line Tools），"
+            "跳过 macOS R 包 dylib 补丁"
+        )
+        return 0
+    try:
+        proc = _run(
+            [str(rscript), "--vanilla", "-e", 'cat(R.home("lib"))'],
+            env=_subprocess_env(),
+            timeout=min(timeout, 60.0),
+        )
+        r_lib_home = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        r_lib_home = ""
+    if not r_lib_home or not Path(r_lib_home).is_dir():
+        warn(
+            f"无法定位 R.home(\"lib\")（{r_lib_home or '空'}），"
+            "跳过 macOS R 包 dylib 补丁"
+        )
+        return 0
+
+    base_dir = r_lib_home.rstrip("/\\")
+    blas_path: Optional[str] = None
+    gcc_dir: Optional[str] = None
+    brew = _macos_brew()
+    if brew:
+        openblas_prefix = _brew_prefix(brew, "openblas", timeout=min(timeout, 30.0))
+        if openblas_prefix:
+            candidate = openblas_prefix + "/lib/libopenblas.0.dylib"
+            if Path(candidate).is_file():
+                blas_path = candidate
+        gcc_prefix = _brew_prefix(brew, "gcc", timeout=min(timeout, 30.0))
+        if gcc_prefix:
+            candidate = gcc_prefix + "/lib/gcc/current/libgfortran.5.dylib"
+            if Path(candidate).is_file():
+                gcc_dir = gcc_prefix + "/lib/gcc/current"
+    if blas_path is None:
+        candidate = base_dir + "/libRblas.dylib"
+        if Path(candidate).is_file():
+            blas_path = candidate
+    if blas_path is None:
+        warn("找不到 openblas / libRblas，libRblas 引用保持原样")
+    if gcc_dir is None:
+        warn("找不到 brew gcc 的 libgfortran，相关引用保持原样")
+
+    def replacement(path: str) -> Optional[str]:
+        base = Path(path).name
+        if base == "libR.dylib":
+            candidate = base_dir + "/libR.dylib"
+            return candidate if Path(candidate).is_file() else None
+        if base == "libRlapack.dylib":
+            candidate = base_dir + "/libRlapack.dylib"
+            return candidate if Path(candidate).is_file() else None
+        if base == "libRblas.dylib":
+            return blas_path
+        if base == "libgfortran.5.dylib":
+            if not gcc_dir:
+                return None
+            candidate = gcc_dir + "/libgfortran.5.dylib"
+            return candidate if Path(candidate).is_file() else None
+        if base == "libquadmath.0.dylib":
+            if not gcc_dir:
+                return None
+            candidate = gcc_dir + "/libquadmath.0.dylib"
+            return candidate if Path(candidate).is_file() else None
+        return None
+
+    def run_tool(command: list[str], step: float = 120.0) -> subprocess.CompletedProcess:
+        return _run(
+            command, env=_subprocess_env(), timeout=min(timeout, step)
+        )
+
+    patched = 0
+    for package in package_names:
+        package_dir = library / package
+        if not package_dir.is_dir():
+            continue
+        for so in sorted(package_dir.rglob("*.so")):
+            so_path = str(so)
+            try:
+                listing = run_tool([otool, "-L", so_path])
+            except (OSError, subprocess.SubprocessError) as exc:
+                warn(f"otool -L 失败：{so_path}：{exc}")
+                continue
+            if listing.returncode != 0:
+                detail = (listing.stderr or listing.stdout or "").strip()[-200:]
+                warn(f"otool -L 失败：{so_path}：{detail}")
+                continue
+            changed = False
+            for index, raw_line in enumerate((listing.stdout or "").splitlines()):
+                if index == 0:
+                    continue
+                line = raw_line.strip()
+                if not line:
+                    continue
+                old_path = line.split()[0]
+                if not (
+                    old_path.startswith("/") or old_path.startswith("@rpath")
+                ):
+                    continue
+                new_path = replacement(old_path)
+                if not new_path or new_path == old_path:
+                    continue
+                try:
+                    change = run_tool(
+                        [install_name_tool, "-change", old_path, new_path, so_path]
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warn(f"install_name_tool 失败：{so_path}：{exc}")
+                    break
+                if change.returncode != 0:
+                    detail = (change.stderr or change.stdout or "").strip()[-200:]
+                    warn(
+                        f"install_name_tool 失败：{so_path}（{old_path} → "
+                        f"{new_path}）：{detail}"
+                    )
+                    break
+                changed = True
+            if changed:
+                try:
+                    sign = run_tool([codesign, "-f", "-s", "-", so_path])
+                    if sign.returncode != 0:
+                        detail = (sign.stderr or sign.stdout or "").strip()[-200:]
+                        warn(f"codesign 失败：{so_path}：{detail}")
+                except (OSError, subprocess.SubprocessError) as exc:
+                    warn(f"codesign 失败：{so_path}：{exc}")
+                patched += 1
+    return patched
+
+
+def _r_install_code(
+    packages: list[str],
+    library: Path,
+    repo: str,
+    mac_contrib: Optional[str],
+) -> str:
+    packages_r = ", ".join(f'"{name}"' for name in packages)
+    lib = str(library).replace("\\", "/").replace('"', '\\"')
+    if mac_contrib:
+        contrib = mac_contrib.replace('"', '\\"')
+        return (
+            f'install.packages(c({packages_r}), lib="{lib}", '
+            f'contriburl="{contrib}", type="mac.binary", '
+            'dependencies=c("Depends","Imports","LinkingTo"))'
+        )
+    return (
+        f'install.packages(c({packages_r}), lib="{lib}", '
+        f'repos="{repo}", '
+        'dependencies=c("Depends","Imports","LinkingTo"))'
+    )
 
 
 def _install_missing_r_packages(
@@ -1764,36 +2219,174 @@ def _install_missing_r_packages(
     missing: list[str],
     *,
     timeout: float = 1800.0,
+    diagnostics: list[str] | None = None,
+    warnings: list[str] | None = None,
+    platform: str | None = None,
+    result: dict[str, Any] | None = None,
 ) -> str:
-    """只对缺失包调 ``install.packages``（带 Depends/Imports/LinkingTo 闭包）。
+    """对缺失包调 ``install.packages``（带 Depends/Imports/LinkingTo 闭包）。
 
-    成功返回空串，失败返回中文错误文本。
+    成功返回空串，失败返回中文错误文本。b-1464：``diagnostics`` 给出时，即使
+    ``rc == 0`` 也把安装输出尾收集进去（R 的 ``install.packages`` 遇单包失败常只发
+    warning 仍退 0，供调用方在补装后仍缺时附进警告，诊断口径与安装器一致）。
+    b-1470：对齐 b-1467 Windows 语义——每镜像安装后立即复检；``rc == 0`` 但仍缺且
+    诊断出非目标坏依赖时删除私有库坏依赖目录并显式重装，同镜像最多重试 1 次；切镜像/
+    超时前按快照差分清理本轮半装并补回本轮请求过被回滚的目标包；macOS 分支按
+    ``mac.binary`` 解析二进制仓库，``rc == 0`` 后、post-probe 前对安装前后差分出的
+    新装/变更包（含传递依赖）全部 .so 做 install_name_tool + codesign（b-1472）。
     """
     repos = [os.environ.get("TOXLIB_CRAN_REPO") or TUNA_CRAN, USTC_CRAN]
-    packages_r = ", ".join(f'"{name}"' for name in missing)
-    lib = str(library).replace("\\", "/").replace('"', '\\"')
+    targets = tuple(R_TARGET_PACKAGES)
     failures: list[str] = []
+    remaining = [name for name in targets if name in set(missing)]
+    repaired: set[str] = set()
+    force_install: list[str] = []
+    macos = _is_macos(platform)
     for repo in repos:
-        code = (
-            f'install.packages(c({packages_r}), lib="{lib}", '
-            f'repos="{repo}", '
-            'dependencies=c("Depends","Imports","LinkingTo"))'
-        )
-        try:
-            proc = _run(
-                [str(rscript), "--vanilla", "-e", code],
-                env=_subprocess_env(),
-                timeout=timeout,
+        if not remaining:
+            break
+        mac_contrib: Optional[str] = None
+        if macos:
+            resolve_names = list(
+                dict.fromkeys(
+                    list(remaining)
+                    + [name for name in force_install if name not in remaining]
+                )
             )
-        except subprocess.TimeoutExpired:
-            failures.append(f"{repo}：超时（{int(timeout)}s）")
-            continue
-        except (OSError, subprocess.SubprocessError) as exc:
-            failures.append(f"{repo}：{exc}")
-            continue
-        if proc.returncode == 0:
-            return ""
-        failures.append((f"{repo}：{(proc.stderr or proc.stdout or '').strip()[-600:]}"))
+            mac_contrib = _resolve_macos_binary_contrib(
+                rscript, repo, resolve_names, timeout=min(timeout, 180.0)
+            )
+            if not mac_contrib and warnings is not None:
+                warnings.append(
+                    f"无法解析 CRAN macOS 二进制仓库（{repo}），退回默认仓库安装"
+                )
+        for attempt_no in range(2):  # b-1470：正常尝试 + 最多 1 次坏依赖修复重试
+            if not remaining:
+                break
+            snapshot = _snapshot_r_library(library)
+            # b-1472：安装前私有库 .so 指纹快照，供 rc==0 后、post-probe 前的补丁差分。
+            so_state_before = _r_library_so_state(library) if macos else {}
+            requested_targets = list(remaining)
+            install_names = list(remaining) + [
+                name for name in force_install if name not in remaining
+            ]
+            code = _r_install_code(install_names, library, repo, mac_contrib)
+            try:
+                proc = _run(
+                    [str(rscript), "--vanilla", "-e", code],
+                    env=_subprocess_env(),
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                failures.append(f"{repo}：超时（{int(timeout)}s）")
+                _rollback_r_install_round(library, snapshot, remaining, warnings)
+                remaining = list(
+                    dict.fromkeys(
+                        remaining
+                        + [t for t in requested_targets if t not in snapshot]
+                    )
+                )
+                break
+            except (OSError, subprocess.SubprocessError) as exc:
+                failures.append(f"{repo}：{exc}")
+                _rollback_r_install_round(library, snapshot, remaining, warnings)
+                remaining = list(
+                    dict.fromkeys(
+                        remaining
+                        + [t for t in requested_targets if t not in snapshot]
+                    )
+                )
+                break
+            output_text = (
+                (proc.stderr or "") + (proc.stdout or "")
+            ).strip()
+            if proc.returncode == 0 and diagnostics is not None:
+                diagnostics.append(output_text[-800:])
+            if macos and proc.returncode == 0:
+                # b-1472（F1/F2）：补丁必须在 post-probe 之前执行——需要 dylib 重写才能
+                # 加载的 CRAN 二进制若先探针会直接失败并被回滚，补丁永远来不及跑；扫描
+                # 对象取安装前后差分出的新装/变更包（含传递依赖 .so），不碰未变化旧包。
+                try:
+                    changed_packages = _changed_r_library_packages(
+                        library, so_state_before
+                    )
+                    if changed_packages:
+                        _patch_macos_r_library(
+                            rscript,
+                            library,
+                            changed_packages,
+                            warnings=warnings,
+                            timeout=min(timeout, 300.0),
+                        )
+                except Exception as exc:  # noqa: BLE001 - 补丁失败只 warning
+                    if warnings is not None:
+                        warnings.append(f"macOS R 包 dylib 补丁异常：{exc}")
+            versions_after, error_after, diag_after = _probe_r_packages_full(
+                rscript, library=library, timeout=min(120.0, timeout)
+            )
+            if result is not None:
+                result["versions"] = versions_after
+                result["diagnostics"] = diag_after
+            if error_after:
+                failures.append(f"{repo}：安装后探针失败：{error_after}")
+                _rollback_r_install_round(library, snapshot, remaining, warnings)
+                remaining = list(
+                    dict.fromkeys(
+                        remaining
+                        + [t for t in requested_targets if t not in snapshot]
+                    )
+                )
+                break
+            remaining = [name for name in targets if not versions_after.get(name)]
+            if proc.returncode == 0 and not remaining:
+                return ""
+            diag_text = _r_probe_diagnostics_text(diag_after)
+            broken = [
+                name
+                for name in _r_broken_dependency_names(diag_after, targets)
+                if name not in repaired
+            ]
+            if proc.returncode == 0 and remaining and broken and attempt_no == 0:
+                repaired.update(broken)
+                detail_lines = "；".join(
+                    f"{name}: {diag_after.get(name, '')}" for name in broken
+                )
+                if warnings is not None:
+                    warnings.append(
+                        f"R 包加载失败原因：{detail_lines}；"
+                        f"清理/重装坏依赖 {', '.join(broken)} 后重试当前镜像：{repo}"
+                    )
+                for dep in broken:
+                    entry = library / dep
+                    if entry.exists() or entry.is_symlink():
+                        _remove_r_library_entry(
+                            entry, warnings, "删除加载失败的 R 依赖包目录以便重装"
+                        )
+                    if dep not in force_install:
+                        force_install.append(dep)
+                _rollback_r_install_round(library, snapshot, remaining, warnings)
+                remaining = list(
+                    dict.fromkeys(
+                        remaining
+                        + [t for t in requested_targets if t not in snapshot]
+                    )
+                )
+                continue
+            reason = (
+                f"退出码 {proc.returncode}；"
+                f"仍不可加载：{'、'.join(remaining) if remaining else '无'}；"
+                f"加载错误：{diag_text or '无'}；"
+                f"安装输出：{output_text[-600:] or '无'}"
+            )
+            failures.append(f"{repo}：{reason}")
+            _rollback_r_install_round(library, snapshot, remaining, warnings)
+            remaining = list(
+                dict.fromkeys(
+                    remaining
+                    + [t for t in requested_targets if t not in snapshot]
+                )
+            )
+            break
     return "R 包补装失败（所有 CRAN 镜像）：" + "；".join(failures)
 
 
@@ -1802,10 +2395,11 @@ def ensure_r_packages(
     data_dir: Optional[str] = None,
     *,
     timeout: float = 1800.0,
+    platform: str | None = None,
 ) -> dict[str, Any]:
-    """更新后检查缺失的 R 目标包并补装（b-1140）。
+    """更新后检查缺失的 R 目标包并补装（b-1140；b-1470 加坏依赖自愈/重试/Mac 补丁）。
 
-    只增不改：已有包目录不动、不重建 r_portable；全部已装时不跑 install.packages。
+    只增不改：已有健康包目录不动、不重建 r_portable；全部已装时不跑 install.packages。
     任何失败都转成 ``warnings`` 返回，**永不抛异常**，不拖垮更新。返回::
 
         {
@@ -1835,8 +2429,8 @@ def ensure_r_packages(
         outcome["checked"] = True
         outcome["rscript"] = str(rscript)
         outcome["library"] = str(library)
-        versions, error = _probe_r_packages_for_update(
-            rscript, timeout=min(120.0, timeout)
+        versions, error, initial_diag = _probe_r_packages_full(
+            rscript, library=library, timeout=min(120.0, timeout)
         )
         if error:
             outcome["warnings"].append(f"R 包检测失败（{rscript}）：{error}")
@@ -1848,17 +2442,38 @@ def ensure_r_packages(
         outcome["missing"] = missing
         if not missing:
             return outcome
+        diagnostics: list[str] = []
+        result: dict[str, Any] = {}
         failure = _install_missing_r_packages(
-            rscript, library, missing, timeout=timeout
+            rscript,
+            library,
+            missing,
+            timeout=timeout,
+            diagnostics=diagnostics,
+            warnings=outcome["warnings"],
+            platform=platform,
+            result=result,
         )
+        versions_after = result.get("versions")
+        diag_after = result.get("diagnostics") or {}
+        if versions_after is None:
+            versions_after = versions
+            diag_after = initial_diag
         if failure:
             outcome["warnings"].append(failure)
-            return outcome
-        versions_after, error_after = _probe_r_packages_for_update(
-            rscript, timeout=min(120.0, timeout)
-        )
-        if error_after:
-            outcome["warnings"].append(f"R 包补装后复检失败：{error_after}")
+            still_missing = [
+                name for name in R_TARGET_PACKAGES if not versions_after.get(name)
+            ]
+            if still_missing:
+                diag_text = _r_probe_diagnostics_text(diag_after)
+                detail = diagnostics[-1] if diagnostics and diagnostics[-1] else ""
+                message = (
+                    "R 包补装后仍缺：" + "、".join(still_missing)
+                    + f"；加载错误：{diag_text or '无'}"
+                )
+                if detail:
+                    message += f"（安装输出尾部：{detail}）"
+                outcome["warnings"].append(message)
             return outcome
         outcome["packages"] = {
             name: versions_after.get(name) for name in R_PROBE_PACKAGES
@@ -1870,8 +2485,12 @@ def ensure_r_packages(
             name for name in missing if name not in still_missing
         ]
         if still_missing:
+            detail = diagnostics[-1] if diagnostics and diagnostics[-1] else ""
+            diag_text = _r_probe_diagnostics_text(diag_after)
             outcome["warnings"].append(
                 "R 包补装后仍缺：" + "、".join(still_missing)
+                + f"；加载错误：{diag_text or '无'}"
+                + (f"（安装命令退出码 0；安装输出尾部：{detail}）" if detail else "")
             )
         return outcome
     except Exception as exc:  # noqa: BLE001 - 补包失败不能拖垮更新

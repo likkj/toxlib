@@ -105,6 +105,8 @@
 /* 横向排布的字段才按 140px 基准分宽；卡片 / 推理强度列表等纵向 flex 容器里保持自然高度。 */
 .agent-panel-row > .agent-panel-field {
   flex: 1 1 140px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .agent-panel-check {
@@ -233,15 +235,33 @@
 }
 
 .agent-panel-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
   margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
   font-size: 11px;
   color: var(--muted);
   white-space: pre-wrap;
   word-break: break-word;
 }
 
+.agent-panel-notice:empty {
+  display: none;
+}
+
 .agent-panel-notice[data-kind='error'] {
+  border-color: var(--danger);
   color: var(--danger);
+}
+
+.agent-panel-notice-text {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .agent-panel-pre {
@@ -590,34 +610,183 @@
   border-bottom: 1px dashed var(--line);
 }
 
+/* b-1516：Claudian 式顶层 tab——下划线单行，不换行胶囊。 */
 .agent-panel-tabs {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 2px;
   border-bottom: 1px solid var(--line);
-  padding-bottom: 4px;
+  padding-bottom: 0;
+  overflow-x: auto;
 }
 
 .agent-panel-tab {
-  padding: 3px 10px;
+  flex: 0 0 auto;
+  padding: 5px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.agent-panel-tab:hover {
+  color: var(--fg);
+}
+
+.agent-panel-tab.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.agent-panel-settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-panel-settings-bar > .agent-panel-meta {
+  margin-right: auto;
+  margin-top: 0;
+}
+
+.agent-panel-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* b-1516：「提供商」页内 provider 切换器（单色 currentColor 图标 + 短名）。 */
+.agent-panel-provider-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.agent-panel-provider-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 10px;
   border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--bg);
+  border-radius: 6px;
+  background: transparent;
   color: var(--muted);
   font: inherit;
   cursor: pointer;
 }
 
-.agent-panel-tab.active {
-  color: var(--accent-strong);
+.agent-panel-provider-tab:hover {
+  color: var(--fg);
   border-color: var(--accent);
 }
 
-.agent-panel-settings-bar {
-  display: flex;
-  justify-content: space-between;
+.agent-panel-provider-tab.active {
+  color: var(--accent-strong);
+  border-color: var(--accent);
+  background: var(--bg);
+  font-weight: 600;
+}
+
+.agent-panel-provider-tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.agent-panel-provider-icon {
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+
+.agent-panel-provider-icon .agent-panel-icon {
+  display: block;
+}
+
+.agent-panel-provider-tab-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.agent-panel-provider-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-panel-provider-pane[hidden] {
+  display: none;
+}
+
+.agent-panel-provider-head {
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+}
+
+.agent-panel-provider-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-panel-provider-head-row > .agent-panel-meta {
+  margin-top: 0;
+  min-width: 0;
+}
+
+.agent-panel-provider-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.agent-panel-provider-head-toggle {
+  display: block;
+  margin-left: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.agent-panel-provider-head-toggle .agent-panel-toggle-row {
+  margin: 0;
+}
+
+.agent-panel-provider-head-toggle .agent-panel-toggle-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-panel-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-panel-field-row > .agent-panel-field {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .agent-panel-settings-pane {
@@ -1751,11 +1920,12 @@
 .agent-panel-chat-composer-bar {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 2px 6px 4px;
   min-width: 0;
-  overflow: hidden;
+  max-width: 100%;
+  overflow: visible;
 }
 
 .agent-panel-chat-composer-bar .agent-panel-chat-chip-btn {
@@ -2405,8 +2575,24 @@
   background: var(--accent);
 }
 
-.agent-panel-context-table {
+.agent-panel-md-table-scroll {
+  display: block;
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.agent-panel-md-table-scroll .agent-panel-md-table,
+.agent-panel-md-table-scroll .agent-panel-context-table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.agent-panel-context-table {
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: 11px;
 }
@@ -2414,10 +2600,12 @@
 .agent-panel-context-table-th,
 .agent-panel-context-table-td {
   text-align: left;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border-bottom: 1px solid var(--line);
   color: var(--fg);
-  word-break: break-word;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .agent-panel-context-table-th {
@@ -2533,7 +2721,8 @@
   border-collapse: collapse;
   margin: 0.5em 0;
   font-size: 12px;
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
 }
 
 .agent-panel-md-th,
@@ -2543,6 +2732,10 @@
   text-align: left;
   vertical-align: top;
   color: var(--fg);
+  min-width: 4.5em;
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .agent-panel-md-img-alt {
@@ -2707,13 +2900,19 @@
   cursor: pointer;
 }
 
-.agent-panel-toggle-input {
+/* b-1527：设置面板不在 .agent-panel-root 下，宿主 input[type="checkbox"] (0,1,1) 与
+ * input { min-height:32px } (0,0,1) 会盖过单类规则；作用域 + 类型属性提升特异度并显式补齐尺寸。 */
+.agent-panel-settings .agent-panel-toggle-row > .agent-panel-toggle-input[type='checkbox'] {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
-  flex: 0 0 auto;
+  box-sizing: border-box;
+  flex: 0 0 32px;
   width: 32px;
   height: 18px;
+  min-width: 32px;
+  min-height: 18px;
+  padding: 0;
   margin: 1px 0 0;
   border: 1px solid var(--line);
   border-radius: 9px;
@@ -2812,10 +3011,43 @@
 
 .agent-panel-model-alias-field {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
-  flex: 1 1 160px;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  width: 100%;
   min-width: 0;
+}
+
+.agent-panel-model-alias-field > .agent-panel-meta {
+  flex: 0 0 auto;
+  margin-top: 0;
+  white-space: nowrap;
+}
+
+/* b-1527：压过宿主 input { min-height:32px } / input[type="text"] 的全局规则。 */
+.agent-panel-settings .agent-panel-model-alias-field .agent-panel-input {
+  flex: 1 1 120px;
+  width: auto;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px;
+}
+
+/* b-1527：紧凑化只作用于已选列表行，不影响共用 .agent-panel-model-row 的浏览模型目录行。 */
+.agent-panel-model-list[data-ap-visible-models] > .agent-panel-model-row {
+  align-items: flex-start;
+  padding: 4px 0;
+}
+
+.agent-panel-model-list[data-ap-visible-models] .agent-panel-model-row-main {
+  gap: 1px;
+}
+
+.agent-panel-model-list[data-ap-visible-models] .agent-panel-model-drag,
+.agent-panel-model-list[data-ap-visible-models] .agent-panel-model-remove {
+  align-self: flex-start;
+  margin-top: 0;
 }
 
 .agent-panel-model-remove {
@@ -3338,4 +3570,12 @@
 
 .agent-panel-prompt-notice[data-kind='error'] {
   color: var(--danger);
+}
+
+/* b-1501：面板内联 lucide 图标（currentColor，16/14px） */
+.agent-panel-icon {
+  display: inline-block;
+  vertical-align: middle;
+  flex: 0 0 auto;
+  pointer-events: none;
 }

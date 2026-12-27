@@ -108,8 +108,9 @@ _CONFIG_KEYS = frozenset(
 _EVENT_KEYS = frozenset({"enabled", "topics", "min_interval_sec", "daily_max"})
 _SOURCE_KIND_KEYS = frozenset({"enabled", "delay_seconds"})
 _REQUEST_KEYS = frozenset(
-    {"caller", "kind", "title", "body", "dedupe_key", "delay_seconds"}
+    {"caller", "kind", "title", "body", "dedupe_key", "delay_seconds", "exp_id"}
 )
+EXP_ID_LIMIT = 64
 _DROP_ENV_KEYS = ("NOTIFY_HUB_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 _MIN_INTERVAL_RANGE = (0, 3600)
 _DAILY_MAX_RANGE = (0, 200)
@@ -1214,6 +1215,7 @@ def _coerce_history_entry(raw: Any) -> Optional[dict[str, Any]]:
         "component": clip(raw.get("component") or "", 64),
         "dedupe_key": clip(raw.get("dedupe_key") or "", 200),
         "status": status,
+        "exp_id": clip(raw.get("exp_id") or "", EXP_ID_LIMIT),
         "delivery": _coerce_delivery(raw.get("delivery")),
     }
 
@@ -1259,6 +1261,7 @@ def _history_append_locked(
     source: str,
     component: str,
     dedupe_key: str,
+    exp_id: Any = "",
     now: Optional[float] = None,
 ) -> dict[str, Any]:
     if not _valid_source(source):
@@ -1280,6 +1283,7 @@ def _history_append_locked(
         "component": clip(component, 64),
         "dedupe_key": clip(dedupe_key, 200),
         "status": "pending",
+        "exp_id": clip(exp_id if exp_id is not None else "", EXP_ID_LIMIT),
         "delivery": {},
     }
     hist["entries"].append(entry)
@@ -1319,6 +1323,7 @@ def public_history_entry(entry: dict[str, Any]) -> dict[str, Any]:
         "component": clip(entry.get("component") or "", 64),
         "dedupe_key": clip(entry.get("dedupe_key") or "", 200),
         "status": entry.get("status") or "pending",
+        "exp_id": clip(entry.get("exp_id") or "", EXP_ID_LIMIT),
         "delivery": {
             "ok": bool(delivery.get("ok")),
             "via": clip(delivery.get("via") or "", 32),
@@ -1649,6 +1654,12 @@ def _broker_notify(request: Any) -> dict[str, Any]:
         return _broker_error(
             "E_NOTIFY_SCHEMA", "dedupe_key 只允许 1..200 位字母数字与 _.:@-"
         )
+    exp_raw = request.get("exp_id", "")
+    if exp_raw is None:
+        exp_raw = ""
+    if not isinstance(exp_raw, str):
+        return _broker_error("E_NOTIFY_SCHEMA", "exp_id 必须是字符串")
+    exp_id = clip(exp_raw.strip(), EXP_ID_LIMIT)
     delay_raw = request.get("delay_seconds")
     if delay_raw is not None:
         if isinstance(delay_raw, bool) or not isinstance(delay_raw, (int, float)):
@@ -1721,6 +1732,7 @@ def _broker_notify(request: Any) -> dict[str, Any]:
             source=source,
             component=caller,
             dedupe_key=dedupe_key,
+            exp_id=exp_id,
             now=now,
         )
         save_history(hist)
@@ -2035,6 +2047,7 @@ def _on_event(envelope: Any) -> None:
                 es["count"] = prev_count + 1
                 es["last_at"] = now
                 hist = load_history()
+                exp_id = (payload.get("exp_id") or payload.get("experiment") or "")
                 hist_entry = _history_append_locked(
                     hist,
                     kind="event",
@@ -2045,6 +2058,7 @@ def _on_event(envelope: Any) -> None:
                     source=message["source"],
                     component=PLUGIN_ID,
                     dedupe_key=key,
+                    exp_id=exp_id,
                     now=now,
                 )
                 try:
@@ -2193,12 +2207,32 @@ def _history_route(ctx: Any) -> dict[str, Any]:
     }
 
 
+def _history_clear(ctx: Any) -> dict[str, Any]:
+    """POST history/clear：清空历史 entries，取消 _PENDING 延迟任务，保留 nextSeq。"""
+    with plugin_state.plugin_state_lock(PLUGIN_ID):
+        with _PENDING_LOCK:
+            pending = list(_PENDING.values())
+            _PENDING.clear()
+        for info in pending:
+            timer = info.get("timer")
+            if timer is not None:
+                timer.cancel()
+        hist = load_history()
+        cleared = len(hist["entries"])
+        hist["entries"] = []
+        if int(hist.get("nextSeq") or 1) < 1:
+            hist["nextSeq"] = 1
+        save_history(hist)
+    return {"cleared": cleared}
+
+
 # --------------------------------------------------------------------------- #
 # 注册（加载期上下文内）：routes → 服务 → 事件订阅
 # --------------------------------------------------------------------------- #
 register_plugin_route("GET", "state", _state)
 register_plugin_route("POST", "config", _config_update)
 register_plugin_route("GET", "history", _history_route)
+register_plugin_route("POST", "history/clear", _history_clear)
 
 _BROKER_SERVICE = NotifyBrokerService()
 register_service(_BROKER_SERVICE)

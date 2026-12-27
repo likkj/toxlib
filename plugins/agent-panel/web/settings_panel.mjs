@@ -2,8 +2,9 @@
  *
  * 注册在 设置 → 插件 →「Agent 面板设置」（id 'agent-panel.settings'），遵循
  * registerSettingsPanel 的 mounted(el, ctx) / cleanup(ctx) 生命周期。
- * 内部子页签：通用 / Claude / Codex / dsh / Hermes / 安装与依赖（纯 DOM 切换，不重渲染，
- * 不丢用户未保存输入；修改时显示「有未保存修改」）。
+ * 内部页签：通用 / 提供商 / 安装与依赖（b-1516；「提供商」页内切换 Claude / Codex / dsh / Hermes；纯 DOM 切换，
+ * 不重渲染，不丢用户未保存输入；修改时显示「有未保存修改」）。模块加载与 render/mounted 首行调用 ensureStyle()
+ * 加载 plugins/agent-panel/web/style.css。
  *
  * 保存只走同源 E1 路由：POST settings；来源 GET sources；模型发现 GET models；检查更新
  * GET updates；官网入口 POST open-external（只传目标 id）；安装
@@ -75,26 +76,43 @@ import {
   sourceLabelText,
   targetLabel,
 } from './install.mjs';
+import { agentIcon } from './icons.mjs';
+import { ensureStyle } from './tab.mjs';
 
 export { SETTINGS_PANEL_ID, SETTINGS_PANEL_TITLE };
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
-const TABS = ['general', 'claude', 'codex', 'dsh', 'hermes', 'install'];
+/* b-1516：Claudian 式层级——顶层只留 通用 | 提供商 | 安装与依赖；provider 在「提供商」页内切换。 */
+const TABS = ['general', 'providers', 'install'];
 const TAB_LABELS = {
   general: '通用',
-  claude: 'Claude',
-  codex: 'Codex',
-  dsh: 'dsh',
-  hermes: 'Hermes',
+  providers: '提供商',
   install: '安装与依赖',
 };
-/* b-1320：子页签引导锚点（每个名字在源文件里只定义一次）。 */
-const TAB_TOUR_ANCHORS = {
+/* b-1320：引导锚点（每个名字在源文件里只定义一次）。provider 锚点挂在「提供商」页内的切换按钮上，
+ * 切换按钮同时保留 data-ap-settings-tab=<provider> 兼容宿主 tour prepareStep 选择器。 */
+const PROVIDER_TOUR_ANCHORS = {
   claude: 'tour-agent-settings-tab-claude',
   codex: 'tour-agent-settings-tab-codex',
   dsh: 'tour-agent-settings-tab-dsh',
   hermes: 'tour-agent-settings-tab-hermes',
+};
+const TAB_TOUR_ANCHORS = {
   install: 'tour-agent-settings-tab-install',
+};
+/* b-1516：provider 切换器短名（标签只用简短名，不带括号说明）。 */
+const PROVIDER_TAB_LABELS = {
+  claude: 'Claude',
+  codex: 'Codex',
+  dsh: 'dsh',
+  hermes: 'Hermes',
+};
+/* b-1516：单色 currentColor 极简图标（icons.mjs 内 lucide 几何）；不引入品牌彩色 / hex。 */
+const PROVIDER_ICONS = {
+  claude: 'sparkles',
+  codex: 'terminal',
+  dsh: 'bot',
+  hermes: 'orbit',
 };
 const SCOPE_LABELS = {
   shared: '共享（所有 provider）',
@@ -122,6 +140,8 @@ const settingsUi = {
   notice: '',
   noticeError: false,
   activeTab: 'general',
+  activeProvider: 'claude',
+  providerPicked: false,
   dirty: false,
   abort: null,
   loadSeq: 0,
@@ -252,6 +272,8 @@ export function releaseSettingsUi() {
   settingsUi.updatesLoading = false;
   settingsUi.updatesAutoChecked = false;
   settingsUi.snippetEditing = null;
+  settingsUi.activeProvider = 'claude';
+  settingsUi.providerPicked = false;
 }
 
 /* ---------------- 静态 HTML（仅常量 / 转义拼接） ---------------- */
@@ -358,16 +380,22 @@ function providerPaneHtml(provider) {
         <div class="agent-panel-meta">附件：支持图片（png / jpg / jpeg）与文本（txt / md / csv）；pdf / xlsx 明确返回 E_ATTACHMENT_UNSUPPORTED。</div>
       </div>`;
   }
-  return `<div class="agent-panel-settings-pane" data-ap-settings-pane="${escapeHtml(provider)}" data-ap-provider="${escapeHtml(provider)}" role="tabpanel" hidden>
-    <section class="agent-panel-card agent-panel-cli-card">
+  const iconName = PROVIDER_ICONS[provider] || 'settings';
+  const providerTabLabel = escapeHtml(PROVIDER_TAB_LABELS[provider] || label);
+  const providerHeadName = escapeHtml(PROVIDER_MODEL_NAMES[provider] || PROVIDER_LABELS[provider] || provider);
+  return `<div class="agent-panel-provider-pane" data-ap-provider-pane="${escapeHtml(provider)}" data-ap-provider="${escapeHtml(provider)}" role="tabpanel" hidden>
+    <section class="agent-panel-card agent-panel-cli-card agent-panel-provider-head">
+      <div class="agent-panel-provider-head-row">
+        <span class="agent-panel-provider-icon" aria-hidden="true">${agentIcon(iconName, 20)}</span>
+        <span class="agent-panel-provider-name">${providerHeadName}</span>
+        <span class="agent-panel-cli-dot" data-ap-cli-dot data-state="checking" aria-hidden="true"></span>
+        <span class="agent-panel-cli-version" data-ap-cli-version></span>
+        <span class="agent-panel-badge" data-ap-cli-source-badge data-mode="auto">自动</span>
+        <span class="agent-panel-meta" data-ap-cli-status>检测中…</span>
+      </div>
+      <span class="agent-panel-provider-head-toggle">${toggleRowHtml('enabled', true, '启用该 provider', '关闭后 Agent 页签不显示该 provider；安装页「显示」开关同步（enabled）。', claudeTour('tour-agent-claude-enabled'))}</span>
       <details class="agent-panel-cli-details" data-ap-cli-details${claudeTour('tour-agent-claude-cli')}>
-        <summary class="agent-panel-cli-summary">
-          <span class="agent-panel-cli-dot" data-ap-cli-dot data-state="checking" aria-hidden="true"></span>
-          <span class="agent-panel-cli-name">${label}</span>
-          <span class="agent-panel-cli-version" data-ap-cli-version></span>
-          <span class="agent-panel-badge" data-ap-cli-source-badge data-mode="auto">自动</span>
-          <span class="agent-panel-meta" data-ap-cli-status>检测中…</span>
-        </summary>
+        <summary class="agent-panel-cli-summary">CLI 路径与检测详情（${providerTabLabel}）</summary>
         <div class="agent-panel-cli-body">
           <div class="agent-panel-meta">检测路径：<span data-ap-cli-path>尚未探测</span></div>
           <label class="agent-panel-field">
@@ -384,10 +412,10 @@ function providerPaneHtml(provider) {
           ${provider === 'dsh' ? '<div class="agent-panel-meta" data-ap-cli-desktop></div>' : ''}
         </div>
       </details>
-      <div class="agent-panel-row agent-panel-row-between">
-        ${toggleRowHtml('enabled', true, '启用该 provider', '关闭后 Agent 页签不显示该 provider；安装页「显示」开关同步（enabled）。', claudeTour('tour-agent-claude-enabled'))}
+      <div class="agent-panel-field-row">
         <label class="agent-panel-field agent-panel-field-inline">
           <span class="agent-panel-field-title">安装方式</span>
+          <span class="agent-panel-field-desc">安装 / 升级时使用的形态（installationMethod）。</span>
           <select class="agent-panel-input" data-ap-field="installationMethod">
             <option value="native-windows">Native Windows（暂不支持 WSL）</option>
           </select>
@@ -424,10 +452,14 @@ function providerPaneHtml(provider) {
       </details>
       <details class="agent-panel-model-legacy">
         <summary>自定义模型与别名（兼容旧配置）</summary>
-        <label class="agent-panel-field">模型列表（每行一个：模型id 或 模型id | 显示名）
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">模型列表（兼容旧配置）</span>
+          <span class="agent-panel-field-desc">每行一个：模型id 或 模型id | 显示名。</span>
           <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="models" rows="3" placeholder="每行一个模型 id"></textarea>
         </label>
-        <label class="agent-panel-field">模型别名（每行：模型id=别名）
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">模型别名</span>
+          <span class="agent-panel-field-desc">每行：模型id=别名。</span>
           <textarea class="agent-panel-input agent-panel-textarea" data-ap-field="aliases" rows="2" placeholder="模型id=别名"></textarea>
         </label>
       </details>
@@ -464,12 +496,22 @@ function providerPaneHtml(provider) {
 }
 
 export function renderSettingsPanel() {
+  ensureStyle();
   const activeTab = TABS.includes(settingsUi.activeTab) ? settingsUi.activeTab : 'general';
+  const activeProvider = PROVIDERS.includes(settingsUi.activeProvider) ? settingsUi.activeProvider : 'claude';
   const tabButtons = TABS.map((tab) => {
     const on = tab === activeTab;
     const tourAttr = TAB_TOUR_ANCHORS[tab] ? ` data-tour="${TAB_TOUR_ANCHORS[tab]}"` : '';
     return `<button type="button" role="tab" class="agent-panel-tab${on ? ' active' : ''}" data-ap-settings-tab="${tab}" aria-selected="${on ? 'true' : 'false'}"${tourAttr}>${escapeHtml(TAB_LABELS[tab])}</button>`;
   }).join('');
+  const providerTabButtons = PROVIDERS.map((provider) => {
+    const on = provider === activeProvider;
+    const tabLabel = escapeHtml(PROVIDER_TAB_LABELS[provider] || PROVIDER_LABELS[provider] || provider);
+    const tourAttr = PROVIDER_TOUR_ANCHORS[provider] ? ` data-tour="${PROVIDER_TOUR_ANCHORS[provider]}"` : '';
+    const iconName = PROVIDER_ICONS[provider] || 'settings';
+    return `<button type="button" role="tab" class="agent-panel-provider-tab${on ? ' active' : ''}" data-ap-provider-tab="${escapeHtml(provider)}" data-ap-settings-tab="${escapeHtml(provider)}" aria-selected="${on ? 'true' : 'false'}"${tourAttr}><span class="agent-panel-provider-icon" aria-hidden="true">${agentIcon(iconName, 16)}</span><span class="agent-panel-provider-tab-label">${tabLabel}</span></button>`;
+  }).join('');
+  const providerPanes = PROVIDERS.map((provider) => providerPaneHtml(provider)).join('\n  ');
   const generalOptions = PROVIDERS
     .map((provider) => `<option value="${escapeHtml(provider)}">${escapeHtml(PROVIDER_LABELS[provider])}</option>`)
     .join('');
@@ -484,8 +526,10 @@ export function renderSettingsPanel() {
   <div class="agent-panel-tabs" role="tablist" aria-label="Agent 面板设置子页签" data-tour="tour-agent-settings-tabs">${tabButtons}</div>
   <div class="agent-panel-settings-bar">
     <span class="agent-panel-meta" data-ap-dirty></span>
-    <button type="button" class="agent-panel-btn" data-ap-action="tour-guide" data-tour="tour-agent-settings-guide">新手引导</button>
-    <button type="button" class="agent-panel-btn" data-ap-action="reprobe" data-tour="tour-agent-settings-reprobe">重新探测环境</button>
+    <div class="agent-panel-settings-actions">
+      <button type="button" class="agent-panel-btn" data-ap-action="tour-guide" data-tour="tour-agent-settings-guide">新手引导</button>
+      <button type="button" class="agent-panel-btn" data-ap-action="reprobe" data-tour="tour-agent-settings-reprobe">重新探测环境</button>
+    </div>
   </div>
   <div class="agent-panel-notice" data-ap-settings-notice role="status" aria-live="polite"></div>
 
@@ -547,13 +591,16 @@ export function renderSettingsPanel() {
       </div>
       <div class="agent-panel-snippets" data-ap-snippets-list data-tour="tour-agent-settings-snippets"></div>
       <div class="agent-panel-snippet-editor" data-ap-snippet-editor hidden>
-        <label class="agent-panel-field">片段名称
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">片段名称</span>
           <input class="agent-panel-input" type="text" data-ap-snippet-name autocomplete="off" placeholder="例如：Bedrock 运行时">
         </label>
-        <label class="agent-panel-field">说明（可选）
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">说明（可选）</span>
           <input class="agent-panel-input" type="text" data-ap-snippet-description autocomplete="off" placeholder="说明">
         </label>
-        <label class="agent-panel-field">环境变量（KEY=VALUE）
+        <label class="agent-panel-field">
+          <span class="agent-panel-field-title">环境变量（KEY=VALUE）</span>
           <textarea class="agent-panel-input agent-panel-textarea" data-ap-snippet-env rows="3" placeholder="KEY=VALUE"></textarea>
         </label>
         <div class="agent-panel-meta">片段范围：<span data-ap-snippet-editor-scope></span></div>
@@ -569,10 +616,10 @@ export function renderSettingsPanel() {
     </section>
   </div>
 
-  ${providerPaneHtml('claude')}
-  ${providerPaneHtml('codex')}
-  ${providerPaneHtml('dsh')}
-  ${providerPaneHtml('hermes')}
+  <div class="agent-panel-settings-pane" data-ap-settings-pane="providers" role="tabpanel"${activeTab === 'providers' ? '' : ' hidden'}>
+    <div class="agent-panel-provider-tabs" role="tablist" aria-label="选择提供商">${providerTabButtons}</div>
+    ${providerPanes}
+  </div>
 
   <div class="agent-panel-settings-pane" data-tour="tour-agent-install-pane" data-ap-settings-pane="install" role="tabpanel"${activeTab === 'install' ? '' : ' hidden'}>
     <section class="agent-panel-card">
@@ -654,6 +701,7 @@ function normalizeEffortList(raw) {
 }
 
 export function bindSettingsPanel(el, ctx) {
+  ensureStyle();
   releaseSettingsUi();
   settingsUi.abort = new AbortController();
   const signal = settingsUi.abort.signal;
@@ -668,14 +716,30 @@ export function bindSettingsPanel(el, ctx) {
     settingsUi.state = { ...(settingsUi.state || {}), settings };
   };
 
-  const setNotice = (text, isError) => {
+  const setNotice = (text, isError, options = {}) => {
     settingsUi.notice = String(text || '');
     settingsUi.noticeError = Boolean(isError);
     const node = find('[data-ap-settings-notice]');
-    if (node) {
-      node.textContent = settingsUi.notice;
-      node.dataset.kind = settingsUi.noticeError ? 'error' : 'info';
+    if (!node) return;
+    node.dataset.kind = settingsUi.noticeError ? 'error' : 'info';
+    if (typeof doc.createElement === 'function') {
+      clearNode(node);
+      if (!settingsUi.notice) return;
+      const textEl = doc.createElement('span');
+      textEl.className = 'agent-panel-notice-text';
+      textEl.textContent = settingsUi.notice;
+      node.appendChild(textEl);
+      if (options && options.retry) {
+        const retryBtn = doc.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'agent-panel-btn agent-panel-btn-small';
+        retryBtn.dataset.apNoticeRetry = '';
+        retryBtn.textContent = '重试';
+        node.appendChild(retryBtn);
+      }
+      return;
     }
+    node.textContent = settingsUi.notice;
   };
   const markDirty = () => {
     settingsUi.dirty = true;
@@ -839,19 +903,39 @@ export function bindSettingsPanel(el, ctx) {
   };
 
   const switchSettingsTab = (name) => {
-    const active = TABS.includes(name) ? name : 'general';
+    let active;
+    let provider = PROVIDERS.includes(settingsUi.activeProvider) ? settingsUi.activeProvider : 'claude';
+    if (PROVIDERS.includes(name)) {
+      /* b-1516：兼容宿主 tour settingsSubTab 选择器（data-ap-settings-tab="<provider>"）：
+       * 切到「提供商」顶层页并选中该 provider。 */
+      active = 'providers';
+      provider = name;
+      settingsUi.providerPicked = true;
+    } else {
+      active = TABS.includes(name) ? name : 'general';
+    }
     if (settingsUi.activeTab !== active) closeCopyPromptDialog();
     if (settingsUi.activeTab !== active && (settingsUi.plan || settingsUi.batch || settingsUi.confirmError || settingsUi.expiredPlan)) {
       cancelConfirmState(true);
     }
     settingsUi.activeTab = active;
+    settingsUi.activeProvider = provider;
     all('[data-ap-settings-tab]').forEach((btn) => {
+      if (btn.dataset.apProviderTab !== undefined) return;
       const on = btn.dataset.apSettingsTab === active;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    all('[data-ap-provider-tab]').forEach((btn) => {
+      const on = btn.dataset.apProviderTab === settingsUi.activeProvider;
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-selected', on ? 'true' : 'false');
     });
     all('[data-ap-settings-pane]').forEach((pane) => {
       pane.hidden = pane.dataset.apSettingsPane !== active;
+    });
+    all('[data-ap-provider-pane]').forEach((pane) => {
+      pane.hidden = pane.dataset.apProviderPane !== settingsUi.activeProvider;
     });
   };
 
@@ -1695,9 +1779,17 @@ export function bindSettingsPanel(el, ctx) {
 
   const populateFromState = (state) => {
     populateGeneral(state);
+    const settings = (state && state.settings) || {};
+    const defaultProvider = settings.ui && settings.ui.defaultProvider;
+    if (!settingsUi.providerPicked && PROVIDERS.includes(defaultProvider)) {
+      settingsUi.activeProvider = defaultProvider;
+    } else if (!PROVIDERS.includes(settingsUi.activeProvider)) {
+      settingsUi.activeProvider = 'claude';
+    }
     PROVIDERS.forEach((provider) => populateProvider(provider, state));
     renderInstallRows();
     markClean();
+    switchSettingsTab(settingsUi.activeTab || 'general');
   };
 
   /* ---------------- 来源展示 ---------------- */
@@ -2815,7 +2907,8 @@ export function bindSettingsPanel(el, ctx) {
     } catch (error) {
       if (signal.aborted || seq !== settingsUi.loadSeq) return;
       settingsUi.stateError = formatError(error);
-      setNotice(`状态读取失败：${settingsUi.stateError}`, true);
+      /* b-1516：状态读取失败用紧凑提示条 + 「重试」按钮（不占顶部大块视觉，也不进宿主底部报错）。 */
+      setNotice(`状态读取失败：${settingsUi.stateError}`, true, { retry: true });
     }
   };
 
@@ -3188,9 +3281,19 @@ export function bindSettingsPanel(el, ctx) {
   el.addEventListener('click', (event) => {
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
+    const providerTabBtn = target.closest('[data-ap-provider-tab]');
+    if (providerTabBtn) {
+      switchSettingsTab(String(providerTabBtn.dataset.apProviderTab || 'claude'));
+      return;
+    }
     const tabBtn = target.closest('[data-ap-settings-tab]');
     if (tabBtn) {
       switchSettingsTab(String(tabBtn.dataset.apSettingsTab || 'general'));
+      return;
+    }
+    if (target.closest('[data-ap-notice-retry]')) {
+      setNotice('正在重试读取状态…', false);
+      loadSettingsState(true);
       return;
     }
     if (handleModelClick(target)) return;

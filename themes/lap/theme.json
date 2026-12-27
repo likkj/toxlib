@@ -1,0 +1,20 @@
+{
+  "manifestVersion": 1,
+  "id": "lap",
+  "name": "Lap 风格",
+  "version": "1.0.0",
+  "hostThemeApiVersion": "1.0.0",
+  "entry": "theme.css",
+  "description": "类似 lap 的界面风格：浅色 / 深色两套 OKLCH 派生的色板、三层背景与圆角卡片、indigo 主色与系统字体；图标由宿主统一提供（lucide）。",
+  "author": "toxlib",
+  "tokens": {
+    "--bg": "#f8f8f8",
+    "--fg": "#18181b",
+    "--muted": "#5b5b66",
+    "--line": "#e4e4e7",
+    "--accent": "#422ad5",
+    "--accent-strong": "#3222a8",
+    "--danger": "#b91c1c",
+    "--focus": "#422ad5"
+  }
+}

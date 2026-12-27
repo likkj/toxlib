@@ -24,7 +24,8 @@ registerView({
     );
   },
   tree: {
-    kind: 'experiment',
+    /* b-1512：实验概览由实验子树首位子节点 overview_entry 打开；实验父节点只展开折叠。 */
+    kind: 'overview_entry',
     async activate(node, host) {
       const token = host.navToken();
       host.selectExperiment(node.expId);

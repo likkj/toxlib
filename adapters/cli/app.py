@@ -3427,6 +3427,93 @@ def cmd_plugin_restart(args: argparse.Namespace) -> tuple[Any, list]:
     )
 
 
+# --------------------------------------------------------------------------- #
+# theme（风格包：列表 / 当前 / 切换 / 校验 / 安装 / 卸载；b-1493）
+# --------------------------------------------------------------------------- #
+def _theme_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """调用 theme_store；把 ThemeError 翻成 CLI 错误信封。"""
+    from adapters.ui.theme_store import ThemeError
+
+    try:
+        return fn(*args, **kwargs)
+    except ThemeError as exc:
+        raise CliError(exc.code, str(exc)) from None
+
+
+def cmd_theme_list(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui import theme_store
+
+    return theme_store.theme_api(), []
+
+
+def cmd_theme_current(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui import theme_store
+
+    return theme_store.theme_state(), []
+
+
+def cmd_theme_use(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui import theme_store
+
+    payload: dict[str, Any] = {"theme": args.theme_id}
+    if getattr(args, "appearance", None):
+        payload["appearance"] = args.appearance
+    if getattr(args, "dry_run", False):
+        api = theme_store.theme_api()
+        record = next((item for item in api["themes"] if item["id"] == args.theme_id), None)
+        if record is None:
+            raise CliError("E_THEME_NOT_FOUND", f"未找到主题 {args.theme_id!r}")
+        if not record.get("valid"):
+            raise CliError(
+                "E_THEME_INVALID",
+                f"主题 {args.theme_id!r} 无效：{record.get('manifest_error') or '校验失败'}",
+            )
+        if "appearance" in payload and payload["appearance"] not in theme_store.APPEARANCES:
+            raise CliError(
+                "E_THEME_INVALID",
+                f"外观只能是 {' / '.join(theme_store.APPEARANCES)}",
+            )
+        return {"dry_run": True, **payload, "current": api["current"]}, []
+    api = _theme_call(theme_store.apply_selection, payload)
+    return (
+        {
+            "theme": api["current"],
+            "requested": api["requested"],
+            "appearance": api["appearance"],
+            "applied": True,
+        },
+        [_warn("W_REFRESH_REQUIRED", "已切换主题；刷新界面或重新打开后生效")],
+    )
+
+
+def cmd_theme_validate(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui import theme_store
+
+    return theme_store.validate_path(args.path), []
+
+
+def cmd_theme_install(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui import theme_store
+
+    if getattr(args, "dry_run", False):
+        return _theme_call(theme_store.plan_install_zip, args.zip), []
+    return _theme_call(theme_store.install_zip, args.zip), []
+
+
+def cmd_theme_uninstall(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.ui import theme_store
+
+    if getattr(args, "dry_run", False):
+        records = {item["id"]: item for item in theme_store.theme_records()}
+        record = records.get(args.theme_id)
+        if record is None:
+            raise CliError("E_THEME_NOT_FOUND", f"未找到主题 {args.theme_id!r}")
+        if record.get("source") != "user":
+            raise CliError("E_THEME_DENIED", "内置主题随软件分发，不能卸载")
+        return {"dry_run": True, "theme": args.theme_id, "would_uninstall": True}, []
+    return _theme_call(theme_store.uninstall_theme, args.theme_id), []
+
+
 
 # --------------------------------------------------------------------------- #
 # acute（急性毒性设计校验，b-431）
@@ -4258,6 +4345,33 @@ def build_parser() -> argparse.ArgumentParser:
     paction.add_argument("action_id", metavar="ACTION_ID")
     paction.add_argument("--payload", default=None, metavar="FILE", help="操作 payload JSON 文件")
     paction.add_argument("--value", default=None, metavar="JSON", help="操作 payload 内联 JSON")
+
+    theme = groups.add_parser("theme", help="风格包：列表 / 当前 / 切换 / 校验 / 安装 / 卸载")
+    _add_common(theme)
+    tsub = theme.add_subparsers(dest="verb", required=True)
+    tlist = tsub.add_parser("list", help="列出内置与用户风格包及校验状态")
+    _add_common(tlist)
+    tcurrent = tsub.add_parser("current", help="当前生效主题 / 外观 / 回退原因")
+    _add_common(tcurrent)
+    tuse = tsub.add_parser("use", help="切换主题或外观（写 ui-state，刷新界面后生效）")
+    _add_common(tuse)
+    tuse.add_argument("theme_id", metavar="ID")
+    tuse.add_argument(
+        "--appearance",
+        choices=("system", "light", "dark"),
+        default=None,
+        metavar="MODE",
+        help="外观：system / light / dark（缺省不改）",
+    )
+    tvalidate = tsub.add_parser("validate", help="校验主题目录或 zip（不安装）")
+    _add_common(tvalidate)
+    tvalidate.add_argument("path", metavar="PATH")
+    tinstall = tsub.add_parser("install", help="从 zip 安装用户主题（同 id 已存在则拒绝）")
+    _add_common(tinstall)
+    tinstall.add_argument("zip", metavar="PATH")
+    tuninstall = tsub.add_parser("uninstall", help="卸载用户主题（内置主题不可卸载）")
+    _add_common(tuninstall)
+    tuninstall.add_argument("theme_id", metavar="ID")
 
     ui = groups.add_parser("ui", help="界面状态读取与截图（经 ui-inspector 插件；显式命令）")
     _add_common(ui)
@@ -6853,6 +6967,12 @@ _HANDLERS = {
     ("plugin", "restart"): cmd_plugin_restart,
     ("plugin", "registrations"): cmd_plugin_registrations,
     ("plugin", "action"): cmd_plugin_action,
+    ("theme", "list"): cmd_theme_list,
+    ("theme", "current"): cmd_theme_current,
+    ("theme", "use"): cmd_theme_use,
+    ("theme", "validate"): cmd_theme_validate,
+    ("theme", "install"): cmd_theme_install,
+    ("theme", "uninstall"): cmd_theme_uninstall,
     ("ui", "state"): cmd_ui_state,
     ("ui", "screenshot"): cmd_ui_screenshot,
     ("agent", "probe"): cmd_agent_probe,

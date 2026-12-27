@@ -15085,5 +15085,124 @@
     "definition": "取消后只返回数值结果，不画图。",
     "help": "默认勾选，取消不生成图",
     "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme",
+    "zh": "界面主题",
+    "definition": "界面使用的风格包",
+    "help": "选择内置或已安装的主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.appearance",
+    "zh": "外观",
+    "definition": "界面的浅色或深色外观",
+    "help": "跟随系统或手动指定",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.appearance_system",
+    "zh": "跟随系统",
+    "definition": "外观跟随系统设置",
+    "help": "随系统浅色或深色切换",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.appearance_light",
+    "zh": "浅色",
+    "definition": "始终使用浅色外观",
+    "help": "固定为浅色界面",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.appearance_dark",
+    "zh": "深色",
+    "definition": "始终使用深色外观",
+    "help": "固定为深色界面",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_loading",
+    "zh": "读取主题",
+    "definition": "正在读取主题列表",
+    "help": "正在读取主题列表",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_unavailable",
+    "zh": "主题不可用",
+    "definition": "没有可用的主题包",
+    "help": "检查主题包后重试",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_manage",
+    "zh": "主题管理",
+    "definition": "设置页中的主题管理区",
+    "help": "导入、切换或删除已装主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_import",
+    "zh": "导入",
+    "definition": "从 zip 文件导入主题包",
+    "help": "选择主题 zip 文件导入",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_use",
+    "zh": "使用",
+    "definition": "启用所选主题",
+    "help": "切换到该主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_delete",
+    "zh": "删除",
+    "definition": "卸载该主题包",
+    "help": "删除已装预置或用户主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_current",
+    "zh": "当前",
+    "definition": "当前启用标记",
+    "help": "正在使用的主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_invalid",
+    "zh": "无效主题",
+    "definition": "主题包校验未通过",
+    "help": "查看错误原因并修复主题包",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_source",
+    "zh": "来源",
+    "definition": "主题包来源",
+    "help": "内建、预置或用户导入",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_source_builtin",
+    "zh": "内建",
+    "definition": "内建只读主题",
+    "help": "随软件分发的只读主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_source_preset",
+    "zh": "预置",
+    "definition": "预置可删主题",
+    "help": "随包附带、可删除的主题",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.theme_source_user",
+    "zh": "用户",
+    "definition": "用户主题",
+    "help": "用户自行导入的主题",
+    "unit": null
   }
 ]

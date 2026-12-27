@@ -192,6 +192,10 @@ function renderStatus(kind) {
   const state = kind || 'idle';
   el.dataset.state = state;
   el.textContent = STATUS_CODES[state] || STATUS_CODES.idle;
+  /* b-1512：状态栏极简——connected 常态隐藏，仅异常 / 重连时显示（保留 dataset/textContent）。 */
+  el.hidden = state === 'connected';
+  const refresh = $('live-follow-refresh');
+  if (refresh) refresh.hidden = state === 'connected';
 }
 
 function statusBarMessage(text) {

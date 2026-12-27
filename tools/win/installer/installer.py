@@ -47,6 +47,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,7 +66,7 @@ PurePosixPath = pathlib.PurePosixPath
 
 # 安装器自身版本；build-installer.py 会断言它与 core/version.py 的
 # TOOL_VERSION_NUMBER 一致（照 Mac build-installer.sh 的做法，防版本漂移）。
-INSTALLER_VERSION = "1.7.3"
+INSTALLER_VERSION = "1.8.0"
 
 DEFAULT_SOURCE = "https://github.com/likkj/toxlib/releases/latest/download"
 MANIFEST_NAME = "versions.json"
@@ -161,9 +162,11 @@ R_INSTALLER_MD5 = "d01b7413cce5540a35eaf8295ef32197"
 #: R 目标包（b-1140）：drc 剂量效应 + 混合模型（lme4 / pbkrtest / lmerTest / emmeans）。
 #: 与 ``adapters/analysis/r_engine.py`` 的 ``R_TARGET_PACKAGES`` 同一清单（安装器是
 #: 独立脚本，不 import 仓内代码）；CRAN 闭包按 Depends/Imports/LinkingTo 补齐。
-R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans")
-#: 逐包探活清单（多出 emmeans 的依赖 estimability；记录实际版本不 pin）。
-R_PROBE_PACKAGES = R_TARGET_PACKAGES + ("estimability",)
+#: b-1464（C1）：estimability 也是 emmeans 的必需依赖，纳入目标清单使 missing /
+#: 重装 / 验收口径一致（此前只探不装）。
+R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans", "estimability")
+#: 逐包探活清单（b-1464：与 R_TARGET_PACKAGES 同口径；记录实际版本不 pin）。
+R_PROBE_PACKAGES = R_TARGET_PACKAGES
 
 #: 下载/重试参数：connect 短超时 + read 长超时；可重试错误按指数退避。
 CONNECT_TIMEOUT = 20.0
@@ -183,6 +186,44 @@ DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 FILE_RETRY_INITIAL = 0.1
 FILE_RETRY_MAX_DELAY = 1.6
 FILE_RETRY_TOTAL_SECONDS = 60.0
+#: b-1477：文件占用等待日志间隔（秒）；不刷屏、不改变 60s 总预算。
+FILE_RETRY_LOG_INTERVAL = 5.0
+#: b-1477：Restart Manager 预检最多注册的文件数（防旧目录巨大拖慢启动）。
+BUSY_CHECK_MAX_FILES = 2000
+
+#: b-1477：运行时 CJK 安全字体候选（按优先级）；全不命中回退 TkDefaultFont。
+CJK_FONT_CANDIDATES = (
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "微软雅黑",
+    "SimSun",
+    "宋体",
+    "NSimSun",
+    "新宋体",
+    "Noto Sans CJK SC",
+)
+CJK_FALLBACK_FONT_FAMILY = "TkDefaultFont"
+CJK_TEXT_FONT_SIZE = 10
+
+#: b-1481 W1：WebView2 Runtime 只读检测（只记日志，不自动下载、不阻断安装）。
+WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+WEBVIEW2_DOWNLOAD_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+WEBVIEW2_STATUS_INSTALLED = "installed"
+WEBVIEW2_STATUS_MISSING = "missing"
+WEBVIEW2_STATUS_UNKNOWN = "unknown"
+#: 注册表候选位置：HKLM 64 位 / HKLM WOW6432Node / HKCU（读 EdgeUpdate\\Clients\\{GUID} 的 pv）。
+WEBVIEW2_REGISTRY_LOCATIONS = (
+    ("HKLM", "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\" + WEBVIEW2_CLIENT_GUID),
+    (
+        "HKLM",
+        "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\" + WEBVIEW2_CLIENT_GUID,
+    ),
+    ("HKCU", "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\" + WEBVIEW2_CLIENT_GUID),
+)
+
+#: b-1481 W3：HKCU ARP 卸载注册项（键名与 uninstaller.py 一致）。
+ARP_UNINSTALL_SUBKEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\toxlib"
+ARP_DISPLAY_NAME = "toxlib"
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -282,6 +323,48 @@ def _has_flag(argv: list[str], *names: str) -> bool:
     return any(item in names for item in argv)
 
 
+def _pick_cjk_font_family(available) -> str | None:
+    """b-1477：从已安装字体族按候选顺序选首个 CJK 安全族；全不命中返回 None。"""
+    normalized: dict[str, str] = {}
+    for name in available or ():
+        try:
+            text = str(name).strip()
+        except Exception:  # noqa: BLE001 - 字体枚举项异常直接跳过
+            continue
+        if text:
+            normalized.setdefault(text.casefold(), text)
+    for candidate in CJK_FONT_CANDIDATES:
+        if candidate.casefold() in normalized:
+            return candidate
+    return None
+
+
+def _resolve_cjk_font(root=None) -> tuple[str, bool]:
+    """b-1477：用已创建的 Tk root 探测已装字体，返回 ``(family, fallback)``。
+
+    ``fallback=True`` 表示候选全不命中，调用方应回退命名默认字体 ``TkDefaultFont``。
+    tkinter 不可用 / families() 异常同样回退，绝不阻塞界面。
+    """
+    families: list[str] = []
+    try:
+        import tkinter.font as tkfont
+
+        families = list(tkfont.families(root) if root is not None else tkfont.families())
+    except Exception:  # noqa: BLE001 - 探测失败必须降级
+        families = []
+    picked = _pick_cjk_font_family(families)
+    if picked is None:
+        return CJK_FALLBACK_FONT_FAMILY, True
+    return picked, False
+
+
+def _cjk_font_option(family: str, size: int = CJK_TEXT_FONT_SIZE):
+    """b-1477：给 Text/ScrolledText 的 ``font=`` 参数；回退用命名默认字体。"""
+    if not family or family == CJK_FALLBACK_FONT_FAMILY:
+        return CJK_FALLBACK_FONT_FAMILY
+    return (family, size)
+
+
 def _show_help_window(parser: argparse.ArgumentParser) -> int:
     """无控制台（双击）时 ``--help`` 不能静默：帮助显示在 tkinter 窗口里，退 0。"""
     text = parser.format_help()
@@ -292,12 +375,15 @@ def _show_help_window(parser: argparse.ArgumentParser) -> int:
         app = tk.Tk()
         app.title(f"toxlib 首装下载器 {INSTALLER_VERSION} · 帮助")
         app.geometry("780x600")
+        help_font, _help_fallback = _resolve_cjk_font(app)
         tk.Label(
             app,
             text="从终端运行 toxlib-installer.exe --help > help.txt 可把帮助保存到文件。",
             anchor="w",
         ).pack(fill="x", padx=12, pady=(10, 4))
-        box = scrolledtext.ScrolledText(app, wrap="word")
+        box = scrolledtext.ScrolledText(
+            app, wrap="word", font=_cjk_font_option(help_font)
+        )
         box.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         box.insert("1.0", text)
         box.configure(state="disabled")
@@ -646,16 +732,352 @@ def _is_file_busy_error(exc: BaseException) -> bool:
     return False
 
 
+def _webview2_version_from_pv(pv) -> str | None:
+    """b-1481 W1：pv 非空且非 0.0.0.0 视为已安装，返回版本串。"""
+    text = str(pv or "").strip()
+    if not text or text == "0.0.0.0":
+        return None
+    return text
+
+
+def _winreg_pv_reader(winreg):
+    """b-1481 W1：返回 ``reader(hive_name, subkey) -> pv``（缺失抛 FileNotFoundError）。"""
+    hives = {
+        "HKLM": winreg.HKEY_LOCAL_MACHINE,
+        "HKCU": winreg.HKEY_CURRENT_USER,
+    }
+
+    def read(hive_name: str, subkey: str):
+        hive = hives[hive_name]
+        access = winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)
+        try:
+            with winreg.OpenKey(hive, subkey, 0, access) as key:
+                value, _kind = winreg.QueryValueEx(key, "pv")
+                return value
+        except OSError:
+            if access == winreg.KEY_READ:
+                raise
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+                value, _kind = winreg.QueryValueEx(key, "pv")
+                return value
+
+    return read
+
+
+def detect_webview2_runtime(*, platform: str | None = None, reader=None) -> dict:
+    """b-1481 W1：只读检测 WebView2 Runtime 版本（非阻塞、不抛异常）。
+
+    返回 ``{"status": "installed"|"missing"|"unknown", "version": str|None,
+    "location": str|None}``。非 Windows 或 winreg 不可用返回 ``unknown``；全部位置
+    读取异常返回 ``unknown``；可读取但无有效 pv（空或 ``0.0.0.0``）返回 ``missing``。
+    """
+    plat = os.name if platform is None else platform
+    if plat != "nt":
+        return {"status": WEBVIEW2_STATUS_UNKNOWN, "version": None, "location": None}
+    if reader is None:
+        try:
+            import winreg
+        except Exception:  # noqa: BLE001 - 非 Windows/winreg 不可用按未知处理
+            return {"status": WEBVIEW2_STATUS_UNKNOWN, "version": None, "location": None}
+        reader = _winreg_pv_reader(winreg)
+    readable = False
+    saw_error = False
+    for hive_name, subkey in WEBVIEW2_REGISTRY_LOCATIONS:
+        try:
+            pv = reader(hive_name, subkey)
+        except FileNotFoundError:
+            readable = True
+            continue
+        except Exception:  # noqa: BLE001 - 单个位置失败继续试其它位置
+            saw_error = True
+            continue
+        readable = True
+        version = _webview2_version_from_pv(pv)
+        if version is not None:
+            return {
+                "status": WEBVIEW2_STATUS_INSTALLED,
+                "version": version,
+                "location": f"{hive_name}\\{subkey}",
+            }
+    if not readable and saw_error:
+        return {"status": WEBVIEW2_STATUS_UNKNOWN, "version": None, "location": None}
+    return {"status": WEBVIEW2_STATUS_MISSING, "version": None, "location": None}
+
+
+def format_webview2_log(result: dict) -> str:
+    """b-1481 W1：把检测结果转成单行日志文案（已装带版本；缺失/未知给引导链接）。"""
+    status = (result or {}).get("status")
+    version = (result or {}).get("version")
+    if status == WEBVIEW2_STATUS_INSTALLED:
+        return f"WebView2 Runtime：已安装（版本 {version or '未知'}）"
+    if status == WEBVIEW2_STATUS_MISSING:
+        return (
+            "[WARN] 未检测到 WebView2 Runtime，toxlib 图形界面可能需要 WebView2 Runtime；"
+            f"请安装：{WEBVIEW2_DOWNLOAD_URL}（不自动下载、不阻断安装）"
+        )
+    return (
+        "WebView2 Runtime：无法检测（非 Windows 或注册表不可用）；"
+        f"若图形界面无法启动请安装：{WEBVIEW2_DOWNLOAD_URL}"
+    )
+
+
+def log_webview2_status(ctx: Context, result: dict | None = None) -> dict:
+    """b-1481 W1：安装流程记录 WebView2 状态（只读、非阻塞、不抛异常）。"""
+    if result is None:
+        try:
+            result = detect_webview2_runtime()
+        except Exception as exc:  # noqa: BLE001 - 检测失败按未知降级
+            result = {
+                "status": WEBVIEW2_STATUS_UNKNOWN,
+                "version": None,
+                "location": None,
+                "error": str(exc),
+            }
+    try:
+        ctx.log(format_webview2_log(result))
+    except Exception:  # noqa: BLE001 - 日志失败不影响安装
+        pass
+    return result
+
+
+def _restart_manager_file_holders(paths: list[str]) -> list[dict]:
+    """b-1477：纯标准库 ctypes 调 Windows Restart Manager 查占用文件的进程。
+
+    返回 ``[{"pid": int, "name": str}, ...]``；非 Windows / 空路径 / 任意 API 失败
+    一律返回 ``[]``（降级：调用方仍走 _retry_io 重试与错误提示，不阻塞安装）。
+    只读查询，绝不结束任何进程。
+    """
+    cleaned = [str(p) for p in (paths or ()) if p]
+    if not cleaned or os.name != "nt":
+        return []
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _RmUniqueProcess(ctypes.Structure):
+            _fields_ = [
+                ("dwProcessId", wt.DWORD),
+                ("ProcessStartTime", wt.FILETIME),
+            ]
+
+        class _RmProcessInfo(ctypes.Structure):
+            _fields_ = [
+                ("Process", _RmUniqueProcess),
+                ("strAppName", ctypes.c_wchar * 256),
+                ("strServiceShortName", ctypes.c_wchar * 64),
+                ("ApplicationType", ctypes.c_int),
+                ("AppStatus", wt.ULONG),
+                ("TSSessionId", wt.DWORD),
+                ("bRestartable", wt.BOOL),
+            ]
+
+        dll = ctypes.WinDLL("rstrtmgr.dll", use_last_error=True)
+        dll.RmStartSession.argtypes = [
+            ctypes.POINTER(wt.DWORD),
+            wt.DWORD,
+            ctypes.c_wchar_p,
+        ]
+        dll.RmStartSession.restype = wt.DWORD
+        dll.RmRegisterResources.argtypes = [
+            wt.DWORD,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_wchar_p),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+        ]
+        dll.RmRegisterResources.restype = wt.DWORD
+        dll.RmGetList.argtypes = [
+            wt.DWORD,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(_RmProcessInfo),
+            ctypes.POINTER(wt.DWORD),
+        ]
+        dll.RmGetList.restype = wt.DWORD
+        dll.RmEndSession.argtypes = [wt.DWORD]
+        dll.RmEndSession.restype = wt.DWORD
+
+        session = wt.DWORD(0)
+        session_key = ctypes.create_unicode_buffer(65)
+        if dll.RmStartSession(ctypes.byref(session), 0, session_key) != 0:
+            return []
+        try:
+            arr = (ctypes.c_wchar_p * len(cleaned))(*cleaned)
+            if (
+                dll.RmRegisterResources(
+                    session.value, len(cleaned), arr, 0, None, 0, None
+                )
+                != 0
+            ):
+                return []
+            need = ctypes.c_uint(0)
+            count = ctypes.c_uint(0)
+            rc = dll.RmGetList(
+                session.value,
+                ctypes.byref(need),
+                ctypes.byref(count),
+                None,
+                ctypes.byref(wt.DWORD()),
+            )
+            if rc == 0 and need.value == 0:
+                return []
+            if rc not in (0, 234):  # ERROR_SUCCESS / ERROR_MORE_DATA
+                return []
+            if need.value <= 0:
+                return []
+            n = int(need.value)
+            infos = (_RmProcessInfo * n)()
+            count = ctypes.c_uint(n)
+            rc = dll.RmGetList(
+                session.value,
+                ctypes.byref(need),
+                ctypes.byref(count),
+                infos,
+                ctypes.byref(wt.DWORD()),
+            )
+            if rc not in (0, 234):
+                return []
+            found: list[dict] = []
+            for index in range(min(int(count.value), n)):
+                found.append(
+                    {
+                        "pid": int(infos[index].Process.dwProcessId),
+                        "name": str(infos[index].strAppName or ""),
+                    }
+                )
+            return found
+        finally:
+            try:
+                dll.RmEndSession(session.value)
+            except Exception:  # noqa: BLE001 - 结束会话失败忽略
+                pass
+    except Exception:  # noqa: BLE001 - 探测失败必须降级
+        return []
+
+
+def _collect_busy_check_files(path: Path, limit: int = BUSY_CHECK_MAX_FILES) -> list[str]:
+    """b-1477：收集要注册给 Restart Manager 的文件路径（目录递归、限上限）。"""
+    try:
+        if path.is_file():
+            return [str(path)]
+        if path.is_dir():
+            files: list[str] = []
+            for base, _dirs, names in os.walk(path):
+                for name in sorted(names):
+                    files.append(os.path.join(base, name))
+                    if len(files) >= limit:
+                        return files
+            return files
+    except OSError:
+        pass
+    return []
+
+
+def _shell_busy_target_groups(root: Path) -> list[tuple[Path, list[str]]]:
+    """b-1477：薄壳目标占用预检分组 ``(展示路径, 注册文件列表)``。
+
+    覆盖根级 ``toxlib.exe``、根级 ``_internal`` 与旧布局 ``<root>\\toxlib`` 目录内文件。
+    """
+    target_exe = root / LAUNCHER_EXE_NAME
+    target_internal = root / LAUNCHER_INTERNAL_NAME
+    target_pointer = root / LAUNCHER_POINTER_NAME
+    legacy_dir = root / LAUNCHER_LEGACY_SUBDIR
+    groups: list[tuple[Path, list[str]]] = []
+    if target_exe.is_file():
+        groups.append((target_exe, [str(target_exe)]))
+    if target_pointer.is_file():
+        groups.append((target_pointer, [str(target_pointer)]))
+    internal_files = _collect_busy_check_files(target_internal)
+    if internal_files:
+        groups.append((target_internal, internal_files))
+    legacy_files = _collect_busy_check_files(legacy_dir)
+    if legacy_files:
+        groups.append((legacy_dir, legacy_files))
+    return groups
+
+
+def _detect_shell_file_holders(root: Path) -> list[dict]:
+    """b-1477：step_shell 破坏性操作前的只读占用预检；返回 ``[{pid,name,path}]``。"""
+    holders: list[dict] = []
+    seen: set[tuple] = set()
+    for display, files in _shell_busy_target_groups(root):
+        try:
+            found = _restart_manager_file_holders(files)
+        except Exception:  # noqa: BLE001 - 预检失败不阻断
+            found = []
+        for item in found or ():
+            pid = item.get("pid")
+            name = item.get("name") or "未知进程"
+            key = (pid, name, str(display))
+            if key in seen:
+                continue
+            seen.add(key)
+            holders.append({"pid": pid, "name": name, "path": str(display)})
+    return holders
+
+
+def _holders_for_path(path) -> list[dict]:
+    """b-1477：针对单个失败路径查询占用进程（展示路径即该路径）。"""
+    target = Path(str(path))
+    files = _collect_busy_check_files(target) or [str(target)]
+    try:
+        found = _restart_manager_file_holders(files)
+    except Exception:  # noqa: BLE001 - 探测失败降级
+        found = []
+    result: list[dict] = []
+    seen: set[tuple] = set()
+    for item in found or ():
+        pid = item.get("pid")
+        name = item.get("name") or "未知进程"
+        if (pid, name) in seen:
+            continue
+        seen.add((pid, name))
+        result.append({"pid": pid, "name": name, "path": str(target)})
+    return result
+
+
+def _format_busy_hint(holders, *, fallback_path=None) -> str:
+    """b-1477：占用提示文案（进程名/PID + 路径 + 关闭后重试指引）。"""
+    items: list[str] = []
+    for item in list(holders or [])[:3]:
+        name = item.get("name") or "未知进程"
+        pid = item.get("pid")
+        pid_text = f"PID {pid}" if pid not in (None, "") else "PID 未知"
+        path = item.get("path") or fallback_path or "目标文件"
+        items.append(f"进程 {name}（{pid_text}）占用 {path}")
+    if items:
+        return (
+            "检测到 toxlib 正在运行/文件被占用："
+            + "；".join(items)
+            + "，请关闭后点「重试」或重新运行安装器。"
+        )
+    if fallback_path:
+        return (
+            f"文件可能被占用：{fallback_path}；"
+            "请关闭正在运行的 toxlib 等占用程序后点「重试」或重新运行安装器。"
+        )
+    return "请关闭正在运行的 toxlib 等占用程序后点「重试」或重新运行安装器。"
+
+
 def _retry_io(
     func,
     *args,
     cancel_event: threading.Event | None = None,
     total_seconds: float = FILE_RETRY_TOTAL_SECONDS,
+    log=None,
+    wait_path=None,
     **kwargs,
 ):
-    """有界退避执行文件操作：占用类错误 0.1s 起倍增到 1.6s 上限，总时长约 60s。"""
+    """有界退避执行文件操作：占用类错误 0.1s 起倍增到 1.6s 上限，总时长约 60s。
+
+    b-1477：可传 ``log`` 在等待期间每 :data:`FILE_RETRY_LOG_INTERVAL` 秒输出一条
+    ``文件被占用，正在等待释放：<路径>``（不改变总时长预算）。
+    """
     start = time.monotonic()
     delay = FILE_RETRY_INITIAL
+    last_wait_log: float | None = None
     while True:
         try:
             return func(*args, **kwargs)
@@ -665,6 +1087,16 @@ def _retry_io(
             elapsed = time.monotonic() - start
             if elapsed >= total_seconds:
                 raise
+            if log is not None and (
+                last_wait_log is None
+                or elapsed - last_wait_log >= FILE_RETRY_LOG_INTERVAL
+            ):
+                failed = getattr(exc, "filename", None) or wait_path or "目标路径"
+                try:
+                    log(f"文件被占用，正在等待释放：{failed}")
+                except Exception:  # noqa: BLE001 - 日志失败不影响重试
+                    pass
+                last_wait_log = elapsed
             wait = min(delay, max(0.0, total_seconds - elapsed))
             if cancel_event is not None:
                 if cancel_event.wait(wait):
@@ -672,6 +1104,18 @@ def _retry_io(
             else:
                 time.sleep(wait)
             delay = min(delay * 2, FILE_RETRY_MAX_DELAY)
+
+
+def _rmtree_remove_readonly(func, path, exc) -> None:
+    """b-1477：shutil.rmtree ``onexc`` 容错——PermissionError 清只读后重试一次。"""
+    if isinstance(exc, PermissionError):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+            return
+        except OSError:
+            pass
+    raise exc
 
 
 def _discard_file(path: Path | None) -> None:
@@ -2167,42 +2611,67 @@ def _r_package_probe_code(
 ) -> str:
     """逐包探活 R 代码：每行输出 ``包名=版本``，缺包输出 ``包名=missing``。
 
-    b-1192：``library`` 给出时把私有库放到 ``.libPaths()`` 首位，并要求
-    ``find.package()`` 解析结果确实位于该私有库（避免外部 R 自带包让验收失真）。
+    b-1192：``library`` 给出时把私有库放到 ``.libPaths()`` 首位。
+    b-1464：不再要求 ``find.package()`` 解析结果必须位于私有库——私有库同名包优先，
+    私有库没有时回退认所选 R 自身默认库（``R_HOME/library`` 与 R 自身用户库；调用方
+    已用 ``_r_probe_env`` 清掉用户 ``R_LIBS/R_LIBS_USER/R_LIBS_SITE``）。
+    b-1467：包目录存在但载入失败（例如已装依赖损坏）时，不再只报 ``missing``——额外
+    输出 ``! 包名: 错误原因``，并递归检查该包 DESCRIPTION 的 Depends/Imports/LinkingTo
+    闭包，把导致失败的依赖也列成 ``! 依赖: 原因``；解析侧把 ``!`` 行与版本行分开。
     """
     names = ",".join("'" + str(name) + "'" for name in packages)
-    if library is not None:
-        lib_text = str(library).replace("\\", "/").replace('"', '\\"')
-        return (
-            f".probe_lib <- '{lib_text}'; "
-            ".libPaths(c(.probe_lib, .libPaths())); "
-            ".probe_lib_norm <- normalizePath(.probe_lib, winslash = '/', mustWork = FALSE); "
-            f"for (p in c({names})) {{ "
-            "ok <- suppressWarnings(suppressPackageStartupMessages("
-            "requireNamespace(p, quietly = TRUE))); "
-            "if (ok) { "
-            "pp <- tryCatch(normalizePath(find.package(p), winslash = '/', mustWork = FALSE), "
-            "error = function(e) ''); "
-            "ok <- startsWith(tolower(pp), paste0(tolower(.probe_lib_norm), '/')); "
-            "}; "
-            "v <- if (ok) as.character(tryCatch(packageVersion(p), "
-            "error = function(e) NULL)) else NULL; "
-            "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = '') }"
-        )
-    return (
+    base_names = (
+        "'', 'R', 'base', 'compiler', 'datasets', 'graphics', 'grDevices', "
+        "'grid', 'methods', 'parallel', 'splines', 'stats', 'stats4', 'tcltk', "
+        "'tools', 'translations', 'utils'"
+    )
+    diag = (
+        ".probe_diag <- function(p, seen) { "
+        "if (p %in% seen) return(invisible(NULL)); "
+        "seen <- c(seen, p); "
+        "err <- tryCatch({ suppressWarnings(suppressPackageStartupMessages("
+        "loadNamespace(p))); '' }, error = function(e) conditionMessage(e)); "
+        "if (nzchar(err)) cat('! ', p, ': ', "
+        "gsub('[\\r\\n]+', ' ', substr(err, 1, 200)), '\\n', sep = ''); "
+        "d <- tryCatch(suppressWarnings(packageDescription(p)), "
+        "error = function(e) NULL); "
+        "if (is.null(d) || length(d) == 0 || (length(d) == 1 && is.na(d))) "
+        "return(invisible(NULL)); "
+        "vals <- unlist(lapply(c('Depends', 'Imports', 'LinkingTo'), function(f) { "
+        "v <- d[[f]]; if (is.null(v) || length(v) == 0 || is.na(v)) '' else v })); "
+        "if (length(vals) == 0) return(invisible(NULL)); "
+        "parts <- trimws(sub('\\\\(.*$', '', trimws(unlist(strsplit(vals, ','))))); "
+        "parts <- parts[nzchar(parts)]; "
+        f"parts <- setdiff(parts, c({base_names}, seen)); "
+        "for (q in parts) .probe_diag(q, seen) }; "
+    )
+    loop = (
         f"for (p in c({names})) {{ "
         "ok <- suppressWarnings(suppressPackageStartupMessages("
         "requireNamespace(p, quietly = TRUE))); "
         "v <- if (ok) as.character(tryCatch(packageVersion(p), "
         "error = function(e) NULL)) else NULL; "
-        "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = '') }"
+        "cat(p, '=', if (!is.null(v) && nzchar(v)) v else 'missing', '\\n', sep = ''); "
+        "if (!ok) { d0 <- tryCatch(suppressWarnings(packageDescription(p)), "
+        "error = function(e) NULL); "
+        "if (!(is.null(d0) || length(d0) == 0 || (length(d0) == 1 && is.na(d0)))) "
+        "tryCatch(.probe_diag(p, character(0)), error = function(e) NULL) } }"
     )
+    if library is not None:
+        lib_text = str(library).replace("\\", "/").replace('"', '\\"')
+        return (
+            f".probe_lib <- '{lib_text}'; "
+            ".libPaths(c(.probe_lib, .libPaths())); "
+            + diag
+            + loop
+        )
+    return diag + loop
 
 
 def _parse_r_package_versions(text: str) -> dict[str, str]:
     versions: dict[str, str] = {}
     for line in (text or "").splitlines():
-        if "=" not in line:
+        if "=" not in line or line.lstrip().startswith("!"):
             continue
         name, _, value = line.partition("=")
         name = name.strip()
@@ -2212,18 +2681,43 @@ def _parse_r_package_versions(text: str) -> dict[str, str]:
     return versions
 
 
-def _probe_r_packages(
+def _parse_r_probe_diagnostics(text: str) -> dict[str, str]:
+    """解析探针 ``! 包名: 错误原因`` 诊断行（b-1467）。"""
+    diagnostics: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("!"):
+            continue
+        name, sep, message = stripped[1:].strip().partition(":")
+        name = name.strip()
+        message = message.strip()
+        if sep and name and message:
+            diagnostics[name] = message
+    return diagnostics
+
+
+def _r_probe_diagnostics_text(diagnostics: dict[str, str]) -> str:
+    """把探针诊断拼成单行中文/原文摘要（b-1467）。"""
+    return "；".join(f"{name}: {message}" for name, message in diagnostics.items())
+
+
+def _r_broken_dependency_names(diagnostics: dict[str, str], targets) -> list[str]:
+    """诊断里载入失败且不是目标包自身的包名 = 需要修复/重装的依赖（b-1467）。"""
+    target_set = set(targets)
+    return [name for name in diagnostics if name not in target_set]
+
+
+def _probe_r_packages_full(
     rscript: Path,
     *,
     library: Path | str | None = None,
     timeout: float = 180,
     cancel_event: threading.Event | None = None,
-) -> tuple[dict[str, str], list[str], str]:
-    """探测目标 R 包：返回 ``(已装版本表, 缺失包列表, 失败输出尾)``。
+) -> tuple[dict[str, str], list[str], str, dict[str, str]]:
+    """探测目标 R 包（b-1467 扩展）：额外返回逐包载入失败诊断。
 
-    b-1192：探针超时 / 启动失败 / 非零退出都抛出明确 ``InstallerError``，不再折算成
-    「5 个包全缺 + detail 空」；缺包只在探针成功执行后按版本表判定。``library``
-    给出时用显式私有库过滤，并清掉用户 ``R_LIBS*`` 避免外部库干扰。
+    返回 ``(已装版本表, 缺失包列表, 失败输出尾, 诊断表)``；诊断表来自探针输出的
+    ``! 包名: 错误原因`` 行（含递归查出的坏依赖）。
     """
     code = _r_package_probe_code(library=library)
     try:
@@ -2248,6 +2742,30 @@ def _probe_r_packages(
     versions = _parse_r_package_versions(out)
     missing = [name for name in R_TARGET_PACKAGES if not versions.get(name)]
     detail = "" if not missing else _tail(out, 600)
+    diagnostics = _parse_r_probe_diagnostics(out)
+    return versions, missing, detail, diagnostics
+
+
+def _probe_r_packages(
+    rscript: Path,
+    *,
+    library: Path | str | None = None,
+    timeout: float = 180,
+    cancel_event: threading.Event | None = None,
+) -> tuple[dict[str, str], list[str], str]:
+    """探测目标 R 包：返回 ``(已装版本表, 缺失包列表, 失败输出尾)``。
+
+    b-1192：探针超时 / 启动失败 / 非零退出都抛出明确 ``InstallerError``，不再折算成
+    「5 个包全缺 + detail 空」；缺包只在探针成功执行后按版本表判定。``library``
+    给出时把私有库前置优先，回退认所选 R 自身默认库；并清掉用户 ``R_LIBS*``。
+    b-1467：失败包的真实载入错误随 detail 输出（``! 包名: 原因``），不再只报 missing。
+    """
+    versions, missing, detail, _diagnostics = _probe_r_packages_full(
+        rscript,
+        library=library,
+        timeout=timeout,
+        cancel_event=cancel_event,
+    )
     return versions, missing, detail
 
 
@@ -2732,6 +3250,97 @@ def _write_r_shim(shim: Path, real_rscript: Path, library: Path) -> None:
         pass
 
 
+def _r_install_failure_hint(out: str, repo: str) -> str:
+    """按 ``install.packages`` 原始输出关键词给出可操作中文提示（b-1464，纯函数）。"""
+    text = (out or "").lower()
+    hints: list[str] = []
+    if "not available" in text:
+        hints.append(
+            f"{repo} 可能未提供对应 R 版本的二进制/包：可换镜像（设置环境变量 "
+            "TOXLIB_CRAN_REPO）或改选「下载官方 R 4.6.2」"
+        )
+    if any(
+        key in text
+        for key in (
+            "cannot open url",
+            "internetopenurl",
+            "unable to access",
+            "cannot open the connection",
+            "download.file",
+            "timeout",
+        )
+    ):
+        hints.append(
+            "CRAN 下载/连接失败：检查网络与代理（HTTP(S)_PROXY），或换镜像 "
+            "TOXLIB_CRAN_REPO 后重试"
+        )
+    if "non-zero exit status" in text:
+        hints.append(
+            "源码包编译/安装失败：确认已装与本机 R 匹配的 Rtools，或换镜像获取 Windows "
+            "二进制，也可改选「下载官方 R 4.6.2」"
+        )
+    if "rtools" in text:
+        hints.append(
+            "源码编译需要 Rtools：安装与本机 R 匹配的 Rtools，或换镜像获取 Windows 二进制"
+        )
+    if "there is no package called" in text:
+        hints.append("依赖包缺失/不可加载：检查 CRAN 镜像是否提供完整依赖闭包，或换镜像后重试")
+    if not hints:
+        hints.append(
+            f"请查看安装输出定位失败包；可换镜像（TOXLIB_CRAN_REPO，当前 {repo}）或改选"
+            "「下载官方 R 4.6.2」"
+        )
+    return "；".join(hints)
+
+
+def _remove_r_library_entry(entry: Path, ctx: Context, label: str) -> None:
+    """删除私有库内的一个直接子项（仅限私有库；b-1464）。"""
+    ctx.log(f"{label}：{entry}")
+    try:
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink()
+    except OSError:
+        pass
+
+
+def _snapshot_r_library(library: Path) -> set[str]:
+    """私有库直接子项名称快照（b-1464：切镜像失败时按差分清本轮新增）。"""
+    try:
+        return {entry.name for entry in library.iterdir()}
+    except OSError:
+        return set()
+
+
+def _rollback_r_install_round(
+    library: Path, snapshot: set[str], packages: list[str], ctx: Context
+) -> None:
+    """切下一镜像前清理本轮半装：本轮新增条目 + 仍缺目标包目录 + ``00LOCK*``。
+
+    只动私有库 ``library`` 的直接子项；快照前已存在且不在仍缺清单里的好包保留，
+    不触碰 R 自身库。
+    """
+    try:
+        entries = list(library.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name in snapshot:
+            continue
+        _remove_r_library_entry(entry, ctx, "切镜像前清理本轮新增的半装条目")
+    for name in packages:
+        target = library / name
+        if target.exists() or target.is_symlink():
+            _remove_r_library_entry(target, ctx, "切镜像前删除仍缺的目标 R 包目录")
+    try:
+        locks = list(library.glob("00LOCK*"))
+    except OSError:
+        locks = []
+    for entry in locks:
+        _remove_r_library_entry(entry, ctx, "切镜像前清理 R 包锁目录")
+
+
 def _clear_r_install_artifacts(library: Path, packages: list[str], ctx: Context) -> None:
     """删除可疑锁目录与缺失/损坏包目录（b-1192：不信任 is_dir()，强制重装）。"""
     try:
@@ -2779,6 +3388,14 @@ def _install_drc_to_library(
     - 超时/非零退出按 CRAN 镜像捕获并切换下一个镜像；超时杀进程树、保留超时前
       输出，安装期间定期写心跳日志；
     - 取消照常抛出（不当作镜像失败）。
+    b-1464：
+    - 探针私有库前置优先并回退认所选 R 自身默认库（见 ``_r_package_probe_code``）；
+    - 失败 reason 保留 remaining + 探针输出 + 安装输出 + 可操作提示；
+    - 每镜像安装前快照私有库，失败切镜像前按差分清理本轮新增/仍缺/锁目录。
+    b-1467：
+    - 目标包刚解包成功（rc==0）但探针加载失败时，读取探针的 ``! 包名: 原因`` 诊断与
+      坏依赖闭包：私有库里的坏依赖目录删除以便重装；R 自身默认库里的坏依赖则加入
+      显式安装清单装进私有库（私有库前置覆盖），并在当前镜像重试一次。
     """
     targets = tuple(packages)
     library.mkdir(parents=True, exist_ok=True)
@@ -2804,65 +3421,139 @@ def _install_drc_to_library(
     repos = [os.environ.get("TOXLIB_CRAN_REPO") or CRAN_PRIMARY, CRAN_FALLBACK]
     failures: list[str] = []
     remaining = list(missing)
+    repaired: set[str] = set()
+    force_install: list[str] = []
     for repo in repos:
         ctx.check()
         if not remaining:
             break
-        _clear_r_install_artifacts(library, remaining, ctx)
-        missing_r = ", ".join(f'"{name}"' for name in remaining)
-        code = (
-            f'install.packages(c({missing_r}), lib="{library.as_posix()}", '
-            f'repos="{repo}", '
-            'dependencies=c("Depends","Imports","LinkingTo"))'
-        )
-        ctx.log(f"安装 R 包 {', '.join(remaining)}（CRAN：{repo}）到私有库 {library} …")
-
-        def _heartbeat(elapsed: float, _repo=repo, _pkgs=", ".join(remaining)) -> None:
+        for attempt_no in range(2):  # b-1467：正常尝试 + 最多 1 次坏依赖修复重试
+            if not remaining:
+                break
+            ctx.check()
+            _clear_r_install_artifacts(library, remaining, ctx)
+            # b-1464（C2）：安装前快照私有库直接子项；本轮失败切镜像前删本轮新增/仍缺/锁目录。
+            snapshot = _snapshot_r_library(library)
+            requested_targets = list(remaining)
+            install_names = list(remaining) + [
+                name for name in force_install if name not in remaining
+            ]
+            install_text = ", ".join(install_names)
+            missing_r = ", ".join(f'"{name}"' for name in install_names)
+            code = (
+                f'install.packages(c({missing_r}), lib="{library.as_posix()}", '
+                f'repos="{repo}", '
+                'dependencies=c("Depends","Imports","LinkingTo"))'
+            )
             ctx.log(
-                f"  R 包安装进行中（{int(elapsed)}s，镜像 {_repo}，包：{_pkgs}）…"
+                f"安装 R 包 {install_text}（CRAN：{repo}）到私有库 {library} …"
             )
 
-        try:
-            rc, out = _run_capture(
-                [str(rscript), "--vanilla", "-e", code],
-                timeout=timeout,
-                cancel_event=ctx.cancel_event,
-                env=_r_probe_env(getattr(ctx, "proxy", None)),
-                heartbeat_interval=HEARTBEAT_INTERVAL,
-                heartbeat_fn=_heartbeat,
+            def _heartbeat(elapsed: float, _repo=repo, _pkgs=install_text) -> None:
+                ctx.log(
+                    f"  R 包安装进行中（{int(elapsed)}s，镜像 {_repo}，包：{_pkgs}）…"
+                )
+
+            try:
+                rc, out = _run_capture(
+                    [str(rscript), "--vanilla", "-e", code],
+                    timeout=timeout,
+                    cancel_event=ctx.cancel_event,
+                    env=_r_probe_env(getattr(ctx, "proxy", None)),
+                    heartbeat_interval=HEARTBEAT_INTERVAL,
+                    heartbeat_fn=_heartbeat,
+                )
+            except InstallerError as exc:
+                if ctx.cancel_event.is_set():
+                    raise
+                failures.append(f"{repo}：{exc}")
+                ctx.log(f"CRAN 镜像 {repo} 安装失败/超时：{exc}；尝试下一个镜像")
+                _rollback_r_install_round(library, snapshot, remaining, ctx)
+                break
+            # rc==0 仍须可加载（探针为真值）。
+            try:
+                post_versions, post_missing, post_detail, post_diag = (
+                    _probe_r_packages_full(
+                        rscript,
+                        library=library,
+                        timeout=verify_timeout,
+                        cancel_event=ctx.cancel_event,
+                    )
+                )
+            except InstallerError as exc:
+                if ctx.cancel_event.is_set():
+                    raise
+                failures.append(f"{repo}：安装后探针失败：{exc}")
+                ctx.log(f"CRAN 镜像 {repo} 安装后探针失败：{exc}")
+                _rollback_r_install_round(library, snapshot, remaining, ctx)
+                break
+            remaining = [name for name in targets if not post_versions.get(name)]
+            if rc == 0 and not remaining:
+                return None
+            diag_text = _r_probe_diagnostics_text(post_diag)
+            # b-1467：装完 rc==0 但目标包仍加载失败 → 诊断坏依赖并修复后同镜像重试一次。
+            broken = [
+                name
+                for name in _r_broken_dependency_names(post_diag, targets)
+                if name not in repaired
+            ]
+            if rc == 0 and remaining and broken and attempt_no == 0:
+                repaired.update(broken)
+                detail_lines = "；".join(
+                    f"{name}: {post_diag.get(name, '')}" for name in broken
+                )
+                ctx.log(
+                    f"R 包加载失败原因：{detail_lines}；"
+                    f"清理/重装坏依赖 {', '.join(broken)} 后重试当前镜像：{repo}"
+                )
+                for dep in broken:
+                    entry = library / dep
+                    if entry.exists() or entry.is_symlink():
+                        _remove_r_library_entry(
+                            entry, ctx, "删除加载失败的 R 依赖包目录以便重装"
+                        )
+                    if dep not in force_install:
+                        # 显式请求安装到私有库：即使所选 R 自身库里有同名坏副本，
+                        # 也会被私有库前置的新副本覆盖。
+                        force_install.append(dep)
+                _rollback_r_install_round(library, snapshot, remaining, ctx)
+                # b-1467：回滚会删掉本轮新装条目（含刚装好的其它目标包），下一轮
+                # 除仍缺目标外还必须重装本轮请求过、已被回滚删除的目标包。
+                remaining = list(
+                    dict.fromkeys(
+                        remaining
+                        + [t for t in requested_targets if t not in snapshot]
+                    )
+                )
+                continue
+            if rc == 0:
+                ctx.log(
+                    f"R 包安装命令退出码 0，但验收仍缺 {'、'.join(remaining)}；"
+                    f"加载错误：{diag_text or '无'}；"
+                    f"R 安装输出尾部：{_tail(out, 800) or '无'}"
+                )
+            # b-1464（A）+ b-1467：失败原因同时保留 remaining + 加载错误 + 探针输出 +
+            # 安装输出 + 可操作提示。
+            reason = (
+                f"退出码 {rc}；仍不可加载：{'、'.join(remaining) if remaining else '无'}；"
+                f"加载错误：{diag_text or '无'}；"
+                f"安装输出：{_tail(out, 600) or '无'}；"
+                f"探针输出：{_tail(post_detail, 600) or '无'}；"
+                f"提示：{_r_install_failure_hint(out, repo)}"
             )
-        except InstallerError as exc:
-            if ctx.cancel_event.is_set():
-                raise
-            failures.append(f"{repo}：{exc}")
-            ctx.log(f"CRAN 镜像 {repo} 安装失败/超时：{exc}；尝试下一个镜像")
-            continue
-        # rc==0 仍须可加载（探针为真值）。
-        try:
-            post_versions, post_missing, post_detail = _probe_r_packages(
-                rscript,
-                library=library,
-                timeout=verify_timeout,
-                cancel_event=ctx.cancel_event,
+            failures.append(f"{repo}：{reason}")
+            ctx.log(
+                f"CRAN 镜像 {repo} 安装后验收未通过"
+                f"（仍缺/不可加载：{'、'.join(remaining) or '无'}），尝试下一个镜像"
             )
-        except InstallerError as exc:
-            if ctx.cancel_event.is_set():
-                raise
-            failures.append(f"{repo}：安装后探针失败：{exc}")
-            ctx.log(f"CRAN 镜像 {repo} 安装后探针失败：{exc}")
-            continue
-        remaining = [name for name in targets if not post_versions.get(name)]
-        if rc == 0 and not remaining:
-            return None
-        reason = (
-            f"退出码 {rc}；仍不可加载：{'、'.join(remaining) if remaining else '无'}"
-            f"：{_tail(post_detail or out, 600)}"
-        )
-        failures.append(f"{repo}：{reason}")
-        ctx.log(
-            f"CRAN 镜像 {repo} 安装后验收未通过"
-            f"（仍缺/不可加载：{'、'.join(remaining) or '无'}），尝试下一个镜像"
-        )
+            _rollback_r_install_round(library, snapshot, remaining, ctx)
+            remaining = list(
+                dict.fromkeys(
+                    remaining
+                    + [t for t in requested_targets if t not in snapshot]
+                )
+            )
+            break
     return "R 包安装失败（所有 CRAN 镜像）：\n" + "\n".join(failures)
 
 
@@ -3080,8 +3771,10 @@ def step_shell(ctx: Context) -> dict:
     """4/6 薄壳：把 onedir 产物摊平到安装根——``<root>\\toxlib.exe`` + ``_internal\\``
     + 根级 ``installdir.txt``（b-1120 A1：与 ``<root>\\uninstaller.exe`` 同级）。
 
-    旧布局 ``<root>\\toxlib\\``（b-930～b-1117）会被清掉；旧单文件残留（根级
-    ``toxlib.exe``/``installdir.txt``）直接由新产物原地覆盖，不再先删。
+    b-1477：破坏性操作前先做 Restart Manager 占用预检（命中即提示关闭并点「重试」，
+    绝不自动杀进程）；先把新根级薄壳完整落位，再清理旧布局 ``<root>\\toxlib\\``
+    （b-930～b-1117）——旧目录清理遇占用按 _retry_io 有界重试，仍失败只记 WARN 不阻断。
+    旧单文件残留（根级 ``toxlib.exe``/``installdir.txt``）由新产物原地覆盖，不再先删。
     """
     ctx.begin(4, "安装软件本体薄壳")
     source = _launcher_source(ctx)
@@ -3090,6 +3783,14 @@ def step_shell(ctx: Context) -> dict:
     target_internal = root / "_internal"
     pointer = root / "installdir.txt"
     legacy_dir = root / LAUNCHER_LEGACY_SUBDIR
+    had_legacy = legacy_dir.exists()
+
+    # b-1477 A：破坏性操作前只读预检占用进程；命中即停并提示用户关闭后重试。
+    holders = _detect_shell_file_holders(root)
+    if holders:
+        message = _format_busy_hint(holders)
+        ctx.log(message)
+        raise InstallerError(message)
 
     def _remove_legacy_subdir() -> None:
         if not legacy_dir.exists():
@@ -3102,16 +3803,17 @@ def step_shell(ctx: Context) -> dict:
             else:
                 os.unlink(legacy_dir)
         elif legacy_dir.is_dir():
-            shutil.rmtree(legacy_dir)
+            # b-1477 C：只读文件先清只读后重试一次。
+            shutil.rmtree(legacy_dir, onexc=_rmtree_remove_readonly)
         else:
             legacy_dir.unlink()
 
     def _replace_shell() -> None:
+        """b-1477 B：先完整落位新根级薄壳（保留异常回滚），旧目录清理在之后另做。"""
         source_exe = source / "toxlib.exe"
         source_internal = source / "_internal"
         if not source_exe.is_file() or not source_internal.is_dir():
             raise OSError(f"薄壳源目录不完整：{source}")
-        _remove_legacy_subdir()
         # 先把新 _internal 完整拷到临时目录，再换入；避免半成品。
         staged_internal = root / "_internal.new"
         if staged_internal.exists():
@@ -3143,9 +3845,23 @@ def step_shell(ctx: Context) -> dict:
         os.replace(str(temp_exe), str(target_exe))
 
     try:
-        _retry_io(_replace_shell, cancel_event=ctx.cancel_event)
+        _retry_io(
+            _replace_shell,
+            cancel_event=ctx.cancel_event,
+            log=ctx.log,
+            wait_path=target_exe,
+        )
     except OSError as exc:
-        raise InstallerError(f"安装薄壳失败：{target_exe}（{exc}）") from exc
+        # b-1477 C：优先显示真实失败路径（exc.filename），并附占用进程/关闭提示。
+        failed_path = getattr(exc, "filename", None) or target_exe
+        if _is_file_busy_error(exc):
+            detail_holders = _holders_for_path(failed_path)
+            if not detail_holders:
+                detail_holders = _detect_shell_file_holders(root)
+            hint = _format_busy_hint(detail_holders, fallback_path=failed_path)
+        else:
+            hint = "请检查该路径的权限/磁盘状态后点「重试」或重新运行安装器。"
+        raise InstallerError(f"安装薄壳失败：{failed_path}（{exc}）。{hint}") from exc
     if not target_exe.is_file():
         raise InstallerError(f"安装薄壳失败：{target_exe}")
     if not target_internal.is_dir():
@@ -3157,9 +3873,41 @@ def step_shell(ctx: Context) -> dict:
             str(root) + "\n",
             encoding="utf-8",
             cancel_event=ctx.cancel_event,
+            log=ctx.log,
+            wait_path=pointer,
         )
     except OSError as exc:
         raise InstallerError(f"写入薄壳指针失败：{pointer}（{exc}）") from exc
+    # b-1477 B：新根级薄壳与指针已就位，再尽力清理旧布局目录；占用失败降级 WARN。
+    if had_legacy:
+        try:
+            _retry_io(
+                _remove_legacy_subdir,
+                cancel_event=ctx.cancel_event,
+                log=ctx.log,
+                wait_path=legacy_dir,
+            )
+        except OSError as exc:
+            failed_path = getattr(exc, "filename", None) or legacy_dir
+            detail = f"{failed_path}（{exc}）"
+            if _is_file_busy_error(exc):
+                legacy_holders = _holders_for_path(failed_path)
+                if not legacy_holders:
+                    legacy_holders = _detect_shell_file_holders(root)
+                if legacy_holders:
+                    detail = "；".join(
+                        f"进程 {item.get('name') or '未知进程'}"
+                        f"（PID {item.get('pid')}）占用 {item.get('path') or failed_path}"
+                        for item in legacy_holders[:3]
+                    )
+            ctx.log(
+                f"[WARN] 旧目录 {legacy_dir} 仍有占用未清除：{detail}，"
+                "关闭占用程序后可手动删除或下次安装重试"
+            )
+        if getattr(ctx, "shortcuts", "none") != "desktop":
+            ctx.log(
+                f"提示：旧布局目录 {legacy_dir} 的桌面快捷方式（若存在）可改指新程序：{target_exe}"
+            )
     ctx.log(f"薄壳：{target_exe}")
     ctx.log(f"薄壳依赖目录：{target_internal}")
     ctx.log(f"指针：{pointer} → {root}")
@@ -3187,6 +3935,31 @@ def _desktop_dir() -> Path | None:
         return Path(text) if text else None
     except Exception:
         return None
+
+
+def _open_directory(path) -> bool:
+    """b-1481 W4：用系统文件管理器打开目录；失败返回 False，绝不抛异常。"""
+    try:
+        target = Path(os.path.expandvars(str(path))).expanduser()
+        if not target.is_dir():
+            return False
+        if os.name == "nt":
+            starter = getattr(os, "startfile", None)
+            if starter is None:
+                return False
+            starter(str(target))
+            return True
+        opener = shutil.which("open") or shutil.which("xdg-open")
+        if not opener:
+            return False
+        subprocess.Popen(
+            [opener, str(target)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:  # noqa: BLE001 - 打开目录失败不崩
+        return False
 
 
 def _ps_quote(text: str) -> str:
@@ -4123,6 +4896,87 @@ def write_installer_config(
     return path
 
 
+class _ArpRegistryStore:
+    """b-1481 W3：HKCU ARP 卸载项读写（纯标准库 winreg）。"""
+
+    def __init__(self, subkey: str = ARP_UNINSTALL_SUBKEY) -> None:
+        self.subkey = subkey
+
+    def write(self, values: dict) -> None:
+        import winreg
+
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, self.subkey, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            for name, value in values.items():
+                if isinstance(value, int):
+                    winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
+                else:
+                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(value))
+
+
+def _arp_install_version(root: Path) -> str:
+    """b-1481 W3：DisplayVersion 取安装根 core/version.py，回退 INSTALLER_VERSION。"""
+    return _read_install_version(root) or INSTALLER_VERSION
+
+
+def build_arp_uninstall_values(root: Path, *, version: str | None = None) -> dict:
+    """b-1481 W3：ARP 卸载项值（纯函数，便于离线测试）。"""
+    root_abs = Path(os.path.abspath(str(root)))
+    resolved_version = version or _arp_install_version(root_abs)
+    uninstaller = root_abs / "uninstaller.exe"
+    return {
+        "DisplayName": ARP_DISPLAY_NAME,
+        "DisplayVersion": resolved_version,
+        "InstallLocation": str(root_abs),
+        "DisplayIcon": str(root_abs / LAUNCHER_EXE_NAME),
+        "UninstallString": f'"{uninstaller}"',
+        "QuietUninstallString": f'"{uninstaller}" --yes',
+        "NoModify": 1,
+        "NoRepair": 1,
+    }
+
+
+def register_arp_uninstall_entry(
+    root: Path,
+    *,
+    log=None,
+    registry=None,
+    platform: str | None = None,
+) -> dict:
+    """b-1481 W3：安装成功后写/刷新 HKCU ARP 卸载项；失败只 WARN 不影响安装。"""
+    result = {"written": False, "skipped": False, "values": None, "warning": None}
+    plat = os.name if platform is None else platform
+    if plat != "nt":
+        result["skipped"] = True
+        if log is not None:
+            log("跳过 ARP 卸载项注册（非 Windows）")
+        return result
+    root_abs = Path(os.path.abspath(str(root)))
+    if not (root_abs / "uninstaller.exe").is_file():
+        result["skipped"] = True
+        if log is not None:
+            log("提示：未找到 uninstaller.exe，跳过 ARP 卸载项注册")
+        return result
+    values = build_arp_uninstall_values(root_abs)
+    result["values"] = values
+    store = registry if registry is not None else _ArpRegistryStore()
+    try:
+        store.write(values)
+    except Exception as exc:  # noqa: BLE001 - 写注册表失败不阻塞安装
+        result["warning"] = f"写入 ARP 卸载项失败（不影响安装）：{exc}"
+        if log is not None:
+            log(f"[WARN] {result['warning']}")
+        return result
+    result["written"] = True
+    if log is not None:
+        log(
+            f"已注册 ARP 卸载项：HKCU\\{ARP_UNINSTALL_SUBKEY}"
+            f"（版本 {values['DisplayVersion']}）"
+        )
+    return result
+
+
 def _uninstaller_source() -> Path | None:
     """查找随包/构建目录里的独立卸载器 uninstaller.exe。"""
     embedded = _resource_path("uninstaller.exe")
@@ -4223,6 +5077,8 @@ def run_steps(ctx: Context) -> dict:
     ctx.check()
     step_shell(ctx)
     ctx.check()
+    # b-1481 W1：只读检测 WebView2 Runtime 并记日志（缺失只 WARN 提示，不下载、不阻断）。
+    log_webview2_status(ctx)
     step_cli(ctx)
     ctx.check()
     failures = step_skill(ctx)
@@ -4239,6 +5095,11 @@ def run_steps(ctx: Context) -> dict:
     except OSError as exc:
         ctx.log(f"提示：写入应用设置失败（{exc}）；安装不受影响")
     _install_uninstaller(ctx)
+    # b-1481 W3：写/刷新 HKCU ARP 卸载项（失败只 WARN，不影响安装结果）。
+    try:
+        register_arp_uninstall_entry(ctx.root, log=ctx.log)
+    except Exception as exc:  # noqa: BLE001 - 兜底：注册表异常不影响安装
+        ctx.log(f"[WARN] 注册 ARP 卸载项异常（不影响安装）：{exc}")
     if failures:
         raise InstallerNonFatalError(
             "核心安装已完成（Python / R / R 包 / 薄壳 / CLI 已就位，settings 与 installer.json 已写入），"
@@ -4557,6 +5418,9 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     app = tk.Tk()
     app.title(f"toxlib 首装下载器 {INSTALLER_VERSION}")
+    # b-1477：运行时选 CJK 安全字体并显式设到所有 Text/ScrolledText（不让 TkFixedFont
+    # 在缺中文字形的机器上回退挤压中文笔画）。
+    ui_font_family, ui_font_fallback = _resolve_cjk_font(app)
     # b-1205：按屏幕逻辑尺寸自适应初始几何，避免 125% DPI 缩放下窗口超出 1080p 屏幕。
     screen_w = app.winfo_screenwidth()
     screen_h = app.winfo_screenheight()
@@ -4566,7 +5430,13 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     app.minsize(min(760, win_w), min(620, win_h))
     # --windowed 构建没有控制台，无需再隐藏任何窗口（b-929）。
 
-    state = {"code": EXIT_FAIL, "running": False, "started": False}
+    state = {
+        "code": EXIT_FAIL,
+        "running": False,
+        "started": False,
+        "ui_font": ui_font_family,
+        "ui_font_fallback": ui_font_fallback,
+    }
     default_root = str(ctx.root)
 
     options = tk.Frame(app)
@@ -5278,7 +6148,12 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     )
     runtime_box.pack(fill="x", pady=(8, 0))
     pbs_urls_now = pbs_download_urls(os.environ.get("TOXLIB_PBS_URL"))
-    urls_text = tk.Text(runtime_box, height=min(4, len(pbs_urls_now)), wrap="none")
+    urls_text = tk.Text(
+        runtime_box,
+        height=min(4, len(pbs_urls_now)),
+        wrap="none",
+        font=_cjk_font_option(ui_font_family),
+    )
     urls_text.pack(fill="x")
     urls_text.insert("end", "\n".join(pbs_urls_now))
     urls_text.configure(state="disabled")
@@ -5382,8 +6257,17 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     byte_status = tk.Label(progress, text="下载进度：—", anchor="w", fg="#555555")
     byte_status.pack(fill="x", padx=14)
 
-    log_box = scrolledtext.ScrolledText(progress, height=18, state="disabled", wrap="word")
+    log_box = scrolledtext.ScrolledText(
+        progress,
+        height=18,
+        state="disabled",
+        wrap="word",
+        font=_cjk_font_option(ui_font_family),
+    )
     log_box.pack(fill="both", expand=True, padx=14, pady=8)
+
+    log_note = tk.Label(progress, text="", anchor="w", fg="#333333")
+    log_note.pack(fill="x", padx=14)
 
     warn = tk.Label(
         progress,
@@ -5397,8 +6281,12 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     buttons = tk.Frame(progress)
     buttons.pack(fill="x", padx=14, pady=(6, 12))
     cancel_button = tk.Button(buttons, text="取消", width=12, state="disabled")
+    copy_log_button = tk.Button(buttons, text="复制日志", width=12)
+    open_log_button = tk.Button(buttons, text="打开日志目录", width=14)
     close_button = tk.Button(buttons, text="关闭", width=12, state="disabled")
     cancel_button.pack(side="left")
+    copy_log_button.pack(side="left", padx=(8, 0))
+    open_log_button.pack(side="left", padx=(8, 0))
     close_button.pack(side="right")
 
     def append(message: str) -> None:
@@ -5407,6 +6295,41 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         log_box.insert("end", message + "\n")
         log_box.see("end")
         log_box.configure(state="disabled")
+
+    def copy_log() -> None:
+        """b-1481 W4：复制日志文本到剪贴板并给可见反馈；失败不崩。"""
+        try:
+            content = log_box.get("1.0", "end-1c")
+            app.clipboard_clear()
+            app.clipboard_append(content)
+            app.update_idletasks()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                log_note.configure(text=f"复制日志失败：{exc}")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            log_note.configure(text="日志已复制到剪贴板")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def open_log_dir() -> None:
+        """b-1481 W4：用系统文件管理器打开安装根/日志所在目录；失败不崩。"""
+        target = Path(ctx.root)
+        try:
+            ok = _open_directory(target)
+        except Exception:  # noqa: BLE001
+            ok = False
+        try:
+            if ok:
+                log_note.configure(text=f"已打开日志目录：{target}")
+            else:
+                log_note.configure(
+                    text=f"打开日志目录失败：{target}；请手动打开该目录查看日志"
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
     def worker() -> None:
         try:
@@ -5458,9 +6381,11 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
     def start() -> None:
         if state["started"]:
             return
+        retry_mode = bool(state.get("retrying"))
         raw = root_var.get().strip()
         problem = _validate_install_root(raw)
         if problem is not None:
+            state.pop("retrying", None)
             append(f"[FAIL] {problem}")
             if test_start:
                 state["code"] = EXIT_FAIL
@@ -5471,6 +6396,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         raw_data = data_var.get().strip() or DEFAULT_DATA_DIR
         data_problem = _validate_data_root(raw_data)
         if data_problem is not None:
+            state.pop("retrying", None)
             append(f"[FAIL] {data_problem}")
             if test_start:
                 state["code"] = EXIT_FAIL
@@ -5481,6 +6407,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         try:
             proxy_value = _normalize_proxy_url(proxy_var.get())
         except InstallerError as exc:
+            state.pop("retrying", None)
             append(f"[FAIL] {exc}")
             if test_start:
                 state["code"] = EXIT_FAIL
@@ -5500,7 +6427,7 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                 install_info = inspect_install_dir(root)
             except Exception:  # noqa: BLE001
                 install_info = None
-        if existing and not test_start:
+        if existing and not test_start and not retry_mode:
             if install_info is not None:
                 legacy_note = (
                     "（旧版子目录布局，继续将迁移到根级）"
@@ -5573,8 +6500,13 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
             root_path for root_path, var in project_state["vars"].items() if var.get()
         ]
 
+        # b-1480 F1：每次真正启动 worker 前复位取消事件（threading.Event.clear 线程安全、
+        # 幂等），避免用户点过取消后点「重试」时新 worker 进 run_steps 立即被 ctx.check()
+        # 判为「已取消」而重复弹窗。
+        ctx.cancel_event.clear()
         state["started"] = True
         state["running"] = True
+        state.pop("retrying", None)
         state["worker_done"] = threading.Event()
         if start_log is not None:
             start_log(ctx.root)
@@ -5587,6 +6519,9 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
         cancel_button.configure(state="normal")
         status.configure(text="安装中…")
         append("开始安装…")
+        append(f"界面字体：{ui_font_family}")
+        if ui_font_fallback:
+            append("[WARN] 未找到候选 CJK 字体，界面回退 TkDefaultFont")
         if test_cancel_after is not None:
             app.after(int(test_cancel_after * 1000), cancel)
         threading.Thread(target=worker, daemon=True).start()
@@ -5651,6 +6586,75 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
             messagebox.showwarning("安装完成（非核心步骤有失败）", message, parent=app)
         else:
             messagebox.showerror("安装失败", message, parent=app)
+
+    def show_error_retry_dialog(message: str) -> bool:
+        """b-1477：错误弹窗带「重试」与「关闭」；返回 True 表示用户点「重试」。"""
+        try:
+            app.lift()
+            app.attributes("-topmost", True)
+            app.after(10, lambda: app.attributes("-topmost", False))
+        except Exception:  # noqa: BLE001
+            pass
+        dialog = tk.Toplevel(app)
+        dialog.title("安装失败")
+        dialog.transient(app)
+        result = {"retry": False}
+
+        def choose(retry: bool) -> None:
+            result["retry"] = retry
+            try:
+                dialog.grab_release()
+            except Exception:  # noqa: BLE001
+                pass
+            dialog.destroy()
+
+        tk.Label(
+            dialog,
+            text=message,
+            justify="left",
+            anchor="w",
+            wraplength=560,
+            font=_cjk_font_option(ui_font_family),
+        ).pack(fill="both", expand=True, padx=16, pady=(14, 8))
+        button_row = tk.Frame(dialog)
+        button_row.pack(fill="x", padx=16, pady=(0, 12))
+        tk.Button(
+            button_row, text="关闭", width=10, command=lambda: choose(False)
+        ).pack(side="right")
+        tk.Button(
+            button_row, text="重试", width=10, command=lambda: choose(True)
+        ).pack(side="right", padx=(0, 8))
+        dialog.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+        try:
+            dialog.grab_set()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            app.wait_window(dialog)
+        except Exception:  # noqa: BLE001
+            pass
+        return result["retry"]
+
+    def retry_installation() -> None:
+        """b-1477/b-1480：错误后点「重试」——等后台线程退出，复位取消位/状态后重跑幂等步骤。"""
+        done_event = state.get("worker_done")
+        if done_event is not None and not done_event.is_set():
+            app.after(100, retry_installation)
+            return
+        state["started"] = False
+        state["running"] = False
+        state["closing"] = False
+        state["retrying"] = True
+        state.pop("worker_done", None)
+        # b-1480 F1：清掉上一轮取消位（线程安全、幂等），否则新 worker 进入 run_steps()
+        # 会在首个 ctx.check() 立即再抛「已取消（用户请求停止）」并重复弹窗。
+        ctx.cancel_event.clear()
+        try:
+            close_button.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+        append("正在重试安装…")
+        start()
 
     def auto_launch_note() -> str:
         """done / partial：按勾选分离启动 toxlib；测试缝不实际启动（b-1205）。"""
@@ -5730,9 +6734,9 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
                     if test_quiet:
                         app.after(50, close)
                     elif not state.get("closing"):
-                        show_result_dialog(
-                            "error", f"{item[1]}\n\n安装失败，请点「关闭」退出。"
-                        )
+                        dialog_text = f"{item[1]}\n\n安装失败，请点「关闭」退出。"
+                        if show_error_retry_dialog(dialog_text):
+                            retry_installation()
         except queue.Empty:
             pass
         except Exception as exc:  # noqa: BLE001 - drain 异常不能阻止后续调度
@@ -5749,6 +6753,8 @@ def run_gui(ctx: Context, write_line, start_log=None) -> int:
 
     start_button.configure(command=start)
     cancel_button.configure(command=cancel)
+    copy_log_button.configure(command=copy_log)
+    open_log_button.configure(command=open_log_dir)
     close_button.configure(command=close)
     app.protocol("WM_DELETE_WINDOW", close)
 

@@ -145,6 +145,7 @@ def _ask_payload(
     provider: str,
     session_id: str,
     session_title: str,
+    exp_id: str = "",
 ) -> dict[str, Any]:
     first = _first_question(event)
     header = _text(first.get("header")) or _text(first.get("title"))
@@ -178,15 +179,18 @@ def _ask_payload(
         interaction_id=interaction_id,
         tool_use_id=tool_use_id,
     )
+    request: dict[str, Any] = {
+        "caller": CALLER,
+        "kind": "ask",
+        "title": title,
+        "body": body,
+        "dedupe_key": dedupe_key,
+        "delay_seconds": ASK_DELAY_SECONDS,
+    }
+    if exp_id:
+        request["exp_id"] = _clip(exp_id, 64)
     return {
-        "request": {
-            "caller": CALLER,
-            "kind": "ask",
-            "title": title,
-            "body": body,
-            "dedupe_key": dedupe_key,
-            "delay_seconds": ASK_DELAY_SECONDS,
-        },
+        "request": request,
         "interactionId": interaction_id,
     }
 
@@ -197,6 +201,7 @@ def _done_payload(
     provider: str,
     session_id: str,
     session_title: str,
+    exp_id: str = "",
 ) -> dict[str, Any]:
     is_error = bool(event.get("isError"))
     status = _text(event.get("status")) or _text(event.get("subtype"))
@@ -214,13 +219,16 @@ def _done_payload(
     dedupe_key = done_dedupe_key(
         provider=provider, session_id=session_id, seq=event.get("seq")
     )
-    return {
+    request: dict[str, Any] = {
         "caller": CALLER,
         "kind": "task_done",
         "title": title,
         "body": body,
         "dedupe_key": dedupe_key,
     }
+    if exp_id:
+        request["exp_id"] = _clip(exp_id, 64)
+    return request
 
 
 def _remember_pending(session_id: str, interaction_id: str, key: str) -> None:
@@ -273,12 +281,14 @@ def _handle_question_request(
     provider: str,
     session_id: str,
     session_title: str,
+    exp_id: str = "",
 ) -> None:
     payload = _ask_payload(
         event,
         provider=provider,
         session_id=session_id,
         session_title=session_title,
+        exp_id=exp_id,
     )
     request = payload["request"]
     interaction_id = payload["interactionId"]
@@ -330,12 +340,14 @@ def _handle_turn_completed(
     provider: str,
     session_id: str,
     session_title: str,
+    exp_id: str = "",
 ) -> None:
     request = _done_payload(
         event,
         provider=provider,
         session_id=session_id,
         session_title=session_title,
+        exp_id=exp_id,
     )
     service = _get_service()
     if service is None:
@@ -349,6 +361,7 @@ def on_event(
     session_id: str,
     provider: str = "",
     session_title: str = "",
+    exp_id: str = "",
 ) -> None:
     """SessionRuntime.emit 脱敏/清洗/seq 分配并广播之后调用；永不抛异常。"""
     try:
@@ -360,15 +373,16 @@ def on_event(
         event_type = str(event.get("type") or "")
         prov = str(event.get("provider") or provider or "").strip()
         title = str(session_title or "").strip()
+        exp_hint = str(exp_id or "").strip()
         if event_type == "question_request":
             _handle_question_request(
-                event, provider=prov, session_id=sid, session_title=title
+                event, provider=prov, session_id=sid, session_title=title, exp_id=exp_hint
             )
         elif event_type == "question_resolved":
             _handle_question_resolved(event, provider=prov, session_id=sid)
         elif event_type == "turn_completed":
             _handle_turn_completed(
-                event, provider=prov, session_id=sid, session_title=title
+                event, provider=prov, session_id=sid, session_title=title, exp_id=exp_hint
             )
         elif event_type == "session_state" and str(event.get("state") or "") == "stopped":
             _handle_stopped(sid)

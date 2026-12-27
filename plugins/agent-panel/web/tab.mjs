@@ -11,6 +11,7 @@
  *   - 所有动态文本经 textContent / escapeHtml 写入，不使用 innerHTML。
  */
 
+import { agentIcon } from './icons.mjs';
 import {
   AGENT_CHAT_TOUR_ID,
   BASE,
@@ -774,9 +775,10 @@ function resetAfterSessionEnd() {
   resetLinkedContextPaused();
 }
 
-function ensureStyle() {
+export function ensureStyle() {
   if (typeof document === 'undefined' || !document.head) return;
-  if (document.querySelector('link[data-agent-panel-css]')) return;
+  if (typeof document.querySelector === 'function' && document.querySelector('link[data-agent-panel-css]')) return;
+  if (typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') return;
   const link = document.createElement('link');
   link.rel = 'stylesheet';
   link.href = `/plugins/${PLUGIN_ID}/web/style.css`;
@@ -845,19 +847,19 @@ export function renderTab() {
     .join('');
   return `<div class="agent-panel-root agent-panel-chat" data-ap-root data-tour="tour-agent-root">
   <header class="agent-panel-chat-header" data-tour="tour-agent-header">
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">↻</button>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-tour" title="新手引导" aria-label="新手引导" data-tour="tour-agent-guide">?</button>
-    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-settings" title="Agent 设置" aria-label="Agent 设置" data-tour="tour-agent-settings-entry">⚙</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="refresh-state" title="刷新状态" aria-label="刷新状态">${agentIcon('refresh-cw')}</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-tour" title="新手引导" aria-label="新手引导" data-tour="tour-agent-guide">${agentIcon('circle-help')}</button>
+    <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="open-settings" title="Agent 设置" aria-label="Agent 设置" data-tour="tour-agent-settings-entry">${agentIcon('settings')}</button>
   </header>
   <section class="agent-panel-sessions agent-panel-chat-drawer" data-ap-sessions hidden aria-label="历史会话" data-tour="tour-agent-sessions">
     <div class="agent-panel-chat-drawer-head">
       <span class="agent-panel-card-title">历史会话（<span class="agent-panel-meta" data-ap-session-count>0</span>）</span>
-      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="关闭" aria-label="关闭历史会话" aria-expanded="false">✕</button>
+      <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="关闭" aria-label="关闭历史会话" aria-expanded="false">${agentIcon('x')}</button>
     </div>
     <div class="agent-panel-session-toolbar" data-ap-session-toolbar>
       <div class="agent-panel-session-search-wrap">
         <input type="search" class="agent-panel-input agent-panel-session-search" data-ap-session-search placeholder="搜索会话" aria-label="搜索会话" autocomplete="off">
-        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-search-clear" data-ap-session-search-clear title="清空搜索" aria-label="清空搜索">×</button>
+        <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-search-clear" data-ap-session-search-clear title="清空搜索" aria-label="清空搜索">${agentIcon('x', 14)}</button>
       </div>
       <div class="agent-panel-session-filters" role="group" aria-label="会话筛选">
         <button type="button" class="agent-panel-btn agent-panel-btn-small agent-panel-session-filter" data-ap-session-filter="active" aria-pressed="true">全部会话</button>
@@ -919,9 +921,9 @@ export function renderTab() {
     <div class="agent-panel-chat-tab-row" data-ap-tab-row role="toolbar" aria-label="会话导航">
       <div class="agent-panel-chat-tabs" data-ap-tabs role="tablist" aria-label="会话标签" data-tour="tour-agent-tabs" hidden></div>
       <div class="agent-panel-chat-tab-actions">
-        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建标签页" aria-label="新建标签页" data-tour="tour-agent-new-session">＋</button>
-        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-conversation" title="新建对话" aria-label="新建对话">✎</button>
-        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话" aria-haspopup="dialog" aria-expanded="false" data-tour="tour-agent-history">☰</button>
+        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-session" title="新建标签页" aria-label="新建标签页" data-tour="tour-agent-new-session">${agentIcon('plus')}</button>
+        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="new-conversation" title="新建对话" aria-label="新建对话">${agentIcon('pencil')}</button>
+        <button type="button" class="agent-panel-chat-icon-btn" data-ap-action="toggle-history" title="历史会话" aria-label="历史会话" aria-haspopup="dialog" aria-expanded="false" data-tour="tour-agent-history">${agentIcon('menu')}</button>
       </div>
     </div>
     <div class="agent-panel-chat-queue-strip" data-ap-queue-strip role="region" aria-label="排队中的消息" hidden><div class="agent-panel-chat-queue-list" data-ap-queue-list></div></div>
@@ -931,7 +933,7 @@ export function renderTab() {
       <div class="agent-panel-chat-attachments" data-ap-attachments hidden></div>
       <textarea class="agent-panel-input agent-panel-textarea agent-panel-chat-textarea" data-ap-input data-tour="tour-agent-input" rows="1" placeholder="问点什么…（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）" title="问点什么…（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）" aria-label="消息输入（Ctrl/⌘+Enter 发送，Ctrl/⌘+Shift+Enter 引导，Enter 换行，Shift+Tab 切权限模式）"></textarea>
       <div class="agent-panel-chat-composer-bar">
-        <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="attach-file" title="添加附件" aria-label="添加附件">＋</button>
+        <button type="button" class="agent-panel-chat-chip-btn" data-ap-action="attach-file" title="添加附件" aria-label="添加附件">${agentIcon('plus')}</button>
         <button type="button" class="agent-panel-chat-chip-btn agent-panel-context-trigger" data-ap-action="open-context" aria-haspopup="dialog" aria-label="上下文用量" title="上下文用量" data-tour="tour-agent-context-trigger">
           <svg class="agent-panel-context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" data-ap-context-ring data-state="empty">
             <circle class="agent-panel-context-ring-bg" cx="8" cy="8" r="7"></circle>
@@ -947,7 +949,7 @@ export function renderTab() {
         </button>
         <span class="agent-panel-chat-spacer"></span>
         <div class="agent-panel-chat-actions">
-          <button type="button" class="agent-panel-chat-icon-btn agent-panel-chat-stop-btn" data-ap-action="stop" title="停止" aria-label="停止" hidden>■</button>
+          <button type="button" class="agent-panel-chat-icon-btn agent-panel-chat-stop-btn" data-ap-action="stop" title="停止" aria-label="停止" hidden>${agentIcon('square')}</button>
           <button type="button" class="agent-panel-chat-icon-btn agent-panel-chat-send-btn" data-ap-action="send" title="发送" aria-label="发送" disabled><svg class="agent-panel-chat-send-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
         </div>
       </div>
@@ -2843,7 +2845,10 @@ function renderContextContent(doc, content, usage) {
         body.appendChild(row);
       });
       table.appendChild(body);
-      content.appendChild(table);
+      /* b-1501：窄栏横向滚动容器（与 Markdown 表格同一 class）。 */
+      const scrollWrap = makeNode(doc, 'div', 'agent-panel-md-table-scroll');
+      scrollWrap.appendChild(table);
+      content.appendChild(scrollWrap);
     });
   }
   const memoryFiles = Array.isArray(usage.memoryFiles) ? usage.memoryFiles : [];

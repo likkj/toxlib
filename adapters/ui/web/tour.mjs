@@ -25,7 +25,8 @@ const GAP = 14;
 const MARGIN = 12;
 const RADIUS = 10;
 const DIM = 0.55;
-const CARD_WIDTH = 300;
+/* b-1517：导览卡片桌面宽 420（380–440），窄视口由 CSS max-width: calc(100vw - 24px) 自适应。 */
+const CARD_WIDTH = 420;
 const EPS = 0.5;
 const Z = 9000;
 
@@ -783,6 +784,18 @@ export function openTourCatalog() {
   document.body.appendChild(dialog);
   engine.catalog = dialog;
   dialog.showModal();
+  /* b-1508：showModal() 后浏览器会在下一个任务里把焦点从首焦点（关闭按钮）挪到搜索框，
+   * 并把滚动容器拉回顶部；刚滚到列表项就点击会点到别的教程。这里同步聚焦搜索框并禁止
+   * 滚动，避免迟到的焦点滚动重置目录滚动位置。 */
+  try {
+    search.focus({ preventScroll: true });
+  } catch (err) {
+    try {
+      search.focus();
+    } catch (err2) {
+      /* 聚焦失败不阻断打开目录 */
+    }
+  }
   return dialog;
 }
 

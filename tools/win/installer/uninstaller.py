@@ -29,6 +29,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -57,6 +58,7 @@ ROOT_DIR_NAMES = (
     "core",
     "plugins",
     "contracts",
+    "themes",
     "tests",
     "tools",
     "docs",
@@ -76,6 +78,418 @@ FILE_RETRY_INITIAL = 0.1
 FILE_RETRY_MAX_DELAY = 1.6
 FILE_RETRY_TOTAL_SECONDS = 60.0
 PS_TIMEOUT = 30
+
+#: b-1477：运行时 CJK 安全字体候选（与 installer.py 同口径；独立构建不 import installer）。
+CJK_FONT_CANDIDATES = (
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "微软雅黑",
+    "SimSun",
+    "宋体",
+    "NSimSun",
+    "新宋体",
+    "Noto Sans CJK SC",
+)
+CJK_FALLBACK_FONT_FAMILY = "TkDefaultFont"
+CJK_TEXT_FONT_SIZE = 10
+#: b-1480：窗口化（--windowed，stdout/stderr 为 None）时界面字体日志的落盘位置：
+#: 优先安装根 install.log（卸载时随安装产物清理），安装根不可写时退到系统临时目录。
+UI_FONT_LOG_NAME = "install.log"
+UI_FONT_TEMP_LOG_NAME = "toxlib-uninstaller.log"
+UI_FONT_FALLBACK_WARN = "[WARN] 未找到候选 CJK 字体，界面回退 TkDefaultFont"
+
+#: b-1481 W2：卸载前占用预检（只读 Restart Manager，绝不杀进程）与最多注册文件数。
+BUSY_CHECK_MAX_FILES = 2000
+#: b-1481 W3：HKCU ARP 卸载注册项（与 installer.py 同键名）。
+ARP_UNINSTALL_SUBKEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\toxlib"
+
+
+def _pick_cjk_font_family(available) -> str | None:
+    """b-1477：从已安装字体族按候选顺序选首个 CJK 安全族；全不命中返回 None。"""
+    normalized: dict[str, str] = {}
+    for name in available or ():
+        try:
+            text = str(name).strip()
+        except Exception:  # noqa: BLE001 - 字体枚举项异常直接跳过
+            continue
+        if text:
+            normalized.setdefault(text.casefold(), text)
+    for candidate in CJK_FONT_CANDIDATES:
+        if candidate.casefold() in normalized:
+            return candidate
+    return None
+
+
+def _resolve_cjk_font(root=None) -> tuple[str, bool]:
+    """b-1477：用已创建的 Tk root 探测已装字体，返回 ``(family, fallback)``。"""
+    families: list[str] = []
+    try:
+        import tkinter.font as tkfont
+
+        families = list(tkfont.families(root) if root is not None else tkfont.families())
+    except Exception:  # noqa: BLE001 - 探测失败必须降级
+        families = []
+    picked = _pick_cjk_font_family(families)
+    if picked is None:
+        return CJK_FALLBACK_FONT_FAMILY, True
+    return picked, False
+
+
+def _cjk_font_option(family: str, size: int = CJK_TEXT_FONT_SIZE):
+    """b-1477：给 Text/ScrolledText 的 ``font=`` 参数；回退用命名默认字体。"""
+    if not family or family == CJK_FALLBACK_FONT_FAMILY:
+        return CJK_FALLBACK_FONT_FAMILY
+    return (family, size)
+
+
+def _log_ui_font(
+    family: str, fallback: bool, root: Path | None = None
+) -> str | None:
+    """b-1477/b-1480：记录界面字体，返回实际出口（``"stdio"`` / 日志文件路径 / None）。
+
+    PyInstaller ``--windowed`` 下 ``sys.stdout`` / ``sys.stderr`` 均为 None，旧实现直接
+    return 导致发布构建里既没有「界面字体」记录也没有回退 WARN。现在无 stdio 时追加到
+    ``<root>/install.log``（随卸载清理），安装根不可写时退到系统临时目录
+    ``toxlib-uninstaller.log``；不改卸载语义、不抛异常。
+    """
+    note = "（回退 TkDefaultFont）" if fallback else ""
+    line = f"界面字体：{family}{note}\n"
+    try:
+        stream = sys.stdout or sys.stderr
+        if stream is not None:
+            stream.write(line)
+            stream.flush()
+            return "stdio"
+    except Exception:  # noqa: BLE001 - stdio 不可用（windowed）继续走文件出口
+        pass
+    candidates: list[Path] = []
+    if root is not None:
+        candidates.append(Path(root) / UI_FONT_LOG_NAME)
+    candidates.append(Path(tempfile.gettempdir()) / UI_FONT_TEMP_LOG_NAME)
+    for target in candidates:
+        try:
+            if not target.parent.is_dir():
+                continue
+            with open(target, "a", encoding="utf-8") as handle:
+                handle.write(line)
+            return str(target)
+        except Exception:  # noqa: BLE001 - 单个出口失败再试下一个
+            continue
+    return None
+
+
+def _log_uninstall_message(message: str, root: Path | None = None) -> str | None:
+    """b-1481：卸载器日志出口（stdio；窗口化时退 <root>/install.log 或临时文件）。"""
+    line = str(message).rstrip("\n") + "\n"
+    try:
+        stream = sys.stdout or sys.stderr
+        if stream is not None:
+            stream.write(line)
+            stream.flush()
+            return "stdio"
+    except Exception:  # noqa: BLE001 - stdio 不可用继续走文件出口
+        pass
+    candidates: list[Path] = []
+    if root is not None:
+        candidates.append(Path(root) / UI_FONT_LOG_NAME)
+    candidates.append(Path(tempfile.gettempdir()) / UI_FONT_TEMP_LOG_NAME)
+    for target in candidates:
+        try:
+            if not target.parent.is_dir():
+                continue
+            with open(target, "a", encoding="utf-8") as handle:
+                handle.write(line)
+            return str(target)
+        except Exception:  # noqa: BLE001 - 单个出口失败再试下一个
+            continue
+    return None
+
+
+def _restart_manager_file_holders(paths: list[str]) -> list[dict]:
+    """b-1481 W2：纯标准库 ctypes 调 Windows Restart Manager 查占用文件的进程。
+
+    返回 ``[{"pid": int, "name": str}, ...]``；非 Windows / 空路径 / 任意 API 失败
+    一律返回 ``[]``（降级不阻塞卸载）。只读查询，绝不结束任何进程。
+    """
+    cleaned = [str(p) for p in (paths or ()) if p]
+    if not cleaned or os.name != "nt":
+        return []
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _RmUniqueProcess(ctypes.Structure):
+            _fields_ = [
+                ("dwProcessId", wt.DWORD),
+                ("ProcessStartTime", wt.FILETIME),
+            ]
+
+        class _RmProcessInfo(ctypes.Structure):
+            _fields_ = [
+                ("Process", _RmUniqueProcess),
+                ("strAppName", ctypes.c_wchar * 256),
+                ("strServiceShortName", ctypes.c_wchar * 64),
+                ("ApplicationType", ctypes.c_int),
+                ("AppStatus", wt.ULONG),
+                ("TSSessionId", wt.DWORD),
+                ("bRestartable", wt.BOOL),
+            ]
+
+        dll = ctypes.WinDLL("rstrtmgr.dll", use_last_error=True)
+        dll.RmStartSession.argtypes = [
+            ctypes.POINTER(wt.DWORD),
+            wt.DWORD,
+            ctypes.c_wchar_p,
+        ]
+        dll.RmStartSession.restype = wt.DWORD
+        dll.RmRegisterResources.argtypes = [
+            wt.DWORD,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_wchar_p),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+        ]
+        dll.RmRegisterResources.restype = wt.DWORD
+        dll.RmGetList.argtypes = [
+            wt.DWORD,
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(_RmProcessInfo),
+            ctypes.POINTER(wt.DWORD),
+        ]
+        dll.RmGetList.restype = wt.DWORD
+        dll.RmEndSession.argtypes = [wt.DWORD]
+        dll.RmEndSession.restype = wt.DWORD
+
+        session = wt.DWORD(0)
+        session_key = ctypes.create_unicode_buffer(65)
+        if dll.RmStartSession(ctypes.byref(session), 0, session_key) != 0:
+            return []
+        try:
+            arr = (ctypes.c_wchar_p * len(cleaned))(*cleaned)
+            if (
+                dll.RmRegisterResources(
+                    session.value, len(cleaned), arr, 0, None, 0, None
+                )
+                != 0
+            ):
+                return []
+            need = ctypes.c_uint(0)
+            count = ctypes.c_uint(0)
+            rc = dll.RmGetList(
+                session.value,
+                ctypes.byref(need),
+                ctypes.byref(count),
+                None,
+                ctypes.byref(wt.DWORD()),
+            )
+            if rc == 0 and need.value == 0:
+                return []
+            if rc not in (0, 234):  # ERROR_SUCCESS / ERROR_MORE_DATA
+                return []
+            if need.value <= 0:
+                return []
+            n = int(need.value)
+            infos = (_RmProcessInfo * n)()
+            count = ctypes.c_uint(n)
+            rc = dll.RmGetList(
+                session.value,
+                ctypes.byref(need),
+                ctypes.byref(count),
+                infos,
+                ctypes.byref(wt.DWORD()),
+            )
+            if rc not in (0, 234):
+                return []
+            found: list[dict] = []
+            for index in range(min(int(count.value), n)):
+                found.append(
+                    {
+                        "pid": int(infos[index].Process.dwProcessId),
+                        "name": str(infos[index].strAppName or ""),
+                    }
+                )
+            return found
+        finally:
+            try:
+                dll.RmEndSession(session.value)
+            except Exception:  # noqa: BLE001 - 结束会话失败忽略
+                pass
+    except Exception:  # noqa: BLE001 - 探测失败必须降级
+        return []
+
+
+def _collect_busy_check_files(
+    path: Path, limit: int = BUSY_CHECK_MAX_FILES
+) -> list[str]:
+    """b-1481 W2：收集要注册给 Restart Manager 的文件路径（目录递归、限上限）。"""
+    try:
+        if path.is_file():
+            return [str(path)]
+        if path.is_dir():
+            files: list[str] = []
+            for base, _dirs, names in os.walk(path):
+                for name in sorted(names):
+                    files.append(os.path.join(base, name))
+                    if len(files) >= limit:
+                        return files
+            return files
+    except OSError:
+        pass
+    return []
+
+
+def _uninstall_busy_target_groups(root: Path) -> list[tuple[Path, list[str]]]:
+    """b-1481 W2：待删关键路径占用预检分组。"""
+    root = Path(root)
+    groups: list[tuple[Path, list[str]]] = []
+    for candidate in (
+        root / "toxlib.exe",
+        root / ".venv" / "Scripts" / "python.exe",
+        root / "toxlib" / "toxlib.exe",
+    ):
+        try:
+            if candidate.is_file():
+                groups.append((candidate, [str(candidate)]))
+        except OSError:
+            continue
+    internal_files = _collect_busy_check_files(root / "_internal")
+    if internal_files:
+        groups.append((root / "_internal", internal_files))
+    return groups
+
+
+def detect_busy_holders(root: Path) -> list[dict]:
+    """b-1481 W2：卸载前只读预检占用进程；返回 ``[{pid,name,path}]``；失败降级为空。"""
+    holders: list[dict] = []
+    seen: set[tuple] = set()
+    try:
+        groups = _uninstall_busy_target_groups(root)
+    except Exception:  # noqa: BLE001 - 预检失败不阻断
+        return holders
+    for display, files in groups:
+        try:
+            found = _restart_manager_file_holders(files)
+        except Exception:  # noqa: BLE001 - 预检失败不阻断
+            found = []
+        for item in found or ():
+            pid = item.get("pid")
+            name = item.get("name") or "未知进程"
+            key = (pid, name, str(display))
+            if key in seen:
+                continue
+            seen.add(key)
+            holders.append({"pid": pid, "name": name, "path": str(display)})
+    return holders
+
+
+def format_busy_hint(holders) -> str:
+    """b-1481 W2：占用提示（进程名/PID/路径 + 请关闭 toxlib 后重试；不杀进程）。"""
+    items: list[str] = []
+    for item in list(holders or [])[:3]:
+        name = item.get("name") or "未知进程"
+        pid = item.get("pid")
+        pid_text = f"PID {pid}" if pid not in (None, "") else "PID 未知"
+        path = item.get("path") or "目标文件"
+        items.append(f"进程 {name}（{pid_text}）占用 {path}")
+    if items:
+        return (
+            "检测到 toxlib 正在运行/文件被占用："
+            + "；".join(items)
+            + "，请关闭 toxlib 后重试。"
+        )
+    return "检测到 toxlib 正在运行/文件被占用，请关闭 toxlib 后重试。"
+
+
+class _ArpRegistryStore:
+    """b-1481 W3：HKCU ARP 卸载注册项读写（纯标准库 winreg）。"""
+
+    def __init__(self, subkey: str = ARP_UNINSTALL_SUBKEY) -> None:
+        self.subkey = subkey
+
+    def read_install_location(self) -> str | None:
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, self.subkey, 0, winreg.KEY_READ
+            ) as key:
+                value, _kind = winreg.QueryValueEx(key, "InstallLocation")
+                return str(value)
+        except FileNotFoundError:
+            return None
+
+    def delete(self) -> None:
+        import winreg
+
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, self.subkey)
+        except FileNotFoundError:
+            return
+
+
+def _default_arp_store():
+    return _ArpRegistryStore()
+
+
+def remove_arp_uninstall_entry(
+    root: Path,
+    *,
+    registry=None,
+    log=None,
+    platform: str | None = None,
+) -> dict:
+    """b-1481 W3：卸载时按 InstallLocation 比对当前 root，匹配才删 ARP 键。"""
+    result = {
+        "removed": False,
+        "skipped": False,
+        "reason": None,
+        "warning": None,
+        "install_location": None,
+    }
+    plat = os.name if platform is None else platform
+    if plat != "nt":
+        result["skipped"] = True
+        result["reason"] = "非 Windows，跳过 ARP 卸载项删除"
+        if log is not None:
+            log(result["reason"])
+        return result
+    store = registry if registry is not None else _default_arp_store()
+    try:
+        location = store.read_install_location()
+    except Exception as exc:  # noqa: BLE001 - 读注册表失败只 WARN
+        result["warning"] = f"读取 ARP 卸载项失败（已跳过）：{exc}"
+        if log is not None:
+            log(f"[WARN] {result['warning']}")
+        return result
+    result["install_location"] = location
+    if not location:
+        result["skipped"] = True
+        result["reason"] = "未找到 ARP 卸载项（或缺少 InstallLocation），跳过删除"
+        if log is not None:
+            log(result["reason"])
+        return result
+    if not _same_path(location, root):
+        result["skipped"] = True
+        result["reason"] = (
+            f"ARP 卸载项 InstallLocation={location} 与当前安装根 {root} 不匹配，跳过删除"
+        )
+        if log is not None:
+            log(result["reason"])
+        return result
+    try:
+        store.delete()
+    except Exception as exc:  # noqa: BLE001 - 删除失败只 WARN，不阻断卸载
+        result["warning"] = f"删除 ARP 卸载项失败：{exc}"
+        if log is not None:
+            log(f"[WARN] {result['warning']}")
+        return result
+    result["removed"] = True
+    if log is not None:
+        log(f"已移除 ARP 卸载项：HKCU\\{ARP_UNINSTALL_SUBKEY}")
+    return result
 
 
 class UninstallError(Exception):
@@ -584,6 +998,17 @@ def run_yes(
 ) -> int:
     cfg_file = config_path or resolve_default_config_path()
     config = read_install_config(cfg_file)
+    try:
+        root = validate_root(root)
+    except UninstallError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 1
+    # b-1481 W2：卸载前只读预检占用进程；命中提示「请关闭 toxlib 后重试」并非零退出，
+    # 绝不自动结束/强杀进程。
+    holders = detect_busy_holders(root)
+    if holders:
+        print(f"[FAIL] {format_busy_hint(holders)}", file=sys.stderr)
+        return 1
     shortcut = discover_desktop_shortcut(root, config)
     try:
         plan = build_uninstall_plan(
@@ -610,6 +1035,10 @@ def run_yes(
     if result["failed"]:
         print("部分内容删除失败，请关闭占用后重试。", file=sys.stderr)
         return 1
+    # b-1481 W3：卸载完成后按 InstallLocation 比对当前 root，匹配才删 ARP 键。
+    remove_arp_uninstall_entry(
+        root, log=lambda message: _log_uninstall_message(message, root)
+    )
     print("卸载完成。")
     return 0
 
@@ -634,6 +1063,8 @@ def run_gui(root: Path, *, config_path: Path | None = None) -> int:
     app.title("toxlib 卸载器")
     app.geometry("680x560")
     app.minsize(560, 460)
+    ui_font_family, ui_font_fallback = _resolve_cjk_font(app)
+    ui_font_log = _log_ui_font(ui_font_family, ui_font_fallback, root)
 
     tk.Label(
         app, text="toxlib 卸载器", font=("Microsoft YaHei UI", 15, "bold"), anchor="w"
@@ -646,7 +1077,27 @@ def run_gui(root: Path, *, config_path: Path | None = None) -> int:
         wraplength=640,
     ).pack(fill="x", padx=14, pady=(4, 8))
 
-    list_box = scrolledtext.ScrolledText(app, height=16, state="disabled", wrap="word")
+    # b-1480：回退 TkDefaultFont 时在界面给出可见 WARN（窗口化发布构建没有控制台），
+    # 并写明字体日志实际落盘位置；非回退不额外占位。
+    if ui_font_fallback:
+        where = ""
+        if ui_font_log and ui_font_log != "stdio":
+            where = f"（已写入 {ui_font_log}）"
+        tk.Label(
+            app,
+            text=UI_FONT_FALLBACK_WARN + where,
+            anchor="w",
+            fg="#b00020",
+            wraplength=640,
+        ).pack(fill="x", padx=14, pady=(0, 4))
+
+    list_box = scrolledtext.ScrolledText(
+        app,
+        height=16,
+        state="disabled",
+        wrap="word",
+        font=_cjk_font_option(ui_font_family),
+    )
     list_box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
 
     data_var = tk.BooleanVar(value=False)
@@ -672,11 +1123,28 @@ def run_gui(root: Path, *, config_path: Path | None = None) -> int:
     uninstall_button = tk.Button(buttons, text="卸载", width=12)
     exit_button = tk.Button(buttons, text="退出", width=12, command=app.destroy)
     retry_button = tk.Button(buttons, text="重试", width=12, state="disabled")
+    copy_log_button = tk.Button(buttons, text="复制日志", width=12)
     uninstall_button.pack(side="left")
+    copy_log_button.pack(side="left", padx=(8, 0))
     retry_button.pack(side="left", padx=(8, 0))
     exit_button.pack(side="right")
 
     state: dict = {"busy": False}
+
+    def copy_log() -> None:
+        """b-1481 W4：复制卸载器日志/清单文本到剪贴板并给可见反馈；失败不崩。"""
+        try:
+            content = list_box.get("1.0", "end-1c")
+            app.clipboard_clear()
+            app.clipboard_append(content)
+            app.update_idletasks()
+        except Exception as exc:  # noqa: BLE001
+            try:
+                status.configure(text=f"复制日志失败：{exc}")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        status.configure(text="日志已复制到剪贴板")
 
     def current_plan() -> list[UninstallTarget]:
         return build_uninstall_plan(
@@ -716,6 +1184,13 @@ def run_gui(root: Path, *, config_path: Path | None = None) -> int:
     def start() -> None:
         if state["busy"]:
             return
+        # b-1481 W2：卸载执行前只读预检占用进程；命中用可见提示阻断（不杀进程）。
+        holders = detect_busy_holders(root)
+        if holders:
+            message = format_busy_hint(holders)
+            status.configure(text=message)
+            messagebox.showwarning("toxlib 正在运行", message, parent=app)
+            return
         state["busy"] = True
         uninstall_button.configure(state="disabled")
         retry_button.configure(state="disabled")
@@ -724,6 +1199,13 @@ def run_gui(root: Path, *, config_path: Path | None = None) -> int:
         threading.Thread(target=worker, daemon=True).start()
 
     def close_after_success(result: dict) -> None:
+        # b-1481 W3：卸载完成后按 InstallLocation 比对当前 root，匹配才删 ARP 键。
+        try:
+            remove_arp_uninstall_entry(
+                root, log=lambda message: _log_uninstall_message(message, root)
+            )
+        except Exception as exc:  # noqa: BLE001 - 注册表异常不影响卸载收尾
+            _log_uninstall_message(f"[WARN] 移除 ARP 卸载项异常：{exc}", root)
         deferred = result.get("deferred") or []
         exe = _existing_self_exe()
         if exe is not None:
@@ -772,6 +1254,7 @@ def run_gui(root: Path, *, config_path: Path | None = None) -> int:
 
     uninstall_button.configure(command=start)
     retry_button.configure(command=start)
+    copy_log_button.configure(command=copy_log)
     refresh_list()
     app.after(100, drain)
     app.mainloop()

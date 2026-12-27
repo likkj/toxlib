@@ -3,6 +3,7 @@
  * 只负责导航与挂载；板编辑器的 DOM、手势、渲染都在 app.js 与 selection.mjs。 */
 
 import * as app from './app.js';
+import { iconSvg, hasIcon } from './icons.mjs';
 import { term } from './app.js';
 import * as settingsPanel from './settings.js';
 import { downloadPluginGuide } from './plugin_guide.mjs';
@@ -175,7 +176,7 @@ const DEFAULT_UI_STATE = {
   explorer_collapsed: false,
   right_panel_open: false,
   right_panel_width: 320,
-  right_panel_tab: 'assets',
+  right_panel_tab: 'terms',
   recent_palette: [],
   /* b-967：新手教程是否看过（每机器一次）。
    * 必须与 server.py 的 UI_STATE_DEFAULTS 同名成对，只改一端会被服务端静默丢弃。 */
@@ -183,6 +184,12 @@ const DEFAULT_UI_STATE = {
   /* b-1272：新手指引已读版本列表（按机器记录，上限 10 条；门控以它为准，
    * tutorial_seen 保留为兼容别名并在写已读时同时置 true）。 */
   tutorial_seen_versions: [],
+  /* b-1493：风格包与外观（必须与 server.py 的 UI_STATE_DEFAULTS 同名成对）。
+   * 缺包 / 无效包由服务端回退内置 classic。 */
+  theme: 'lap',
+  appearance: 'system',
+  /* b-1512：设置页左栏宽度（必须与 server.py UI_STATE_DEFAULTS 同名成对）。 */
+  settings_nav_width: 168,
 };
 
 const shell = {
@@ -339,7 +346,7 @@ function renderTabs() {
       close.className = 'tab-close';
       close.setAttribute('role', 'button');
       close.setAttribute('aria-label', app.msg('shell.l180_0', { title: tab.title }));
-      close.textContent = '×';
+      renderIconHolder(close, 'x', { size: 14 });
       close.addEventListener('click', (event) => {
         event.stopPropagation();
         closeTab(tab.id);
@@ -970,9 +977,9 @@ function openTool(key, forceNew) {
     openExperimentPicker(tool);
     return;
   }
-  /* b-485：运行记录不再是独立视图，工具卡改为展开右栏并切到运行记录页签。 */
+  /* b-1512：运行记录搬到底栏第三个页签；工具卡展开底栏并切到运行记录。 */
   if (tool.panel === 'runs') {
-    openRightPanelRuns();
+    openPanelRuns();
     return;
   }
   activateView(tool.view, forceNew ? { forceNew: true } : undefined);
@@ -1050,9 +1057,8 @@ async function openProjectFlowConfirmed(value) {
     if (!app.state.project) {
       await showWelcome();
     }
-    app.showErrorSummary(err.message);
-    app.showStatus(err.message, true);
-    app.pushProblem(err.message);
+    /* b-1516：不再写顶部 #error-summary；结构化进入底部问题面板（带 code/action/分类）。 */
+    app.handleError(err);
     return false;
   }
 }
@@ -1124,7 +1130,6 @@ async function closeProject() {
   shell.overviewDetail = null;
   shell.designDetail = null;
   resetTabHistoryState(shell.tabHistory);
-  renderRightAssets();
   setLocked(false);
   refreshRunsList();
   emitUiEvent('project.changed', { project: null });
@@ -1215,7 +1220,7 @@ async function restoreEditor() {
 
 function showLockBanner(data) {
   const el = $('error-summary');
-  el.className = 'error-summary';
+  el.className = 'error-summary lock-banner';
   el.innerHTML = '';
   const text = document.createElement('span');
   text.textContent = app.msg('shell.l661_0');
@@ -1233,7 +1238,11 @@ function setLocked(locked) {
   const badge = $('title-badge');
   const status = $('status-lock');
   if (badge) badge.hidden = !locked;
-  if (status) status.textContent = locked ? app.term('shell.l676_0') : app.term('shell.l676_1');
+  if (status) {
+    status.textContent = locked ? app.term('shell.l676_0') : app.term('shell.l676_1');
+    /* b-1512：状态栏极简——只有只读时才显示该条，可写常态隐藏。 */
+    status.hidden = !locked;
+  }
 }
 
 /* ---------------- 资源管理器树 ---------------- */
@@ -1291,7 +1300,6 @@ async function refreshTree() {
   const tree = $('tree');
   const empty = $('explorer-empty');
   const treeEmpty = $('tree-empty');
-  renderRightAssets();
   if (!app.state.project) {
     tree.innerHTML = '';
     shell.treeNodes = [];
@@ -1407,6 +1415,8 @@ const TREE_GROUP_KINDS = new Set([
   'reagents',
   'assets',
   'exposure_group',
+  /* b-1512：实验父节点只负责展开 / 折叠，实验概览改由首位子节点打开。 */
+  'experiment',
 ]);
 
 /** 树节点激活的宿主上下文（b-522）：节点 → 视图的分派来自描述符。 */
@@ -1850,8 +1860,8 @@ function appendRunRow(summary, expId, runs) {
   action.className = 'link-btn';
   if (info) {
     action.textContent = term('shell.overview.runs_open', '查看明细');
-    /* b-485：不再跳独立的运行记录视图，改为展开右栏并切到运行记录页签。 */
-    action.addEventListener('click', () => openRightPanelRuns());
+    /* b-1512：不再展开右栏，改为展开底栏并切到「运行记录」页签。 */
+    action.addEventListener('click', () => openPanelRuns());
   } else {
     action.textContent = term('shell.overview.runs_start', '运行');
     action.addEventListener('click', () => app.runExperiment(expId));
@@ -2335,9 +2345,15 @@ async function renderProject(options) {
   }
   shell.projectData = data;
   buildProjectForm(data);
-  await fillProjectEntities((data.compound || {}).entity_id);
   shell.projectFormPath = app.state.project;
-  shell.projectBaseline = projectFormSnapshot();
+  /* b-1503：基线必须在任何 await 之前同步取，且用服务端返回的关联受试物——
+   * fillProjectEntities() 异步补齐下拉选项（compound.library RPC）。若等它返回再取快照，
+   * 用户/测试在这期间输入的内容会被算进基线，脏值检测失效（切项目时静默丢失未保存修改）。 */
+  shell.projectBaseline = {
+    ...projectFormSnapshot(),
+    compound_entity: String((data.compound || {}).entity_id || ''),
+  };
+  await fillProjectEntities((data.compound || {}).entity_id);
   renderProjectWarnings(data);
   renderProjectBaselines(data);
   const reagents = data.reagents || [];
@@ -3110,34 +3126,6 @@ function purgeSelectedTrash() {
       }
     },
   );
-}
-
-/** 右栏「素材」页签（b-481）：只列路径 + 「在文件夹中显示」。
- *  /api/project 的 assets 投影目前只回 path 字符串（不含 kind / sha256），
- *  所以这里不显示类型与摘要——契约下一轮再改。 */
-function renderRightAssets() {
-  const list = $('right-assets-list');
-  if (!list) return;
-  const assets = (shell.projectData && shell.projectData.assets) || [];
-  list.innerHTML = '';
-  assets.forEach((value) => {
-    const path = String(value);
-    const item = document.createElement('li');
-    item.className = 'right-asset-item';
-    const label = document.createElement('span');
-    label.className = 'right-asset-path';
-    label.textContent = path;
-    label.title = path;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'secondary mini-btn';
-    button.textContent = term('shell.action.reveal', '在文件夹中显示');
-    button.addEventListener('click', () => app.revealInFileManager(path));
-    item.appendChild(label);
-    item.appendChild(button);
-    list.appendChild(item);
-  });
-  $('right-assets-empty').hidden = assets.length > 0;
 }
 
 /* ---------------- 实验设计编辑器（b-390） ---------------- */
@@ -4903,24 +4891,27 @@ function refreshRunsIfContextChanged() {
 }
 
 /**
- * 切实验的汇聚点（b-486）：onDataChanged 与 activateExperiment 都会调用。
- * 只在右栏打开且停在「运行记录」页签、且 project/exp 真的变了时才请求，
- * 避免板切换 / 保存运行等同一实验动作重复打 /api/runs。
+ * 切实验的汇聚点（b-486 / b-1512）：onDataChanged 与 activateExperiment 都会调用。
+ * 运行记录在底栏「运行记录」页签：只在底栏展开且停在该页签、且 project/exp 真的变了时
+ * 才请求；底栏收起 / 别的页签不发无谓请求，展开或切到该页签时再补拉（保证最新）。
  */
 function refreshRunsOnExperimentChange() {
-  const panel = $('right-panel');
-  if (!panel || panel.classList.contains('hidden')) return;
-  const active = document.querySelector('.right-panel-tab.active');
-  if (!active || active.dataset.rightTab !== 'runs') return;
+  const panel = $('panel');
+  if (!panel || panel.classList.contains('collapsed')) return;
+  if (shell.panelTab !== 'runs') return;
   if (shell.runsContextKey === runsContextKey()) return;
   refreshRunsList();
 }
 
-/** 概览「查看明细」/ 欢迎页运行记录卡：展开右栏并切到运行记录页签。 */
-function openRightPanelRuns() {
-  /* setRightPanelTab('runs') 已经会刷新列表，这里不再重复请求。 */
-  setRightPanelTab('runs');
-  if ($('right-panel').classList.contains('hidden')) toggleRightPanel(true);
+/** 概览「查看明细」/ 欢迎页运行记录卡：展开底栏并切到「运行记录」页签。 */
+function openPanelRuns() {
+  setPanelTab('runs');
+  if ($('panel').classList.contains('collapsed')) {
+    /* 展开时若正停在 runs 页签，togglePanel 会刷新一次列表。 */
+    togglePanel(false);
+  } else {
+    refreshRunsList();
+  }
 }
 
 /* ---------------- 底部面板 ---------------- */
@@ -4930,6 +4921,9 @@ function setPanelTab(name) {
     const active = tab.dataset.panelTab === name;
     tab.classList.toggle('active', active);
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.panel-view[data-panel-view]').forEach((view) => {
+    view.hidden = view.dataset.panelView !== name;
   });
   $('problems-list').hidden = name !== 'problems';
   $('problems-empty').hidden =
@@ -4951,6 +4945,8 @@ function togglePanel(force) {
     const height = shell.uiState.panel_height || 220;
     panel.style.height = `${height}px`;
     persist({ panel_height: height });
+    /* 展开即最新：停在运行记录页签时重新拉当前实验的列表。 */
+    if (shell.panelTab === 'runs') refreshRunsList();
   }
   syncMenuChecks();
 }
@@ -5008,10 +5004,126 @@ function syncLayoutButtons(states) {
   });
 }
 
+/* ---------------- 左侧资源管理器拖宽（b-1516） ----------------
+ * 右边缘 .explorer-resizer（class-only，无静态 id）：宽度 200..400，持久化到
+ * ui-state.sidebar_width（默认 260）；拖动中只改样式，pointerup / pointercancel 才落盘。 */
+const EXPLORER_MIN_WIDTH = 200;
+const EXPLORER_MAX_WIDTH = 400;
+const EXPLORER_DEFAULT_WIDTH = 260;
+
+function clampExplorerWidth(width) {
+  const value = Number.isFinite(Number(width)) ? Number(width) : EXPLORER_DEFAULT_WIDTH;
+  return Math.round(Math.min(EXPLORER_MAX_WIDTH, Math.max(EXPLORER_MIN_WIDTH, value)));
+}
+
+function applyExplorerWidth(width) {
+  const explorer = $('explorer');
+  if (!explorer) return;
+  explorer.style.width = `${clampExplorerWidth(width)}px`;
+}
+
+function bindExplorerResizer() {
+  const resizer = document.querySelector('.explorer-resizer');
+  const explorer = $('explorer');
+  if (!resizer || !explorer) return;
+  let dragging = false;
+  let startX = 0;
+  let startWidth = 0;
+  resizer.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    startX = event.clientX;
+    startWidth = explorer.getBoundingClientRect().width;
+    resizer.setPointerCapture(event.pointerId);
+    document.body.classList.add('explorer-resizing');
+    event.preventDefault();
+  });
+  resizer.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    applyExplorerWidth(startWidth + (event.clientX - startX));
+  });
+  const finish = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    if (resizer.hasPointerCapture(event.pointerId)) {
+      resizer.releasePointerCapture(event.pointerId);
+    }
+    document.body.classList.remove('explorer-resizing');
+    persist({ sidebar_width: clampExplorerWidth(explorer.getBoundingClientRect().width) });
+  };
+  resizer.addEventListener('pointerup', finish);
+  resizer.addEventListener('pointercancel', finish);
+}
+
+/* ---------------- 设置页左栏拖宽（b-1512） ----------------
+ * 宽度持久化到 ui-state.settings_nav_width（默认 168），范围 140..360，且不超过
+ * 设置布局的可用宽度；拖动中只改样式，pointerup / pointercancel 才落盘。 */
+const SETTINGS_NAV_MIN_WIDTH = 140;
+const SETTINGS_NAV_MAX_WIDTH = 360;
+const SETTINGS_NAV_DEFAULT_WIDTH = 168;
+/* 右侧正文 + 分隔条 + 布局 gap 至少要留出的宽度（正文 220 + resizer 5 + gap 20）。 */
+const SETTINGS_NAV_RESERVED_WIDTH = 245;
+
+function clampSettingsNavWidth(width) {
+  const value = Number.isFinite(Number(width)) ? Number(width) : SETTINGS_NAV_DEFAULT_WIDTH;
+  let max = SETTINGS_NAV_MAX_WIDTH;
+  const layout = document.querySelector('.settings-layout');
+  const available = layout ? (layout.getBoundingClientRect().width || layout.clientWidth || 0) : 0;
+  if (available > 0) {
+    max = Math.min(max, Math.max(SETTINGS_NAV_MIN_WIDTH, available - SETTINGS_NAV_RESERVED_WIDTH));
+  }
+  return Math.round(Math.min(max, Math.max(SETTINGS_NAV_MIN_WIDTH, value)));
+}
+
+function applySettingsNavWidth(width) {
+  const tabs = $('settings-tabs');
+  if (!tabs) return;
+  /* b-1516：≤900px 媒体把设置页签栏改为顶部横排（width:auto）；启动/窗口 resize 写入的内联
+     width 会压过媒体规则，左栏保持 168px 窄列占满高度让正文高度塌成 0。窄视口下清掉内联宽度。 */
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 900px)').matches) {
+    tabs.style.width = '';
+    return;
+  }
+  tabs.style.width = `${clampSettingsNavWidth(width)}px`;
+}
+
+function bindSettingsNavResizer() {
+  const resizer = document.querySelector('.settings-nav-resizer');
+  const tabs = $('settings-tabs');
+  if (!resizer || !tabs) return;
+  let dragging = false;
+  let startX = 0;
+  let startWidth = 0;
+  resizer.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    startX = event.clientX;
+    startWidth = tabs.getBoundingClientRect().width;
+    resizer.setPointerCapture(event.pointerId);
+    document.body.classList.add('settings-resizing');
+    event.preventDefault();
+  });
+  resizer.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    applySettingsNavWidth(startWidth + (event.clientX - startX));
+  });
+  const finish = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    if (resizer.hasPointerCapture(event.pointerId)) {
+      resizer.releasePointerCapture(event.pointerId);
+    }
+    document.body.classList.remove('settings-resizing');
+    persist({ settings_nav_width: clampSettingsNavWidth(tabs.getBoundingClientRect().width) });
+  };
+  resizer.addEventListener('pointerup', finish);
+  resizer.addEventListener('pointercancel', finish);
+}
+
 /* ---------------- 右侧栏（b-481 / b-526） ----------------
  * 页签集合由 slot_registry 的右栏页签注册表派生；index.html 里的三个内置页签骨架保持
  * 不变，syncRightPanelTabs 只补齐后注册的页签（按钮 + section），并给新 section 声明
- * 静态 slot 挂载点。setRightPanelTab 对未知页签仍回退 assets（b-485 行为保留）。
+ * 静态 slot 挂载点。setRightPanelTab 对未知页签仍回退 terms（b-1512 起右栏只剩
+ * 「本页信息 + Agent」两个页签，运行记录 / 素材已移出右栏）。
  */
 const RIGHT_PANEL_MIN_WIDTH = 220;
 const RIGHT_PANEL_MAX_WIDTH = 640;
@@ -5092,7 +5204,7 @@ function syncRightPanelTabs() {
 /* b-529：导出给行为测试用——「未注册页签名回退 assets」的 DOM 断言要真的调它。
  * 这是宿主内部操作，不进插件 API（P6 收窄导出面时一并评估）。 */
 export function setRightPanelTab(name, options) {
-  const tabId = hasRightPanelTab(name) ? name : 'assets';
+  const tabId = hasRightPanelTab(name) ? name : 'terms';
   document.querySelectorAll('.right-panel-tab').forEach((button) => {
     const active = button.dataset.rightTab === tabId;
     button.classList.toggle('active', active);
@@ -5123,7 +5235,6 @@ export function setRightPanelTab(name, options) {
         );
       }
     }
-    /* b-485：切到运行记录页签就重新拉一次，避免停在上一个实验的列表。 */
     if (typeof tab.onActivate === 'function') {
       withFrontendSource(source, () => tab.onActivate());
     }
@@ -5140,14 +5251,7 @@ setSlotsListener(() => {
   /* 插件在 boot 之后才注册 slot（b-611）：分析视图下让插件清单顶替宿主兜底清单。 */
   if (shell.activeView === 'analysis') renderRightInfo('analysis');
 });
-registerRightPanelTab({
-  id: 'runs',
-  label: 'shell.l4508_0',
-  order: 0,
-  onActivate: () => refreshRunsList(),
-});
-registerRightPanelTab({ id: 'assets', label: 'shell.l4512_0', order: 1 });
-registerRightPanelTab({ id: 'terms', label: 'shell.l4513_0', order: 2 });
+registerRightPanelTab({ id: 'terms', label: 'shell.l4513_0', order: 0 });
 
 /* 受控导航注入（b-526）：复用宿主既有流程，不给插件裸写 state。 */
 configureSlotHost({
@@ -5166,10 +5270,6 @@ function toggleRightPanel(force) {
   panel.classList.toggle('hidden', !open);
   const button = document.querySelector('[data-activity="right-panel"]');
   if (button) button.classList.toggle('active', open);
-  if (open) {
-    const active = document.querySelector('.right-panel-tab.active');
-    if (active && active.dataset.rightTab === 'runs') refreshRunsList();
-  }
   syncMenuChecks();
   persist({ right_panel_open: open });
   maybeAutoShowAgentOnboarding();
@@ -5221,6 +5321,31 @@ function looksLikeIconPath(icon) {
     && (icon.includes('/') || /\.[A-Za-z0-9]+$/.test(icon));
 }
 
+/* b-1501：宿主统一图标（lucide 单源，icons.mjs）。内置条目 icon 字段写 lucide 名；
+ * 插件 icon 仍是包内图片路径或旧字形（未知名回落文字，不破坏现有插件贡献）。 */
+function renderIconHolder(holder, name, options) {
+  holder.classList.add('tox-icon');
+  holder.setAttribute('aria-hidden', 'true');
+  holder.innerHTML = iconSvg(name, options || {});
+  return holder;
+}
+
+function makeIconNode(name, options) {
+  const span = document.createElement('span');
+  return renderIconHolder(span, name, options);
+}
+
+function hydrateStaticIcons(root) {
+  const scope = root || document;
+  if (!scope || typeof scope.querySelectorAll !== 'function') return;
+  Array.from(scope.querySelectorAll('[data-icon]')).forEach((el) => {
+    const data = el.dataset || {};
+    if (data.iconReady === '1' || !hasIcon(data.icon)) return;
+    renderIconHolder(el, data.icon, { size: Number(data.iconSize) || 16 });
+    data.iconReady = '1';
+  });
+}
+
 function appendIcon(target, icon, pluginId) {
   if (!icon) return;
   if (looksLikeIconPath(icon) && pluginId) {
@@ -5233,8 +5358,11 @@ function appendIcon(target, icon, pluginId) {
   }
   if (target.children && target.children.length) {
     const span = document.createElement('span');
-    span.textContent = icon;
+    if (hasIcon(icon)) renderIconHolder(span, icon, { size: 16 });
+    else span.textContent = icon;
     target.appendChild(span);
+  } else if (hasIcon(icon)) {
+    target.appendChild(makeIconNode(icon, { size: 16 }));
   } else {
     target.textContent = icon;
   }
@@ -5395,6 +5523,8 @@ function renderActivityBar() {
       img.src = `/plugins/${item.pluginId}/${item.icon}`;
       img.alt = '';
       button.appendChild(img);
+    } else if (hasIcon(item.icon)) {
+      button.appendChild(makeIconNode(item.icon, { size: 18, className: 'activity-icon' }));
     } else {
       button.textContent = item.icon || '';
     }
@@ -5438,6 +5568,8 @@ function renderLayoutControls() {
       img.src = `/plugins/${item.pluginId}/${item.icon}`;
       img.alt = '';
       button.appendChild(img);
+    } else if (hasIcon(item.icon)) {
+      button.appendChild(makeIconNode(item.icon, { size: 16, className: 'layout-icon' }));
     } else {
       button.textContent = item.icon || '';
     }
@@ -5589,7 +5721,8 @@ function createHeaderElement(item, ctx) {
     const icon = document.createElement('span');
     icon.className = 'tab-header-icon';
     icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = item.icon;
+    if (hasIcon(item.icon)) renderIconHolder(icon, item.icon, { size: 16 });
+    else icon.textContent = item.icon;
     button.appendChild(icon);
   }
   if (label) {
@@ -5628,7 +5761,8 @@ function createTabMenuItemElement(item, ctx) {
     const icon = document.createElement('span');
     icon.className = 'tab-menu-icon';
     icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = `${item.icon} `;
+    if (hasIcon(item.icon)) renderIconHolder(icon, item.icon, { size: 14 });
+    else icon.textContent = `${item.icon} `;
     button.appendChild(icon);
     const text = document.createElement('span');
     text.className = 'menu-item-title';
@@ -5791,6 +5925,7 @@ async function copyProjectPath() {
 /** 重渲染全部壳层容器（boot 首次调用；贡献 / 运行时注册变更时由监听器调用）。 */
 function renderShellChrome() {
   if (typeof document === 'undefined') return;
+  hydrateStaticIcons(document);
   renderMenus();
   renderActivityBar();
   renderLayoutControls();
@@ -5934,6 +6069,33 @@ function feedbackContext() {
     exp_name: (exp && (exp.title || exp.exp_id)) || '',
     view: (active && active.id) || shell.activeView || '',
   };
+}
+
+/** b-1516：底部问题面板「报告问题」→ 打开反馈对话框，预填描述并把 error 放进 context。 */
+function reportProblemFromUi(problem) {
+  const info = problem && typeof problem === 'object' ? problem : {};
+  const context = feedbackContext();
+  const error = {
+    code: info.code || '',
+    message: info.message || '',
+    kind: info.kind || '',
+    category: info.category || 'bug',
+    action: info.action || '',
+    view: context.view || '',
+    settings_tab: (settingsPanel.panel && settingsPanel.panel.tab) || '',
+    project: context.project || '',
+    project_name: context.project_name || '',
+    exp: context.exp || '',
+    exp_name: context.exp_name || '',
+    plate: app.state.plate || '',
+    at: new Date().toISOString(),
+  };
+  const prefill = [
+    `[错误报告] ${error.code || '（无错误码）'}：${error.message}`,
+    `界面：${error.view || '—'}${error.settings_tab ? `（设置页签：${error.settings_tab}）` : ''}`,
+    '复现步骤 / 期望：',
+  ].join('\n');
+  openFeedbackDialog({ ...context, error }, { prefill });
 }
 
 /**
@@ -6194,7 +6356,11 @@ function updateStatusCenter() {
 }
 
 function markSaved() {
-  $('status-saved').textContent = app.msg('shell.l4833_0', { toLocaleTimeString: new Date().toLocaleTimeString() });
+  const el = $('status-saved');
+  if (!el) return;
+  el.textContent = app.msg('shell.l4833_0', { toLocaleTimeString: new Date().toLocaleTimeString() });
+  /* b-1512：初始隐藏，保存后才在状态栏显示时间。 */
+  el.hidden = false;
 }
 
 function updateBoardTitle() {
@@ -6357,6 +6523,9 @@ function paletteObjectItems() {
   const emit = (list) => {
     (list || []).forEach((node) => {
       if (node.kind === 'experiment') {
+        /* b-1512：实验父节点在树上只展开 / 折叠；命令面板选实验仍打开实验概览
+         * （走首位子节点 overview_entry 的激活路径）。 */
+        const overviewChild = (node.children || []).find((child) => child.kind === 'overview_entry') || node;
         items.push({
           id: node.id,
           group: 'object',
@@ -6364,9 +6533,9 @@ function paletteObjectItems() {
           desc: node.tooltip || term('shell.tree.experiments', '实验'),
           aliases: [node.expId],
           commandId: null,
-          run: (forceNew) => handleNodeActivate(node, { ctrlKey: forceNew }),
+          run: (forceNew) => handleNodeActivate(overviewChild, { ctrlKey: forceNew }),
         });
-        emit(node.children);
+        emit((node.children || []).filter((child) => child.kind !== 'overview_entry'));
       } else if (node.kind === 'plate') {
         const expLabel = expLabels.get(node.expId) || node.expId;
         items.push({
@@ -6959,7 +7128,13 @@ function bindShellEvents() {
     (event) => {
       const dialog = event.target;
       if (dialog && dialog.tagName === 'DIALOG' && dialog.open) {
-        setTimeout(() => focusFirstField(dialog), 0);
+        setTimeout(() => {
+          if (!dialog.isConnected || !dialog.open) return;
+          /* b-1510：弹窗打开时已自行聚焦（如试剂编辑聚焦「溶剂」/ 保存前已滚到按钮），
+           * 不再异步抢回第一个输入框——抢焦点会把可滚动弹窗滚回顶部并把保存按钮挪走。 */
+          if (dialog.contains(document.activeElement)) return;
+          focusFirstField(dialog);
+        }, 0);
       }
     },
     true,
@@ -7004,14 +7179,21 @@ function bindShellEvents() {
   $('init-project').addEventListener('click', initProjectFlow);
 
   document.querySelectorAll('.panel-tab').forEach((tab) => {
-    tab.addEventListener('click', () => setPanelTab(tab.dataset.panelTab));
+    tab.addEventListener('click', () => {
+      setPanelTab(tab.dataset.panelTab);
+      if (tab.dataset.panelTab === 'runs' && !$('panel').classList.contains('collapsed')) {
+        refreshRunsIfContextChanged();
+      }
+    });
   });
   $('panel-toggle').addEventListener('click', () => togglePanel());
   /* 右栏页签的点击由 syncRightPanelTabs 统一接线（b-526）：内置与运行期注册的页签同一入口。 */
   if ($('right-panel-close')) {
     $('right-panel-close').addEventListener('click', () => toggleRightPanel(false));
   }
+  bindExplorerResizer();
   bindRightPanelResizer();
+  bindSettingsNavResizer();
 
   const selection = $('selection-count');
   if (selection) {
@@ -7414,7 +7596,7 @@ registerUiStateProvider('shell', () => {
       explorerCollapsed: explorer ? explorer.classList.contains('hidden') : false,
       rightPanelOpen: rightPanel ? !rightPanel.classList.contains('hidden') : false,
       rightPanelWidth: shell.uiState.right_panel_width || 320,
-      rightPanelTab: shell.uiState.right_panel_tab || 'assets',
+      rightPanelTab: shell.uiState.right_panel_tab || 'terms',
       panelTab: shell.panelTab || 'problems',
       sidebarWidth: shell.uiState.sidebar_width || 260,
       treeExpanded: Object.keys(shell.uiState.tree_expanded || {}),
@@ -7662,6 +7844,17 @@ async function boot() {
       updateStatus();
       syncMenuChecks();
     },
+    /* b-1528：主题/外观切换由设置模块写入服务端后同步宿主 uiState，避免防抖持久化回写旧值。 */
+    onUiStateSync: (patch) => {
+      if (!patch) return;
+      Object.assign(shell.uiState, patch);
+      /* 按旧 uiState 排队的 300ms 防抖写盘可能携带旧 theme：丢弃并按已同步的新值重排，其它待写字段不丢。 */
+      if (shell.saveTimer) {
+        clearTimeout(shell.saveTimer);
+        shell.saveTimer = null;
+        persist({});
+      }
+    },
   });
   /* b-397：快捷键冷启动可用——命令注册表与用户覆盖必须在 __toxready 前就位。 */
   await settingsPanel.ensureLoaded();
@@ -7708,6 +7901,7 @@ async function boot() {
   app.state.onOpenRun = (run) => openRunTab(run);
   app.state.onExperimentChanged = () => refreshRunsOnExperimentChange();
   app.state.onRequestSettings = (tab) => openSettings(tab);
+  app.state.onReportProblem = reportProblemFromUi;
   app.state.onProblem = (severity) => {
     if (severity === 'error') {
       togglePanel(false);
@@ -7728,6 +7922,11 @@ async function boot() {
     applyMenuContext();
   };
   bindShellEvents();
+  window.addEventListener('resize', () => {
+    const tabs = $('settings-tabs');
+    const current = tabs ? parseFloat(tabs.style.width) || shell.uiState.settings_nav_width || SETTINGS_NAV_DEFAULT_WIDTH : SETTINGS_NAV_DEFAULT_WIDTH;
+    applySettingsNavWidth(current);
+  });
   applyMenuContext();
   /* b-967：教程引擎只经宿主注入拿导航与「看过」写入，不 import shell 本身。
    * b-1272：步骤钩子临时展开默认收起的右栏 / 底部面板并在切步 / 关闭时恢复；
@@ -7956,10 +8155,38 @@ async function boot() {
       if (step.settingsPanel) showTourPluginSettings(String(step.settingsPanel));
       if (step.settingsSubTab) {
         const subTab = String(step.settingsSubTab);
+        /* b-1519：provider 子步骤（claude/codex/dsh/hermes）的切换按钮位于默认 hidden 的
+         * 「提供商」顶层页内——按钮可能已带 active（activeProvider 默认 claude）但所在顶层
+         * pane 仍 hidden；必须按目标 pane 的实际 hidden 状态先切到 providers 顶层页，
+         * 再切对应 provider，而不是只看按钮 active 类。 */
         runTourStepRetry(() => {
-          const btn = document.querySelector(`.agent-panel-settings [data-ap-settings-tab="${subTab}"]`);
+          const root = document.querySelector('.agent-panel-settings');
+          if (!root) return false;
+          let providerBtn = root.querySelector(`[data-ap-provider-tab="${subTab}"]`);
+          if (providerBtn) {
+            const topPane = root.querySelector('[data-ap-settings-pane="providers"]');
+            const topBtn = root.querySelector('.agent-panel-tab[data-ap-settings-tab="providers"]');
+            if (topPane && topPane.hidden) {
+              if (!topBtn) return false;
+              topBtn.click();
+              providerBtn = root.querySelector(`[data-ap-provider-tab="${subTab}"]`);
+              if (!providerBtn) return false;
+            }
+            const providerPane = root.querySelector(`[data-ap-provider-pane="${subTab}"]`);
+            if ((providerPane && providerPane.hidden) || !providerBtn.classList.contains('active')) {
+              providerBtn.click();
+              providerBtn = root.querySelector(`[data-ap-provider-tab="${subTab}"]`);
+              if (!providerBtn) return false;
+            }
+            const shownTop = root.querySelector('[data-ap-settings-pane="providers"]');
+            const shownPane = root.querySelector(`[data-ap-provider-pane="${subTab}"]`);
+            return !(shownTop && shownTop.hidden)
+              && !(shownPane && shownPane.hidden)
+              && providerBtn.classList.contains('active');
+          }
+          const btn = root.querySelector(`.agent-panel-tab[data-ap-settings-tab="${subTab}"]`);
           if (!btn) return false;
-          if (btn.classList && btn.classList.contains('active')) return true;
+          if (btn.classList.contains('active')) return true;
           btn.click();
           return true;
         });
@@ -8033,13 +8260,25 @@ async function boot() {
     shell.uiState = { ...DEFAULT_UI_STATE };
     bootUiStateLoaded = false;
   }
+  /* b-1493：外观与主题属性以 ui-state 为准（服务端已首屏注入，这里兜底同步）。 */
+  if (['system', 'light', 'dark'].includes(shell.uiState.appearance)) {
+    document.documentElement.dataset.appearance = shell.uiState.appearance;
+  }
+  /* b-1493：主题列表只在启动时拉一次，设置 → 通用渲染时同步读取（渲染不触发请求）。 */
+  try {
+    const themeBody = await app.api('/api/themes');
+    app.state.themes = themeBody.data || null;
+  } catch (err) {
+    app.state.themes = null;
+  }
   if (shell.uiState.panel_height) {
     $('panel').classList.remove('collapsed');
     $('panel').style.height = `${shell.uiState.panel_height}px`;
     $('panel-toggle').setAttribute('aria-expanded', 'true');
     $('panel-toggle').setAttribute('aria-label', app.term('shell.l5683_0'));
   }
-  if (shell.uiState.sidebar_width) $('explorer').style.width = `${shell.uiState.sidebar_width}px`;
+  applyExplorerWidth(shell.uiState.sidebar_width || EXPLORER_DEFAULT_WIDTH);
+  applySettingsNavWidth(shell.uiState.settings_nav_width || SETTINGS_NAV_DEFAULT_WIDTH);
   /* b-481：右侧栏开合 / 宽度 / 页签与左栏收起态按 ui-state 恢复。 */
   applyRightPanelWidth(shell.uiState.right_panel_width || 320);
   /* b-536：运行期插件前端（注册 slot / 右栏页签 / 命令）。放在 syncRightPanelTabs /
@@ -8055,7 +8294,7 @@ async function boot() {
   /* b-526：右栏页签按注册表现算（运行期注册的新页签也补齐），再挂载插件 slot。 */
   syncRightPanelTabs();
   mountSlotHosts();
-  setRightPanelTab(shell.uiState.right_panel_tab || 'assets', { silent: true });
+  setRightPanelTab(shell.uiState.right_panel_tab || 'terms', { silent: true });
   if (shell.uiState.right_panel_open) {
     $('right-panel').classList.remove('hidden');
     const rightButton = document.querySelector('[data-activity="right-panel"]');
@@ -8070,7 +8309,6 @@ async function boot() {
   syncMenuChecks();
   shell.expanded = new Set(Object.keys(shell.uiState.tree_expanded || {}));
   setPanelTab('problems');
-  renderRightAssets();
   refreshRunsList();
 
   let bootSettings = null;

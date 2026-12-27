@@ -1,0 +1,442 @@
+/* Lap 风格主题（b-1493，b-1501 适配新设计系统）
+ * 色板取自 lap 使用的 daisyUI 5.8.2 light / dark 语义色（OKLCH 转 sRGB），并按
+ * b-1501 三层背景（bg / sidebar / surface）+ 低对比分隔线 + 圆角卡片补齐全部 --tox-* 语义 token。
+ * 只换皮肤不改几何：六区尺寸、布局与可拖范围由 style.css 保持原样。
+ * 图标由宿主 adapters/ui/web/icons.mjs 统一提供（lucide），本主题不再分发图标、
+ * 不再使用 mask-image 图标槽，只通过 --tox-color-icon / --tox-icon-size 控制观感。
+ * 8 个宿主 CSS 变量（--fg/--muted/--line/--accent/--accent-strong/--danger/--focus/--bg）
+ * 是插件硬契约，始终保持可计算颜色值并映射到本主题的 --tox-color-*。
+ */
+:root {
+  /* 色板（浅色默认） */
+  --tox-color-bg: #f4f4f5;
+  --tox-color-surface: #ffffff;
+  --tox-color-surface-muted: #f4f4f5;
+  --tox-color-surface-raised: #ffffff;
+  --tox-color-surface-overlay: #ffffff;
+  --tox-color-panel: #f8f8fa;
+  --tox-color-sidebar: #efeff2;
+  --tox-color-titlebar: #efeff2;
+  --tox-color-statusbar: #422ad5;
+  --tox-color-fg: #18181b;
+  --tox-color-fg-strong: #09090b;
+  --tox-color-muted: #5b5b66;
+  --tox-color-faint: #7c7c88;
+  --tox-color-placeholder: #9a9aa5;
+  --tox-color-icon: #4b4b57;
+  --tox-color-link: #422ad5;
+  --tox-color-link-hover: #3222a8;
+  --tox-color-line: #e4e4e7;
+  --tox-color-line-soft: #ececef;
+  --tox-color-line-strong: #cfcfd6;
+  --tox-color-divider: #e8e8eb;
+  --tox-color-border-focus: #422ad5;
+  --tox-color-accent: #422ad5;
+  --tox-color-accent-strong: #3222a8;
+  --tox-color-accent-soft: #eef0ff;
+  --tox-color-accent-hover: #3521ad;
+  --tox-color-accent-active: #281a87;
+  --tox-color-focus: #422ad5;
+  --tox-color-focus-soft: rgba(66, 42, 213, 0.06);
+  --tox-color-focus-ring: rgba(66, 42, 213, 0.22);
+  --tox-color-hover: #ececef;
+  --tox-color-selected: #e8eaff;
+  --tox-color-disabled-bg: #f1f1f3;
+  --tox-color-disabled-fg: #a1a1aa;
+  --tox-color-overlay: rgba(9, 9, 11, 0.36);
+  --tox-color-border-translucent: rgba(9, 9, 11, 0.16);
+  --tox-color-on-accent: #ffffff;
+  --tox-color-on-accent-muted: #e0e4ff;
+  --tox-color-on-accent-danger: #ffd8d4;
+  --tox-color-danger: #b91c1c;
+  --tox-color-danger-soft: #fef2f2;
+  --tox-color-danger-bg: #fdecec;
+  --tox-color-success: #15803d;
+  --tox-color-success-soft: #ecfdf3;
+  --tox-color-success-fg: #166534;
+  --tox-color-warning-bg: #fffbeb;
+  --tox-color-warning-soft: #fef3c7;
+  --tox-color-warning-line: #fcd34d;
+  --tox-color-warning-line-soft: #fde68a;
+  --tox-color-warning-strong: #f59e0b;
+  --tox-color-warning-fg: #92400e;
+  --tox-color-warning-fg-muted: #a16207;
+  --tox-color-mark-bg: #fef08a;
+  --tox-color-highlight: #f97316;
+  --tox-color-highlight-soft: #fff7ed;
+  --tox-color-highlight-ring: rgba(249, 115, 22, 0.35);
+  --tox-color-plate-hover: #3f3f46;
+  --tox-color-plate-selected: #18181b;
+  --tox-color-checker: #ececef;
+  --tox-shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --tox-shadow-md: 0 4px 12px rgba(16, 24, 40, 0.10), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --tox-shadow-menu: 0 10px 30px rgba(0, 0, 0, 0.12);
+  --tox-shadow-dialog: 0 20px 50px rgba(0, 0, 0, 0.18);
+  --tox-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.14);
+  --tox-shadow-lg: 0 20px 40px rgba(16, 24, 40, 0.18);
+  /* 排版 */
+  --tox-font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  --tox-font-family-mono: ui-monospace, Consolas, "SFMono-Regular", Menlo, monospace;
+  --tox-font-size-2xs: 10px;
+  --tox-font-size-xs: 11px;
+  --tox-font-size-sm: 12px;
+  --tox-font-size-md: 13px;
+  --tox-font-size-base: 14px;
+  --tox-font-size-lg: 16px;
+  --tox-font-size-xl: 18px;
+  --tox-font-size-2xl: 34px;
+  --tox-line-height-tight: 1.3;
+  --tox-line-height-normal: 1.5;
+  --tox-line-height-relaxed: 1.6;
+  --tox-font-weight-regular: 400;
+  --tox-font-weight-medium: 500;
+  --tox-font-weight-semibold: 600;
+  --tox-font-weight-bold: 700;
+  /* 皮肤几何 / 控件尺寸 / 滚动条 / 动效（不改六区布局） */
+  --tox-radius-xs: 4px;
+  --tox-radius-option: 6px;
+  --tox-radius-field: 8px;
+  --tox-radius-button: 8px;
+  --tox-radius-control: 8px;
+  --tox-radius-box: 10px;
+  --tox-radius-card: 12px;
+  --tox-radius-dialog: 14px;
+  --tox-radius-pill: 999px;
+  --tox-space-1: 4px;
+  --tox-space-2: 8px;
+  --tox-space-3: 12px;
+  --tox-space-4: 16px;
+  --tox-space-5: 20px;
+  --tox-space-6: 24px;
+  --tox-control-height: 28px;
+  --tox-control-height-sm: 24px;
+  --tox-control-height-lg: 32px;
+  --tox-field-height: 32px;
+  --tox-icon-size: 16px;
+  --tox-icon-size-lg: 18px;
+  --tox-icon-stroke: 1.75;
+  --tox-border-width: 1px;
+  --tox-scrollbar-size: 8px;
+  --tox-transition-fast: 120ms ease;
+  --tox-transition: 200ms ease-out;
+  --tox-easing: cubic-bezier(0.2, 0, 0, 1);
+  --tox-scrollbar-thumb: var(--tox-color-line-strong);
+  --tox-scrollbar-track: transparent;
+  --fg: var(--tox-color-fg);
+  --muted: var(--tox-color-muted);
+  --line: var(--tox-color-line);
+  --accent: var(--tox-color-accent);
+  --accent-strong: var(--tox-color-accent-strong);
+  --danger: var(--tox-color-danger);
+  --focus: var(--tox-color-focus);
+  --bg: var(--tox-color-bg);
+  --panel: var(--tox-color-panel);
+}
+
+:root[data-appearance="light"] {
+  --tox-color-bg: #f4f4f5;
+  --tox-color-surface: #ffffff;
+  --tox-color-surface-muted: #f4f4f5;
+  --tox-color-surface-raised: #ffffff;
+  --tox-color-surface-overlay: #ffffff;
+  --tox-color-panel: #f8f8fa;
+  --tox-color-sidebar: #efeff2;
+  --tox-color-titlebar: #efeff2;
+  --tox-color-statusbar: #422ad5;
+  --tox-color-fg: #18181b;
+  --tox-color-fg-strong: #09090b;
+  --tox-color-muted: #5b5b66;
+  --tox-color-faint: #7c7c88;
+  --tox-color-placeholder: #9a9aa5;
+  --tox-color-icon: #4b4b57;
+  --tox-color-link: #422ad5;
+  --tox-color-link-hover: #3222a8;
+  --tox-color-line: #e4e4e7;
+  --tox-color-line-soft: #ececef;
+  --tox-color-line-strong: #cfcfd6;
+  --tox-color-divider: #e8e8eb;
+  --tox-color-border-focus: #422ad5;
+  --tox-color-accent: #422ad5;
+  --tox-color-accent-strong: #3222a8;
+  --tox-color-accent-soft: #eef0ff;
+  --tox-color-accent-hover: #3521ad;
+  --tox-color-accent-active: #281a87;
+  --tox-color-focus: #422ad5;
+  --tox-color-focus-soft: rgba(66, 42, 213, 0.06);
+  --tox-color-focus-ring: rgba(66, 42, 213, 0.22);
+  --tox-color-hover: #ececef;
+  --tox-color-selected: #e8eaff;
+  --tox-color-disabled-bg: #f1f1f3;
+  --tox-color-disabled-fg: #a1a1aa;
+  --tox-color-overlay: rgba(9, 9, 11, 0.36);
+  --tox-color-border-translucent: rgba(9, 9, 11, 0.16);
+  --tox-color-on-accent: #ffffff;
+  --tox-color-on-accent-muted: #e0e4ff;
+  --tox-color-on-accent-danger: #ffd8d4;
+  --tox-color-danger: #b91c1c;
+  --tox-color-danger-soft: #fef2f2;
+  --tox-color-danger-bg: #fdecec;
+  --tox-color-success: #15803d;
+  --tox-color-success-soft: #ecfdf3;
+  --tox-color-success-fg: #166534;
+  --tox-color-warning-bg: #fffbeb;
+  --tox-color-warning-soft: #fef3c7;
+  --tox-color-warning-line: #fcd34d;
+  --tox-color-warning-line-soft: #fde68a;
+  --tox-color-warning-strong: #f59e0b;
+  --tox-color-warning-fg: #92400e;
+  --tox-color-warning-fg-muted: #a16207;
+  --tox-color-mark-bg: #fef08a;
+  --tox-color-highlight: #f97316;
+  --tox-color-highlight-soft: #fff7ed;
+  --tox-color-highlight-ring: rgba(249, 115, 22, 0.35);
+  --tox-color-plate-hover: #3f3f46;
+  --tox-color-plate-selected: #18181b;
+  --tox-color-checker: #ececef;
+  --tox-shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --tox-shadow-md: 0 4px 12px rgba(16, 24, 40, 0.10), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --tox-shadow-menu: 0 10px 30px rgba(0, 0, 0, 0.12);
+  --tox-shadow-dialog: 0 20px 50px rgba(0, 0, 0, 0.18);
+  --tox-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.14);
+  --tox-shadow-lg: 0 20px 40px rgba(16, 24, 40, 0.18);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-appearance="light"]) {
+      --tox-color-bg: #161618;
+      --tox-color-surface: #1c1c1e;
+      --tox-color-surface-muted: #18181a;
+      --tox-color-surface-raised: #232327;
+      --tox-color-surface-overlay: #242428;
+      --tox-color-panel: #161618;
+      --tox-color-sidebar: #161618;
+      --tox-color-titlebar: #161618;
+      --tox-color-statusbar: #4c49e0;
+      --tox-color-fg: #e4e4e7;
+      --tox-color-fg-strong: #fafafa;
+      --tox-color-muted: #ababb3;
+      --tox-color-faint: #9a9aa2;
+      --tox-color-placeholder: #71717a;
+      --tox-color-icon: #c4c4cc;
+      --tox-color-link: #a5b4fc;
+      --tox-color-link-hover: #c7d2fe;
+      --tox-color-line: #2f2f36;
+      --tox-color-line-soft: #26262a;
+      --tox-color-line-strong: #4a4a52;
+      --tox-color-divider: #26262a;
+      --tox-color-border-focus: #8b8dff;
+      --tox-color-accent: #605dff;
+      --tox-color-accent-strong: #a5b4fc;
+      --tox-color-accent-soft: #2a2d55;
+      --tox-color-accent-hover: #4c49e0;
+      --tox-color-accent-active: #3f3cc4;
+      --tox-color-focus: #8b8dff;
+      --tox-color-focus-soft: rgba(139, 141, 255, 0.10);
+      --tox-color-focus-ring: rgba(139, 141, 255, 0.28);
+      --tox-color-hover: #2a2a31;
+      --tox-color-selected: #2d2f55;
+      --tox-color-disabled-bg: #26262a;
+      --tox-color-disabled-fg: #6b6b75;
+      --tox-color-overlay: rgba(0, 0, 0, 0.55);
+      --tox-color-border-translucent: rgba(255, 255, 255, 0.18);
+      --tox-color-on-accent: #ffffff;
+      --tox-color-on-accent-muted: #dbe0ff;
+      --tox-color-on-accent-danger: #ffd8d4;
+      --tox-color-danger: #ff7b7b;
+      --tox-color-danger-soft: #3a1d20;
+      --tox-color-danger-bg: #34201f;
+      --tox-color-success: #4ade80;
+      --tox-color-success-soft: #16301f;
+      --tox-color-success-fg: #86efac;
+      --tox-color-warning-bg: #2e2917;
+      --tox-color-warning-soft: #332b12;
+      --tox-color-warning-line: #6b5a1e;
+      --tox-color-warning-line-soft: #4a3f17;
+      --tox-color-warning-strong: #b45309;
+      --tox-color-warning-fg: #fcd34d;
+      --tox-color-warning-fg-muted: #d6b656;
+      --tox-color-mark-bg: #5a4a12;
+      --tox-color-highlight: #fb923c;
+      --tox-color-highlight-soft: #3a2414;
+      --tox-color-highlight-ring: rgba(251, 146, 60, 0.4);
+      --tox-color-plate-hover: #a1a1aa;
+      --tox-color-plate-selected: #fafafa;
+      --tox-color-checker: #2a2a30;
+      --tox-shadow-sm: 0 0 0 1px rgba(0, 0, 0, 0.4);
+      --tox-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
+      --tox-shadow-menu: 0 10px 30px rgba(0, 0, 0, 0.45);
+      --tox-shadow-dialog: 0 20px 50px rgba(0, 0, 0, 0.55);
+      --tox-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.5);
+      --tox-shadow-lg: 0 20px 40px rgba(0, 0, 0, 0.55);
+  }
+}
+
+:root[data-appearance="dark"] {
+  --tox-color-bg: #161618;
+  --tox-color-surface: #1c1c1e;
+  --tox-color-surface-muted: #18181a;
+  --tox-color-surface-raised: #232327;
+  --tox-color-surface-overlay: #242428;
+  --tox-color-panel: #161618;
+  --tox-color-sidebar: #161618;
+  --tox-color-titlebar: #161618;
+  --tox-color-statusbar: #4c49e0;
+  --tox-color-fg: #e4e4e7;
+  --tox-color-fg-strong: #fafafa;
+  --tox-color-muted: #ababb3;
+  --tox-color-faint: #9a9aa2;
+  --tox-color-placeholder: #71717a;
+  --tox-color-icon: #c4c4cc;
+  --tox-color-link: #a5b4fc;
+  --tox-color-link-hover: #c7d2fe;
+  --tox-color-line: #2f2f36;
+  --tox-color-line-soft: #26262a;
+  --tox-color-line-strong: #4a4a52;
+  --tox-color-divider: #26262a;
+  --tox-color-border-focus: #8b8dff;
+  --tox-color-accent: #605dff;
+  --tox-color-accent-strong: #a5b4fc;
+  --tox-color-accent-soft: #2a2d55;
+  --tox-color-accent-hover: #4c49e0;
+  --tox-color-accent-active: #3f3cc4;
+  --tox-color-focus: #8b8dff;
+  --tox-color-focus-soft: rgba(139, 141, 255, 0.10);
+  --tox-color-focus-ring: rgba(139, 141, 255, 0.28);
+  --tox-color-hover: #2a2a31;
+  --tox-color-selected: #2d2f55;
+  --tox-color-disabled-bg: #26262a;
+  --tox-color-disabled-fg: #6b6b75;
+  --tox-color-overlay: rgba(0, 0, 0, 0.55);
+  --tox-color-border-translucent: rgba(255, 255, 255, 0.18);
+  --tox-color-on-accent: #ffffff;
+  --tox-color-on-accent-muted: #dbe0ff;
+  --tox-color-on-accent-danger: #ffd8d4;
+  --tox-color-danger: #ff7b7b;
+  --tox-color-danger-soft: #3a1d20;
+  --tox-color-danger-bg: #34201f;
+  --tox-color-success: #4ade80;
+  --tox-color-success-soft: #16301f;
+  --tox-color-success-fg: #86efac;
+  --tox-color-warning-bg: #2e2917;
+  --tox-color-warning-soft: #332b12;
+  --tox-color-warning-line: #6b5a1e;
+  --tox-color-warning-line-soft: #4a3f17;
+  --tox-color-warning-strong: #b45309;
+  --tox-color-warning-fg: #fcd34d;
+  --tox-color-warning-fg-muted: #d6b656;
+  --tox-color-mark-bg: #5a4a12;
+  --tox-color-highlight: #fb923c;
+  --tox-color-highlight-soft: #3a2414;
+  --tox-color-highlight-ring: rgba(251, 146, 60, 0.4);
+  --tox-color-plate-hover: #a1a1aa;
+  --tox-color-plate-selected: #fafafa;
+  --tox-color-checker: #2a2a30;
+  --tox-shadow-sm: 0 0 0 1px rgba(0, 0, 0, 0.4);
+  --tox-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
+  --tox-shadow-menu: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --tox-shadow-dialog: 0 20px 50px rgba(0, 0, 0, 0.55);
+  --tox-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.5);
+  --tox-shadow-lg: 0 20px 40px rgba(0, 0, 0, 0.55);
+}
+
+/* —— 有限组件覆盖：lap 的层级背景 / 浮层 / 状态态 / 系统字体（只引用 token） —— */
+html, body {
+  font-family: var(--tox-font-family);
+  background: var(--tox-color-surface);
+  color: var(--tox-color-fg);
+}
+.titlebar { background: var(--tox-color-titlebar); border-bottom-color: var(--tox-color-divider); }
+.activity-bar { background: var(--tox-color-sidebar); border-right-color: var(--tox-color-divider); }
+.explorer, .right-panel { background: var(--tox-color-sidebar); border-color: var(--tox-color-divider); }
+.editor-area, .tab-header { background: var(--tox-color-surface); }
+.editor-tabs, .bottom-panel { background: var(--tox-color-bg); }
+.status-bar { background: var(--tox-color-statusbar); color: var(--tox-color-on-accent); }
+.status-crumbs { color: var(--tox-color-on-accent-muted); }
+
+input, select, textarea {
+  background: var(--tox-color-surface);
+  color: var(--tox-color-fg);
+  border-color: var(--tox-color-line-strong);
+  border-radius: var(--tox-radius-field);
+}
+button {
+  border-radius: var(--tox-radius-button);
+  background: var(--tox-color-accent);
+  color: var(--tox-color-on-accent);
+  border-color: var(--tox-color-accent);
+}
+/* b-1503 F2：降为 0,1,1（低于宿主 .menu-trigger:hover / .activity-btn:hover 等 0,2,0），
+ * 只给默认实心按钮换 hover 色，不再盖过宿主 icon/文本按钮 hover（否则浅色下对比度仅 1.66:1）。 */
+button:hover { background: var(--tox-color-accent-hover); border-color: var(--tox-color-accent-hover); }
+button.secondary { background: var(--tox-color-surface-raised); color: var(--tox-color-fg); border-color: var(--tox-color-line-strong); }
+button.secondary:hover:not(:disabled) { background: var(--tox-color-hover); color: var(--tox-color-fg); }
+button.link-btn { background: transparent; border-color: transparent; color: var(--tox-color-link); }
+.brand, .welcome-title, .activity-btn.active, .layout-btn[aria-pressed="true"] { color: var(--tox-color-accent-strong); }
+
+.menu-trigger:hover, .menu-trigger[aria-expanded="true"],
+.menu-list button:hover, .context-menu button:hover:not(:disabled),
+.tree-row:hover, .tab-header-btn:hover:not(:disabled),
+.activity-btn:hover, .layout-btn:hover, .right-run-btn:hover,
+.text-selection-btn:hover, .palette-open-btn:hover { background: var(--tox-color-hover); }
+.tree-row.selected, .tree-row.drag-armed { background: var(--tox-color-selected); }
+.tree-row.current { background: var(--tox-color-hover); color: var(--tox-color-muted); }
+.layout-btn[aria-pressed="true"] { color: var(--tox-color-accent); background: var(--tox-color-accent-soft); }
+
+.menu-list, .context-menu, .command-palette-box,
+.text-selection-toolbar, .text-selection-menu {
+  background: var(--tox-color-surface-overlay);
+  border-color: var(--tox-color-line-soft);
+  border-radius: var(--tox-radius-card);
+  box-shadow: var(--tox-shadow-menu);
+}
+.command-palette-box { box-shadow: var(--tox-shadow-popover); }
+.dialog {
+  background: var(--tox-color-surface);
+  color: var(--tox-color-fg);
+  border-color: var(--tox-color-line-soft);
+  border-radius: var(--tox-radius-dialog);
+  box-shadow: var(--tox-shadow-dialog);
+}
+.card, .board-svg, .record-grid, .about-card, .result, .design-reagent, .solution-import-item,
+.right-asset-item, .right-run-item, .feedback-shot, .records-photo {
+  background: var(--tox-color-surface-raised);
+  border-color: var(--tox-color-line-soft);
+  border-radius: var(--tox-radius-card);
+}
+.settings-tab.active, .settings-plugin-tab.active {
+  background: var(--tox-color-accent-soft);
+  border-color: transparent;
+  color: var(--tox-color-accent-strong);
+}
+.settings-tab:hover, .settings-plugin-tab:hover { background: var(--tox-color-hover); }
+.record-grid-cell.selected { background: var(--tox-color-selected); }
+.record-grid-cell.active { background: var(--tox-color-surface); box-shadow: inset 0 0 0 2px var(--tox-color-focus); }
+.record-grid-gutter, .record-grid-col, .record-grid-sub, .record-grid-rowhead { background: var(--tox-color-panel); }
+
+.notice, .stale-banner, .banner.warning, .run-plan-banner, .qpcr-notice, .tour-missing {
+  background: var(--tox-color-warning-bg);
+  border-color: var(--tox-color-warning-line);
+  color: var(--tox-color-warning-fg);
+}
+.notice p { color: inherit; }
+.error-summary, .edit-status.is-error {
+  background: var(--tox-color-danger-soft);
+  color: var(--tox-color-danger);
+  border-color: var(--tox-color-danger);
+}
+input[readonly], input[aria-readonly="true"] {
+  background: var(--tox-color-bg);
+  color: var(--tox-color-muted);
+  border-color: var(--tox-color-line);
+}
+.analysis-table-tab.active, .analysis-param-tab.active {
+  background: var(--tox-color-accent-soft);
+  color: var(--tox-color-accent-strong);
+}
+.analysis-table-tab:hover:not(.active), .analysis-param-tab:hover:not(.active) { background: var(--tox-color-hover); }
+.analysis-data-table th, .analysis-summary-table th { background: var(--tox-color-panel); color: var(--tox-color-muted); }
+.analysis-impact-summary { background: var(--tox-color-warning-soft); border-color: var(--tox-color-warning-line-soft); color: var(--tox-color-fg); }
+.analysis-approx-tag { background: var(--tox-color-warning-soft); border-color: var(--tox-color-warning-line-soft); color: var(--tox-color-warning-fg); }
+.tour-card { background: var(--tox-color-surface-raised); border-color: var(--tox-color-line-soft); color: var(--tox-color-fg); }
+.tour-catalog-item { background: var(--tox-color-surface-raised); border-color: var(--tox-color-line-soft); }
+.tour-catalog-item:hover { border-color: var(--tox-color-accent); background: var(--tox-color-accent-soft); }

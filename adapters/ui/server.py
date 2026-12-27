@@ -90,9 +90,11 @@ from adapters.storage.task_status import TaskTracker
 from adapters.ui import event_stream
 from adapters.ui import plugin_http
 from adapters.ui import plugin_view_state
+from adapters.ui import theme_store
 from adapters.plugins import manager as plugin_manager
 from adapters.export.record_xlsx import XLSX_MEDIA_TYPE, build_record_workbook
 from core.plugins.manifest import PLUGIN_ID_RE
+from core.themes.manifest import is_valid_theme_entry
 from core.design import events as design_events
 from core.design.services import (
     COMPOUND_LIBRARY,
@@ -454,6 +456,11 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_ANALYSIS_FAILED": "检查分析输入或外部工具输出",
     "E_ANALYSIS_STORAGE": "检查项目目录写入权限",
     "E_ANALYSIS_INTEGRITY": "检查产物是否被改动，然后重新运行分析",
+    # b-1493：主题选择 / 外观选择（ui-state.json 的 theme / appearance 两键）。
+    "E_THEME_NOT_FOUND": "检查主题名称，换一个已安装主题",
+    "E_THEME_INVALID": "检查主题包清单与样式",
+    "E_THEME_EXISTS": "换一个主题 id，或先卸载同名主题",
+    "E_THEME_DENIED": "检查主题来源：内置主题不可卸载",
     "E_NO_DATA": "检查板上是否已给孔分组，或换一个测量块",
     "E_CONFLICT": "换一个分析 id",
     # b-647：使用体验反馈（帮助 → 使用体验反馈…）
@@ -531,8 +538,62 @@ _PLUGIN_STATIC_TYPES = {
     ".woff2": "font/woff2",
 }
 
+def _inject_theme_into_index(body: bytes) -> bytes:
+    """b-1493：把当前主题 / 外观与主题样式表无闪注入宿主 index.html。
+
+    - ``<html lang="zh-CN">`` → 追加 ``data-theme`` / ``data-appearance``（首屏即生效，
+      不依赖 JS 异步读取 ui-state）；
+    - 紧跟 ``/style.css`` 注入 ``<link rel="stylesheet" href="/themes/<id>/<entry>"
+      data-theme-link="<id>" />``，``<entry>`` 取自 manifest.entry；
+      entry 合法性由 core.themes.manifest.is_valid_theme_entry 判定（与 manifest 校验 /
+      静态路由同一 ASCII 安全真源），无效 entry 的主题在校验阶段已判无效并回退 classic，
+      这里不再静默回落写死的 theme.css。
+    - 解析失败时回退 classic / system，绝不把宿主页打挂。
+    """
+    try:
+        state = theme_store.theme_state()
+        theme_id = state["theme"] or theme_store.FALLBACK_THEME
+        appearance = state["appearance"] or theme_store.DEFAULT_APPEARANCE
+        entry = str(state.get("entry") or "")
+    except Exception:  # noqa: BLE001 - 首屏注入失败回落内置默认
+        theme_id = theme_store.FALLBACK_THEME
+        appearance = theme_store.DEFAULT_APPEARANCE
+        entry = ""
+    safe_theme = theme_id if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", theme_id) else theme_store.FALLBACK_THEME
+    safe_appearance = appearance if appearance in theme_store.APPEARANCES else theme_store.DEFAULT_APPEARANCE
+    if safe_theme != theme_id or not is_valid_theme_entry(entry):
+        # 无效 entry / theme id 不做主题级静默回落：整个主题回退 fallback 的合法 entry。
+        safe_theme = theme_store.FALLBACK_THEME
+        entry = theme_store.fallback_entry()
+    html = body.decode("utf-8", errors="replace")
+    html = re.sub(
+        r"<html(\s[^>]*)?>",
+        lambda m: (
+            f"<html{m.group(1) or ''}"
+            f'{" " if m.group(1) else ""}data-theme="{safe_theme}"'
+            f' data-appearance="{safe_appearance}">'
+        ),
+        html,
+        count=1,
+    )
+    link = (
+        f'\n  <link rel="stylesheet" href="{theme_store.theme_entry_url(safe_theme, entry)}" '
+        f'data-theme-link="{safe_theme}" />'
+        if entry
+        else ""
+    )
+    html = html.replace(
+        '<link rel="stylesheet" href="/style.css" />',
+        '<link rel="stylesheet" href="/style.css" />' + link,
+        1,
+    )
+    return html.encode("utf-8")
+
+
 #: 插件前端资源的 URL 前缀：``/plugins/<plugin_id>/<包内相对路径>``。
 PLUGIN_URL_PREFIX = "/plugins/"
+#: 主题静态资源的 URL 前缀：``/themes/<theme_id>/<包内相对路径>``（b-1493）。
+THEME_URL_PREFIX = theme_store.THEME_URL_PREFIX
 #: ``index.html`` 里的版本戳占位符；服务端出页时替换成版本号 + 安装时间（见 ``_build_stamp`` 的 ``display``）。
 #: 用占位符而非写死：即使前端脚本加载失败，用户也能从静态页看到服务端版本，判断是不是旧版。
 BUILD_TOKEN = "__TOXLIB_BUILD__"
@@ -708,7 +769,10 @@ UI_STATE_DEFAULTS: dict[str, Any] = {
     "explorer_collapsed": False,
     "right_panel_open": False,
     "right_panel_width": 320,
-    "right_panel_tab": "assets",
+    # b-1512：右栏只保留「本页信息 + Agent」两个页签，默认本页信息
+    "right_panel_tab": "terms",
+    # b-1512：设置页左栏宽度（与 web/shell.js 的 DEFAULT_UI_STATE 同名成对）
+    "settings_nav_width": 168,
     # b-490：命令面板的最近使用（最多 8 个条目 id，面板自己裁剪）
     "recent_palette": [],
     # b-967：新手教程是否看过（每机器一次；与 web/shell.js 的 DEFAULT_UI_STATE 同名成对）
@@ -718,6 +782,10 @@ UI_STATE_DEFAULTS: dict[str, Any] = {
     "tutorial_seen_versions": [],
     # b-1023 P4：关于页 Star 横幅是否被关闭（每机器一次，存 ui-state.json）。
     "about_star_dismissed": False,
+    # b-1493：风格包与外观（与 web/shell.js 的 DEFAULT_UI_STATE 同名成对；
+    # 缺包 / 无效包由 theme_store 回退内置 classic）。
+    "theme": theme_store.DEFAULT_THEME,
+    "appearance": theme_store.DEFAULT_APPEARANCE,
 }
 
 #: 服务端持有的当前项目（13 §3：打开后由服务端记住，``GET /api/project`` 不带 path 时用它）。
@@ -785,6 +853,8 @@ def _translate(exc: BaseException) -> ApiError:
         )
     if isinstance(exc, plugin_view_state.PluginViewStateError):
         return ApiError(exc.code, exc.message, details=exc.details)
+    if isinstance(exc, theme_store.ThemeError):
+        return ApiError(exc.code, str(exc))
     if isinstance(exc, RunPublishError):
         return ApiError(exc.code, exc.message, hint=exc.hint, details=exc.details)
     if isinstance(exc, ProjectLocked):
@@ -10363,6 +10433,22 @@ def _post_plugin_install(data: bytes) -> tuple[Any, list]:
             pass
 
 
+def themes_use(payload: dict) -> tuple[Any, list]:
+    """``POST /api/themes/use``：校验主题 / 外观后写 ui-state（b-1493）。"""
+    return theme_store.apply_selection(payload), []
+
+
+def themes_uninstall(payload: dict) -> tuple[Any, list]:
+    """``POST /api/themes/uninstall``：卸载用户主题（内置拒绝）。"""
+    theme_id = payload.get("theme") or payload.get("id") or "" if isinstance(payload, dict) else ""
+    return theme_store.uninstall_theme(str(theme_id)), []
+
+
+def _post_theme_install(data: bytes) -> tuple[Any, list]:
+    """``POST /api/themes/install``：上传 zip 安装主题（复用 theme_store 的校验口径）。"""
+    return theme_store.install_zip_bytes(data), []
+
+
 def _post_plugin_action(payload: dict) -> tuple[Any, list]:
     """通用插件操作入口：``{action, payload}`` → 插件后端注册的处理器。
 
@@ -10499,6 +10585,8 @@ def _resolve_view_state_plugin_id(path: str) -> str:
     return plugin_id
 #: 上传安装走**原始字节**（不是 JSON 信封）。
 _PLUGIN_INSTALL_PATH = "/api/plugins/install"
+#: b-1493：主题 zip 上传安装（与插件安装同样的 application/zip 原始通路）。
+_THEME_INSTALL_PATH = "/api/themes/install"
 _PLUGIN_RESTART_PATH = "/api/plugins/restart"
 
 #: 写端点只接受来自本机回环页面的请求（P6d）：浏览器跨站「简单请求」可以把
@@ -10837,6 +10925,8 @@ _GET_ROUTES = {
     "/api/health": lambda q: _get_health(),
     "/api/ui-version": lambda q: _get_ui_version(),
     "/api/plugins": lambda q: _get_plugins(),
+    # b-1493：风格包列表 / 当前生效主题 / 外观 / 回退原因。
+    "/api/themes": lambda q: (theme_store.theme_api(), []),
     "/api/registrations": lambda q: _get_registrations(),
     "/api/services": lambda q: _get_services(),
     "/api/labels": lambda q: labels(),
@@ -11633,6 +11723,9 @@ _POST_ROUTES = {
     "/api/settings/reset-ui-state": lambda payload: settings_reset_ui_state(),
     "/api/settings/open-state": lambda payload: settings_open_state(),
     "/api/plugins/restart": lambda payload: _post_restart(),
+    # b-1493：主题切换 / 卸载（安装 zip 走 do_POST 的 application/zip 原始通路）。
+    "/api/themes/use": themes_use,
+    "/api/themes/uninstall": themes_uninstall,
     "/api/plugin-action": _post_plugin_action,
     "/api/registrations/choice": _post_registration_choice,
     "/api/external/run": external_run,
@@ -11865,6 +11958,24 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._execute(lambda: _post_plugin_install(raw))
             return
+        if parsed.path == _THEME_INSTALL_PATH:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/zip":
+                self._drain_request_body()
+                self.close_connection = True
+                self._send_json(
+                    _failure(ApiError("E_USAGE", "主题包必须是 application/zip")),
+                    status=415,
+                )
+                return
+            try:
+                raw = self._read_raw_body(MAX_UPLOAD_BYTES)
+            except ApiError as err:
+                self.close_connection = True
+                self._send_json(_failure(err), status=400)
+                return
+            self._execute(lambda: _post_theme_install(raw))
+            return
         if parsed.path == _IMPORT_SCAN_PATH:
             # b-981：导入包上传与插件安装同一套 raw 通路（只收 application/zip）。
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -11986,6 +12097,10 @@ class _Handler(BaseHTTPRequestHandler):
             name = unquote(path.lstrip("/"))
         if name.startswith(PLUGIN_URL_PREFIX.lstrip("/")):
             target = _resolve_plugin_static(name[len(PLUGIN_URL_PREFIX.lstrip("/")) :])
+        elif name.startswith(THEME_URL_PREFIX.lstrip("/")):
+            target = theme_store.resolve_theme_static(
+                name[len(THEME_URL_PREFIX.lstrip("/")) :]
+            )
         else:
             target = _resolve_static(name)
         if target is None:
@@ -12007,9 +12122,14 @@ class _Handler(BaseHTTPRequestHandler):
             body = body.replace(
                 BUILD_TOKEN.encode("utf-8"), _build_stamp()["display"].encode("utf-8")
             )
+            # b-1493：首屏无闪注入——在 <html> 上写 data-theme / data-appearance，
+            # 并在 /style.css 之后紧跟当前主题的 <link data-theme-link>；缺包 / 无效包
+            # 由 theme_store 回退内置 classic。只注入属性，不新增静态 DOM id。
+            body = _inject_theme_into_index(body)
         content_type = (
             _STATIC_TYPES.get(target.suffix)
             or _PLUGIN_STATIC_TYPES.get(target.suffix.lower())
+            or theme_store.THEME_STATIC_TYPES.get(target.suffix.lower())
             or "application/octet-stream"
         )
         self._send_bytes(body, content_type)
@@ -12159,6 +12279,11 @@ def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     # b-976：首启把随包示例项目复制到可写目录并注册（失败不阻断起服务）。
     try:
         ensure_sample_project()
+    except Exception:
+        pass
+    # b-1522：首启把随包预置主题 zip（themes/<id>.zip）seed 到用户主题目录（幂等、失败不阻断起服务）。
+    try:
+        theme_store.ensure_presets_seeded()
     except Exception:
         pass
     server = _UIHTTPServer((host, int(port)), _Handler)

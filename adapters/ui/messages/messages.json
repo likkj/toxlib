@@ -770,5 +770,12 @@
   "about.open_source_refs.item.lme4": "混合模型 lmer(REML) 的运行时依赖与公式参考；GPL-2|3，仅运行时依赖 / 公式参考，不复制代码。",
   "about.open_source_refs.item.lmertest": "Satterthwaite 自由度 anova 的运行时依赖与公式参考；GPL-2，仅运行时依赖 / 公式参考，不复制代码。",
   "about.open_source_refs.item.pbkrtest": "Kenward-Roger 自由度 KRmodcomp 的运行时依赖与公式参考；GPL-2，仅运行时依赖 / 公式参考，不复制代码。",
-  "about.open_source_refs.item.emmeans": "post hoc 对比 contrast 的运行时依赖与公式参考；GPL-2|3，仅运行时依赖 / 公式参考，不复制代码。"
+  "about.open_source_refs.item.emmeans": "post hoc 对比 contrast 的运行时依赖与公式参考；GPL-2|3，仅运行时依赖 / 公式参考，不复制代码。",
+  "shell.theme.switched": "主题已切换",
+  "shell.theme.switch_failed": "主题切换失败，已保留当前主题",
+  "shell.theme.installed": "已导入主题：{name}",
+  "shell.theme.uninstalled": "已删除主题：{name}",
+  "shell.theme.install_failed": "主题导入失败，已保留当前主题",
+  "shell.theme.uninstall_failed": "主题删除失败，已保留当前主题",
+  "shell.theme.uninstall_confirm": "确定删除主题「{name}」？删除后可从安装目录重新导入恢复"
 }

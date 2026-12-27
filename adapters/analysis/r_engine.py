@@ -58,11 +58,12 @@ DEFAULT_MODEL = "LL.4"
 DEFAULT_TIMEOUT = 120.0
 
 #: 目标 R 包（b-1140）：安装器 / updater / 探针共用的唯一清单。
-#: drc = 剂量效应；lme4/pbkrtest/lmerTest/emmeans = 混合模型（REML / KR / Satterthwaite / post hoc）。
-#: 只记录 CRAN 上实际装到的版本，不 pin 版本。
-R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans")
-#: 逐包探测的完整清单（多出 emmeans 的依赖 estimability，便于诊断）。
-R_PROBE_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans", "estimability")
+#: drc = 剂量效应；lme4/pbkrtest/lmerTest/emmeans/estimability = 混合模型
+#: （REML / KR / Satterthwaite / post hoc）。b-1464（C1）：estimability 纳入目标清单，
+#: 与 Windows 安装器 R_TARGET_PACKAGES 同口径。只记录 CRAN 上实际装到的版本，不 pin 版本。
+R_TARGET_PACKAGES = ("drc", "lme4", "pbkrtest", "lmerTest", "emmeans", "estimability")
+#: 逐包探测的完整清单（b-1464 起与目标清单同口径）。
+R_PROBE_PACKAGES = R_TARGET_PACKAGES
 
 
 def _r_home_candidates() -> list[Path]:

@@ -410,6 +410,7 @@ async function renderContext() {
     seed.project_name || seed.project || '',
     seed.exp_name || seed.exp || '',
     seed.view || '',
+    seed.error && seed.error.code ? `错误：${seed.error.code}` : '',
   ].filter(Boolean);
   host.textContent = bits.join(' · ');
 }
@@ -431,6 +432,8 @@ async function save() {
     software_version: await resolveVersion(),
     submitted_at: new Date().toISOString(),
   };
+  /* b-1516：从底部「报告问题」打开的反馈带上 error 上下文（服务端 context 不限键）。 */
+  if (seed.error && typeof seed.error === 'object') context.error = seed.error;
   try {
     const body = await api(
       '/api/feedback/submit',
@@ -858,18 +861,26 @@ function resetFeedbackState() {
   if (revealBtn) revealBtn.disabled = true;
 }
 
-export async function openFeedbackDialog(context) {
+export async function openFeedbackDialog(context, options) {
   seed = context || {};
+  const opts = options && typeof options === 'object' ? options : {};
   try {
     buildBody();
     resetFeedbackState();
+    /* b-1516：从底部「报告问题」打开时预填描述；dirty=true 让 restoreDraft 不覆盖预填。 */
+    const prefill = typeof opts.prefill === 'string' ? opts.prefill : '';
+    if (prefill) {
+      const area = $('feedback-text');
+      if (area) area.value = prefill;
+      dirty = true;
+    }
     renderContext();
     loadHistory();
     const dialog = $('feedback-dialog');
     if (dialog && !dialog.open) dialog.showModal();
     /* 先显示再读 TTL 并恢复草稿：设置读取失败也不阻塞对话框（b-794）。 */
     await loadDraftTtl();
-    restoreDraft();
+    if (!prefill) restoreDraft();
   } catch (err) {
     /* b-795：本函数是 async，调用方（runAction）不 await——错误必须在这里转成
        界面提示，否则会变成静默的未处理 rejection。 */

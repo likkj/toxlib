@@ -407,3 +407,131 @@
   font-size: 11px;
   overflow-wrap: anywhere;
 }
+
+/* b-1512：状态栏最右下角通知中心（仿 Windows 通知中心）：铃铛 + 固定弹层 + 按实验分组。 */
+.notify-hub-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.notify-hub-bell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.notify-hub-bell:hover {
+  background: var(--line);
+}
+
+.notify-hub-bell:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.notify-hub-bell-icon {
+  display: block;
+}
+
+.notify-hub-popover {
+  position: fixed;
+  right: 10px;
+  bottom: 30px;
+  width: 320px;
+  max-width: calc(100vw - 20px);
+  max-height: 60vh;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  z-index: 60;
+}
+
+.notify-hub-popover[hidden] {
+  display: none;
+}
+
+.notify-hub-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.notify-hub-popover-head .notify-hub-title {
+  margin: 0;
+  font-size: 13px;
+}
+
+.notify-hub-popover-actions {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.notify-hub-list {
+  max-height: 50vh;
+  overflow-y: auto;
+  margin-top: 4px;
+}
+
+.notify-hub-group {
+  border-top: 1px solid var(--line);
+  padding: 6px 0;
+}
+
+.notify-hub-group:first-child {
+  border-top: 0;
+}
+
+.notify-hub-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.notify-hub-group-title {
+  color: var(--fg);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.notify-hub-group-count {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.notify-hub-msg-card {
+  border-top: 1px solid var(--line);
+  padding: 4px 0;
+}
+
+.notify-hub-msg-card:first-of-type {
+  border-top: 0;
+}
+
+.notify-hub-more {
+  margin-top: 4px;
+  width: 100%;
+}
+
+.notify-hub-more:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}

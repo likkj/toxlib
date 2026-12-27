@@ -2044,7 +2044,10 @@ export function renderMarkdown(doc, container, text) {
         index += 1;
       }
       table.appendChild(tbody);
-      container.appendChild(table);
+      /* b-1501：窄栏（右栏 320px）不挤压列宽——表格外包横向滚动容器，列保持可读。 */
+      const scrollWrap = makeEl(doc, 'div', 'agent-panel-md-table-scroll');
+      scrollWrap.appendChild(table);
+      container.appendChild(scrollWrap);
       continue;
     }
     const listMatch = line.match(listPattern);

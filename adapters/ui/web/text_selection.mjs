@@ -9,6 +9,8 @@
  * 本模块不 import shell / app，避免循环依赖；动作回调由 shell.js 注入。
  */
 
+import { subscribeUiEvents } from './ui_host.mjs';
+
 export const TEXT_SELECTION_MAX_CHARS = 512;
 export const TEXT_SELECTION_DEBOUNCE_MS = 180;
 
@@ -267,6 +269,20 @@ export function installTextSelectionActions(options = {}) {
   let cachedText = '';
   let debounceTimer = null;
   let mouseUpTimer = null;
+  let pointerDown = false;
+
+  /* b-1508：新一次按下会作废上一手势遗留的同步定时器；拖选过程中不做同步，
+   * 避免把拖到一半的选区（如「母液配制」）当成最终选区缓存并提前弹出工具条。 */
+  function cancelPendingSync() {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (mouseUpTimer !== null) {
+      clearTimeout(mouseUpTimer);
+      mouseUpTimer = null;
+    }
+  }
 
   function hideToolbar() {
     if (!toolbar.hidden) toolbar.hidden = true;
@@ -335,6 +351,7 @@ export function installTextSelectionActions(options = {}) {
   }
 
   function syncFromSelection() {
+    if (pointerDown) return;
     const info = readTextSelection();
     if (!info) {
       hideAll();
@@ -369,7 +386,8 @@ export function installTextSelectionActions(options = {}) {
   }
 
   function executeAction(action) {
-    const text = normalizeSelectedText(cachedText || (readTextSelection() || {}).text || '');
+    const live = readTextSelection();
+    const text = normalizeSelectedText((live && live.text) || cachedText || '');
     if (!text) {
       hideAll();
       return;
@@ -424,22 +442,41 @@ export function installTextSelectionActions(options = {}) {
     }, TEXT_SELECTION_DEBOUNCE_MS);
   });
 
-  doc.addEventListener('mouseup', (event) => {
+  const finishPointerInteraction = (event) => {
     const target = event && event.target;
     if (target && (toolbar.contains(target) || menu.contains(target))) return;
+    pointerDown = false;
     if (mouseUpTimer !== null) clearTimeout(mouseUpTimer);
     mouseUpTimer = setTimeout(() => {
       mouseUpTimer = null;
       syncFromSelection();
     }, 0);
+  };
+  doc.addEventListener('mouseup', finishPointerInteraction, true);
+  doc.addEventListener('pointerup', finishPointerInteraction, true);
+  window.addEventListener('blur', () => {
+    pointerDown = false;
+    cancelPendingSync();
+  });
+
+  doc.addEventListener('pointercancel', () => {
+    pointerDown = false;
+    cancelPendingSync();
+    hideAll();
   }, true);
 
-  doc.addEventListener('pointerdown', (event) => {
+  function beginPointerInteraction(event) {
     const target = event && event.target;
     if (target && (toolbar.contains(target) || menu.contains(target))) return;
+    pointerDown = true;
+    cancelPendingSync();
+    cachedText = '';
     hideMenu();
     hideToolbar();
-  }, true);
+  }
+
+  doc.addEventListener('pointerdown', beginPointerInteraction, true);
+  doc.addEventListener('mousedown', beginPointerInteraction, true);
 
   doc.addEventListener('contextmenu', (event) => {
     const target = event && event.target;
@@ -461,12 +498,23 @@ export function installTextSelectionActions(options = {}) {
   }, true);
 
   doc.addEventListener('keydown', (event) => {
-    if (event && event.key === 'Escape') hideAll();
+    if (event && event.key === 'Escape') {
+      cancelPendingSync();
+      hideAll();
+    }
   }, true);
 
   const hideOnViewportChange = () => hideAll();
   window.addEventListener('scroll', hideOnViewportChange, true);
   window.addEventListener('resize', hideOnViewportChange);
+  /* b-1508：切视图后旧视图选区会被隐藏（selection.toString() 变空且不一定触发
+   * selectionchange），悬浮工具条会滞留在新视图上挡住拖选；随宿主 view.changed 立即收起。 */
+  subscribeUiEvents((event) => {
+    if (!event || event.kind !== 'view.changed') return;
+    pointerDown = false;
+    cancelPendingSync();
+    hideAll();
+  });
 
   installState.installed = true;
   installState.api = {

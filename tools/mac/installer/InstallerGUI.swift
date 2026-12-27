@@ -341,6 +341,14 @@ final class InstallerWizardModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(log, forType: .string)
     }
+
+    /// b-1485 M4：打开持久日志所在目录（与 CLI 的 installerLogPath 同口径）。
+    func openLogDir() {
+        let logPath = installerLogPath(installDir: installDir, dataDir: dataDir)
+        let dir = (logPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+    }
 }
 
 // MARK: - 小控件
@@ -624,6 +632,7 @@ struct InstallerWizardView: View {
             }
             Button("复制日志") { model.copyLog() }
                 .disabled(model.log.isEmpty)
+            Button("打开日志目录") { model.openLogDir() }
         }
     }
 
