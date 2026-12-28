@@ -177,6 +177,38 @@ def assign_record(root: Path | str, record_id: str, group_id: Optional[str]) -> 
     return write_record_groups(root, data)
 
 
+def reorder_groups(
+    root: Path | str, experiment: str, ids: Any
+) -> dict[str, Any]:
+    """重排同一实验的归类文件夹顺序（b-1543）。
+
+    ``ids`` 必须是该实验现有全部归类的一个排列（不重不漏）；按给定顺序
+    重写为连续 ``order`` 0..n-1，其他实验的归类保持原样。非法输入抛
+    ``ValueError``（服务端翻为 ``E_USAGE``）。
+    """
+    exp = _clean_text(experiment)
+    if not exp:
+        raise ValueError("重排归类需要指定所属实验")
+    if not isinstance(ids, (list, tuple)):
+        raise ValueError("ids 必须是归类 id 数组")
+    ordered = [_clean_text(item) for item in ids]
+    if any(not item for item in ordered):
+        raise ValueError("ids 不能含空值")
+    if len(set(ordered)) != len(ordered):
+        raise ValueError("ids 不能重复")
+    data = read_record_groups(root)
+    same_exp = [g for g in data["groups"] if g["experiment"] == exp]
+    existing = {g["id"] for g in same_exp}
+    if set(ordered) != existing:
+        raise ValueError(
+            f"ids 必须恰好是该实验全部 {len(existing)} 个归类的一个排列"
+        )
+    order_by_id = {gid: index for index, gid in enumerate(ordered)}
+    for group in same_exp:
+        group["order"] = order_by_id[group["id"]]
+    return write_record_groups(root, data)
+
+
 def inherit_record_group(root: Path | str, old_id: str, new_id: str) -> bool:
     """修订产生新 id 后，把旧 id 的归类继承给新 id（旧 id 不再占归类）。"""
     old = _clean_text(old_id)
@@ -220,6 +252,7 @@ __all__ = [
     "rename_group",
     "delete_group",
     "assign_record",
+    "reorder_groups",
     "inherit_record_group",
     "forget_record",
 ]

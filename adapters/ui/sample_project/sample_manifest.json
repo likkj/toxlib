@@ -24,7 +24,9 @@
         "SAMPLE-REC-ACUTE-03-96H"
       ],
       "analyses": [
-        "SAMPLE-AN-ACUTE-01"
+        "SAMPLE-AN-ACUTE-01-24H",
+        "SAMPLE-AN-ACUTE-02-48H",
+        "SAMPLE-AN-ACUTE-03-96H"
       ],
       "compounds": [
         "cmp-6781",
@@ -46,7 +48,9 @@
       "plates": [
         "SAMPLE-PLATE-ANTIOX",
         "SAMPLE-PLATE-ANTIOX-MDA",
-        "SAMPLE-PLATE-ANTIOX-SOD"
+        "SAMPLE-PLATE-ANTIOX-SOD",
+        "SAMPLE-PLATE-ANTIOX-CAT",
+        "SAMPLE-PLATE-ANTIOX-GPx"
       ],
       "records": [
         "SAMPLE-REC-ANTIOX-01"

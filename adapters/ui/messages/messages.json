@@ -31,6 +31,14 @@
   "shell.app.labels_exported": "标签映射已导出",
   "shell.app.reveal_line": "已在文件管理器打开：{path}",
   "shell.app.no_attachable_plate": "没有可挂接的板；先新建一块板",
+  "shell.app.no_attachable_experiment": "没有可挂接的实验（先新建 qPCR 或抗氧化能力实验）",
+  "shell.app.plate_open_need_exp": "先新建实验，再打开未挂接板",
+  "shell.board.attach_purpose_unsupported": "当前实验目的不支持板挂接（仅 qPCR / 抗氧化能力）",
+  "shell.board.attach_hint_attach": "把所选板挂接到当前实验",
+  "shell.board.attach_hint_detach": "把所选板从当前实验移出（保留板）",
+  "shell.project.import_attach_failed": "板 {plate} 挂接到实验 {exp} 失败：{message}",
+  "shell.project.import_attach_failed_summary": "项目包已导入，但 {failed} 块板挂接失败（目标实验 {exp}）",
+  "shell.project.import_attached": "项目包已导入，并挂接 {count} 块板到实验 {exp}",
   "shell.app.rename_empty": "新名称不能为空",
   "shell.app.cancel_copy": "已取消复制",
   "shell.app.cancel_apply": "已取消套用，复制快照保留",
@@ -777,5 +785,6 @@
   "shell.theme.uninstalled": "已删除主题：{name}",
   "shell.theme.install_failed": "主题导入失败，已保留当前主题",
   "shell.theme.uninstall_failed": "主题删除失败，已保留当前主题",
-  "shell.theme.uninstall_confirm": "确定删除主题「{name}」？删除后可从安装目录重新导入恢复"
+  "shell.theme.uninstall_confirm": "确定删除主题「{name}」？删除后可从安装目录重新导入恢复",
+  "shell.font_scale.save_failed": "字号保存失败，已保留原字号"
 }

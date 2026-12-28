@@ -84,6 +84,10 @@ REAGENTS_DIR = "library/reagents"
 COMPOUNDS_DIR = "library/compounds"
 #: b-1535：记录归类文件夹 sidecar（项目根）；随实验成员进包。
 RECORD_GROUPS_FILE = "record_groups.json"
+#: b-1543：素材库归类 sidecar 与素材库文件目录；随项目包收口。
+ASSET_FOLDERS_FILE = "asset_folders.json"
+ASSET_LIBRARY_DIR = "assets/library"
+ASSET_LIBRARY_PREFIX = "assets/library/"
 
 
 class PackageError(StorageError):
@@ -228,6 +232,16 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
             if rel not in used_assets:
                 used_assets[rel] = str(record["record_id"])
 
+    # b-1543：素材库目录 assets/library/** 全部随包（不只收被记录引用的附件）。
+    library_asset_rels: list[str] = []
+    library_dir = root_path / ASSET_LIBRARY_DIR
+    if library_dir.is_dir():
+        for path in sorted(library_dir.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(root_path).as_posix()
+                if rel not in library_asset_rels:
+                    library_asset_rels.append(rel)
+
     # 先放实验与板。
     experiments: list[dict[str, Any]] = []
     for entry_index in project.study.experiments:
@@ -245,6 +259,9 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
         # b-1535：记录归类 sidecar 随实验成员进包（导出可还原，导入侧合并）。
         if (root_path / RECORD_GROUPS_FILE).is_file():
             exp_files.append(RECORD_GROUPS_FILE)
+        # b-1543：素材库归类 sidecar 随实验成员进包。
+        if (root_path / ASSET_FOLDERS_FILE).is_file():
+            exp_files.append(ASSET_FOLDERS_FILE)
         for rel in _library_file_rels(
             root_path,
             exp,
@@ -263,7 +280,8 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
                 member_key("plate", str(pid))
                 for pid in (exp.get("plate_ids") or [])
                 if str(pid) in plates_by_id
-            ],
+            ]
+            + [member_key("asset", rel) for rel in library_asset_rels],
             "files": exp_files,
         }
         members.append(member)
@@ -360,8 +378,12 @@ def collect_package(root: Path | str) -> tuple[dict[str, Any], dict[str, list[st
         members.append(member)
         files_by_key[member["key"]] = list(files)
 
-    # 附件（照片 / raw）：只收被记录引用、且项目里确实存在的文件。
-    for rel in sorted(used_assets):
+    # 附件（照片 / raw / 素材库文件）：被记录引用的附件 + assets/library/** 全部。
+    asset_rels = list(used_assets.keys())
+    for rel in library_asset_rels:
+        if rel not in asset_rels:
+            asset_rels.append(rel)
+    for rel in sorted(asset_rels):
         try:
             safe = safe_member_path(rel)
             path = resolve_inside(root_path, safe)
@@ -946,6 +968,94 @@ def _resolve_assets(
     return assets, conflicts, reused
 
 
+def _resolve_library_assets(
+    rels: Iterable[str],
+    unpacked: Path,
+    target_root: Path,
+    *,
+    on_conflict: str = "ask",
+    asset_actions: Optional[Mapping[str, str]] = None,
+) -> tuple[list[dict[str, Any]], list[CopyConflict], list[dict[str, Any]], dict[str, str]]:
+    """素材库文件（``assets/library/**``）导入：冲突口径与 :func:`_resolve_assets` 一致。"""
+    actions = {str(k): str(v) for k, v in (asset_actions or {}).items()}
+    assets: list[dict[str, Any]] = []
+    conflicts: list[CopyConflict] = []
+    reused: list[dict[str, Any]] = []
+    rewrites: dict[str, str] = {}
+    taken: set[str] = set()
+    for raw in rels:
+        try:
+            safe = safe_member_path(str(raw))
+        except PackageManifestError as exc:
+            conflicts.append(CopyConflict("asset", str(raw), str(exc), SEVERITY_BLOCKING))
+            continue
+        if not safe.startswith(ASSET_LIBRARY_PREFIX):
+            continue
+        source = _source_path(unpacked, safe, f"素材库文件 {safe}")
+        if not source.is_file():
+            conflicts.append(
+                CopyConflict("asset", safe, f"包内缺少素材库文件 {safe}")
+            )
+            continue
+        target = target_root / safe
+        if target.is_file():
+            if sha256_bytes(target.read_bytes()) == sha256_bytes(source.read_bytes()):
+                conflicts.append(
+                    CopyConflict("asset", safe, f"目标项目已有相同素材库文件 {safe}，复用")
+                )
+                taken.add(safe)
+                reused.append({"source": source, "target": target, "rel": safe})
+                continue
+            action = actions.get(safe) or ""
+            if not action:
+                action = on_conflict if on_conflict in ("skip", "rename") else "ask"
+            if action == "skip":
+                conflicts.append(
+                    CopyConflict("asset", safe, f"目标已有同名不同内容的素材库文件 {safe}，已跳过")
+                )
+                taken.add(safe)
+                continue
+            if action == "rename":
+                new_rel = _unique_asset_rel(safe, taken, target_root)
+                taken.add(new_rel)
+                rewrites[safe] = new_rel
+                assets.append(
+                    {"source": source, "target": target_root / new_rel, "rel": new_rel}
+                )
+                conflicts.append(
+                    CopyConflict(
+                        "asset", safe, f"目标已有同名不同内容的素材库文件 {safe}，改名为 {new_rel}"
+                    )
+                )
+                continue
+            conflicts.append(
+                CopyConflict(
+                    "asset",
+                    safe,
+                    f"目标项目已存在同名但内容不同的素材库文件 {safe}，不覆盖",
+                    SEVERITY_BLOCKING,
+                )
+            )
+            taken.add(safe)
+            continue
+        taken.add(safe)
+        assets.append({"source": source, "target": target, "rel": safe})
+    return assets, conflicts, reused, rewrites
+
+
+def _library_asset_rels(
+    members: Mapping[str, Mapping[str, Any]], closure: set[str]
+) -> list[str]:
+    rels: list[str] = []
+    for member in members.values():
+        if member.get("type") != "asset" or member.get("key") not in closure:
+            continue
+        rel = str(member.get("id") or "")
+        if rel.startswith(ASSET_LIBRARY_PREFIX) and rel not in rels:
+            rels.append(rel)
+    return rels
+
+
 def plan_import(
     manifest: Mapping[str, Any],
     unpacked: Path | str,
@@ -989,14 +1099,66 @@ def plan_import(
     conflicts: list[CopyConflict] = []
     experiments: list[dict[str, Any]] = []
     all_assets: list[dict[str, Any]] = []
+    handled_rels: set[str] = set()
     existing_reagents, existing_compounds = _existing_library(target)
     shared_reagent_ids: dict[str, str] = {}
     shared_compound_ids: dict[str, str] = {}
     exp_members = [
         item for item in members.values() if item["type"] == "experiment" and item["key"] in closure
     ]
+    plate_members = [
+        item for item in members.values() if item["type"] == "plate" and item["key"] in closure
+    ]
     if not exp_members:
-        raise PackageError("所选内容不包含任何实验；导入需要至少一条实验（板 / 记录 / 分析都挂在实验下）")
+        if not plate_members:
+            raise PackageError("所选内容不包含任何实验；导入需要至少一条实验（板 / 记录 / 分析都挂在实验下）")
+        # b-1549：纯板项目包（无实验成员、闭包含板成员）——逐板重分配 id 后落盘。
+        plate_plans: list[dict[str, Any]] = []
+        for member in plate_members:
+            source_id = str(member["id"])
+            if member["key"] in skip_set:
+                plate_plans.append(
+                    {
+                        "source_plate_id": source_id,
+                        "new_plate_id": None,
+                        "skipped": True,
+                        "title": member.get("title") or "",
+                    }
+                )
+                continue
+            safe = _safe_id("plate", source_id, f"板 {source_id}")
+            plate_path = _source_path(unpacked_path, f"{PLATES_DIR}/{safe}.json", f"板 {safe}")
+            if not plate_path.is_file():
+                raise PackageError(f"包内缺少板文件：{PLATES_DIR}/{safe}.json")
+            raw_plate = _read_json(plate_path)
+            if not isinstance(raw_plate, dict):
+                raise PackageError(f"板文件不是对象：{safe}")
+            Plate.from_dict(raw_plate)
+            if safe in taken["plates"]:
+                new_id = _unique_id(safe, taken["plates"])
+                conflicts.append(
+                    CopyConflict("plate", source_id, f"目标项目已有板 {safe}，导入为 {new_id}")
+                )
+            else:
+                taken["plates"].add(safe)
+                new_id = safe
+            plate_plans.append(
+                {
+                    "source_plate_id": source_id,
+                    "new_plate_id": new_id,
+                    "skipped": False,
+                    "title": member.get("title") or raw_plate.get("name") or new_id,
+                }
+            )
+        return {
+            "closure": sorted(closure),
+            "required_by": required_by(selected, manifest),
+            "experiments": [],
+            "plates": plate_plans,
+            "conflicts": [item.to_dict() for item in conflicts],
+            "blocking": [item.to_dict() for item in conflicts if item.blocking],
+            "assets": [],
+        }
 
     for member in exp_members:
         source_id = str(member["id"])
@@ -1072,7 +1234,7 @@ def plan_import(
         taken["plates"].update(plan.plate_ids.values())
         taken["records"].update(plan.record_ids.values())
         taken["analyses"].update(plan.analysis_ids.values())
-        assets, asset_conflicts, _reused = _resolve_assets(
+        assets, asset_conflicts, reused_assets = _resolve_assets(
             plan,
             unpacked_path,
             target,
@@ -1080,6 +1242,8 @@ def plan_import(
             asset_actions=asset_actions,
         )
         all_assets.extend(assets)
+        handled_rels.update(item["rel"] for item in assets)
+        handled_rels.update(item["rel"] for item in reused_assets)
         conflicts.extend(plan.conflicts)
         conflicts.extend(asset_conflicts)
         experiments.append(
@@ -1090,6 +1254,21 @@ def plan_import(
                 "summary": plan.summary(),
             }
         )
+
+    # b-1543：素材库文件随实验闭包导入（已被记录引用处理过的不重复）。
+    if any(not item["skipped"] for item in experiments):
+        library_rels = [
+            rel for rel in _library_asset_rels(members, closure) if rel not in handled_rels
+        ]
+        lib_assets, lib_conflicts, _lib_reused, _lib_rewrites = _resolve_library_assets(
+            library_rels,
+            unpacked_path,
+            target,
+            on_conflict=on_conflict,
+            asset_actions=asset_actions,
+        )
+        all_assets.extend(lib_assets)
+        conflicts.extend(lib_conflicts)
 
     return {
         "closure": sorted(closure),
@@ -1164,8 +1343,45 @@ def commit_import(
     # b-1535：收集旧→新 实验 / 记录映射，落盘成功后合并记录归类。
     group_exp_map: dict[str, str] = {}
     group_record_map: dict[str, str] = {}
+    imported_any = False
+    handled_rels: set[str] = set()
+    library_rewrites: dict[str, str] = {}
+    library_asset_refs: list[AssetRef] = []
+    exp_members = [
+        item for item in members.values() if item["type"] == "experiment" and item["key"] in closure
+    ]
     try:
-        for member in [item for item in members.values() if item["type"] == "experiment" and item["key"] in closure]:
+        if not exp_members:
+            plate_members = [
+                item for item in members.values() if item["type"] == "plate" and item["key"] in closure
+            ]
+            if not plate_members:
+                raise PackageError(
+                    "所选内容不包含任何实验；导入需要至少一条实验（板 / 记录 / 分析都挂在实验下）"
+                )
+            # b-1549：纯板导入（无实验成员）：保存板并记录到 created['plates']（失败可回滚）。
+            for member in plate_members:
+                source_id = str(member["id"])
+                if member["key"] in skip_set:
+                    continue
+                safe = _safe_id("plate", source_id, f"板 {source_id}")
+                plate_path = _source_path(unpacked_path, f"{PLATES_DIR}/{safe}.json", f"板 {safe}")
+                if not plate_path.is_file():
+                    raise PackageError(f"包内缺少板文件：{PLATES_DIR}/{safe}.json")
+                raw_plate = _read_json(plate_path)
+                if not isinstance(raw_plate, dict):
+                    raise PackageError(f"板文件不是对象：{safe}")
+                plate = Plate.from_dict(raw_plate)
+                if safe in taken["plates"]:
+                    new_id = _unique_id(safe, taken["plates"])
+                else:
+                    taken["plates"].add(safe)
+                    new_id = safe
+                plate.id = new_id
+                store.save_plate(plate)
+                created["plates"].append(new_id)
+                imported_any = True
+        for member in exp_members:
             source_id = str(member["id"])
             if member["key"] in skip_set:
                 continue
@@ -1234,6 +1450,7 @@ def commit_import(
                 raise PackageError("; ".join(issue.message for issue in issues))
             write_json_atomic(experiment_path, experiment.to_dict())
             created["experiments"].append(requested)
+            imported_any = True
             project.study.experiments.append(
                 ExperimentIndex(
                     exp_id=requested,
@@ -1265,15 +1482,19 @@ def commit_import(
             store.save(project)
             for record in plan.records:
                 tables = record.get("tables") or []
+                meta = record.get("meta") or {}
                 record_id = write_experiment_record(
                     target,
-                    record["meta"],
+                    meta,
                     tables[0]["rows"] if len(tables) == 1 else None,
                     record_id=record["record_id"],
                     variables=record.get("variables"),
                     formulas=record.get("formulas"),
                     tables=tables if len(tables) > 1 else None,
                     exclusions=record.get("exclusions"),
+                    # b-1554：项目包导入保留 lc50 与 antioxidant（含 imports[]）。
+                    lc50=meta.get("lc50"),
+                    antioxidant=meta.get("antioxidant"),
                 )
                 created["records"].append(record_id)
             for analysis in plan.analyses:
@@ -1312,6 +1533,7 @@ def commit_import(
             # 否则「文件在、引用丢」会与整条复制路径口径不一致（b-986）。重复追加
             # 由下方按 path 去重的落盘块挡住，保证幂等。
             for asset in reused_assets:
+                handled_rels.add(asset["rel"])
                 if asset["rel"] in photo_rels:
                     photo_asset_refs.append(
                         AssetRef(
@@ -1321,6 +1543,46 @@ def commit_import(
                             added_at=utc_iso(),
                         )
                     )
+            for asset in assets:
+                handled_rels.add(asset["rel"])
+        # b-1543：素材库文件随实验导入（未被记录引用处理过的补齐）。
+        if imported_any:
+            library_rels = [
+                rel for rel in _library_asset_rels(members, closure) if rel not in handled_rels
+            ]
+            lib_assets, lib_conflicts, lib_reused, lib_rewrites = _resolve_library_assets(
+                library_rels,
+                unpacked_path,
+                target,
+                on_conflict=on_conflict,
+                asset_actions=asset_actions,
+            )
+            for conflict in lib_conflicts:
+                if conflict.blocking:
+                    raise PackageError(conflict.message)
+            for asset in lib_assets:
+                asset["target"].parent.mkdir(parents=True, exist_ok=True)
+                data = asset["source"].read_bytes()
+                write_atomic(asset["target"], data)
+                created["assets"].append(str(asset["target"]))
+                library_asset_refs.append(
+                    AssetRef(
+                        path=asset["rel"],
+                        sha256=sha256_bytes(data),
+                        kind="library_asset",
+                        added_at=utc_iso(),
+                    )
+                )
+            for asset in lib_reused:
+                library_asset_refs.append(
+                    AssetRef(
+                        path=asset["rel"],
+                        sha256=sha256_bytes(asset["target"].read_bytes()),
+                        kind="library_asset",
+                        added_at=utc_iso(),
+                    )
+                )
+            library_rewrites.update(lib_rewrites)
     except BaseException:
         _rollback(target, store, created)
         raise
@@ -1366,6 +1628,47 @@ def commit_import(
         if group_id_map:
             groups_store.write_record_groups(target, target_groups)
 
+    # b-1543：合并包内 asset_folders.json（素材库归类 / 别名 / 移出）；文件夹 id 重新分配。
+    folders_source = unpacked_path / ASSET_FOLDERS_FILE
+    if folders_source.is_file() and imported_any:
+        from . import asset_folders as asset_folders_store
+
+        source_sidecar = asset_folders_store.normalize_asset_folders(
+            _read_json(folders_source)
+        )
+        target_sidecar = asset_folders_store.read_asset_folders(target)
+        existing_folder_ids = {f["id"] for f in target_sidecar["folders"]}
+        folder_id_map: dict[str, str] = {}
+        for folder in source_sidecar["folders"]:
+            new_id = asset_folders_store._new_folder_id(existing_folder_ids)
+            existing_folder_ids.add(new_id)
+            folder_id_map[folder["id"]] = new_id
+            same_cat = [
+                f for f in target_sidecar["folders"] if f["category"] == folder["category"]
+            ]
+            target_sidecar["folders"].append(
+                {
+                    "id": new_id,
+                    "name": folder["name"],
+                    "category": folder["category"],
+                    "order": max((f["order"] for f in same_cat), default=-1) + 1,
+                }
+            )
+        for rel, folder_id in source_sidecar["assignments"].items():
+            mapped = folder_id_map.get(folder_id)
+            new_rel = library_rewrites.get(rel, rel)
+            if mapped and new_rel:
+                target_sidecar["assignments"][new_rel] = mapped
+        for rel, alias in source_sidecar["aliases"].items():
+            target_sidecar["aliases"][library_rewrites.get(rel, rel)] = alias
+        for rel in source_sidecar["removed"]:
+            new_rel = library_rewrites.get(rel, rel)
+            if new_rel not in target_sidecar["removed"]:
+                target_sidecar["removed"].append(new_rel)
+        if folder_id_map or source_sidecar["aliases"] or source_sidecar["removed"]:
+            asset_folders_store.write_asset_folders(target, target_sidecar)
+
+    photo_asset_refs.extend(library_asset_refs)
     if photo_asset_refs:
         project = store.load()
         existing = list(project.study.assets or [])

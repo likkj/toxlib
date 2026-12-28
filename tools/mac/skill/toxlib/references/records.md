@@ -82,6 +82,12 @@ toxlib record add --project P --exp EXP-1 --kind general --date 2026-12-06 \
   两端版本不一致时，先升级到支持逐重复的版本再打开。
 - **剂量 0 的对照不进 LC50 记录**（空白对照 BC / 溶剂对照 VC 无法取 log）：它们另记
   `kind=general`（或用 `--notes` 说明）；probit 只吃正剂量。
+- **示例**：随包示例 `SAMPLE-ACUTE-01` 的 24/48/96 h 三条记录
+  （`SAMPLE-REC-ACUTE-01-24H / -02-48H / -03-96H`）就是严格 `kind=lc50`：顶层
+  `lc50={log_base:10, level:0.5}`，`data.csv` 只含正剂量组逐重复先受试数后死亡数两行
+  （`unit=mg/l`、`sample`/`note` 留空），各自配一条 `probit` 分析（`SAMPLE-AN-ACUTE-01-24H` 等）。
+  急性毒性实验的记录概览默认筛选与新建记录默认类型都是 `lc50`；旧的 `kind=general` 急性记录
+  不自动迁移，仍可读 / 可编辑 / 在急性视图「LC50分析」中跑 probit。
 - 顶层可选 `lc50` 对象 `{log_base, level}`：`log_base` 是大于 1 的数或 `e`（自然对数），
   `level` 在 (0, 1) 之间（`0.1`=LC10、`0.5`=LC50、`0.9`=LC90）。GUI LC50 表单新建默认
   **10 / 0.5**，改后随记录保存并在编辑时回填；GUI 保存后会顺手跑 probit 并打开结果标签页。

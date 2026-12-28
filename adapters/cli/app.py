@@ -171,7 +171,12 @@ from core.calculators.qpcr.rna_rows import (
     rows_to_rna_measurements,
 )
 from core.design.adapters.long_table import decode_long_table
-from core.design.experiment_record import RECORD_KINDS, normalize_lc50, normalize_meta
+from core.design.experiment_record import (
+    RECORD_KINDS,
+    normalize_antioxidant,
+    normalize_lc50,
+    normalize_meta,
+)
 from core.design.external_call import (
     STATUS_OK as EXTERNAL_OK,
     ExternalCallRequest,
@@ -4786,7 +4791,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--kind",
         choices=RECORD_KINDS,
         default="general",
-        help="general（一般）/ rna（RNA 测量）/ qpcr（qPCR 结果）/ lc50（LC50 结果）；默认 general",
+        help="general（一般）/ rna（RNA 测量）/ qpcr（qPCR 结果）/ lc50（LC50 结果）/ antioxidant_enzyme（抗氧化酶活性）；默认 general",
     )
     recadd.add_argument(
         "--date", default=None, metavar="YYYY-MM-DD", help="真实实验日期（开始日）；省略不填、不默认今天"
@@ -4841,6 +4846,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="关联的其他实验记录 id（b-769，结果录入 → 所属记录），可重复",
     )
     _add_record_lc50_arguments(recadd)
+    _add_record_antioxidant_arguments(recadd)
     reclist = recsub.add_parser("list", help="列实验记录（可按 exp / kind / 日期 / 关键词过滤）")
     _add_common(reclist)
     reclist.add_argument(
@@ -4937,15 +4943,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="关联的其他实验记录 id（b-769），可重复；给出时整体替换，省略沿用旧版本",
     )
     _add_record_lc50_arguments(recrevise)
+    _add_record_antioxidant_arguments(recrevise)
 
     recimp = recsub.add_parser(
         "import-instrument",
-        help="导入酶标仪导出文件（Feyond-A300 xlsx / 原生 JSON）为一条实验记录",
+        help="导入仪器导出文件（Feyond-A300 xlsx / 原生 JSON）并计算抗氧化酶活性记录",
     )
     _add_common(recimp)
-    recimp.add_argument("--file", required=True, metavar="PATH", help="仪器导出文件（绝对路径）")
+    recimp.add_argument("--file", default=None, metavar="PATH", help="仪器导出文件（绝对路径或项目内相对路径；与 --imports 二选一）")
     recimp.add_argument("--exp", required=True, dest="experiment", metavar="EXP_ID", help="所属实验")
-    recimp.add_argument("--plate", required=True, dest="plate_id", metavar="PLATE_ID", help="要 join 的板 id")
+    recimp.add_argument("--plate", default=None, dest="plate_id", metavar="PLATE_ID", help="要 join 的板 id（与 --imports 二选一）")
+    recimp.add_argument(
+        "--imports", default=None, dest="imports_opt", metavar="JSON|FILE",
+        help="多导入项数组（JSON 或文件）；每项 {file, plate, assay, name?, block?, params?, control_groups?, standard_concentrations?, protein_record_id?}",
+    )
     recimp.add_argument(
         "--block", action="append", default=None, dest="blocks", metavar="NAME",
         help="只导入这些测量块（可重复）；省略=全部",
@@ -4956,7 +4967,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="改某测量块的指标名（如 hyx-ros-45min=MDA,SOD）；可重复",
     )
     recimp.add_argument("--date", default=None, metavar="YYYY-MM-DD", help="实验日期；省略取今天")
-    # --dry-run（来自 _add_common）= 只解析预览，不写盘、不写记录。
+    recimp.add_argument(
+        "--assay", default=None, metavar="ASSAY",
+        help="抗氧化指标：BCA / MDA / SOD / GPx / CAT；省略自动识别",
+    )
+    recimp.add_argument("--params", default=None, metavar="JSON|FILE", help="计算参数对象（JSON 或文件）")
+    recimp.add_argument("--dilution-factor", type=float, default=None, dest="dilution_factor")
+    recimp.add_argument("--sample-volume-ul", type=float, default=None, dest="sample_volume_ul")
+    recimp.add_argument("--total-volume-ul", type=float, default=None, dest="total_volume_ul")
+    recimp.add_argument("--total-volume-ml", type=float, default=None, dest="total_volume_ml")
+    recimp.add_argument("--reaction-min", type=float, default=None, dest="reaction_min")
+    recimp.add_argument("--incubation-min", type=float, default=None, dest="incubation_min")
+    recimp.add_argument("--k", type=float, default=None)
+    recimp.add_argument("--b", type=float, default=None)
+    recimp.add_argument(
+        "--control-group", action="append", default=None, dest="control_groups",
+        metavar="ROLE=GROUP", help="对照角色 → 板组名（如 blank=空白1）；可重复",
+    )
+    recimp.add_argument(
+        "--standard-concentration", action="append", default=None,
+        dest="standard_concentrations", metavar="GROUP=VALUE",
+        help="SC 组的标准浓度（如 SC-1=0.025）；可重复",
+    )
+    recimp.add_argument(
+        "--protein-record", default=None, dest="protein_record_id",
+        metavar="RECORD_ID", help="非 BCA 指标的 BCA 蛋白来源记录 id；省略自动查找",
+    )
+    recimp.add_argument(
+        "--no-compute", action="store_true", dest="no_compute",
+        help="只导入原始 OD 行（旧行为，kind=general）",
+    )
+    # --dry-run（来自 _add_common）= 只解析预览 / 计算预览，不写盘、不写记录。
 
     qpcr = groups.add_parser("qpcr", help="qPCR 结果解析、join、聚合与投影")
     _add_common(qpcr)
@@ -5550,6 +5591,37 @@ def _record_lc50_args(
         raise CliError("E_USAGE", str(exc)) from None
 
 
+
+def _add_record_antioxidant_arguments(parser: argparse.ArgumentParser) -> None:
+    """record add / revise 的抗氧化酶活性对象旗标（b-1550）。"""
+    parser.add_argument(
+        "--antioxidant",
+        dest="antioxidant_opt",
+        default=None,
+        metavar="JSON|FILE",
+        help='整个 antioxidant 对象（JSON 或文件）：{"assay":"BCA",...} 或含 imports[]；仅 --kind antioxidant_enzyme',
+    )
+
+
+def _record_antioxidant_arg(
+    args: argparse.Namespace,
+    kind: Any,
+    prior: Any = None,
+) -> Optional[dict[str, Any]]:
+    """--antioxidant 合并校验（b-1550，照 lc50 先例）：仅 antioxidant_enzyme 可用。"""
+    raw_flag = getattr(args, "antioxidant_opt", None)
+    if kind != "antioxidant_enzyme":
+        if raw_flag is not None:
+            raise CliError("E_USAGE", "--antioxidant 仅用于 --kind antioxidant_enzyme")
+        return None
+    if raw_flag is None:
+        return prior
+    try:
+        raw = _read_json_arg(raw_flag, "--antioxidant")
+        return normalize_antioxidant(raw)
+    except ValueError as exc:
+        raise CliError("E_USAGE", str(exc)) from None
+
 def _record_refs(args: argparse.Namespace) -> dict:
     # b-769：``records`` 是关联的其他实验记录 id（结果录入 → 所属记录）。
     return {
@@ -5625,6 +5697,8 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
     }
     # 092249：LC50 录入参数（仅 kind=lc50 且给旗标时落顶层 lc50；CLI 不触发分析）。
     meta["lc50"] = _record_lc50_args(args, meta["kind"])
+    # b-1550：抗氧化酶活性对象（仅 kind=antioxidant_enzyme 且给 --antioxidant 时落盘）。
+    meta["antioxidant"] = _record_antioxidant_arg(args, meta["kind"])
     dry_run = bool(getattr(args, "dry_run", False))
     with _project_session(args, write=True) as (root, store):
         project = store.load()
@@ -5644,6 +5718,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
                     "written": False,
                     "would_write": ["records/"],
                     **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
+                    **({"antioxidant": meta["antioxidant"]} if meta.get("antioxidant") is not None else {}),
                 },
                 [],
             )
@@ -5666,6 +5741,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
             "photos": photos,
             "written": True,
             **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
+            **({"antioxidant": meta["antioxidant"]} if meta.get("antioxidant") is not None else {}),
         },
         [],
     )
@@ -5863,6 +5939,9 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
         # 092249：修订时省略 lc50 旗标沿用旧值；--lc50 整体替换；--log-base/--level 覆盖式合并。
         effective_kind = args.kind if args.kind is not None else prior.get("kind")
         meta["lc50"] = _record_lc50_args(args, effective_kind, prior.get("lc50"))
+        meta["antioxidant"] = _record_antioxidant_arg(
+            args, effective_kind, prior.get("antioxidant")
+        )
         photos: list[dict[str, str]] = []
         photos_added = False
         if photos_supplied:
@@ -5900,6 +5979,7 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
                     "written": False,
                     "would_write": ["records/"],
                     **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
+                    **({"antioxidant": meta["antioxidant"]} if meta.get("antioxidant") is not None else {}),
                 },
                 [],
             )
@@ -5924,6 +6004,7 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
             "rows": row_count,
             "written": True,
             **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
+            **({"antioxidant": meta["antioxidant"]} if meta.get("antioxidant") is not None else {}),
         },
         [],
     )
@@ -5944,12 +6025,9 @@ def _record_series_overrides(values: Optional[list[str]]) -> dict[str, list[str]
     return overrides
 
 
-def cmd_record_import_instrument(args: argparse.Namespace) -> tuple[Any, list]:
-    """导入酶标仪导出文件：``--dry-run`` 只解析预览，否则落原始文件并写记录。"""
-    from adapters.ui.server import instrument_import_commit, instrument_import_parse
-
-    root = _resolve_root(getattr(args, "project", None))
-    payload = {
+def _record_import_instrument_payload(args: argparse.Namespace, root: Any) -> dict:
+    """组装 import-instrument 的 payload（b-1550 增抗氧化计算参数；b-1554 增 --imports 多导入）。"""
+    payload: dict[str, Any] = {
         "path": str(root),
         "file": args.file,
         "experiment": args.experiment,
@@ -5958,8 +6036,127 @@ def cmd_record_import_instrument(args: argparse.Namespace) -> tuple[Any, list]:
         "series_overrides": _record_series_overrides(getattr(args, "series_overrides", None)),
         "date": getattr(args, "date", None),
     }
+    raw_imports = getattr(args, "imports_opt", None)
+    if raw_imports:
+        if getattr(args, "no_compute", False):
+            raise CliError("E_USAGE", "--imports 不能与 --no-compute 同用")
+        parsed_imports = _read_json_arg(raw_imports, "--imports")
+        if not isinstance(parsed_imports, list) or not parsed_imports:
+            raise CliError(
+                "E_USAGE",
+                "--imports 需要非空 JSON 数组（每项 {file, plate, assay, ...}）",
+            )
+        items: list[dict[str, Any]] = []
+        for index, raw in enumerate(parsed_imports, start=1):
+            if not isinstance(raw, dict):
+                raise CliError("E_USAGE", f"--imports 第 {index} 项必须是对象")
+            items.append(raw)
+        clean: dict[str, Any] = {
+            "path": payload["path"],
+            "experiment": payload["experiment"],
+            "date": payload["date"],
+            "imports": items,
+        }
+        return clean
+    if not getattr(args, "file", None):
+        raise CliError("E_USAGE", "缺少 --file（仪器导出文件）")
+    if not getattr(args, "plate_id", None):
+        raise CliError("E_USAGE", "缺少 --plate（要 join 的板 id）")
+    if getattr(args, "no_compute", False):
+        return payload
+    params: dict[str, Any] = {}
+    raw_params = getattr(args, "params", None)
+    if raw_params:
+        parsed_params = _read_json_arg(raw_params, "--params")
+        if not isinstance(parsed_params, dict):
+            raise CliError("E_USAGE", "--params 需要 JSON 对象")
+        params.update(parsed_params)
+    for attr in (
+        "dilution_factor",
+        "sample_volume_ul",
+        "total_volume_ul",
+        "total_volume_ml",
+        "reaction_min",
+        "incubation_min",
+        "k",
+        "b",
+    ):
+        value = getattr(args, attr, None)
+        if value is not None:
+            params[attr] = value
+    control_groups: dict[str, str] = {}
+    for item in getattr(args, "control_groups", None) or []:
+        role, sep, group = str(item).partition("=")
+        if not sep or not role.strip() or not group.strip():
+            raise CliError(
+                "E_USAGE",
+                f"--control-group 需要 ROLE=GROUP 形式：{item}",
+                hint="例：--control-group blank1=空白1",
+            )
+        control_groups[role.strip()] = group.strip()
+    standard_concentrations: dict[str, float] = {}
+    for item in getattr(args, "standard_concentrations", None) or []:
+        group, sep, raw = str(item).partition("=")
+        if not sep or not group.strip() or not raw.strip():
+            raise CliError(
+                "E_USAGE",
+                f"--standard-concentration 需要 GROUP=VALUE 形式：{item}",
+                hint="例：--standard-concentration SC-1=0.025",
+            )
+        try:
+            standard_concentrations[group.strip()] = float(raw.strip())
+        except ValueError:
+            raise CliError(
+                "E_USAGE",
+                f"--standard-concentration 的浓度必须是数字：{item}",
+            ) from None
+    payload["assay"] = getattr(args, "assay", None) or "auto"
+    blocks = getattr(args, "blocks", None) or []
+    if blocks:
+        if len(blocks) > 1:
+            raise CliError(
+                "E_USAGE",
+                "一份文件只能是一个板的单指标测量（只能指定一个 --block）",
+            )
+        payload["block"] = blocks[0]
+    if params:
+        payload["params"] = params
+    if control_groups:
+        payload["control_groups"] = control_groups
+    if standard_concentrations:
+        payload["standard_concentrations"] = standard_concentrations
+    if getattr(args, "protein_record_id", None):
+        payload["protein_record_id"] = getattr(args, "protein_record_id")
+    return payload
+
+
+def cmd_record_import_instrument(args: argparse.Namespace) -> tuple[Any, list]:
+    """导入仪器导出文件：默认自动计算抗氧化酶活性；``--no-compute`` 走旧原始行导入。"""
+    from adapters.ui.server import (
+        instrument_import_commit,
+        instrument_import_compute,
+        instrument_import_parse,
+    )
+
+    root = _resolve_root(getattr(args, "project", None))
+    payload = _record_import_instrument_payload(args, root)
     if getattr(args, "dry_run", False):
-        return _shared_write(instrument_import_parse, payload)
+        if payload.get("imports"):
+            results: list[Any] = []
+            all_warnings: list[Any] = []
+            for item in payload["imports"]:
+                merged = {
+                    "path": payload["path"],
+                    "experiment": payload["experiment"],
+                }
+                merged.update(item)
+                data, warnings = _shared_write(instrument_import_compute, merged)
+                results.append(data)
+                all_warnings.extend(warnings)
+            return {"imports": results}, all_warnings
+        if getattr(args, "no_compute", False):
+            return _shared_write(instrument_import_parse, payload)
+        return _shared_write(instrument_import_compute, payload)
     return _shared_write(instrument_import_commit, payload)
 
 

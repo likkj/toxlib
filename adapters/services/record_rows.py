@@ -211,6 +211,45 @@ def experiment_group_displays(
         return {}
 
 
+def analysis_rows_for_record(payload: dict, rows: list[dict]) -> list[dict]:
+    """抗氧化酶活性记录进入分析的数据表默认只呈现酶活性结果行（b-1550 / b-1554）。
+
+    b-1554：多导入记录把所有导入项的 derived 结果行（BCA/SOD/MDA/CAT/GPx 等）
+    全部送进分析默认表，单位随行保留；原始 OD 行保留在记录长表里供追溯 / 导出
+    （``record show`` / ``record export``）。旧单对象 / 无 derived 行回退按指标名
+    或原样返回；其它 kind 原样返回。
+    """
+    if (payload or {}).get("kind") != "antioxidant_enzyme":
+        return rows
+    antioxidant = (payload or {}).get("antioxidant")
+    if not isinstance(antioxidant, dict):
+        return rows
+    derived = [
+        row for row in rows if "derived=1" in str(row.get("note") or "")
+    ]
+    if derived:
+        return derived
+    assays: set[str] = set()
+    assay = str(antioxidant.get("assay") or "").strip().lower()
+    if assay:
+        assays.add(assay)
+    imports = antioxidant.get("imports")
+    if isinstance(imports, list):
+        for item in imports:
+            if isinstance(item, dict):
+                name = str(item.get("assay") or "").strip().lower()
+                if name:
+                    assays.add(name)
+    if not assays:
+        return rows
+    result_rows = [
+        row
+        for row in rows
+        if str(row.get("series") or "").strip().lower() in assays
+    ]
+    return result_rows or rows
+
+
 def record_rows_split(
     path: Any,
     record_ids: list[str],
@@ -264,7 +303,7 @@ def record_rows_split(
             table_map, disabled_matches, disabled_unlocated = filter_disabled_rows(
                 table_map, exclusions
             )
-        raw_rows = flatten_table_rows(table_map)
+        raw_rows = analysis_rows_for_record(payload, flatten_table_rows(table_map))
         derived_rows: list[dict] = []
         if exclusions:
             try:
@@ -328,5 +367,6 @@ __all__ = [
     "filter_disabled_rows",
     "derived_rows_for_record",
     "experiment_group_displays",
+    "analysis_rows_for_record",
     "record_rows_split",
 ]

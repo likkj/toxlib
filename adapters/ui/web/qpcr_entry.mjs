@@ -23,6 +23,8 @@ export function createEntryState() {
     techAgg: 'ct_then_dct',
     importPath: '',
     results: null,
+    boardWells: {},
+    selectedWell: '',
     busy: false,
     /* 从已存记录读回时为 true；用户重新导入/计算后为 true（口径见 recomputed）。 */
     fromRecord: false,

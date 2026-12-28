@@ -23,6 +23,7 @@ export const EVENT_TOPICS = Object.freeze([
   'reagents.changed',
   'compounds.changed',
   'records.changed',
+  'assets.changed',
   'analysis.completed',
   'project.opened',
 ]);

@@ -22,6 +22,7 @@
 - ``reagents.changed``：试剂新增 / 编辑后 ``{project, id, action}``
 - ``compounds.changed``：化合物归档 / 导入后 ``{project, ...}``
 - ``records.changed``：实验记录新增 / 修订后 ``{project, record_id, experiment, action}``
+- ``assets.changed``：素材库归类 / 别名 / 移出登记写回后 ``{project, action}``
 - ``analysis.completed``：分析落盘后 ``{project, analysis_id, method, experiment}``
 - ``project.opened``：项目切换打开后 ``{project}``
 
@@ -44,6 +45,7 @@ DESIGN_CHANGED = "design.changed"
 REAGENTS_CHANGED = "reagents.changed"
 COMPOUNDS_CHANGED = "compounds.changed"
 RECORDS_CHANGED = "records.changed"
+ASSETS_CHANGED = "assets.changed"
 ANALYSIS_COMPLETED = "analysis.completed"
 PROJECT_OPENED = "project.opened"
 
@@ -52,6 +54,7 @@ EVENT_TOPICS: tuple[str, ...] = (
     REAGENTS_CHANGED,
     COMPOUNDS_CHANGED,
     RECORDS_CHANGED,
+    ASSETS_CHANGED,
     ANALYSIS_COMPLETED,
     PROJECT_OPENED,
 )
@@ -221,6 +224,7 @@ __all__ = [
     "REAGENTS_CHANGED",
     "COMPOUNDS_CHANGED",
     "RECORDS_CHANGED",
+    "ASSETS_CHANGED",
     "ANALYSIS_COMPLETED",
     "PROJECT_OPENED",
     "EVENT_TOPICS",

@@ -62,15 +62,43 @@ import {
   setRnaField,
   retableFormulas,
 } from './record_grid.mjs';
-/* b-737：酶标仪读数导入弹层的纯逻辑（默认勾选 / overrides 组装 / QC 分区）。 */
+/* b-1550：抗氧化酶活性面板的纯逻辑 + 读数 QC（分区 / 格式化）。 */
+import { formatQc, partitionQc } from './instrument_import.mjs';
 import {
-  buildSeriesOverrides,
-  defaultSelectedBlocks,
-  formatQc,
-  partitionQc,
-  selectedBlockNames,
-  skippedWells,
-} from './instrument_import.mjs';
+  ASSAY_ORDER,
+  ASSAY_UNITS,
+  STANDARD_SPEC,
+  buildComputePayload,
+  buildImportPayload,
+  canonicalAssay,
+  collectStandardGroups,
+  controlRolesForAssay,
+  createImportItem,
+  detectAssay,
+  extractAssayResults,
+  findDuplicateImportName,
+  formatWarnings,
+  importItemResults,
+  moveImportItem,
+  nextImportName,
+  paramDefaultsForAssay,
+  paramFieldsForAssay,
+  parseWellFromNote,
+  removeImportItem,
+  summarizeImportItem,
+  validateImportNames,
+} from './antioxidant_entry.mjs';
+/* b-1550：记录页 qPCR 分析组件与分析视图共用中立渲染模块（不 import qpcr.js）。 */
+import {
+  applySelection as applyQpcrSelection,
+  bindWellClick as bindQpcrWellClick,
+  ensureDesignBoard,
+  ensureStatusBoard,
+  renderGroupsTable as renderQpcrGroupsTable,
+  renderMetaSections,
+  renderWellDetail as renderQpcrWellDetail,
+  numText as qpcrNumText,
+} from './qpcr_analysis.mjs';
 /* b-638：qPCR 录入（导入 → compute → 保存为实验记录）走中立共享模块，
    不 import qpcr.js（不共享它的模块级 view.exp）。 */
 import {
@@ -114,7 +142,7 @@ import {
   storedRichToEditorHtml,
 } from './rich_text.mjs';
 
-const KINDS = ['general', 'rna', 'qpcr', 'lc50'];
+const KINDS = ['general', 'rna', 'qpcr', 'lc50', 'antioxidant_enzyme'];
 const COLUMNS = [
   ['group', 'records.rows.group'],
   ['series', 'records.rows.series'],
@@ -126,6 +154,7 @@ const COLUMNS = [
 
 const state = {
   kind: '',
+  filterExp: null,
   since: '',
   until: '',
   q: '',
@@ -151,8 +180,8 @@ const state = {
   qpcr: null,
   /* b-1109：LC50 两块宽表录入面板状态（kind=lc50）。 */
   lc50: null,
-  /* b-737：酶标仪读数导入弹层状态（parse 预览 → commit 写入实验记录）。 */
-  instrument: null,
+  /* b-1550：抗氧化酶活性面板状态（导入 → 计算 → 保存 antioxidant_enzyme 记录）。 */
+  antioxidant: null,
   /* b-638：编辑 qPCR 记录时保留原长表，元信息修订原样写回（revise 不收 qpcr_results）。 */
   editingRows: null,
   /* b-623：refs.samples 界面已去掉；旧记录的值暂存在这里，revise 时原样写回。 */
@@ -200,9 +229,6 @@ const FORM_SCALAR_IDS = [
   'records-form-instrument',
   'records-form-rows',
 ];
-/* b-737：导入弹层的点击 / 输入代理只绑一次（照 pubchem-guide 的 ensureDialog 模式）。 */
-let instrumentDialogBound = false;
-const INSTRUMENT_DIALOG_ID = 'instrument-import-dialog';
 
 function label(host, code, fallback) {
   return host.term(code, fallback || code);
@@ -549,6 +575,7 @@ function snapshotFormState(host) {
     rnaGrid: state.rnaGrid,
     qpcr: state.qpcr,
     lc50: state.lc50,
+    antioxidant: state.antioxidant,
     editingRows: state.editingRows,
     formVariables: state.formVariables,
     formFormulas: state.formFormulas,
@@ -576,7 +603,10 @@ async function openRecordPage(host, recordId, snapshot) {
   const pageToken = renderToken;
   const box = host.$('records-form');
   if (!box) return;
-  box.hidden = false;
+  /* b-1543：加载期间保持表单隐藏且不可快照，加载完成由 openForm 统一显示，
+     避免切换标签把「加载中」缓成空快照或调用方在占位态点按钮。 */
+  state.formReady = false;
+  box.hidden = true;
   box.innerHTML = '';
   box.appendChild(node('p', 'hint', label(host, 'records.loading')));
   try {
@@ -595,6 +625,7 @@ async function openRecordPage(host, recordId, snapshot) {
     updateActiveRecordTab(host, state.tabKey, `record:${recordId}`, recordDisplayName(item) || recordId);
     await openForm(host, body.data, null, snapshot || null);
   } catch (err) {
+    box.hidden = false;
     box.innerHTML = '';
     box.appendChild(
       node('p', 'hint', message(host, 'records.msg.load_failed', { message: err.message || '' })),
@@ -640,11 +671,8 @@ async function renderRecordPageFromCache(host, tab, snapshot) {
 }
 
 function kindOptions(host, select, allowRna) {
+  /* b-1549：记录表单与概览筛选都不再提供空白 / 「全部」选项，只列真实类型。 */
   select.innerHTML = '';
-  const blank = node('option');
-  blank.value = '';
-  blank.textContent = label(host, 'records.kind.all');
-  select.appendChild(blank);
   const allow = allowRna === undefined ? true : Boolean(allowRna);
   KINDS.forEach((kind) => {
     /* b-631：RNA 录入入口只对 qPCR 目的实验出现；筛选下拉仍保留 rna。 */
@@ -680,7 +708,7 @@ async function experimentOptions(host, select, selected) {
     option.textContent = exp.title || exp.exp_id;
     select.appendChild(option);
     seen.add(exp.exp_id);
-    state.expTypes.set(String(exp.exp_id), String(exp.type || exp.purpose || ''));
+    state.expTypes.set(String(exp.exp_id), String(exp.purpose || exp.type || ''));
   });
   if (selected && !seen.has(selected)) {
     const option = node('option');
@@ -758,6 +786,9 @@ function applyExperimentGrid(host, expId, info) {
       model: defaultWideTable(info.groups, { rowCount: defaultLc50RowCount(info.biological) }),
     });
   }
+  if (state.antioxidant && !state.antioxidant.fromRecord) {
+    state.antioxidant = createAntioxState(expId);
+  }
   syncGridControls(host);
   renderGrid(host);
   markGridDirty(host);
@@ -772,7 +803,11 @@ async function changeExperiment(host, expId) {
     if (!state.grid) return;
     applyExperimentGrid(host, expId, info);
   };
-  if (!gridHasData(state.grid.value) && !(state.qpcr && state.qpcr.results)) {
+  if (!gridHasData(state.grid.value) && !(state.qpcr && state.qpcr.results)
+    && !(state.antioxidant && !state.antioxidant.fromRecord
+      && (state.antioxidant.items || []).some(
+        (item) => item && (item.file || item.computed || item.savedResults),
+      ))) {
     apply();
     syncKindOptions(host, expId);
     syncKindPanels(host);
@@ -793,18 +828,76 @@ async function changeExperiment(host, expId) {
 
 /* ── b-631：RNA 批量表格（一条记录 = 一批）────────────────────────── */
 
-function isQpcrExperiment(expId) {
-  return state.expTypes.get(String(expId || '')) === 'qpcr';
+const ANTIOX_PURPOSES = new Set([
+  'antioxidant_capacity',
+  'bca',
+  'mda',
+  'sod',
+  'gpx',
+  'cat',
+]);
+
+/* 实验目的优先（purpose 优先，旧文件 legacy type 仅回落）。 */
+function experimentPurpose(host, expId) {
+  const id = String(expId || '');
+  if (!id || id === 'all') return '';
+  if (state.expTypes.has(id)) return String(state.expTypes.get(id) || '');
+  const exp = ((host && host.app && host.app.state.exps) || []).find(
+    (item) => item.exp_id === id,
+  );
+  return exp ? String(exp.purpose || exp.type || '') : '';
+}
+
+function isQpcrExperiment(host, expId) {
+  return experimentPurpose(host, expId) === 'qpcr';
+}
+
+function isAntioxidantExperiment(host, expId) {
+  return ANTIOX_PURPOSES.has(experimentPurpose(host, expId));
+}
+
+/* b-1568：急性毒性实验默认用 lc50 记录（复用现有 lc50 kind，不新增 kind）。 */
+function isAcuteExperiment(host, expId) {
+  return experimentPurpose(host, expId) === 'acute_toxicity';
+}
+
+function defaultFilterKind(host) {
+  const expId = String((host.app && host.app.state.exp) || '');
+  if (isQpcrExperiment(host, expId)) return 'qpcr';
+  if (isAcuteExperiment(host, expId)) return 'lc50';
+  if (isAntioxidantExperiment(host, expId)) return 'antioxidant_enzyme';
+  return 'general';
+}
+
+/* b-1549：概览筛选默认按当前实验类型选（qPCR 实验 → qpcr，其余 → general）；
+   切换实验时按同规则重置；用户手动切的类型在同一实验内保留。 */
+function syncFilterKind(host) {
+  const expId = String((host.app && host.app.state.exp) || '');
+  const select = host.$('records-filter-kind');
+  if (state.filterExp !== expId) {
+    state.filterExp = expId;
+    state.kind = defaultFilterKind(host);
+  }
+  if (!KINDS.includes(state.kind)) state.kind = defaultFilterKind(host);
+  if (select) {
+    if (![...select.options].some((option) => option.value === state.kind)) {
+      kindOptions(host, select, true);
+    }
+    select.value = state.kind;
+  }
 }
 
 function syncKindOptions(host, expId, preferred) {
   const select = host.$('records-form-kind');
   if (!select) return;
-  const current = preferred || select.value || 'general';
-  kindOptions(host, select, isQpcrExperiment(expId));
-  if ([...select.options].some((option) => option.value === current)) {
-    select.value = current;
-  } else if (current !== 'rna') {
+  const wanted = preferred
+    || (isAcuteExperiment(host, expId)
+      ? 'lc50'
+      : (isAntioxidantExperiment(host, expId) ? 'antioxidant_enzyme' : 'general'));
+  kindOptions(host, select, isQpcrExperiment(host, expId));
+  if ([...select.options].some((option) => option.value === wanted)) {
+    select.value = wanted;
+  } else if (wanted !== 'rna') {
     select.value = 'general';
   }
 }
@@ -816,12 +909,14 @@ function syncKindPanels(host) {
   const rna = kind === 'rna';
   const qpcr = kind === 'qpcr';
   const lc50 = kind === 'lc50';
-  const grid = !rna && !qpcr && !lc50;
+  const antiox = kind === 'antioxidant_enzyme';
+  const grid = !rna && !qpcr && !lc50 && !antiox;
   const gridWrap = host.$('records-grid-wrap');
   const advanced = host.$('records-grid-advanced');
   const rnaWrap = host.$('records-rna-wrap');
   const qpcrWrap = host.$('records-qpcr-wrap');
   const lc50Wrap = host.$('records-lc50-wrap');
+  const antioxWrap = host.$('records-antiox-wrap');
   const preprocessWrap = host.$('records-preprocess-wrap');
   if (gridWrap) gridWrap.hidden = !grid;
   if (advanced) advanced.hidden = !grid;
@@ -829,6 +924,7 @@ function syncKindPanels(host) {
   if (rnaWrap) rnaWrap.hidden = !rna;
   if (qpcrWrap) qpcrWrap.hidden = !qpcr;
   if (lc50Wrap) lc50Wrap.hidden = !lc50;
+  if (antioxWrap) antioxWrap.hidden = !antiox;
   if (rna) renderRnaGrid(host);
   if (qpcr) {
     const expSelect = host.$('records-form-experiment');
@@ -849,6 +945,20 @@ function syncKindPanels(host) {
   if (lc50) {
     if (!state.lc50) state.lc50 = createLc50State([]);
     renderLc50Panel(host);
+  }
+  if (!qpcr) renderRecordQpcrAnalysis(host);
+  if (antiox) {
+    const expSelect = host.$('records-form-experiment');
+    const exp = (expSelect && expSelect.value) || '';
+    if (!state.antioxidant) state.antioxidant = createAntioxState(exp);
+    if (!state.antioxidant.fromRecord && state.antioxidant.experiment !== exp) {
+      state.antioxidant = createAntioxState(exp);
+    }
+    ensureAntioxInitialItem(state.antioxidant);
+    renderAntioxPanel(host);
+    ensureAntioxData(host);
+  } else if (state.antioxidant && state.antioxidant.fromRecord) {
+    /* 从记录页切走类型：保留原记录面板状态，不丢。 */
   }
 }
 
@@ -1207,7 +1317,9 @@ function isAbsoluteFilePath(value) {
 }
 
 async function landQpcrRaw(host, entry, file) {
-  if (!entry || !entry.experiment || !file || !isAbsoluteFilePath(file)) return '';
+  if (!entry || !entry.experiment || !file) return '';
+  /* b-1543：项目内相对路径（素材库引用）不复制，直接记进 refs.raw。 */
+  if (!isAbsoluteFilePath(file)) return String(file).replace(/\\/g, '/');
   try {
     const body = await host.app.api(
       '/api/assets/raw',
@@ -1298,6 +1410,26 @@ function renderQpcrPanel(host) {
     const wanted = state.qpcr.importPath || '';
     if (importPathInput.value !== wanted) importPathInput.value = wanted;
   }
+  /* b-1543：从素材库选择（只列 .xls / .csv；.xlsx 现解析器不认）。 */
+  const librarySelect = host.$('records-qpcr-library');
+  if (librarySelect) {
+    const items = Array.isArray(state.qpcr.libraryAssets) ? state.qpcr.libraryAssets : [];
+    const keys = ['', ...items.map((item) => item.path)];
+    const current = items.some((item) => item.path === state.qpcr.importPath)
+      ? state.qpcr.importPath
+      : '';
+    const existing = [...librarySelect.options].map((option) => option.value);
+    if (existing.join('\n') !== keys.join('\n')) {
+      const options = { '': label(host, 'records.qpcr.library_pick') };
+      items.forEach((item) => {
+        options[item.path] = item.display_name || item.alias || item.name || item.path;
+      });
+      fillSelect(librarySelect, options, current);
+    } else if (librarySelect.value !== current) {
+      librarySelect.value = current;
+    }
+    librarySelect.disabled = Boolean(state.qpcr.busy);
+  }
   const computeBtn = host.$('records-qpcr-compute');
   if (computeBtn) {
     computeBtn.disabled = !state.qpcr.importPath || Boolean(state.qpcr.busy);
@@ -1311,11 +1443,25 @@ function renderQpcrPanel(host) {
       })
       : message(host, 'records.qpcr.empty');
   }
+  renderRecordQpcrAnalysis(host);
 }
 
 async function ensureQpcrPanelData(host) {
   const entry = state.qpcr;
   if (!entry || !entry.experiment) return;
+  if (!Array.isArray(entry.libraryAssets)) entry.libraryAssets = [];
+  if (entry.loadedLibraryExp !== entry.experiment) {
+    try {
+      const body = await host.app.api(
+        host.app.withQuery('/api/assets/library', { path: host.app.state.project }),
+      );
+      const items = (body.data && body.data.assets) || [];
+      entry.libraryAssets = items.filter((item) => /\.(xls|csv)$/i.test(String(item.path || '')));
+    } catch (err) {
+      entry.libraryAssets = [];
+    }
+    entry.loadedLibraryExp = entry.experiment;
+  }
   if (entry.loadedExp !== entry.experiment) {
     try {
       const items = await loadQpcrExperimentStates(host.app, host.app.state.project);
@@ -1343,9 +1489,11 @@ async function ensureQpcrPanelData(host) {
       entry.genePool = Object.values(data.boardWells || {})
         .map((well) => well && well.gene)
         .filter(Boolean);
+      entry.boardWells = data.boardWells || {};
     } catch (err) {
       entry.groups = [];
       entry.genePool = [];
+      entry.boardWells = {};
     }
     entry.loadedPlate = entry.plate;
   }
@@ -1426,6 +1574,23 @@ function setupQpcrPanel(host) {
       renderQpcrPanel(host);
     });
   }
+  const librarySelect = host.$('records-qpcr-library');
+  if (librarySelect) {
+    librarySelect.addEventListener('change', async () => {
+      const entry = state.qpcr;
+      if (!entry || !librarySelect.value) return;
+      entry.importPath = librarySelect.value;
+      entry.results = null;
+      entry.fromRecord = false;
+      entry.recomputed = true;
+      entry.rawAsset = entry.importPath;
+      const input = host.$('records-qpcr-import-path');
+      if (input) input.value = entry.importPath;
+      renderQpcrPanel(host);
+      setQpcrStatus(host, message(host, 'records.qpcr.selected', { file: entry.importPath }));
+      await runQpcrCompute(host);
+    });
+  }
   const computeBtn = host.$('records-qpcr-compute');
   if (computeBtn) computeBtn.addEventListener('click', () => runQpcrCompute(host));
   const plate = host.$('records-qpcr-plate');
@@ -1466,7 +1631,6 @@ function ensure(host) {
       <p class="hint" id="records-hint"></p>
       <div class="row">
         <button type="button" data-tour="tour-records-create" id="records-create"></button>
-        <button type="button" data-tour="tour-records-import" id="records-import-instrument" class="secondary"></button>
         <button type="button" id="records-reload" class="secondary"></button>
       </div>
     </div>
@@ -1519,7 +1683,6 @@ function ensure(host) {
   $('#records-title').textContent = label(host, 'shell.view.records');
   $('#records-hint').textContent = message(host, 'records.hint');
   $('#records-create').textContent = label(host, 'records.action.create');
-  $('#records-import-instrument').textContent = label(host, 'records.instrument_import.action');
   $('#records-reload').textContent = label(host, 'records.action.reload');
   $('#records-th-date').textContent = label(host, 'records.date');
   $('#records-th-timepoint').textContent = label(host, 'records.timepoint');
@@ -1559,7 +1722,6 @@ function bind(host) {
   $('#records-empty-create').addEventListener('click', (event) => {
     openNewRecordTab(host, { forceNew: eventForcesNewTab(event) });
   });
-  $('#records-import-instrument').addEventListener('click', () => openInstrumentImport(host));
   $('#records-reload').addEventListener('click', () => loadList(host));
   const dateInput = $('#records-form-date');
   if (dateInput) {
@@ -1574,7 +1736,12 @@ function bind(host) {
     dateInput.addEventListener('change', checkDate);
   }
   $('#records-filter-kind').addEventListener('change', (event) => {
-    state.kind = event.target.value;
+    const value = event.target.value;
+    if (!KINDS.includes(value)) {
+      event.target.value = KINDS.includes(state.kind) ? state.kind : defaultFilterKind(host);
+      return;
+    }
+    state.kind = value;
     loadList(host);
   });
   $('#records-filter-since').addEventListener('change', (event) => {
@@ -1657,6 +1824,7 @@ function setStatus(host, textValue, isError) {
 
 async function loadList(host) {
   const app = host.app;
+  syncFilterKind(host);
   if (!app.state.project) {
     state.items = [];
     showEmpty(host, message(host, 'records.msg.no_project'));
@@ -1754,6 +1922,7 @@ function closeForm(host) {
   state.rnaGrid = null;
   state.qpcr = null;
   state.lc50 = null;
+  state.antioxidant = null;
   state.editingRows = null;
   state.formVariables = [];
   state.formFormulas = [];
@@ -2601,6 +2770,11 @@ async function openForm(host, detail, preferredKind, snapshot) {
         <div id="records-qpcr-reference"></div>
         <p class="hint"></p>
       </div>
+      <div class="field" data-tour="tour-records-qpcr-library">
+        <label for="records-qpcr-library"></label>
+        <select id="records-qpcr-library"></select>
+        <p class="hint"></p>
+      </div>
       <details class="record-grid-advanced">
         <summary id="records-qpcr-import-advanced"></summary>
         <div class="field">
@@ -2615,6 +2789,42 @@ async function openForm(host, detail, preferredKind, snapshot) {
       </div>
       <p id="records-qpcr-status" class="edit-status" role="status" hidden></p>
       <p id="records-qpcr-summary" class="hint"></p>
+    </div>
+    <div class="field" id="records-qpcr-analysis" hidden>
+      <label id="records-qpcr-analysis-title"></label>
+      <div class="qpcr-layout">
+        <div class="qpcr-board-stack">
+          <div class="qpcr-board-wrap">
+            <h3 id="records-qpcr-design-title"></h3>
+            <div id="records-qpcr-design-board" class="board-svg qpcr-board"></div>
+          </div>
+          <div class="qpcr-board-wrap">
+            <h3 id="records-qpcr-status-title"></h3>
+            <div id="records-qpcr-status-board" class="board-svg qpcr-board"></div>
+            <div id="records-qpcr-status-legend" class="qpcr-legend"></div>
+          </div>
+        </div>
+        <aside id="records-qpcr-well-detail" class="entity-detail qpcr-well-detail"></aside>
+      </div>
+      <h4 id="records-qpcr-groups-title"></h4>
+      <table id="records-qpcr-groups-table" class="data-table" hidden>
+        <thead><tr>
+          <th>组别</th><th>基因</th><th>n</th><th>有效孔</th><th>均值 Ct</th>
+          <th>SD</th><th>ΔCt</th><th>ΔΔCt</th><th>相对表达量</th>
+        </tr></thead>
+        <tbody id="records-qpcr-groups-body"></tbody>
+      </table>
+      <p id="records-qpcr-groups-empty" class="empty-state" hidden></p>
+    </div>
+    <div class="field" id="records-antiox-wrap" data-tour="tour-records-antiox" hidden>
+      <label id="records-antiox-title"></label>
+      <p class="hint" id="records-antiox-hint"></p>
+      <p id="records-antiox-status" class="edit-status" role="status" hidden></p>
+      <div id="records-antiox-list"></div>
+      <p id="records-antiox-empty" class="empty-state" hidden></p>
+      <div class="row">
+        <button type="button" id="records-antiox-add" class="secondary"></button>
+      </div>
     </div>
     <div class="field" id="records-lc50-wrap" hidden>
       <label id="records-lc50-title"></label>
@@ -2757,6 +2967,20 @@ async function openForm(host, detail, preferredKind, snapshot) {
   $('#records-qpcr-tech-agg').nextElementSibling.textContent = message(host, 'qpcr.tech_agg');
   $('#records-qpcr-import').textContent = label(host, 'qpcr.import_data');
   $('#records-qpcr-compute').textContent = label(host, 'qpcr.compute');
+  $('#records-qpcr-library').previousElementSibling.textContent = label(host, 'records.qpcr.library');
+  $('#records-qpcr-library').nextElementSibling.textContent = message(host, 'records.qpcr.library_pick');
+  /* b-1550：qPCR 分析组件标题 + 抗氧化酶活性面板文案。 */
+  const qpcrAnalysisTitle = $('#records-qpcr-analysis-title');
+  if (qpcrAnalysisTitle) qpcrAnalysisTitle.textContent = label(host, 'records.qpcr.title');
+  const qpcrDesignTitle = $('#records-qpcr-design-title');
+  if (qpcrDesignTitle) qpcrDesignTitle.textContent = label(host, 'qpcr_board_design_title', '96 孔板（按组别）');
+  const qpcrStatusTitle = $('#records-qpcr-status-title');
+  if (qpcrStatusTitle) qpcrStatusTitle.textContent = label(host, 'qpcr_board_status_title', '96 孔板（按状态着色）');
+  const qpcrGroupsTitle = $('#records-qpcr-groups-title');
+  if (qpcrGroupsTitle) qpcrGroupsTitle.textContent = label(host, 'qpcr_groups_title', '分组聚合');
+  const qpcrGroupsEmpty = $('#records-qpcr-groups-empty');
+  if (qpcrGroupsEmpty) qpcrGroupsEmpty.textContent = message(host, 'records.msg.qpcr_empty');
+  applyAntioxLabels(host);
   /* b-1109：LC50 两块宽表录入面板文案。 */
   $('#records-lc50-title').textContent = label(host, 'records.lc50.title');
   $('#records-lc50-hint').textContent = msg('acute.l597_0');
@@ -2844,7 +3068,13 @@ async function openForm(host, detail, preferredKind, snapshot) {
     }));
   await experimentOptions(host, $('#records-form-experiment'), selectedExp);
   if (token !== renderToken) return;
-  syncKindOptions(host, selectedExp, editing ? editing.record.kind || 'general' : preferredKind || 'general');
+  const defaultKind = editing
+    ? editing.record.kind || 'general'
+    : (preferredKind
+      || (isAcuteExperiment(host, selectedExp)
+        ? 'lc50'
+        : (isAntioxidantExperiment(host, selectedExp) ? 'antioxidant_enzyme' : 'general')));
+  syncKindOptions(host, selectedExp, defaultKind);
   /* b-643 / b-769：四个关联引用下拉的候选（板 / 记录只列该实验的）。 */
   const refOptions = await loadRefOptions(host, selectedExp);
   if (token !== renderToken) return;
@@ -2905,6 +3135,16 @@ async function openForm(host, detail, preferredKind, snapshot) {
       level: savedParams.level,
     };
   }
+  /* b-1550：抗氧化酶活性面板状态。编辑 antioxidant_enzyme 记录时从顶层 antioxidant 对象
+     与结果行回填（只读结果/参数），新建时按实验初始化。 */
+  state.antioxidant = createAntioxState(selectedExp);
+  if (editing && (editing.record.kind || '') === 'antioxidant_enzyme') {
+    state.antioxidant = antioxStateFromRecord(selectedExp, editing.record, editing.rows || []);
+  } else {
+    ensureAntioxInitialItem(state.antioxidant);
+  }
+  /* b-1550：并发切换记录标签 / 关闭表单可能已清空模板；模板不在时放弃本次续体。 */
+  if (!box.isConnected || !$('#records-form-heading')) return;
   box.hidden = false;
   if (editing) {
     const record = editing.record;
@@ -2951,7 +3191,10 @@ async function openForm(host, detail, preferredKind, snapshot) {
     $('#records-form-save').textContent = label(host, 'records.action.save');
     /* b-639：树子项带 preferredKind 时直接选中对应录入面板；选项里没有就回落通用。 */
     const kindSelect = $('#records-form-kind');
-    const wanted = preferredKind || 'general';
+    const wanted = preferredKind
+      || (isAcuteExperiment(host, selectedExp)
+        ? 'lc50'
+        : (isAntioxidantExperiment(host, selectedExp) ? 'antioxidant_enzyme' : 'general'));
     kindSelect.value = [...kindSelect.options].some((option) => option.value === wanted)
       ? wanted
       : 'general';
@@ -2992,6 +3235,7 @@ async function openForm(host, detail, preferredKind, snapshot) {
     if (snapshot.rnaGrid) state.rnaGrid = snapshot.rnaGrid;
     if (snapshot.qpcr) state.qpcr = snapshot.qpcr;
     if (snapshot.lc50) state.lc50 = snapshot.lc50;
+    if (snapshot.antioxidant) state.antioxidant = snapshot.antioxidant;
     state.editingRows = snapshot.editingRows || null;
     if (Array.isArray(snapshot.formVariables)) state.formVariables = snapshot.formVariables;
     if (Array.isArray(snapshot.formFormulas)) state.formFormulas = snapshot.formFormulas;
@@ -3006,6 +3250,7 @@ async function openForm(host, detail, preferredKind, snapshot) {
   setupQpcrPanel(host);
   setupRnaPanel(host);
   setupLc50Panel(host);
+  setupAntioxPanel(host);
   renderPreprocess(host);
   schedulePreprocess(host, true);
   state.formReady = true;
@@ -5143,6 +5388,22 @@ function resetFormAfterSave(host) {
     setQpcrStatus(host, '', false);
     renderQpcrPanel(host);
   }
+  if (state.antioxidant) {
+    const preserved = {
+      plates: state.antioxidant.plates,
+      library: state.antioxidant.library,
+      loadedExp: state.antioxidant.loadedExp,
+      loadedLibraryExp: state.antioxidant.loadedLibraryExp,
+      proteinRecords: state.antioxidant.proteinRecords,
+      proteinLoadedExp: state.antioxidant.proteinLoadedExp,
+    };
+    state.antioxidant = Object.assign(
+      createAntioxState(state.antioxidant.experiment),
+      preserved,
+    );
+    ensureAntioxInitialItem(state.antioxidant);
+    renderAntioxPanel(host);
+  }
   if (state.lc50) {
     /* b-1109：保存后保留 series 名 / 对数底 / LC 水平偏好，清空宽表格子。 */
     const groupsInfo = state.experimentDesigns.get(
@@ -5214,7 +5475,52 @@ async function saveForm(host) {
   const kindValue = host.$('records-form-kind').value || 'general';
   const isQpcr = kindValue === 'qpcr';
   const isLc50 = kindValue === 'lc50';
-  if (isQpcr) {
+  const isAntiox = kindValue === 'antioxidant_enzyme';
+  if (isAntiox) {
+    if (editingId) {
+      if (state.antioxidant && state.antioxidant.recomputed) {
+        setFormStatus(host, message(host, 'records.msg.antioxidant_revise'), true);
+        return;
+      }
+      rows = state.editingRows || [];
+    } else {
+      const st = state.antioxidant;
+      if (!st || !Array.isArray(st.items) || !st.items.length) {
+        setFormStatus(host, message(host, 'records.msg.antioxidant_no_items'), true);
+        return;
+      }
+      const dupName = findDuplicateImportName(st.items);
+      if (dupName) {
+        setFormStatus(
+          host,
+          message(host, 'records.msg.antioxidant_name_duplicate') + `（${dupName}）`,
+          true,
+        );
+        return;
+      }
+      const incompleteIndex = st.items.findIndex((item) => !item.file || !item.plate);
+      if (incompleteIndex >= 0) {
+        setFormStatus(
+          host,
+          message(host, 'records.msg.antioxidant_item_incomplete')
+            + `（导入${incompleteIndex + 1}）`,
+          true,
+        );
+        return;
+      }
+      const notComputedIndex = st.items.findIndex((item) => !item.computed);
+      if (notComputedIndex >= 0) {
+        setFormStatus(
+          host,
+          message(host, 'records.msg.antioxidant_not_computed')
+            + `（导入${notComputedIndex + 1}）`,
+          true,
+        );
+        return;
+      }
+      rows = [];
+    }
+  } else if (isQpcr) {
     /* b-638：qPCR 记录由计算结果生成（服务端把 qpcr_results 转长表）；
        不给 rows——两者同时给会被服务端拒绝。 */
     if (!state.qpcr || !state.qpcr.results) {
@@ -5340,6 +5646,11 @@ async function saveForm(host) {
     ? [msg('records.l4190_0', { source: state.rnaGrid.source || term('records.l4190_90') })].concat(notesRaw ? [notesRaw] : []).join('；')
     : notesRaw;
   const platesValue = selectedRefValues(host, 'records-form-ref-plates');
+  if (isAntiox && state.antioxidant && Array.isArray(state.antioxidant.items)) {
+    state.antioxidant.items.forEach((item) => {
+      if (item.plate && !platesValue.includes(item.plate)) platesValue.push(item.plate);
+    });
+  }
   if (isQpcr && !editingId && !platesValue.length && state.qpcr.plate) {
     /* 录入时选了板就记进 refs；用户在关联板下拉里的选择优先。 */
     platesValue.push(state.qpcr.plate);
@@ -5419,11 +5730,13 @@ async function saveForm(host) {
   if (save) save.disabled = true;
   setFormStatus(host, label(host, 'records.loading'), false);
   try {
-    const body = editingId ? Object.assign({}, payload, { record_id: editingId }) : payload;
-    const result = await app.api(
-      editingId ? '/api/records/revise' : '/api/records/add',
-      app.postOptions(body),
-    );
+    let requestUrl = editingId ? '/api/records/revise' : '/api/records/add';
+    let body = editingId ? Object.assign({}, payload, { record_id: editingId }) : payload;
+    if (isAntiox && !editingId) {
+      requestUrl = '/api/records/import-instrument/commit';
+      body = buildAntioxCommitPayload(host, payload);
+    }
+    const result = await app.api(requestUrl, app.postOptions(body));
     /* b-1092：写成功只发通知；最新状态由 record.query / design.read 服务查询。 */
     emit('records.changed', {
       project: app.state.project,
@@ -5501,522 +5814,1727 @@ async function saveForm(host) {
   }
 }
 
-/* ── b-737：酶标仪读数导入（parse 预览 → commit 写入记录） ───────────────
- * 端点契约见 server.py 的 ``/api/records/import-instrument/{parse,commit}``。
- * 弹层容器在 index.html（照 pubchem-guide 的 <dialog> 先例）；正文与控件由
- * 本文件动态建，避免 index.html 里出现静态 input 触发标签契约检查。
- * 服务端重新解析、不信任客户端读数；这里只做选块 / 改指标名 / QC 展示。 */
+/* ── b-1550 / b-1554：抗氧化酶活性面板（多导入）──
+ * 每条导入独立选文件 / 板 / 指标 / 参数；计算后显示设计板 + 结果板（每孔酶活性数值）
+ * + 孔详情（Ctrl 单击或 Shift 拖动多选看均值/SD）+ 分组结果表。
+ * 已存记录默认全部收起、展开懒加载且只读（修订只改文本，重算新建）。
+ * 纯逻辑在 antioxidant_entry.mjs；板图/分组表复用 qpcr_analysis.mjs。 */
 
-function instrumentDialog() {
-  return document.getElementById(INSTRUMENT_DIALOG_ID);
+function createAntioxState(exp) {
+  return {
+    experiment: exp || '',
+    library: [],
+    loadedLibraryExp: '',
+    plates: [],
+    loadedExp: '',
+    proteinRecords: [],
+    proteinLoadedExp: '',
+    items: [],
+    nextKey: 1,
+    fromRecord: false,
+    recomputed: false,
+  };
 }
 
-function instrumentSeriesName(entry, blockName, index) {
-  const edited = entry.edits && entry.edits[blockName];
-  if (Array.isArray(edited) && edited[index] !== undefined) return edited[index];
-  const block = ((entry.parsed && entry.parsed.blocks) || []).find(
-    (item) => item.name === blockName,
-  );
-  return block && block.series ? block.series[index] || '' : '';
-}
-
-/** 该实验已绑定的板（与记录表单的「关联板」同一来源：/api/plates 的 plate_ids）。 */
-async function loadInstrumentPlates(host, expId) {
-  const body = await host.app.api(
-    host.app.withQuery('/api/plates', {
-      path: host.app.state.project,
-      exp: expId || '',
-    }),
-  );
-  const data = body.data || {};
-  const linked = new Set(data.plate_ids || []);
-  return (data.plates || [])
-    .filter((item) => linked.has(item.id))
-    .map((item) => ({ id: item.id, text: refOptionText(item.name, item.id) }));
-}
-
-function fieldBlock(labelText, forId) {
-  const field = node('div', 'field');
-  if (labelText) {
-    const labelEl = node('label', null, labelText);
-    if (forId) labelEl.setAttribute('for', forId);
-    field.appendChild(labelEl);
+function newAntioxItem(st, overrides) {
+  const source = overrides || {};
+  const item = createImportItem(source);
+  item.name = String(source.name || '').trim() || nextImportName(st.items || []);
+  item.key = source.key || `ai-${st.nextKey++}`;
+  if (!item.plate && !st.fromRecord && (st.plates || []).length && !source.plate) {
+    item.plate = st.plates[0].id;
   }
-  return field;
+  return item;
 }
 
-function renderInstrumentBlocks(host, container, entry) {
-  const blocks = (entry.parsed && entry.parsed.blocks) || [];
-  const wrap = node('div', 'instrument-blocks');
-  wrap.appendChild(node('h4', null, label(host, 'records.instrument_import.blocks')));
-  blocks.forEach((block, blockIndex) => {
-    const row = node('div', 'instrument-block');
-    const box = node('input');
-    box.type = 'checkbox';
-    box.id = `instrument-block-${blockIndex}`;
-    box.dataset.blockCheckbox = block.name;
-    box.checked = !block.empty && entry.selected.has(block.name);
-    box.disabled = Boolean(block.empty) || entry.busy || entry.done;
-    row.appendChild(box);
-    row.appendChild(node('span', 'instrument-block-name', block.name));
-    if (block.empty) {
-      row.appendChild(node('span', 'hint', label(host, 'records.instrument_import.no_data')));
-    } else {
-      const series = node('div', 'instrument-series');
-      (block.series || []).forEach((seriesName, index) => {
+function ensureAntioxInitialItem(st) {
+  if (!st || st.fromRecord) return;
+  if (!Array.isArray(st.items)) st.items = [];
+  if (!st.items.length) st.items.push(newAntioxItem(st, { collapsed: false }));
+}
+
+function detectAssayFromRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  for (const name of ASSAY_ORDER) {
+    if (list.some((row) => String((row && row.series) || '').trim().toUpperCase() === name.toUpperCase())) {
+      return name;
+    }
+  }
+  return '';
+}
+
+function buildSavedWellInfo(rows, item, isLegacy) {
+  const map = {};
+  const marker = `导入=${String((item && item.name) || '').trim()}`;
+  const scan = (matchName) => {
+    (Array.isArray(rows) ? rows : []).forEach((row) => {
+      const note = String((row && row.note) || '');
+      if (!note.includes('孔位=')) return;
+      if (matchName && !note.includes(marker)) return;
+      const well = parseWellFromNote(note);
+      if (!well) return;
+      const entry = map[well] || {
+        well,
+        group: String(row.group || ''),
+        group_type: '',
+        replicate: String(row.replicate || ''),
+        dilution: null,
+        values: {},
+      };
+      entry.values[String(row.series || '')] = row.value;
+      map[well] = entry;
+    });
+  };
+  scan(!isLegacy);
+  if (!Object.keys(map).length && !isLegacy) scan(false);
+  Object.keys(map).forEach((well) => {
+    const entry = map[well];
+    const status = ((item && item.wells) || {})[well] || '';
+    if (status === 'sc') entry.group_type = 'SC';
+    else if (status === 'blank') entry.group_type = '空白';
+    else if (status === 'sample') entry.group_type = '样品';
+    if (status === 'sc') {
+      const sc = ((item && item.standardConcentrations) || {})[entry.group];
+      if (sc !== undefined && sc !== '' && Number.isFinite(Number(sc))) {
+        entry.dilution = Number(sc);
+      }
+    }
+  });
+  return map;
+}
+
+function antioxLiveWellInfo(item) {
+  const map = {};
+  const blocks = (item.parsed && item.parsed.blocks) || [];
+  const block = item.block
+    ? blocks.find((entry) => entry.name === item.block)
+    : (blocks.find((entry) => !entry.empty) || blocks[0]);
+  ((block && block.matched) || []).forEach((entry) => {
+    if (!entry || !entry.well) return;
+    map[entry.well] = {
+      well: entry.well,
+      group: entry.group,
+      group_type: entry.group_type,
+      replicate: entry.replicate,
+      dilution: entry.dilution,
+      values: { ...(entry.values || {}) },
+    };
+  });
+  return map;
+}
+
+function antioxStateFromRecord(exp, record, rows) {
+  const saved = record && record.antioxidant && typeof record.antioxidant === 'object'
+    ? record.antioxidant
+    : {};
+  const st = createAntioxState(exp);
+  st.fromRecord = true;
+  st.recomputed = false;
+  const refs = (record && record.refs) || {};
+  const refRaws = Array.isArray(refs.raw) ? refs.raw : [];
+  const refPlates = Array.isArray(refs.plates) ? refs.plates : [];
+  const savedImports = Array.isArray(saved.imports) && saved.imports.length
+    ? saved.imports
+    : null;
+  const isLegacy = !savedImports;
+  const items = [];
+  if (savedImports) {
+    savedImports.forEach((imp, index) => {
+      const assay = canonicalAssay(imp.assay) || String(imp.assay || '');
+      const results = imp.results && typeof imp.results === 'object' ? imp.results : {};
+      const impWarnings = Array.isArray(imp.warnings) ? imp.warnings.slice() : [];
+      const item = newAntioxItem(st, {
+        key: `ai-r-${index + 1}`,
+        name: imp.name || `导入${index + 1}`,
+        file: imp.file || refRaws[index] || refRaws[0] || '',
+        plate: imp.plate || refPlates[0] || '',
+        assay,
+        block: imp.block || imp.source_block || '',
+        params: imp.params || {},
+        standardConcentrations: imp.standard_concentrations || {},
+        controlGroups: imp.control_groups || {},
+        proteinRecordId: imp.protein_record_id || '',
+        wells: imp.wells || null,
+        wellActivities: imp.well_activities || null,
+        qc: imp.qc || null,
+        collapsed: true,
+      });
+      item.savedResults = results;
+      item.computed = {
+        assay,
+        reading_key: imp.reading_key || '',
+        block: imp.block || imp.source_block || '',
+        params: imp.params || {},
+        standard: imp.standard || {},
+        controls: {},
+        results,
+        warnings: impWarnings,
+        formula: '',
+        protein_record_id: imp.protein_record_id || null,
+        wells: imp.wells || null,
+        well_activities: imp.well_activities || null,
+        control_groups: imp.control_groups || {},
+      };
+      item.wellInfo = buildSavedWellInfo(rows, item, false);
+      items.push(item);
+    });
+  } else {
+    const assay = canonicalAssay(saved.assay) || detectAssayFromRows(rows);
+    const resultRows = assay ? extractAssayResults(rows, assay) : [];
+    const results = {};
+    resultRows.forEach((item) => {
+      results[item.group] = { value: item.value, unit: item.unit, warnings: [] };
+    });
+    const item = newAntioxItem(st, {
+      key: 'ai-r-1',
+      name: '导入1',
+      file: refRaws[0] || '',
+      plate: refPlates[0] || '',
+      assay,
+      block: saved.source_block || '',
+      params: saved.params || {},
+      standardConcentrations: {},
+      controlGroups: {},
+      proteinRecordId: saved.protein_record_id || '',
+      wells: saved.wells || null,
+      wellActivities: saved.well_activities || null,
+      collapsed: true,
+    });
+    item.savedResults = results;
+    item.computed = {
+      assay,
+      reading_key: saved.reading_key || '',
+      block: saved.source_block || '',
+      params: saved.params || {},
+      standard: saved.standard || {},
+      controls: saved.controls || {},
+      results,
+      warnings: Array.isArray(saved.warnings) ? saved.warnings.slice() : [],
+      formula: '',
+      protein_record_id: saved.protein_record_id || null,
+      wells: saved.wells || null,
+      well_activities: saved.well_activities || null,
+    };
+    item.wellInfo = buildSavedWellInfo(rows, item, true);
+    items.push(item);
+  }
+  st.items = items;
+  st.nextKey = items.length + 1;
+  st.loadedExp = '';
+  return st;
+}
+
+function applyAntioxLabels(host) {
+  const wrap = host.$('records-antiox-wrap');
+  if (!wrap) return;
+  const title = host.$('records-antiox-title');
+  if (title) title.textContent = label(host, 'records.antiox.title');
+  const hint = host.$('records-antiox-hint');
+  if (hint) hint.textContent = message(host, 'records.antiox.hint');
+  const add = host.$('records-antiox-add');
+  if (add) add.textContent = label(host, 'records.antiox.add_import');
+}
+
+function applyAntioxControlDefaults(item) {
+  const roles = controlRolesForAssay(item.assay);
+  const blanks = (item.boardGroups || [])
+    .filter((group) => String(group.type || '') === '空白')
+    .map((group) => group.name)
+    .filter(Boolean);
+  roles.forEach(({ role }) => {
+    if (item.controlGroups[role]) return;
+    if (role === 'blank1' || role === 'blank2' || role === 'blank3') {
+      const index = Number(role.slice(-1)) - 1;
+      if (blanks[index]) item.controlGroups[role] = blanks[index];
+    } else if (role === 'blank' && (item.assay === 'GPx' || item.assay === 'CAT')) {
+      if (blanks[0]) item.controlGroups.blank = blanks[0];
+    }
+  });
+}
+
+function clearAntioxItemComputed(host, item) {
+  if (!item) return;
+  item.computed = null;
+  item.savedResults = null;
+  item.wells = null;
+  item.wellActivities = null;
+  item.designSvg = null;
+  item.statusSvg = null;
+  item.statusLegend = [];
+  item.boardLoadedFor = '';
+  item.selectedWell = '';
+  item.selectedWells = [];
+}
+
+function resetAntioxItemParsed(item) {
+  item.parsed = null;
+  item.blocks = [];
+  item.block = '';
+  item.standardConcentrations = {};
+  item.controlGroups = {};
+  item.error = '';
+  item.status = '';
+  clearAntioxItemComputed(null, item);
+}
+
+function antioxResultUnit(item) {
+  const results = importItemResults(item);
+  for (const group of Object.keys(results || {})) {
+    const entry = results[group];
+    if (entry && entry.unit) return String(entry.unit);
+  }
+  return ASSAY_UNITS[canonicalAssay(item.assay)] || '';
+}
+
+function antioxItemSummaryText(host, item, index) {
+  const info = summarizeImportItem(item, index);
+  const st = state.antioxidant;
+  const plateObj = ((st && st.plates) || []).find((entry) => entry.id === info.plate);
+  const parts = [];
+  if (info.assay) parts.push(info.assay);
+  if (info.plate) parts.push(plateObj ? (plateObj.name || info.plate) : info.plate);
+  parts.push(info.computed
+    ? `${info.resultCount} 组结果`
+    : label(host, 'records.antiox.uncomputed'));
+  return `${info.name}：${parts.join(' · ')}`;
+}
+
+function antioxItemStatusText(host, item) {
+  return item.error || item.status || (item.busy ? label(host, 'records.loading') : '');
+}
+
+function updateAntioxItemStatus(itemEl, host, item) {
+  if (!itemEl) return;
+  const statusEl = itemEl.querySelector('[data-antiox-role="status"]');
+  if (!statusEl) return;
+  const textValue = antioxItemStatusText(host, item);
+  statusEl.textContent = textValue;
+  statusEl.hidden = !textValue;
+  statusEl.className = 'edit-status' + (item.error ? ' error' : '');
+}
+
+function updateAntioxItemSummary(host, itemEl, item, index) {
+  if (!itemEl) return;
+  const summary = itemEl.querySelector('[data-antiox-role="summary"]');
+  if (summary) summary.textContent = antioxItemSummaryText(host, item, index);
+}
+
+function antioxItemFromEl(itemEl) {
+  const st = state.antioxidant;
+  if (!st || !itemEl) return null;
+  const key = itemEl.dataset.antioxKey || '';
+  let item = st.items.find((entry) => entry.key === key);
+  if (!item) {
+    const index = Number(itemEl.dataset.antioxItem);
+    item = Number.isFinite(index) ? st.items[index] : null;
+  }
+  return item;
+}
+
+function renderAntioxStandards(host, box, item, readOnly) {
+  box.innerHTML = '';
+  const groups = collectStandardGroups(item.parsed, item.block);
+  if (!groups.length) {
+    const std = (item.computed && item.computed.standard) || {};
+    const concs = Array.isArray(std.concentrations) ? std.concentrations : [];
+    if (concs.length) {
+      const row = node('div', 'row');
+      concs.forEach((conc, index) => {
+        const field = node('div', 'field');
+        field.appendChild(node('label', null, `SC ${index + 1}`));
         const input = node('input');
         input.type = 'text';
-        input.id = `instrument-series-${blockIndex}-${index}`;
-        input.value = instrumentSeriesName(entry, block.name, index);
-        input.dataset.seriesBlock = block.name;
-        input.dataset.seriesIndex = String(index);
-        input.disabled = entry.busy || entry.done;
-        input.setAttribute('aria-label', seriesName);
-        series.appendChild(input);
+        input.value = String(conc);
+        input.disabled = true;
+        input.dataset.antioxStd = `SC-${index + 1}`;
+        field.appendChild(input);
+        row.appendChild(field);
       });
-      row.appendChild(series);
-      row.appendChild(
-        node(
-          'span',
-          'hint',
-          message(host, 'records.instrument_import.wells', {
-            count: (block.readings || []).length,
-          }),
-        ),
-      );
+      box.appendChild(row);
+      return;
     }
-    wrap.appendChild(row);
+    box.appendChild(node('p', 'hint', label(host, 'records.antiox.std_group')));
+    return;
+  }
+  const row = node('div', 'row');
+  groups.forEach((group) => {
+    const field = node('div', 'field');
+    field.appendChild(node('label', null, group.group));
+    const input = node('input');
+    input.type = 'text';
+    input.inputMode = 'decimal';
+    input.dataset.antioxStd = group.group;
+    const explicit = item.standardConcentrations[group.group];
+    input.value = explicit !== undefined
+      ? String(explicit)
+      : (group.dilution === null || group.dilution === undefined ? '' : String(group.dilution));
+    input.disabled = readOnly || item.busy;
+    input.setAttribute('aria-label', `${group.group} ${label(host, 'records.antiox.std_conc')}`);
+    field.appendChild(input);
+    field.appendChild(node('p', 'hint', label(host, 'records.antiox.std_conc')));
+    row.appendChild(field);
   });
-  container.appendChild(wrap);
+  box.appendChild(row);
 }
 
-function renderInstrumentQc(host, container, entry) {
-  const { fileOnly, missing } = partitionQc((entry.parsed && entry.parsed.blocks) || []);
-  if (fileOnly.length) {
-    const box = node('div', 'notice instrument-qc');
-    box.appendChild(node('h4', null, label(host, 'records.instrument_import.file_only')));
-    box.appendChild(
-      node(
-        'p',
-        'hint',
-        message(host, 'records.instrument_import.msg_file_only', {
-          wells: formatQc(fileOnly).join(', '),
-        }),
-      ),
-    );
-    container.appendChild(box);
+function renderAntioxControls(host, box, item, readOnly) {
+  box.innerHTML = '';
+  const roles = controlRolesForAssay(item.assay);
+  if (!roles.length) {
+    box.appendChild(node('p', 'hint', label(host, 'records.antiox.controls')));
+    return;
   }
-  if (missing.length) {
-    const box = node('div', 'notice instrument-qc');
-    box.appendChild(node('h4', null, label(host, 'records.instrument_import.missing')));
-    box.appendChild(
-      node(
-        'p',
-        'hint',
-        message(host, 'records.instrument_import.msg_missing', {
-          wells: formatQc(missing).join(', '),
-        }),
-      ),
-    );
-    container.appendChild(box);
+  const groups = item.boardGroups || [];
+  roles.forEach(({ role, optional }) => {
+    const field = node('div', 'field');
+    field.appendChild(node('label', null, label(host, `records.antiox.role.${role}`, role)));
+    const select = node('select');
+    select.dataset.antioxControl = role;
+    const placeholder = node('option');
+    placeholder.value = '';
+    placeholder.textContent = optional
+      ? label(host, 'records.antiox.role_none')
+      : label(host, `records.antiox.role.${role}`, role);
+    select.appendChild(placeholder);
+    groups.forEach((group) => {
+      const option = node('option');
+      option.value = group.name || group.id;
+      option.textContent = `${group.name || group.id}${group.type ? `（${group.type}）` : ''}`;
+      if ((item.controlGroups[role] || '') === option.value) option.selected = true;
+      select.appendChild(option);
+    });
+    select.disabled = readOnly || item.busy;
+    field.appendChild(select);
+    field.appendChild(node('p', 'hint', label(host, `records.antiox.role.${role}`, role)));
+    box.appendChild(field);
+  });
+}
+
+function renderAntioxParams(host, box, item, readOnly) {
+  box.innerHTML = '';
+  const fields = paramFieldsForAssay(item.assay);
+  const defaults = paramDefaultsForAssay(item.assay);
+  const current = item.params || {};
+  fields.forEach((field) => {
+    const wrap = node('div', 'field');
+    wrap.dataset.antioxParamField = field.key;
+    wrap.appendChild(node('label', null, label(host, field.labelCode)));
+    const input = node('input');
+    input.type = 'text';
+    input.inputMode = 'decimal';
+    input.dataset.antioxParam = field.key;
+    if (Object.prototype.hasOwnProperty.call(current, field.key)) {
+      input.value = String(current[field.key]);
+    } else if (Object.prototype.hasOwnProperty.call(defaults, field.key)) {
+      input.value = String(defaults[field.key]);
+    } else {
+      input.value = '';
+      input.placeholder = field.key === 'b'
+        ? label(host, 'records.antiox.param.b')
+        : label(host, 'records.antiox.param.k');
+    }
+    input.disabled = readOnly || item.busy;
+    input.setAttribute('aria-label', label(host, field.labelCode));
+    wrap.appendChild(input);
+    if (field.unit) wrap.appendChild(node('span', 'unit', field.unit));
+    wrap.appendChild(node('p', 'hint', label(host, field.labelCode)));
+    box.appendChild(wrap);
+  });
+}
+
+function renderAntioxProtein(host, section, select, item, st, readOnly) {
+  const visible = Boolean(item.assay && item.assay !== 'BCA');
+  if (section) section.hidden = !visible;
+  if (!select) return;
+  select.innerHTML = '';
+  const autoOption = node('option');
+  autoOption.value = '';
+  autoOption.textContent = label(host, 'records.antiox.protein');
+  select.appendChild(autoOption);
+  const records = (st.proteinRecords || []).slice();
+  if (item.proteinRecordId && !records.some((entry) => entry.record_id === item.proteinRecordId)) {
+    records.unshift({ record_id: item.proteinRecordId, text: item.proteinRecordId });
   }
-  const warnings = (entry.parsed && entry.parsed.warnings) || [];
-  if (warnings.length) {
-    const box = node('div', 'notice instrument-qc');
-    box.appendChild(node('h4', null, label(host, 'records.instrument_import.warnings')));
-    warnings.forEach((text) => box.appendChild(node('p', 'hint', String(text))));
-    container.appendChild(box);
+  records.forEach((entry) => {
+    const option = node('option');
+    option.value = entry.record_id;
+    option.textContent = entry.text || entry.record_id;
+    if (entry.record_id === item.proteinRecordId) option.selected = true;
+    select.appendChild(option);
+  });
+  select.value = item.proteinRecordId || '';
+  select.disabled = readOnly || item.busy;
+}
+
+function renderAntioxQc(host, box, item) {
+  box.innerHTML = '';
+  const parsed = item.parsed;
+  if (parsed) {
+    const blocks = parsed.blocks || [];
+    const { fileOnly, missing } = partitionQc(blocks);
+    if (fileOnly.length) {
+      box.appendChild(node('p', 'hint', `${label(host, 'records.antiox.qc')}：${formatQc(fileOnly).join(', ')}`));
+    }
+    if (missing.length) {
+      box.appendChild(node('p', 'hint', `${label(host, 'records.antiox.qc')}：${formatQc(missing).join(', ')}`));
+    }
+    (parsed.warnings || []).forEach((text) => box.appendChild(node('p', 'hint', String(text))));
+  }
+  const qc = item.qc || (item.computed && item.computed.qc);
+  if (qc && (qc.unmatched || qc.unmapped || qc.missing_in_result)) {
+    const parts = [];
+    if ((qc.unmatched || []).length) parts.push(`未对应 ${(qc.unmatched || []).join(',')}`);
+    if ((qc.unmapped || []).length) parts.push(`未分组 ${(qc.unmapped || []).join(',')}`);
+    if ((qc.missing_in_result || []).length) parts.push(`缺孔 ${(qc.missing_in_result || []).join(',')}`);
+    if (parts.length) box.appendChild(node('p', 'hint', `${label(host, 'records.antiox.qc')}：${parts.join('；')}`));
   }
 }
 
-function renderInstrumentResult(host, container, entry) {
-  const result = entry.result;
-  if (!result) return;
-  const box = node('div', 'notice instrument-result');
-  box.appendChild(
-    node(
-      'p',
-      null,
-      message(host, 'records.instrument_import.msg_success', {
-        rows: result.imported_rows == null ? 0 : result.imported_rows,
-        record_id: result.record_id || '',
+function renderAntioxLegend(host, box, legendItems) {
+  if (!box) return;
+  box.innerHTML = '';
+  (legendItems || []).forEach((item) => {
+    const row = node('span', 'qpcr-legend-item');
+    const swatch = node('span', 'qpcr-swatch');
+    swatch.style.background = item.color || '#b8c2cc';
+    row.appendChild(swatch);
+    row.appendChild(document.createTextNode(item.label || ''));
+    box.appendChild(row);
+  });
+}
+
+function renderAntioxWellDetailForBox(host, box, item) {
+  if (!box) return;
+  const computed = item.computed || {};
+  const results = importItemResults(item);
+  const wells = computed.wells || item.wells || {};
+  const activities = computed.well_activities || item.wellActivities || {};
+  const infoMap = item.wellInfo || {};
+  const unit = antioxResultUnit(item);
+  const selected = Array.isArray(item.selectedWells) && item.selectedWells.length
+    ? item.selectedWells
+    : (item.selectedWell ? [item.selectedWell] : []);
+  const sections = [];
+  if (!selected.length) {
+    renderMetaSections({
+      box,
+      title: label(host, 'records.antiox.well_detail'),
+      sections: [{
+        rows: [[label(host, 'records.antiox.well_detail_empty'), label(host, 'records.antiox.well_detail')]],
+      }],
+    });
+    return;
+  }
+  const statusText = (status) => ({
+    sample: '样品',
+    sc: 'SC',
+    blank: '空白',
+    unmatched: '未对应',
+    unmapped: '未分组',
+    missing: '缺孔',
+  }[status] || status || '—');
+  if (selected.length === 1) {
+    const well = selected[0];
+    const info = infoMap[well] || {};
+    const status = wells[well] || '';
+    const odRows = Object.keys(info.values || {}).map(
+      (series) => `${series} = ${Number(info.values[series]).toFixed(4)}`,
+    );
+    const value = activities[well];
+    sections.push({
+      title: well,
+      rows: [
+        [label(host, 'records.antiox.well_group'), info.group || '—'],
+        [label(host, 'records.antiox.well_type'), info.group_type || statusText(status)],
+        [label(host, 'records.antiox.well_replicate'), info.replicate || '—'],
+        [label(host, 'records.antiox.well_dilution'), info.dilution === null || info.dilution === undefined ? '—' : String(info.dilution)],
+        [label(host, 'records.antiox.well_od'), odRows.length ? odRows.join('；') : '—'],
+        [label(host, 'records.antiox.well_activity'), value === undefined || value === null ? '—' : `${qpcrNumText(value, 6)}${unit ? ` ${unit}` : ''}`],
+        [label(host, 'records.antiox.well_status'), statusText(status)],
+      ],
+    });
+  }
+  const values = selected
+    .map((well) => activities[well])
+    .filter((value) => typeof value === 'number' && Number.isFinite(value));
+  let mean = NaN;
+  let sd = NaN;
+  if (values.length) {
+    mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+    if (values.length > 1) {
+      sd = Math.sqrt(values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (values.length - 1));
+    } else {
+      sd = 0;
+    }
+  }
+  sections.push({
+    title: label(host, 'records.antiox.selection_count'),
+    rows: [
+      [label(host, 'records.antiox.selection_count'), String(selected.length)],
+      [label(host, 'records.antiox.well_activity'), selected.join('、')],
+      [label(host, 'records.antiox.stats_mean'), Number.isFinite(mean) ? `${qpcrNumText(mean, 6)}${unit ? ` ${unit}` : ''}` : '—'],
+      [label(host, 'records.antiox.stats_sd'), Number.isFinite(sd) ? `${qpcrNumText(sd, 6)}${unit ? ` ${unit}` : ''}` : '—'],
+    ],
+  });
+  if (selected.length > 1) {
+    sections.push({
+      title: label(host, 'records.antiox.well_activity'),
+      rows: selected.map((well) => {
+        const value = activities[well];
+        return [well, value === undefined || value === null ? '—' : `${qpcrNumText(value, 6)}${unit ? ` ${unit}` : ''}`];
       }),
-    ),
-  );
-  const skipped = skippedWells(result);
-  if (skipped.length) {
-    box.appendChild(
-      node(
-        'p',
-        'hint',
-        message(host, 'records.instrument_import.msg_skipped', {
-          count: skipped.length,
-          wells: skipped.map((item) => item.well).join(', '),
-        }),
-      ),
-    );
+    });
   }
-  const raw = result.raw_asset || {};
-  box.appendChild(
-    node(
+  renderMetaSections({
+    box,
+    title: label(host, 'records.antiox.well_detail'),
+    sections,
+  });
+}
+
+function renderAntioxWellDetail(host, item) {
+  const st = state.antioxidant;
+  if (!st) return;
+  const index = st.items.indexOf(item);
+  if (index < 0) return;
+  const wrap = host.$('records-antiox-wrap');
+  const section = wrap ? wrap.querySelector(`[data-antiox-item="${index}"]`) : null;
+  const box = section ? section.querySelector('[data-antiox-role="well-detail"]') : null;
+  if (box) renderAntioxWellDetailForBox(host, box, item);
+}
+
+function applyAntioxSelection(host, item) {
+  const st = state.antioxidant;
+  if (!st) return;
+  const index = st.items.indexOf(item);
+  if (index < 0) return;
+  const wrap = host.$('records-antiox-wrap');
+  const section = wrap ? wrap.querySelector(`[data-antiox-item="${index}"]`) : null;
+  if (!section) return;
+  const hosts = Array.from(section.querySelectorAll('[data-antiox-board]'));
+  if (!hosts.length) return;
+  applyQpcrSelection({
+    containers: hosts,
+    selectedWell: item.selectedWell,
+    selectedWells: Array.isArray(item.selectedWells) ? item.selectedWells : [],
+    root: document,
+  });
+}
+
+function selectAntioxWell(host, item, well, multi) {
+  if (!well) return;
+  if (multi) {
+    const list = Array.isArray(item.selectedWells) ? item.selectedWells.slice() : [];
+    const pos = list.indexOf(well);
+    if (pos >= 0) {
+      list.splice(pos, 1);
+      item.selectedWell = list[list.length - 1] || '';
+    } else {
+      list.push(well);
+      item.selectedWell = well;
+    }
+    item.selectedWells = list;
+  } else {
+    item.selectedWells = [well];
+    item.selectedWell = well;
+  }
+  applyAntioxSelection(host, item);
+  renderAntioxWellDetail(host, item);
+}
+
+function renderAntioxItemAnalysis(host, section, item, st, readOnly) {
+  const analysis = node('div', 'field');
+  analysis.dataset.antioxRole = 'analysis';
+  const results = importItemResults(item);
+  const computed = item.computed || {};
+  const hasComputed = Boolean(item.computed || item.savedResults);
+  analysis.hidden = !hasComputed;
+  if (!hasComputed) {
+    section.appendChild(analysis);
+    return;
+  }
+  const wells = computed.wells || item.wells || null;
+  const hasWells = Boolean(wells && Object.keys(wells).length);
+  const layout = node('div', 'qpcr-layout');
+  const stack = node('div', 'qpcr-board-stack');
+  const designWrap = node('div', 'qpcr-board-wrap');
+  designWrap.appendChild(node('h3', null, label(host, 'records.antiox.design_board')));
+  const designBoard = node('div', 'board-svg qpcr-board');
+  designBoard.dataset.antioxRole = 'design-board';
+  designBoard.dataset.antioxBoard = 'design';
+  designWrap.appendChild(designBoard);
+  stack.appendChild(designWrap);
+  const statusWrap = node('div', 'qpcr-board-wrap');
+  statusWrap.dataset.antioxRole = 'status-wrap';
+  statusWrap.hidden = !hasWells;
+  statusWrap.appendChild(node('h3', null, label(host, 'records.antiox.status_board')));
+  const statusBoard = node('div', 'board-svg qpcr-board');
+  statusBoard.dataset.antioxRole = 'status-board';
+  statusBoard.dataset.antioxBoard = 'status';
+  statusWrap.appendChild(statusBoard);
+  const legend = node('div', 'qpcr-legend');
+  legend.dataset.antioxRole = 'status-legend';
+  statusWrap.appendChild(legend);
+  stack.appendChild(statusWrap);
+  layout.appendChild(stack);
+  const detail = node('aside', 'entity-detail qpcr-well-detail');
+  detail.dataset.antioxRole = 'well-detail';
+  layout.appendChild(detail);
+  analysis.appendChild(layout);
+  if (item.designSvg) designBoard.innerHTML = item.designSvg;
+  if (item.statusSvg) statusBoard.innerHTML = item.statusSvg;
+  renderAntioxLegend(host, legend, item.statusLegend);
+
+  const table = node('table', 'data-table');
+  table.dataset.antioxRole = 'groups-table';
+  table.hidden = true;
+  table.appendChild(node('thead'));
+  const tbody = node('tbody');
+  tbody.dataset.antioxRole = 'groups-body';
+  table.appendChild(tbody);
+  analysis.appendChild(table);
+  const empty = node('p', 'empty-state');
+  empty.dataset.antioxRole = 'groups-empty';
+  empty.textContent = message(host, 'records.antiox.empty');
+  empty.hidden = true;
+  analysis.appendChild(empty);
+  const groupLabels = Object.keys(results || {});
+  const computedWarnings = formatWarnings(computed.warnings);
+  const groupRows = groupLabels.map((group) => {
+    const entry = (results || {})[group] || {};
+    const warnings = Array.isArray(entry.warnings) && entry.warnings.length
+      ? entry.warnings.join('；')
+      : (computedWarnings.length ? computedWarnings.join('；') : '—');
+    return [
+      group,
+      entry.value === null || entry.value === undefined ? '—' : String(entry.value),
+      entry.unit || '',
+      warnings,
+    ];
+  });
+  renderQpcrGroupsTable({
+    body: tbody,
+    table,
+    empty,
+    results: null,
+    num: qpcrNumText,
+    headers: [
+      label(host, 'records.antiox.result_group'),
+      label(host, 'records.antiox.result_value'),
+      label(host, 'records.antiox.result_unit'),
+      label(host, 'records.antiox.warnings'),
+    ],
+    rows: groupRows,
+    root: document,
+  });
+
+  const std = computed.standard || {};
+  if (std.slope !== undefined && std.intercept !== undefined) {
+    const fit = node(
       'p',
       'hint',
-      message(host, 'records.instrument_import.msg_raw', {
-        path: raw.path || '',
-        sha256: raw.sha256 || '',
-      }),
-    ),
-  );
-  const view = node('button', null, label(host, 'records.instrument_import.view'));
-  view.type = 'button';
-  view.id = 'instrument-import-view-record';
-  view.dataset.recordId = result.record_id || '';
-  box.appendChild(view);
-  container.appendChild(box);
+      `${label(host, 'records.antiox.fit')}：${qpcrNumText(std.slope, 6)} / ${qpcrNumText(std.intercept, 6)} / R² ${qpcrNumText(std.r_squared, 6)}`,
+    );
+    fit.dataset.antioxRole = 'fit';
+    analysis.appendChild(fit);
+  }
+  const formulaText = String((item.computed && item.computed.formula) || item.formula || '');
+  if (formulaText) {
+    const formula = node('p', 'hint', formulaText);
+    formula.dataset.antioxRole = 'formula';
+    analysis.appendChild(formula);
+  }
+  const warnings = [];
+  computedWarnings.forEach((text) => warnings.push(text));
+  groupLabels.forEach((group) => {
+    const entry = (results || {})[group] || {};
+    formatWarnings(entry.warnings).forEach((text) => warnings.push(`${group}: ${text}`));
+  });
+  const unique = Array.from(new Set(warnings));
+  if (unique.length) {
+    const warnBox = node('div');
+    warnBox.dataset.antioxRole = 'warnings';
+    unique.forEach((text) => warnBox.appendChild(node('p', 'field-error', text)));
+    analysis.appendChild(warnBox);
+  }
+  section.appendChild(analysis);
+  renderAntioxWellDetailForBox(host, detail, item);
 }
 
-function renderInstrumentDialog(host) {
-  const dialog = instrumentDialog();
-  const body = document.getElementById('instrument-import-body');
-  const entry = state.instrument;
-  if (!dialog || !body || !entry) return;
-  const title = document.getElementById('instrument-import-title');
-  if (title) title.textContent = label(host, 'records.instrument_import.title');
+function renderAntioxItemBody(host, body, item, index, st) {
+  const readOnly = Boolean(st.fromRecord);
   body.innerHTML = '';
-
-  /* 文件路径：文本框 + 浏览（宿主文件选择器；未装则报服务端错误，仍可粘贴路径）。 */
-  const fileField = fieldBlock(
-    label(host, 'records.instrument_import.file'),
-    'instrument-import-file',
-  );
+  // 名称
+  const nameField = node('div', 'field');
+  nameField.appendChild(node('label', null, label(host, 'records.antiox.item_name')));
+  const nameInput = node('input');
+  nameInput.type = 'text';
+  nameInput.dataset.antioxRole = 'name';
+  nameInput.value = item.name || `导入${index + 1}`;
+  nameInput.disabled = readOnly || item.busy;
+  nameInput.setAttribute('aria-label', label(host, 'records.antiox.item_name'));
+  nameField.appendChild(nameInput);
+  nameField.appendChild(node('p', 'hint', label(host, 'records.antiox.item_name')));
+  body.appendChild(nameField);
+  // 文件 / 浏览 / 素材库
+  const fileField = node('div', 'field');
+  fileField.appendChild(node('label', null, label(host, 'records.antiox.file')));
   const fileRow = node('div', 'row');
   const fileInput = node('input');
   fileInput.type = 'text';
-  fileInput.id = 'instrument-import-file';
-  fileInput.value = entry.file || '';
   fileInput.spellcheck = false;
-  fileInput.disabled = entry.busy || entry.done;
-  const browse = node('button', 'secondary mini-btn', label(host, 'records.instrument_import.browse'));
-  browse.type = 'button';
-  browse.id = 'instrument-import-browse';
-  browse.disabled = entry.busy || entry.done;
+  fileInput.dataset.antioxRole = 'file';
+  fileInput.value = item.file || '';
+  fileInput.disabled = readOnly || item.busy;
   fileRow.appendChild(fileInput);
-  fileRow.appendChild(browse);
+  const browseBtn = node('button', 'secondary mini-btn', label(host, 'records.antiox.browse'));
+  browseBtn.type = 'button';
+  browseBtn.dataset.antioxRole = 'browse';
+  browseBtn.disabled = readOnly || item.busy;
+  fileRow.appendChild(browseBtn);
+  const previewBtn = node('button', null, label(host, 'records.antiox.preview'));
+  previewBtn.type = 'button';
+  previewBtn.dataset.antioxRole = 'preview';
+  previewBtn.disabled = readOnly || item.busy || !item.file;
+  fileRow.appendChild(previewBtn);
   fileField.appendChild(fileRow);
-  fileField.appendChild(
-    node('p', 'hint', message(host, 'records.instrument_import.hint_file')),
-  );
+  fileField.appendChild(node('p', 'hint', message(host, 'records.antiox.file')));
   body.appendChild(fileField);
-
-  /* 板：该实验已绑定的板（commit 用它 join；没板时只能预览解析结果）。 */
-  const plateField = fieldBlock(
-    label(host, 'records.instrument_import.plate'),
-    'instrument-import-plate',
-  );
-  const plateSelect = node('select');
-  plateSelect.id = 'instrument-import-plate';
-  plateSelect.disabled = entry.busy || entry.done || !entry.plates.length;
-  if (!entry.plates.length) {
-    const emptyOption = node('option', null, label(host, 'records.instrument_import.no_plate'));
+  const libraryField = node('div', 'field');
+  libraryField.appendChild(node('label', null, label(host, 'records.antiox.library')));
+  const library = node('select');
+  library.dataset.antioxRole = 'library';
+  const pick = node('option');
+  pick.value = '';
+  pick.textContent = label(host, 'records.antiox.library_pick');
+  library.appendChild(pick);
+  (st.library || []).forEach((entry) => {
+    const option = node('option');
+    option.value = entry.path;
+    option.textContent = entry.display_name || entry.alias || entry.name || entry.path;
+    if (entry.path === item.file) option.selected = true;
+    library.appendChild(option);
+  });
+  library.value = (st.library || []).some((entry) => entry.path === item.file) ? item.file : '';
+  library.disabled = readOnly || item.busy || !(st.library || []).length;
+  libraryField.appendChild(library);
+  libraryField.appendChild(node('p', 'hint', message(host, 'records.antiox.library_pick')));
+  body.appendChild(libraryField);
+  // 板 / 指标
+  const row = node('div', 'row');
+  const plateField = node('div', 'field');
+  plateField.appendChild(node('label', null, label(host, 'records.antiox.plate')));
+  const plate = node('select');
+  plate.dataset.antioxRole = 'plate';
+  if (!(st.plates || []).length) {
+    const emptyOption = node('option');
     emptyOption.value = '';
-    plateSelect.appendChild(emptyOption);
+    emptyOption.textContent = label(host, 'records.antiox.no_plate');
+    plate.appendChild(emptyOption);
   } else {
-    entry.plates.forEach((plate) => {
-      const option = node('option', null, plate.text);
-      option.value = plate.id;
-      if (plate.id === entry.plate) option.selected = true;
-      plateSelect.appendChild(option);
+    st.plates.forEach((entry) => {
+      const option = node('option');
+      option.value = entry.id;
+      option.textContent = entry.text || entry.id;
+      if (entry.id === item.plate) option.selected = true;
+      plate.appendChild(option);
     });
   }
-  plateField.appendChild(plateSelect);
-  plateField.appendChild(
-    node(
-      'p',
-      'hint',
-      entry.plates.length
-        ? message(host, 'records.instrument_import.hint_plate')
-        : label(host, 'records.instrument_import.no_plate'),
-    ),
-  );
-  body.appendChild(plateField);
-
-  if (!entry.experiment) {
-    body.appendChild(
-      node('p', 'hint', message(host, 'records.instrument_import.msg_need_exp')),
-    );
-  }
-
-  const preview = node('button', null, label(host, 'records.instrument_import.preview'));
-  preview.type = 'button';
-  preview.id = 'instrument-import-preview';
-  preview.disabled = entry.busy || entry.done || !entry.file;
-  body.appendChild(preview);
-
-  if (entry.busy) {
-    body.appendChild(node('p', 'edit-status', label(host, 'records.instrument_import.loading')));
-  }
-  if (entry.error) {
-    body.appendChild(
-      node(
-        'p',
-        'notice error',
-        message(host, 'records.instrument_import.msg_failed', { message: entry.error }),
-      ),
-    );
-  }
-  if (entry.note) {
-    body.appendChild(node('p', 'hint', entry.note));
-  }
-
-  if (entry.parsed) {
-    const meta = entry.parsed.meta || {};
-    body.appendChild(
-      node(
-        'p',
-        'hint',
-        message(host, 'records.instrument_import.meta', {
-          instrument: meta.instrument || '—',
-          type: meta.type || '—',
-          wavelengths: (meta.wavelengths || []).join(', ') || '—',
-          timestamp: meta.timestamp || '—',
-        }),
-      ),
-    );
-    renderInstrumentBlocks(host, body, entry);
-    renderInstrumentQc(host, body, entry);
-  }
-
-  renderInstrumentResult(host, body, entry);
-
-  const confirm = document.getElementById('instrument-import-confirm');
-  if (confirm) {
-    confirm.disabled =
-      entry.busy || entry.done || !entry.parsed || !selectedBlockNames(
-        (entry.parsed && entry.parsed.blocks) || [],
-        entry.selected,
-      ).length;
-  }
+  plate.value = item.plate || '';
+  plate.disabled = readOnly || item.busy || !(st.plates || []).length;
+  plateField.appendChild(plate);
+  plateField.appendChild(node('p', 'hint', message(host, 'records.antiox.plate')));
+  row.appendChild(plateField);
+  const assayField = node('div', 'field');
+  assayField.appendChild(node('label', null, label(host, 'records.antiox.assay')));
+  const assay = node('select');
+  assay.dataset.antioxRole = 'assay';
+  const assayPlaceholder = node('option');
+  assayPlaceholder.value = '';
+  assayPlaceholder.textContent = label(host, 'records.antiox.assay');
+  assay.appendChild(assayPlaceholder);
+  ASSAY_ORDER.forEach((name) => {
+    const option = node('option');
+    option.value = name;
+    option.textContent = name;
+    assay.appendChild(option);
+  });
+  assay.value = item.assay || '';
+  assay.disabled = readOnly || item.busy;
+  assayField.appendChild(assay);
+  assayField.appendChild(node('p', 'hint', message(host, 'records.antiox.assay')));
+  row.appendChild(assayField);
+  body.appendChild(row);
+  // 状态 + QC
+  const statusEl = node('p', 'edit-status');
+  statusEl.dataset.antioxRole = 'status';
+  statusEl.setAttribute('role', 'status');
+  const statusText = antioxItemStatusText(host, item);
+  statusEl.textContent = statusText;
+  statusEl.hidden = !statusText;
+  if (item.error) statusEl.classList.add('error');
+  body.appendChild(statusEl);
+  const qc = node('div');
+  qc.dataset.antioxRole = 'qc';
+  renderAntioxQc(host, qc, item);
+  body.appendChild(qc);
+  // 标准曲线
+  const standardsField = node('div', 'field');
+  standardsField.appendChild(node('h4', null, label(host, 'records.antiox.standards')));
+  const standards = node('div');
+  standards.dataset.antioxRole = 'standards';
+  renderAntioxStandards(host, standards, item, readOnly);
+  standardsField.appendChild(standards);
+  body.appendChild(standardsField);
+  // 空白对照（只从板上组选）
+  const controlsField = node('div', 'field');
+  controlsField.appendChild(node('h4', null, label(host, 'records.antiox.controls')));
+  const controls = node('div');
+  controls.dataset.antioxRole = 'controls';
+  renderAntioxControls(host, controls, item, readOnly);
+  controlsField.appendChild(controls);
+  body.appendChild(controlsField);
+  // 计算参数
+  const paramsField = node('div', 'field');
+  paramsField.appendChild(node('h4', null, label(host, 'records.antiox.params')));
+  const params = node('div', 'qpcr-form-grid');
+  params.dataset.antioxRole = 'params';
+  renderAntioxParams(host, params, item, readOnly);
+  paramsField.appendChild(params);
+  body.appendChild(paramsField);
+  // 蛋白来源（非 BCA）
+  const proteinField = node('div', 'field');
+  proteinField.dataset.antioxRole = 'protein-section';
+  proteinField.appendChild(node('label', null, label(host, 'records.antiox.protein')));
+  const protein = node('select');
+  protein.dataset.antioxRole = 'protein';
+  proteinField.appendChild(protein);
+  proteinField.appendChild(node('p', 'hint', message(host, 'records.antiox.protein')));
+  renderAntioxProtein(host, proteinField, protein, item, st, readOnly);
+  body.appendChild(proteinField);
+  // 计算按钮
+  const computeRow = node('div', 'row');
+  const compute = node('button', 'secondary', label(host, 'records.antiox.compute'));
+  compute.type = 'button';
+  compute.dataset.antioxRole = 'compute';
+  compute.disabled = readOnly || item.busy || !item.file || !item.plate;
+  computeRow.appendChild(compute);
+  body.appendChild(computeRow);
+  // 分析区（两板 + 孔详情 + 分组结果）
+  renderAntioxItemAnalysis(host, body, item, st, readOnly);
 }
 
-function updateInstrumentConfirm(host) {
-  const confirm = document.getElementById('instrument-import-confirm');
-  const entry = state.instrument;
-  if (!confirm || !entry) return;
-  confirm.disabled =
-    entry.busy || entry.done || !entry.parsed || !selectedBlockNames(
-      (entry.parsed && entry.parsed.blocks) || [],
-      entry.selected,
-    ).length;
+function renderAntioxItem(host, item, index, st) {
+  const section = node('section', 'antiox-item');
+  section.dataset.antioxItem = String(index);
+  section.dataset.antioxKey = item.key || '';
+  if (item.collapsed) section.classList.add('is-collapsed');
+  const head = node('header', 'antiox-item-head');
+  const toggle = node('button', 'secondary mini-btn', item.collapsed ? '▸' : '▾');
+  toggle.type = 'button';
+  toggle.dataset.antioxRole = 'toggle';
+  toggle.setAttribute('aria-expanded', item.collapsed ? 'false' : 'true');
+  toggle.setAttribute('aria-label', label(host, item.collapsed ? 'records.antiox.expand' : 'records.antiox.collapse'));
+  head.appendChild(toggle);
+  const summary = node('span', 'antiox-item-summary', antioxItemSummaryText(host, item, index));
+  summary.dataset.antioxRole = 'summary';
+  head.appendChild(summary);
+  const readOnly = Boolean(st.fromRecord);
+  const up = node('button', 'secondary mini-btn', '↑');
+  up.type = 'button';
+  up.dataset.antioxRole = 'up';
+  up.title = label(host, 'records.antiox.move_up');
+  up.setAttribute('aria-label', label(host, 'records.antiox.move_up'));
+  up.disabled = readOnly || index === 0;
+  head.appendChild(up);
+  const down = node('button', 'secondary mini-btn', '↓');
+  down.type = 'button';
+  down.dataset.antioxRole = 'down';
+  down.title = label(host, 'records.antiox.move_down');
+  down.setAttribute('aria-label', label(host, 'records.antiox.move_down'));
+  down.disabled = readOnly || index === st.items.length - 1;
+  head.appendChild(down);
+  const remove = node('button', 'secondary mini-btn', label(host, 'records.antiox.remove'));
+  remove.type = 'button';
+  remove.dataset.antioxRole = 'remove';
+  remove.disabled = readOnly || item.busy;
+  head.appendChild(remove);
+  section.appendChild(head);
+  const body = node('div', 'antiox-item-body');
+  body.dataset.antioxRole = 'body';
+  body.hidden = Boolean(item.collapsed);
+  if (!item.collapsed) renderAntioxItemBody(host, body, item, index, st);
+  section.appendChild(body);
+  return section;
 }
 
-function ensureInstrumentDialog(host) {
-  const dialog = instrumentDialog();
-  if (!dialog || instrumentDialogBound) return dialog;
-  instrumentDialogBound = true;
-  const confirm = document.getElementById('instrument-import-confirm');
-  if (confirm) confirm.textContent = label(host, 'records.instrument_import.confirm');
-  dialog.addEventListener('click', (event) => {
-    if (event.target === dialog) {
-      const rect = dialog.getBoundingClientRect();
-      const outside =
-        event.clientX < rect.left ||
-        event.clientX > rect.right ||
-        event.clientY < rect.top ||
-        event.clientY > rect.bottom;
-      if (outside) dialog.close();
-      return;
+function renderAntioxList(host) {
+  const st = state.antioxidant;
+  const wrap = host.$('records-antiox-wrap');
+  if (!wrap || !st) return;
+  const title = host.$('records-antiox-title');
+  if (title) title.textContent = label(host, 'records.antiox.title');
+  const hint = host.$('records-antiox-hint');
+  if (hint) hint.textContent = message(host, 'records.antiox.hint');
+  const add = host.$('records-antiox-add');
+  if (add) {
+    add.textContent = label(host, 'records.antiox.add_import');
+    add.disabled = Boolean(st.fromRecord);
+  }
+  const list = host.$('records-antiox-list');
+  const empty = host.$('records-antiox-empty');
+  if (empty) {
+    empty.hidden = (st.items || []).length > 0;
+    empty.textContent = message(host, 'records.msg.antioxidant_no_items');
+  }
+  if (!list) return;
+  list.innerHTML = '';
+  (st.items || []).forEach((item, index) => {
+    list.appendChild(renderAntioxItem(host, item, index, st));
+  });
+  (st.items || []).forEach((item) => {
+    if (!item.collapsed && (item.computed || item.savedResults)
+      && item.designSvg === null && !item.boardsLoading) {
+      Promise.resolve().then(() => ensureAntioxItemBoards(host, item, st));
     }
-    if (event.target.closest('#instrument-import-preview')) previewInstrumentImport(host);
-    if (event.target.closest('#instrument-import-browse')) browseInstrumentFile(host);
-    if (event.target.closest('#instrument-import-confirm')) commitInstrumentImport(host);
-    const view = event.target.closest('#instrument-import-view-record');
-    if (view) {
-      const recordId = view.dataset.recordId;
-      dialog.close();
-      loadList(host).then(() => {
-        if (recordId) openDetail(host, recordId);
+  });
+}
+
+function renderAntioxPanel(host) {
+  renderAntioxList(host);
+}
+
+function antioxItemComputedInfo(item) {
+  const computed = item.computed || {};
+  const wells = computed.wells || item.wells || null;
+  const hasWells = Boolean(wells && Object.keys(wells).length);
+  return { wells: hasWells ? wells : null, wellActivities: computed.well_activities || item.wellActivities || {}, unit: antioxResultUnit(item) };
+}
+
+async function ensureAntioxItemBoards(host, item, st) {
+  if (!item || item.boardsLoading) return;
+  if (!item.plate || !st.experiment) return;
+  if (!(item.computed || item.savedResults)) return;
+  const info = antioxItemComputedInfo(item);
+  const doc = typeof document !== 'undefined' ? document : null;
+  if (!doc) return;
+  item.boardsLoading = true;
+  try {
+    const designData = await ensureDesignBoard({
+      api: host.app.api,
+      withQuery: host.app.withQuery,
+      project: host.app.state.project,
+      exp: st.experiment,
+      plate: item.plate,
+      container: doc.createElement('div'),
+      root: doc,
+    });
+    if (state.antioxidant !== st || !st.items.includes(item)) return;
+    item.designSvg = designData && designData.svg ? designData.svg : '';
+    if (info.wells) {
+      const statusData = await ensureStatusBoard({
+        api: host.app.api,
+        postOptions: host.app.postOptions,
+        project: host.app.state.project,
+        exp: st.experiment,
+        plate: item.plate,
+        results: info.wells,
+        endpoint: '/api/records/import-instrument/board',
+        buildPayload: () => ({
+          path: host.app.state.project,
+          exp: st.experiment,
+          plate: item.plate || undefined,
+          wells: info.wells,
+          well_values: info.wellActivities || {},
+          unit: info.unit || '',
+        }),
+        container: doc.createElement('div'),
+        legend: doc.createElement('div'),
+        root: doc,
+      });
+      if (state.antioxidant !== st || !st.items.includes(item)) return;
+      item.statusSvg = statusData && statusData.svg ? statusData.svg : '';
+      item.statusLegend = statusData && Array.isArray(statusData.legend) ? statusData.legend : [];
+    } else {
+      item.statusSvg = '';
+      item.statusLegend = [];
+    }
+    item.boardLoadedFor = `${item.plate}|${item.file}|${item.computed ? 'c' : 's'}`;
+  } finally {
+    item.boardsLoading = false;
+    if (state.antioxidant === st && st.items.includes(item)) {
+      renderAntioxList(host);
+    }
+  }
+}
+
+let antioxDataSeq = 0;
+async function ensureAntioxData(host) {
+  const st = state.antioxidant;
+  if (!st) return;
+  const project = host.app.state.project;
+  const seq = ++antioxDataSeq;
+  let changed = false;
+  if (st.loadedLibraryExp !== st.experiment) {
+    try {
+      const body = await host.app.api(host.app.withQuery('/api/assets/library', { path: project }));
+      const items = (body.data && body.data.assets) || [];
+      st.library = items.filter((item) => /\.(xlsx|xls|json)$/i.test(String(item.path || '')));
+    } catch (err) {
+      st.library = [];
+    }
+    st.loadedLibraryExp = st.experiment;
+    changed = true;
+  }
+  if (state.antioxidant !== st) return;
+  if (st.loadedExp !== st.experiment) {
+    try {
+      const body = await host.app.api(host.app.withQuery('/api/plates', { path: project, exp: st.experiment }));
+      const data = body.data || {};
+      const linked = new Set(data.plate_ids || []);
+      st.plates = (data.plates || [])
+        .filter((item) => linked.has(item.id))
+        .map((item) => ({
+          id: item.id,
+          name: item.name || item.id,
+          text: item.name && item.name !== item.id ? `${item.name}（${item.id}）` : item.id,
+          assay: item.assay || '',
+        }));
+    } catch (err) {
+      st.plates = [];
+    }
+    st.loadedExp = st.experiment;
+    changed = true;
+    if (!st.fromRecord) {
+      (st.items || []).forEach((item) => {
+        if (!item.plate && st.plates.length) item.plate = st.plates[0].id;
       });
     }
-  });
-  dialog.addEventListener('change', (event) => {
-    const entry = state.instrument;
-    if (!entry) return;
-    const target = event.target;
-    if (target.id === 'instrument-import-file') {
-      entry.file = target.value.trim();
-    } else if (target.id === 'instrument-import-plate') {
-      entry.plate = target.value;
-    } else if (target.dataset.blockCheckbox != null) {
-      if (target.checked) entry.selected.add(target.dataset.blockCheckbox);
-      else entry.selected.delete(target.dataset.blockCheckbox);
-      updateInstrumentConfirm(host);
-    } else if (target.dataset.seriesBlock != null) {
-      applyInstrumentSeriesEdit(host, target);
-    }
-  });
-  dialog.addEventListener('input', (event) => {
-    const entry = state.instrument;
-    if (!entry) return;
-    const target = event.target;
-    if (target.id === 'instrument-import-file') {
-      entry.file = target.value.trim();
-      const preview = document.getElementById('instrument-import-preview');
-      if (preview) preview.disabled = entry.busy || entry.done || !entry.file;
-    } else if (target.dataset.seriesBlock != null) {
-      applyInstrumentSeriesEdit(host, target);
-    }
-  });
-  return dialog;
-}
-
-function applyInstrumentSeriesEdit(host, input) {
-  const entry = state.instrument;
-  if (!entry || !entry.parsed) return;
-  const blockName = input.dataset.seriesBlock;
-  const index = Number(input.dataset.seriesIndex);
-  if (!Number.isInteger(index) || index < 0) return;
-  const block = (entry.parsed.blocks || []).find((item) => item.name === blockName);
-  if (!block) return;
-  const base = Array.isArray(entry.edits[blockName])
-    ? entry.edits[blockName].slice()
-    : (block.series || []).slice();
-  base[index] = input.value;
-  entry.edits[blockName] = base;
-}
-
-async function openInstrumentImport(host) {
-  const dialog = ensureInstrumentDialog(host);
-  if (!dialog) return;
-  if (!host.app.state.project) {
-    host.app.showStatus(message(host, 'records.msg.no_project'), true);
-    return;
   }
-  state.instrument = {
-    experiment: host.app.state.exp || '',
-    file: '',
-    plate: '',
-    plates: [],
-    parsed: null,
-    selected: new Set(),
-    edits: {},
-    busy: false,
-    done: false,
-    result: null,
-    error: '',
-    note: '',
+  if (state.antioxidant !== st) return;
+  for (const item of st.items || []) {
+    if (!item.plate) continue;
+    if (item.boardGroupsPlate === item.plate) continue;
+    try {
+      const body = await host.app.api(
+        host.app.withQuery('/api/board', { path: project, exp: st.experiment, plate: item.plate }),
+      );
+      item.boardGroups = (body.data && body.data.groups) || [];
+    } catch (err) {
+      item.boardGroups = [];
+    }
+    item.boardGroupsPlate = item.plate;
+    if (!st.fromRecord) applyAntioxControlDefaults(item);
+    changed = true;
+    if (state.antioxidant !== st) return;
+  }
+  const needsProtein = (st.items || []).some((item) => item.assay && item.assay !== 'BCA');
+  if (needsProtein && !st.fromRecord && st.proteinLoadedExp !== st.experiment) {
+    st.proteinLoadedExp = st.experiment;
+    st.proteinRecords = [];
+    try {
+      const listing = await host.app.api(
+        host.app.withQuery('/api/records', { path: project, exp: st.experiment }),
+      );
+      const items = ((listing && listing.data) || []).filter(
+        (item) => item.kind === 'antioxidant_enzyme' || item.kind === 'general',
+      );
+      const candidates = [];
+      for (const item of items.slice(0, 20)) {
+        try {
+          const detail = await host.app.api(
+            host.app.withQuery('/api/record', { path: project, record_id: item.record_id, preview: 0 }),
+          );
+          const payload = (detail.data && detail.data.record) || {};
+          const rows = (detail.data && detail.data.rows) || [];
+          const antiox = payload.antioxidant;
+          const imports = antiox && Array.isArray(antiox.imports) ? antiox.imports : [];
+          const isBcaAntiox = payload.kind === 'antioxidant_enzyme'
+            && antiox
+            && (String(antiox.assay || '').toUpperCase() === 'BCA'
+              || imports.some((entry) => String((entry && entry.assay) || '').toUpperCase() === 'BCA'));
+          const hasBcaRows = rows.some(
+            (row) => String(row.series || '').trim().toUpperCase() === 'BCA'
+              && row.value !== null && row.value !== undefined && row.value !== '',
+          );
+          if (isBcaAntiox || hasBcaRows) {
+            candidates.push({
+              record_id: item.record_id,
+              text: `${item.record_id}${payload.title || payload.summary ? ` · ${payload.title || payload.summary}` : ''}`,
+            });
+          }
+        } catch (err) {
+          /* 单条读回失败跳过 */
+        }
+      }
+      st.proteinRecords = candidates;
+      changed = true;
+    } catch (err) {
+      st.proteinRecords = [];
+    }
+  }
+  if (state.antioxidant !== st) return;
+  if (changed || seq === antioxDataSeq) renderAntioxList(host);
+}
+
+function buildAntioxComputeRequest(host, item, st) {
+  const built = buildComputePayload(item);
+  const payload = {
+    path: host.app.state.project,
+    file: item.file,
+    experiment: st.experiment,
+    plate: item.plate || undefined,
+    assay: built.assay || item.assay || undefined,
+    params: built.params,
+    control_groups: built.control_groups,
+    standard_concentrations: built.standard_concentrations,
   };
-  if (!dialog.open) dialog.showModal();
-  renderInstrumentDialog(host);
-  if (!state.instrument.experiment) return;
-  try {
-    state.instrument.plates = await loadInstrumentPlates(host, state.instrument.experiment);
-    if (state.instrument.plates.length) state.instrument.plate = state.instrument.plates[0].id;
-  } catch (err) {
-    state.instrument.note = err.message || '';
-  }
-  renderInstrumentDialog(host);
+  if (item.block) payload.block = item.block;
+  if (item.proteinRecordId) payload.protein_record_id = item.proteinRecordId;
+  return payload;
 }
 
-async function browseInstrumentFile(host) {
-  const entry = state.instrument;
-  if (!entry || entry.busy || entry.done) return;
+function buildAntioxCommitPayload(host, formPayload) {
+  const st = state.antioxidant || createAntioxState('');
+  const imports = (st.items || []).map((item) => buildImportPayload(item));
+  const refs = Object.assign({}, formPayload.refs || {});
+  const plates = Array.isArray(refs.plates) ? refs.plates.slice() : [];
+  (st.items || []).forEach((item) => {
+    if (item.plate && !plates.includes(item.plate)) plates.push(item.plate);
+  });
+  refs.plates = plates;
+  return {
+    path: formPayload.path || host.app.state.project,
+    experiment: formPayload.experiment || st.experiment,
+    kind: 'antioxidant_enzyme',
+    imports,
+    title: formPayload.title,
+    date: formPayload.date,
+    date_end: formPayload.date_end,
+    operator: formPayload.operator,
+    summary: formPayload.summary,
+    notes: formPayload.notes,
+    objective_text: formPayload.objective_text,
+    materials_text: formPayload.materials_text,
+    results_text: formPayload.results_text,
+    analysis_text: formPayload.analysis_text,
+    method: formPayload.method,
+    instrument: formPayload.instrument,
+    refs,
+  };
+}
+
+async function browseAntioxItemFile(host, item) {
+  const st = state.antioxidant;
+  if (!st || !item || item.busy || st.fromRecord) return;
   try {
     const body = await host.app.api(
       '/api/dialog/files',
       host.app.postOptions({
         filetypes: [
-          {
-            label: label(host, 'records.instrument_import.filetype'),
-            pattern: '*.xlsx *.xls *.json',
-          },
-          { label: label(host, 'records.instrument_import.all_files'), pattern: '*.*' },
+          { label: label(host, 'records.antiox.file'), pattern: '*.xlsx *.xls *.json' },
+          { label: label(host, 'records.antiox.all_files', '所有文件'), pattern: '*.*' },
         ],
       }),
     );
     const paths = (body.data && body.data.paths) || [];
     if (paths.length) {
-      entry.file = paths[0];
-      entry.note = '';
-      renderInstrumentDialog(host);
+      item.file = paths[0];
+      resetAntioxItemParsed(item);
+      renderAntioxList(host);
     }
   } catch (err) {
-    entry.note = err.message || '';
-    renderInstrumentDialog(host);
+    item.error = err.message || String(err);
+    renderAntioxList(host);
   }
 }
 
-async function previewInstrumentImport(host) {
-  const entry = state.instrument;
-  if (!entry || entry.busy || entry.done) return;
-  if (!entry.file) {
-    entry.note = message(host, 'records.instrument_import.msg_need_file');
-    renderInstrumentDialog(host);
+async function previewAntioxItem(host, item, st) {
+  if (!st || !item || item.busy || st.fromRecord) return;
+  if (!item.file) {
+    item.error = message(host, 'records.msg.antioxidant_no_file');
+    renderAntioxList(host);
     return;
   }
-  entry.busy = true;
-  entry.error = '';
-  entry.note = '';
-  entry.result = null;
-  renderInstrumentDialog(host);
+  item.busy = true;
+  item.error = '';
+  item.status = '';
+  clearAntioxItemComputed(host, item);
+  renderAntioxList(host);
   try {
     const body = await host.app.api(
       '/api/records/import-instrument/parse',
       host.app.postOptions({
-        file: entry.file,
+        file: item.file,
         path: host.app.state.project,
-        experiment: entry.experiment,
-        plate: entry.plate || undefined,
+        experiment: st.experiment,
+        plate: item.plate || undefined,
       }),
     );
-    entry.parsed = body.data || null;
-    entry.selected = new Set(defaultSelectedBlocks((entry.parsed && entry.parsed.blocks) || []));
-    entry.edits = {};
-    const parsedPlate = entry.parsed && entry.parsed.plate_id;
-    if (!entry.plate && parsedPlate) entry.plate = parsedPlate;
+    if (state.antioxidant !== st || !st.items.includes(item)) return;
+    item.parsed = body.data || null;
+    item.blocks = (item.parsed && item.parsed.blocks) || [];
+    const nonEmpty = item.blocks.filter((block) => !block.empty);
+    item.block = nonEmpty.length === 1 ? nonEmpty[0].name : '';
+    const meta = (item.parsed && item.parsed.meta) || {};
+    const plateObj = (st.plates || []).find((entry) => entry.id === item.plate);
+    const detected = detectAssay({
+      plateAssay: plateObj && plateObj.assay,
+      block: nonEmpty.length === 1 ? nonEmpty[0] : null,
+      meta,
+    });
+    if (detected) item.assay = detected;
+    item.standardConcentrations = {};
+    item.controlGroups = {};
+    applyAntioxControlDefaults(item);
+    item.wellInfo = antioxLiveWellInfo(item);
+    item.status = nonEmpty.length > 1
+      ? label(host, 'records.antiox.assay')
+      : label(host, 'records.antiox.qc');
   } catch (err) {
-    entry.parsed = null;
-    entry.selected = new Set();
-    entry.error = err.message || '';
+    item.parsed = null;
+    item.blocks = [];
+    item.error = err.message || String(err);
   } finally {
-    entry.busy = false;
-    renderInstrumentDialog(host);
+    item.busy = false;
+    if (state.antioxidant === st && st.items.includes(item)) {
+      renderAntioxList(host);
+      ensureAntioxData(host);
+    }
   }
 }
 
-async function commitInstrumentImport(host) {
-  const entry = state.instrument;
-  if (!entry || entry.busy || entry.done || !entry.parsed) return;
-  const blocks = selectedBlockNames(entry.parsed.blocks || [], entry.selected);
-  if (!blocks.length) return;
-  if (!entry.plate) {
-    entry.note = label(host, 'records.instrument_import.no_plate');
-    renderInstrumentDialog(host);
+async function computeAntioxItem(host, item, st) {
+  if (!st || !item || item.busy || st.fromRecord) return;
+  const dupName = validateImportNames(st.items);
+  if (dupName) {
+    item.error = message(host, 'records.msg.antioxidant_name_duplicate') + `（${dupName}）`;
+    renderAntioxList(host);
     return;
   }
-  entry.busy = true;
-  entry.error = '';
-  entry.note = '';
-  renderInstrumentDialog(host);
+  if (!item.file) {
+    item.error = message(host, 'records.msg.antioxidant_no_file');
+    renderAntioxList(host);
+    return;
+  }
+  if (!item.plate) {
+    item.error = message(host, 'records.msg.antioxidant_item_incomplete');
+    renderAntioxList(host);
+    return;
+  }
+  if (!item.parsed) {
+    await previewAntioxItem(host, item, st);
+    if (!item.parsed || item.busy) return;
+  }
+  applyAntioxControlDefaults(item);
+  item.busy = true;
+  item.error = '';
+  renderAntioxList(host);
   try {
     const body = await host.app.api(
-      '/api/records/import-instrument/commit',
-      host.app.postOptions({
-        file: entry.file,
-        path: host.app.state.project,
-        experiment: entry.experiment,
-        plate: entry.plate,
-        blocks,
-        series_overrides: buildSeriesOverrides(entry.parsed.blocks || [], entry.edits),
-      }),
+      '/api/records/import-instrument/compute',
+      host.app.postOptions(buildAntioxComputeRequest(host, item, st)),
     );
-    entry.result = body.data || null;
-    entry.done = true;
-    await loadList(host);
+    if (state.antioxidant !== st || !st.items.includes(item)) return;
+    item.computed = body.data || null;
+    if (item.computed) {
+      item.assay = item.computed.assay || item.assay;
+      item.block = item.computed.block || item.block;
+      item.wells = item.computed.wells || null;
+      item.wellActivities = item.computed.well_activities || null;
+      item.savedResults = null;
+      item.designSvg = null;
+      item.statusSvg = null;
+      item.statusLegend = [];
+      item.boardLoadedFor = '';
+      item.selectedWell = '';
+      item.selectedWells = [];
+      item.collapsed = false;
+      item.wellInfo = item.parsed ? antioxLiveWellInfo(item) : (item.wellInfo || {});
+      item.status = '';
+    }
   } catch (err) {
-    entry.error = err.message || '';
+    item.computed = null;
+    item.error = err.message || String(err);
   } finally {
-    entry.busy = false;
-    renderInstrumentDialog(host);
+    item.busy = false;
+    if (state.antioxidant === st && st.items.includes(item)) renderAntioxList(host);
+  }
+}
+
+let antioxDrag = null;
+let antioxDragSuppressUntil = 0;
+let antioxGlobalDragBound = false;
+
+function bindAntioxGlobalDrag() {
+  if (antioxGlobalDragBound || typeof document === 'undefined') return;
+  antioxGlobalDragBound = true;
+  document.addEventListener('mousemove', (event) => {
+    if (!antioxDrag || !antioxDrag.boxEl) return;
+    const left = Math.min(antioxDrag.startX, event.clientX);
+    const top = Math.min(antioxDrag.startY, event.clientY);
+    const width = Math.abs(event.clientX - antioxDrag.startX);
+    const height = Math.abs(event.clientY - antioxDrag.startY);
+    antioxDrag.boxEl.style.left = `${left}px`;
+    antioxDrag.boxEl.style.top = `${top}px`;
+    antioxDrag.boxEl.style.width = `${width}px`;
+    antioxDrag.boxEl.style.height = `${height}px`;
+    antioxDrag.x = event.clientX;
+    antioxDrag.y = event.clientY;
+  });
+  document.addEventListener('mouseup', (event) => {
+    if (!antioxDrag) return;
+    const drag = antioxDrag;
+    antioxDrag = null;
+    const endX = event.clientX === undefined ? drag.x : event.clientX;
+    const endY = event.clientY === undefined ? drag.y : event.clientY;
+    const left = Math.min(drag.startX, endX);
+    const top = Math.min(drag.startY, endY);
+    const right = Math.max(drag.startX, endX);
+    const bottom = Math.max(drag.startY, endY);
+    const picked = [];
+    const seen = new Set();
+    (drag.boardEl || drag.section).querySelectorAll('[data-well]').forEach((rect) => {
+      const well = rect.dataset.well;
+      if (!well || seen.has(well)) return;
+      const bounds = rect.getBoundingClientRect();
+      if (bounds.right >= left && bounds.left <= right
+        && bounds.bottom >= top && bounds.top <= bottom) {
+        seen.add(well);
+        picked.push(well);
+      }
+    });
+    if (picked.length) {
+      const rowOrder = 'ABCDEFGH';
+      picked.sort((a, b) => {
+        const ra = rowOrder.indexOf(a.charAt(0));
+        const rb = rowOrder.indexOf(b.charAt(0));
+        if (ra !== rb) return ra - rb;
+        return Number(a.slice(1)) - Number(b.slice(1));
+      });
+      drag.item.selectedWells = picked;
+      drag.item.selectedWell = picked[picked.length - 1];
+      const host = drag.host;
+      applyAntioxSelection(host, drag.item);
+      renderAntioxWellDetail(host, drag.item);
+    }
+    if (drag.boxEl && drag.boxEl.parentNode) drag.boxEl.parentNode.removeChild(drag.boxEl);
+    antioxDragSuppressUntil = Date.now() + 300;
+  });
+}
+
+function setupAntioxPanel(host) {
+  const wrap = host.$('records-antiox-wrap');
+  if (!wrap) return;
+  bindAntioxGlobalDrag();
+  if (wrap.dataset.antioxBound === '1') return;
+  wrap.dataset.antioxBound = '1';
+  wrap.addEventListener('mousedown', (event) => {
+    if (!event.shiftKey) return;
+    const rect = event.target && event.target.closest ? event.target.closest('[data-well]') : null;
+    if (!rect) return;
+    const section = rect.closest('[data-antiox-item]');
+    const item = antioxItemFromEl(section);
+    if (!item || !section) return;
+    const boardEl = rect.closest('[data-antiox-board]') || section;
+    event.preventDefault();
+    const boxEl = node('div', 'antiox-drag-box');
+    boxEl.style.left = `${event.clientX}px`;
+    boxEl.style.top = `${event.clientY}px`;
+    boxEl.style.width = '0px';
+    boxEl.style.height = '0px';
+    document.body.appendChild(boxEl);
+    antioxDrag = {
+      host,
+      item,
+      section,
+      boardEl,
+      boxEl,
+      startX: event.clientX,
+      startY: event.clientY,
+      x: event.clientX,
+      y: event.clientY,
+    };
+  });
+  wrap.addEventListener('click', (event) => {
+    const st = state.antioxidant;
+    const target = event.target;
+    if (!st || !target || !target.closest) return;
+    if (target.closest('#records-antiox-add')) {
+      if (st.fromRecord) return;
+      const item = newAntioxItem(st, { collapsed: false });
+      st.items.push(item);
+      st.recomputed = false;
+      renderAntioxList(host);
+      const wrapEl = host.$('records-antiox-list');
+      const inputs = wrapEl ? wrapEl.querySelectorAll('[data-antiox-role="file"]') : [];
+      const last = inputs[inputs.length - 1];
+      if (last && typeof last.focus === 'function') last.focus();
+      return;
+    }
+    const rect = target.closest('[data-well]');
+    if (rect) {
+      const itemEl = rect.closest('[data-antiox-item]');
+      const item = antioxItemFromEl(itemEl);
+      if (item && (item.computed || item.savedResults)) {
+        if (event.shiftKey) return;
+        if (Date.now() < antioxDragSuppressUntil) return;
+        selectAntioxWell(host, item, rect.dataset.well, Boolean(event.ctrlKey || event.metaKey));
+      }
+      return;
+    }
+    const itemEl = target.closest('[data-antiox-item]');
+    if (!itemEl) return;
+    const item = antioxItemFromEl(itemEl);
+    if (!item) return;
+    const index = st.items.indexOf(item);
+    const roleBtn = target.closest('[data-antiox-role]');
+    if (roleBtn && itemEl.contains(roleBtn)) {
+      const role = roleBtn.dataset.antioxRole;
+      if (role === 'toggle') {
+        item.collapsed = !item.collapsed;
+        renderAntioxList(host);
+        return;
+      }
+      if (role === 'up') {
+        if (st.fromRecord) return;
+        st.items = moveImportItem(st.items, index, -1);
+        renderAntioxList(host);
+        return;
+      }
+      if (role === 'down') {
+        if (st.fromRecord) return;
+        st.items = moveImportItem(st.items, index, 1);
+        renderAntioxList(host);
+        return;
+      }
+      if (role === 'remove') {
+        if (st.fromRecord) return;
+        st.items = removeImportItem(st.items, index);
+        renderAntioxList(host);
+        return;
+      }
+      if (role === 'browse') {
+        browseAntioxItemFile(host, item);
+        return;
+      }
+      if (role === 'preview') {
+        previewAntioxItem(host, item, st);
+        return;
+      }
+      if (role === 'compute') {
+        computeAntioxItem(host, item, st);
+        return;
+      }
+    }
+  });
+  wrap.addEventListener('input', (event) => {
+    const st = state.antioxidant;
+    const target = event.target;
+    if (!st || !target || !target.dataset) return;
+    const itemEl = target.closest ? target.closest('[data-antiox-item]') : null;
+    const item = antioxItemFromEl(itemEl);
+    if (!item) return;
+    const role = target.dataset.antioxRole;
+    if (role === 'name') {
+      item.name = target.value;
+      const dupName = findDuplicateImportName(st.items);
+      if (dupName) {
+        item.error = message(host, 'records.msg.antioxidant_name_duplicate') + `（${dupName}）`;
+      } else if (item.error && item.error.includes(message(host, 'records.msg.antioxidant_name_duplicate'))) {
+        item.error = '';
+      }
+      updateAntioxItemStatus(itemEl, host, item);
+      updateAntioxItemSummary(host, itemEl, item, st.items.indexOf(item));
+      return;
+    }
+    if (role === 'file') {
+      item.file = target.value;
+      const preview = itemEl.querySelector('[data-antiox-role="preview"]');
+      if (preview) preview.disabled = Boolean(st.fromRecord) || item.busy || !item.file;
+      clearAntioxItemComputed(host, item);
+      const analysis = itemEl.querySelector('[data-antiox-role="analysis"]');
+      if (analysis) analysis.hidden = true;
+      const compute = itemEl.querySelector('[data-antiox-role="compute"]');
+      if (compute) compute.disabled = Boolean(st.fromRecord) || item.busy || !item.file || !item.plate;
+      return;
+    }
+    if (target.dataset.antioxParam) {
+      item.params[target.dataset.antioxParam] = target.value;
+      clearAntioxItemComputed(host, item);
+      const analysis = itemEl.querySelector('[data-antiox-role="analysis"]');
+      if (analysis) analysis.hidden = true;
+      updateAntioxItemSummary(host, itemEl, item, st.items.indexOf(item));
+      return;
+    }
+    if (target.dataset.antioxStd) {
+      item.standardConcentrations[target.dataset.antioxStd] = target.value;
+      clearAntioxItemComputed(host, item);
+      const analysis = itemEl.querySelector('[data-antiox-role="analysis"]');
+      if (analysis) analysis.hidden = true;
+      updateAntioxItemSummary(host, itemEl, item, st.items.indexOf(item));
+    }
+  });
+  wrap.addEventListener('change', (event) => {
+    const st = state.antioxidant;
+    const target = event.target;
+    if (!st || !target || !target.dataset) return;
+    const itemEl = target.closest ? target.closest('[data-antiox-item]') : null;
+    const item = antioxItemFromEl(itemEl);
+    if (!item) return;
+    const role = target.dataset.antioxRole;
+    if (role === 'library') {
+      if (!target.value) return;
+      item.file = target.value;
+      resetAntioxItemParsed(item);
+      renderAntioxList(host);
+      return;
+    }
+    if (role === 'plate') {
+      if (st.fromRecord) return;
+      item.plate = target.value;
+      item.boardGroups = [];
+      item.boardGroupsPlate = '';
+      item.controlGroups = {};
+      resetAntioxItemParsed(item);
+      renderAntioxList(host);
+      ensureAntioxData(host);
+      return;
+    }
+    if (role === 'assay') {
+      if (st.fromRecord) return;
+      item.assay = target.value;
+      item.controlGroups = {};
+      clearAntioxItemComputed(host, item);
+      applyAntioxControlDefaults(item);
+      renderAntioxList(host);
+      ensureAntioxData(host);
+      return;
+    }
+    if (role === 'protein') {
+      if (st.fromRecord) return;
+      item.proteinRecordId = target.value;
+      clearAntioxItemComputed(host, item);
+      renderAntioxList(host);
+      return;
+    }
+    if (target.dataset.antioxControl) {
+      if (st.fromRecord) return;
+      item.controlGroups[target.dataset.antioxControl] = target.value;
+      clearAntioxItemComputed(host, item);
+      renderAntioxList(host);
+      return;
+    }
+    if (target.dataset.antioxParam) {
+      item.params[target.dataset.antioxParam] = target.value;
+      clearAntioxItemComputed(host, item);
+      renderAntioxList(host);
+    }
+  });
+}
+
+/* ── b-1550：记录页 qPCR 分析组件（两板 + 孔详情 + 分组聚合；与 qpcr.js 共用 qpcr_analysis.mjs） ── */
+
+function renderRecordQpcrWellDetail(host) {
+  const entry = state.qpcr;
+  const box = host.$('records-qpcr-well-detail');
+  if (!box) return;
+  renderQpcrWellDetail({
+    box,
+    results: entry && entry.results,
+    boardWells: (entry && entry.boardWells) || {},
+    selectedWell: (entry && entry.selectedWell) || '',
+    term: (code, fallback) => label(host, code, fallback),
+    msg: (code, vars) => msg(code, vars),
+    opt: (code, fallback) => opt(code, fallback),
+    num: qpcrNumText,
+  });
+}
+
+async function renderRecordQpcrAnalysis(host) {
+  if (!host || typeof host.$ !== 'function') return;
+  const box = host.$('records-qpcr-analysis');
+  if (!box) return;
+  const entry = state.qpcr;
+  const kindSelect = host.$('records-form-kind');
+  const kind = kindSelect ? kindSelect.value : '';
+  const results = entry && entry.results ? entry.results : null;
+  const shouldShow = Boolean(results && kind === 'qpcr');
+  const containerIds = ['records-qpcr-design-board', 'records-qpcr-status-board'];
+  if (!shouldShow) {
+    box.hidden = true;
+    containerIds.forEach((id) => {
+      const el = host.$(id);
+      if (el) el.innerHTML = '';
+    });
+    const legend = host.$('records-qpcr-status-legend');
+    if (legend) legend.innerHTML = '';
+    const body = host.$('records-qpcr-groups-body');
+    if (body) body.innerHTML = '';
+    const table = host.$('records-qpcr-groups-table');
+    if (table) table.hidden = true;
+    const empty = host.$('records-qpcr-groups-empty');
+    if (empty) {
+      empty.hidden = false;
+      empty.textContent = message(host, 'records.msg.qpcr_empty');
+    }
+    const detail = host.$('records-qpcr-well-detail');
+    if (detail) detail.innerHTML = '';
+    return;
+  }
+  box.hidden = false;
+  const selectedWell = entry.selectedWell || '';
+  const onWell = (well) => {
+    if (!state.qpcr) return;
+    state.qpcr.selectedWell = well;
+    applyQpcrSelection({ containerIds, selectedWell: well });
+    renderRecordQpcrWellDetail(host);
+  };
+  bindQpcrWellClick({ containerIds, onWell });
+  applyQpcrSelection({ containerIds, selectedWell });
+  renderRecordQpcrWellDetail(host);
+  renderQpcrGroupsTable({
+    body: host.$('records-qpcr-groups-body'),
+    table: host.$('records-qpcr-groups-table'),
+    empty: host.$('records-qpcr-groups-empty'),
+    results,
+    num: qpcrNumText,
+  });
+  const empty = host.$('records-qpcr-groups-empty');
+  if (empty) empty.textContent = message(host, 'records.msg.qpcr_empty');
+  const project = host.app.state.project;
+  const exp = entry.experiment;
+  const plate = entry.plate || '';
+  if (!exp || !plate) {
+    containerIds.forEach((id) => {
+      const el = host.$(id);
+      if (el) el.textContent = label(host, 'records.qpcr.no_plate');
+    });
+    return;
+  }
+  await Promise.all([
+    ensureDesignBoard({
+      api: host.app.api,
+      withQuery: host.app.withQuery,
+      project,
+      exp,
+      plate,
+      containerId: 'records-qpcr-design-board',
+    }),
+    ensureStatusBoard({
+      api: host.app.api,
+      postOptions: host.app.postOptions,
+      project,
+      exp,
+      plate,
+      results,
+      containerId: 'records-qpcr-status-board',
+      legendId: 'records-qpcr-status-legend',
+    }),
+  ]);
+  if (state.qpcr === entry) {
+    applyQpcrSelection({ containerIds, selectedWell: entry.selectedWell || '' });
+    renderRecordQpcrWellDetail(host);
   }
 }
 
@@ -6039,6 +7557,7 @@ export function renderRecordsView(host, target) {
   ]);
   renderToken += 1;
   ensure(host);
+  syncFilterKind(host);
   const section = host.$('view-records');
   if (target && typeof target === 'object') {
     const key = target.key || '';
@@ -6183,7 +7702,7 @@ export function buildRecordsUiState(state) {
  * photos / editingId / activeTable / experiment / refs / qpcr 只读；kind 限当前
  * 选项表；rows/tables/rnaRows/variables/formulas 整数组替换；lc50 只改允许字段
  * 与 model.rows 单元格（columns 不可改）。 */
-export const DRAFT_KINDS = Object.freeze(['general', 'rna', 'qpcr', 'lc50']);
+export const DRAFT_KINDS = Object.freeze(['general', 'rna', 'qpcr', 'lc50', 'antioxidant_enzyme']);
 export const DRAFT_SCALAR_FIELDS = Object.freeze([
   'date',
   'timepoint',
@@ -6206,6 +7725,7 @@ export const DRAFT_READ_ONLY_FIELDS = Object.freeze([
   'experiment',
   'refs',
   'qpcr',
+  'antioxidant',
 ]);
 export const DRAFT_STRUCTURED_FIELDS = Object.freeze([
   'kind',

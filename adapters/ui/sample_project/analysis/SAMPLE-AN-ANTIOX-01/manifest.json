@@ -17,14 +17,14 @@
     {
       "name": "stats.json",
       "path": "stats.json",
-      "sha256": "e2b984db0b6a923c23b913bec2d6e53eee0371a75a555219b28708eab892655a",
-      "size": 1147
+      "sha256": "3629b2916a4beb7b2aa4a6d5b434145459f0e1d6c4eee5b8fead87bd2ff7fd34",
+      "size": 1040
     },
     {
       "name": "figure.svg",
       "path": "figure.svg",
-      "sha256": "e7d1b2d8f996b8e5a90f98b23f78a6d668ba95196a2e3785660ad9e1a891024f",
-      "size": 13097
+      "sha256": "5fc497a14a32c2f8070d1d9a2c66cbe17145fbf4ac2b0c40d1dcb772881eb64a",
+      "size": 13838
     }
   ]
 }

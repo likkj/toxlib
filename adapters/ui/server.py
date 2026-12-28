@@ -31,6 +31,7 @@ from datetime import date, datetime, timezone
 from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from statistics import fmean
 from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
@@ -510,6 +511,32 @@ QPCR_STATUS_COLORS: dict[str, str] = {
 }
 #: 结果里没有该孔时的填充色（与板编辑器的空孔一致）。
 QPCR_NO_DATA_COLOR = "#f4f4f4"
+#: b-1554：抗氧化酶活性结果板（第二张 96 孔板）的孔状态配色 / 短标 / 中文名。
+ANTIOX_WELL_STATUS_COLORS: dict[str, str] = {
+    "sample": "#59A14F",
+    "sc": "#4E79A7",
+    "blank": "#BAB0AC",
+    "unmatched": "#F28E2B",
+    "unmapped": "#E15759",
+    "missing": "#F7C96B",
+}
+ANTIOX_WELL_STATUS_LABELS: dict[str, str] = {
+    "sample": "样品",
+    "sc": "标准曲线",
+    "blank": "空白",
+    "unmatched": "未对应",
+    "unmapped": "未分组",
+    "missing": "缺孔",
+}
+ANTIOX_WELL_STATUS_SHORT: dict[str, str] = {
+    "sample": "样",
+    "sc": "标",
+    "blank": "空",
+    "unmatched": "外",
+    "unmapped": "未",
+    "missing": "缺",
+}
+ANTIOX_NO_DATA_COLOR = "#f4f4f4"
 #: 可选的 qPCR 数据文件类型（由实验目的注册项派生；``dialog_files`` 的 purpose=qpcr）。
 QPCR_FILETYPES = [tuple(item) for item in file_types_for("qpcr")]
 
@@ -565,17 +592,25 @@ def _inject_theme_into_index(body: bytes) -> bytes:
         # 无效 entry / theme id 不做主题级静默回落：整个主题回退 fallback 的合法 entry。
         safe_theme = theme_store.FALLBACK_THEME
         entry = theme_store.fallback_entry()
+    # b-1573：字号倍率首屏注入（<html style="--tox-ui-font-scale: ...">），刷新无闪；
+    # ui-state 读失败 / 非法值回落 1。
+    try:
+        font_scale = normalize_font_scale(ui_state()[0].get("font_scale"))
+    except Exception:  # noqa: BLE001 - 首屏注入失败回落默认 1
+        font_scale = FONT_SCALE_DEFAULT
+    font_scale_text = f"{font_scale:g}"
     html = body.decode("utf-8", errors="replace")
-    html = re.sub(
-        r"<html(\s[^>]*)?>",
-        lambda m: (
-            f"<html{m.group(1) or ''}"
-            f'{" " if m.group(1) else ""}data-theme="{safe_theme}"'
-            f' data-appearance="{safe_appearance}">'
-        ),
-        html,
-        count=1,
-    )
+
+    def _html_open_tag(match: re.Match[str]) -> str:
+        attrs = re.sub(r'\s+style="[^"]*"', "", match.group(1) or "")
+        return (
+            f"<html{attrs}{' ' if attrs else ''}"
+            f'data-theme="{safe_theme}"'
+            f' data-appearance="{safe_appearance}"'
+            f' style="--tox-ui-font-scale: {font_scale_text}">'
+        )
+
+    html = re.sub(r"<html(\s[^>]*)?>", _html_open_tag, html, count=1)
     link = (
         f'\n  <link rel="stylesheet" href="{theme_store.theme_entry_url(safe_theme, entry)}" '
         f'data-theme-link="{safe_theme}" />'
@@ -786,7 +821,39 @@ UI_STATE_DEFAULTS: dict[str, Any] = {
     # 缺包 / 无效包由 theme_store 回退内置 classic）。
     "theme": theme_store.DEFAULT_THEME,
     "appearance": theme_store.DEFAULT_APPEARANCE,
+    # b-1573：宿主界面字号倍率（0.85–1.25，步进 0.05；全局单值不按主题分别记忆；
+    # 与 web/shell.js 的 DEFAULT_UI_STATE 同名成对；非法值回落 1）。
+    "font_scale": 1.0,
 }
+
+#: b-1573：界面字号缩放范围与步进（百分比整数判定；非法值回落到 1.0）。
+FONT_SCALE_MIN = 0.85
+FONT_SCALE_MAX = 1.25
+FONT_SCALE_STEP = 0.05
+FONT_SCALE_DEFAULT = 1.0
+
+
+def normalize_font_scale(value: Any) -> float:
+    """把字号倍率归一到 0.85–1.25（步进 0.05）；非法 / 缺省回落 1.0。
+
+    - 只接受数值（或可解析为数值的字符串），拒绝 bool / NaN / inf；
+    - 按百分比整数判定步进（85..125 %，5 的倍数），避免浮点误差；
+    - 未知 / 越界 / 非步进值一律回落 ``FONT_SCALE_DEFAULT``（不夹取到边界）。
+    """
+    if isinstance(value, bool):
+        return FONT_SCALE_DEFAULT
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return FONT_SCALE_DEFAULT
+    if not math.isfinite(num):
+        return FONT_SCALE_DEFAULT
+    percent = round(num * 100)
+    if abs(num * 100 - percent) > 1e-6:
+        return FONT_SCALE_DEFAULT
+    if percent < 85 or percent > 125 or (percent - 85) % 5 != 0:
+        return FONT_SCALE_DEFAULT
+    return round(percent / 100.0, 2)
 
 #: 服务端持有的当前项目（13 §3：打开后由服务端记住，``GET /api/project`` 不带 path 时用它）。
 _CURRENT_PROJECT: Optional[Path] = None
@@ -1229,6 +1296,7 @@ def board_data(path: Optional[str], exp_id: Optional[str], plate_id: Optional[st
                 "bio": group.bio_repeats,
                 "tech": group.tech_repeats,
                 "order": group.order_within_group,
+                "dilution": source_group.dilution if source_group is not None else None,
                 "two_level": roles is not None,
                 "prefix_segments": split_segments(group.alias) if group.alias else [],
                 "full_labels": full_labels,
@@ -2675,18 +2743,14 @@ def project_export_save(payload: dict) -> tuple[Any, list]:
             pass
 
 
-def _project_import_scan(data: bytes, query: dict[str, list[str]]) -> tuple[Any, list]:
-    """``POST /api/project/import/scan``（raw zip）：解包到隔离临时目录并返回清单。
-
-    只解包到临时目录、只读目标项目；真正写入在 ``/api/project/import/commit``。
-    """
+def _project_import_scan_data(data: bytes, target: Path) -> tuple[Any, list]:
+    """raw zip 字节 → 解包 / 计划 / 导入会话（raw 上传与素材库相对路径共用）。"""
     if not data:
         raise ApiError("E_SCHEMA_INVALID", "上传内容为空")
     if len(data) > MAX_UPLOAD_BYTES:
         raise ApiError(
             "E_USAGE", f"上传包超过上限（{len(data)} > {MAX_UPLOAD_BYTES} 字节）"
         )
-    target = _root(_param(query, "path"))
     fd, zip_path = tempfile.mkstemp(prefix="toxlib-import-", suffix=".zip")
     os.close(fd)
     work = Path(tempfile.mkdtemp(prefix="toxlib-import-work-"))
@@ -2721,6 +2785,69 @@ def _project_import_scan(data: bytes, query: dict[str, list[str]]) -> tuple[Any,
         except OSError:
             pass
         raise
+
+
+def _project_import_scan(data: bytes, query: dict[str, list[str]]) -> tuple[Any, list]:
+    """``POST /api/project/import/scan``（raw zip）：解包到隔离临时目录并返回清单。
+
+    只解包到临时目录、只读目标项目；真正写入在 ``/api/project/import/commit``。
+    """
+    if not data:
+        raise ApiError("E_SCHEMA_INVALID", "上传内容为空")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ApiError(
+            "E_USAGE", f"上传包超过上限（{len(data)} > {MAX_UPLOAD_BYTES} 字节）"
+        )
+    target = _root(_param(query, "path"))
+    return _project_import_scan_data(data, target)
+
+
+def project_import_scan_library(payload: dict) -> tuple[Any, list]:
+    """``POST /api/project/import/scan-library``：按目标项目内相对路径扫描素材库 zip。
+
+    b-1549：只接受项目内相对路径，经 ``resolve_inside`` 防越界，拒绝符号链接 /
+    目录 / 空文件 / 超过上传上限；扫描 / 计划 / 会话逻辑与 raw 上传完全同源。
+    """
+    if not isinstance(payload, dict):
+        raise ApiError("E_USAGE", "请求体必须是对象")
+    target = _root(payload.get("path"))
+    value = payload.get("file")
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError("E_USAGE", "缺少 file（目标项目素材库内的 zip 相对路径）")
+    rel = value.strip()
+    if (
+        rel.startswith("/")
+        or "\\" in rel
+        or (len(rel) >= 2 and rel[1] == ":" and rel[0].isalpha())
+    ):
+        raise ApiError(
+            "E_SCHEMA_INVALID",
+            f"file 越出项目根：{rel}",
+            hint="只接受项目内相对路径",
+        )
+    try:
+        source = resolve_inside(target, rel)
+    except PathEscape:
+        raise ApiError(
+            "E_SCHEMA_INVALID",
+            f"file 越出项目根：{rel}",
+            hint="只接受项目内相对路径",
+        ) from None
+    probe = target
+    for part in rel.split("/"):
+        probe = probe / part
+        if probe.is_symlink():
+            raise ApiError("E_USAGE", f"不接受符号链接：{rel}")
+    if not source.is_file():
+        raise ApiError("E_IO", f"文件不存在或不是普通文件：{rel}")
+    size = source.stat().st_size
+    if size == 0:
+        raise ApiError("E_USAGE", f"不接受空文件：{rel}")
+    if size > MAX_UPLOAD_BYTES:
+        raise ApiError(
+            "E_USAGE", f"文件超过大小上限：{size} 字节 > {MAX_UPLOAD_BYTES} 字节"
+        )
+    return _project_import_scan_data(source.read_bytes(), target)
 
 
 def _import_session(token: Any) -> dict[str, Any]:
@@ -2830,6 +2957,8 @@ def ui_state() -> tuple[Any, list]:
         for key in UI_STATE_DEFAULTS:
             if key in raw:
                 state[key] = raw[key]
+    # b-1573：ui-state.json 里的非法 / 越界字号倍率回落 1（不只信写入侧校验）。
+    state["font_scale"] = normalize_font_scale(state.get("font_scale"))
     return state, []
 
 
@@ -2838,7 +2967,10 @@ def ui_state_write(payload: dict) -> tuple[Any, list]:
         state, _warnings = ui_state()
         for key in UI_STATE_DEFAULTS:
             if key in payload:
-                state[key] = payload[key]
+                if key == "font_scale":
+                    state[key] = normalize_font_scale(payload[key])
+                else:
+                    state[key] = payload[key]
         home = _ui_home()
         home.mkdir(parents=True, exist_ok=True)
         _write_ui_state_json(home / "ui-state.json", state)
@@ -4554,6 +4686,245 @@ def assets_raw_file(payload: dict) -> tuple[Any, list]:
 
 
 # --------------------------------------------------------------------------- #
+# 项目级素材库（b-1543）：上传登记 + 归类 / 别名 / 移出（asset_folders.json）
+# --------------------------------------------------------------------------- #
+def _asset_library_data(root: Path, study: Any) -> dict[str, Any]:
+    """素材库读侧结构化列表：study.assets 减去 removed，按扩展名派发类别。"""
+    from adapters.storage.dir_manifest import asset_folders as folders_store
+
+    sidecar = folders_store.read_asset_folders(root)
+    removed = set(sidecar["removed"])
+    assignments = sidecar["assignments"]
+    aliases = sidecar["aliases"]
+    items: list[dict[str, Any]] = []
+    for asset in study.assets or []:
+        rel = str(getattr(asset, "path", "") or "")
+        if not rel or rel in removed:
+            continue
+        name = Path(rel).name
+        alias = aliases.get(rel, "")
+        category = folders_store.asset_category(rel)
+        items.append(
+            {
+                "path": rel,
+                "name": name,
+                "alias": alias,
+                "display_name": alias or name,
+                "category": category,
+                "folder_id": assignments.get(rel, ""),
+                "sha256": getattr(asset, "sha256", ""),
+                "kind": getattr(asset, "kind", None),
+                "added_at": getattr(asset, "added_at", None),
+            }
+        )
+    folders = sorted(
+        sidecar["folders"],
+        key=lambda f: (
+            folders_store.CATEGORIES.index(f["category"]),
+            f["order"],
+            f["id"],
+        ),
+    )
+    return {
+        "assets": items,
+        "folders": folders,
+        "categories": [
+            {
+                "id": cat,
+                "label": folders_store.CATEGORY_LABELS.get(cat, cat),
+            }
+            for cat in folders_store.CATEGORIES
+        ],
+        "removed": list(sidecar["removed"]),
+    }
+
+
+def assets_library_get(path: Optional[str]) -> tuple[Any, list]:
+    """``GET /api/assets/library?path=``：素材库结构化列表（三类 / 归类 / 别名）。"""
+    with _read_session(path) as (root, store):
+        project = store.load()
+        return _asset_library_data(root, project.study), []
+
+
+def assets_library_upload(payload: dict) -> tuple[Any, list]:
+    """``POST /api/assets/library``：上传 / 登记素材到项目素材库。
+
+    payload 支持 ``file``（本机绝对路径）或 ``filename`` + ``data_base64``
+    （浏览器上传）；``path`` 是目标项目根（可不同于当前项目）；可选
+    ``folder_id`` 表示上传后直接归入该归类（类别必须与扩展名派生类别一致）。
+    文件落到 ``assets/library/<category>/``，登记 ``study.assets`` 并同步
+    ``asset_folders.json``（若此前被移出则恢复）。
+    """
+    from adapters.storage.dir_manifest import asset_folders as folders_store
+    from adapters.storage.dir_manifest.raw_files import (
+        MAX_RAW_FILE_BYTES,
+        RawFileError,
+        copy_raw_file,
+    )
+
+    folder_id = str(payload.get("folder_id") or "").strip()
+
+    def _store(source: Path) -> tuple[Any, bool, dict[str, Any]]:
+        category = folders_store.asset_category(source.name)
+        with _write_session(payload.get("path")) as (root, store):
+            project = store.load()
+            if folder_id:
+                sidecar = folders_store.read_asset_folders(root)
+                target = next(
+                    (f for f in sidecar["folders"] if f["id"] == folder_id), None
+                )
+                if target is None:
+                    raise ApiError("E_USAGE", f"归类不存在：{folder_id!r}")
+                if target["category"] != category:
+                    raise ApiError(
+                        "E_USAGE",
+                        f"归类属于类别 {target['category']!r}，素材属于 {category!r}",
+                        hint="只能把素材归入同一类别的归类",
+                    )
+            try:
+                asset, copied, asset_added = copy_raw_file(
+                    root,
+                    project,
+                    dest_dir=f"assets/library/{category}",
+                    source_path=source,
+                    kind=str(payload.get("kind") or "library_asset"),
+                )
+            except RawFileError as exc:
+                raise ApiError(exc.code, exc.message) from None
+            except StorageError as exc:
+                raise ApiError(exc.code, exc.message) from None
+            if asset_added:
+                store.save(project)
+            sidecar = folders_store.read_asset_folders(root)
+            changed = False
+            if asset.path in set(sidecar["removed"]):
+                sidecar["removed"] = [
+                    item for item in sidecar["removed"] if item != asset.path
+                ]
+                changed = True
+            if folder_id and sidecar["assignments"].get(asset.path) != folder_id:
+                sidecar["assignments"][asset.path] = folder_id
+                changed = True
+            if changed:
+                folders_store.write_asset_folders(root, sidecar)
+            sidecar = folders_store.read_asset_folders(root)
+            alias = sidecar["aliases"].get(asset.path, "")
+            data = {
+                "asset": {
+                    "path": asset.path,
+                    "name": Path(asset.path).name,
+                    "alias": alias,
+                    "display_name": alias or Path(asset.path).name,
+                    "sha256": asset.sha256,
+                    "kind": asset.kind,
+                    "added_at": asset.added_at,
+                    "category": category,
+                    "folder_id": sidecar["assignments"].get(asset.path, ""),
+                },
+                "copied": copied,
+                "folder_id": sidecar["assignments"].get(asset.path, ""),
+            }
+            design_events.emit(
+                design_events.ASSETS_CHANGED,
+                {
+                    "project": str(root),
+                    "action": "upload",
+                    "path": asset.path,
+                },
+            )
+            return data, copied, sidecar
+
+    upload = payload.get("data_base64")
+    if upload is not None:
+        filename = Path(str(payload.get("filename") or "").replace("\\", "/")).name
+        if not filename or filename in (".", ".."):
+            raise ApiError("E_USAGE", "上传需要 filename（原始文件名）")
+        try:
+            data = base64.b64decode(str(upload), validate=True)
+        except ValueError:
+            raise ApiError("E_USAGE", "data_base64 不是合法 base64") from None
+        if not data:
+            raise ApiError("E_USAGE", "不接受空文件")
+        if len(data) > MAX_RAW_FILE_BYTES:
+            raise ApiError(
+                "E_USAGE",
+                f"原始文件超过大小上限：{len(data)} 字节 > {MAX_RAW_FILE_BYTES} 字节"
+                f"（{MAX_RAW_FILE_BYTES // (1024 * 1024)}MB）",
+                hint="换一个小一些的文件",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / filename
+            source.write_bytes(data)
+            result, _copied, _sidecar = _store(source)
+        return result, []
+
+    source_value = payload.get("file") or payload.get("source") or payload.get("source_path")
+    if not source_value:
+        raise ApiError("E_USAGE", "缺少 file（源文件绝对路径）或 data_base64（上传内容）")
+    source = Path(str(source_value)).expanduser()
+    if not source.is_absolute():
+        raise ApiError(
+            "E_USAGE", f"源文件必须是绝对路径：{source_value}", hint="给出完整的源文件路径"
+        )
+    if not source.is_file():
+        raise ApiError("E_IO", f"文件不存在：{source_value}", hint="检查源文件路径")
+    result, _copied, _sidecar = _store(source)
+    return result, []
+
+
+def assets_folders_post(payload: dict) -> tuple[Any, list]:
+    """``POST /api/assets/folders``：素材库归类 / 别名 / 移出写操作（b-1543）。
+
+    动作：``create`` / ``rename`` / ``delete`` / ``assign`` / ``reorder`` /
+    ``alias`` / ``remove``。项目写锁 + 原子写 + 发 ``assets.changed``。
+    """
+    from adapters.storage.dir_manifest import asset_folders as folders_store
+
+    action = str(payload.get("action") or "").strip()
+    try:
+        with _write_session(payload.get("path")) as (root, _store):
+            if action == "create":
+                saved, folder = folders_store.create_folder(
+                    root, payload.get("category"), payload.get("name")
+                )
+                result: Any = {**saved, "folder": folder}
+            elif action == "rename":
+                result = folders_store.rename_folder(
+                    root, payload.get("folder_id"), payload.get("name")
+                )
+            elif action == "delete":
+                result = folders_store.delete_folder(root, payload.get("folder_id"))
+            elif action == "assign":
+                result = folders_store.assign_asset(
+                    root, payload.get("asset_path"), payload.get("folder_id")
+                )
+            elif action == "reorder":
+                result = folders_store.reorder_folders(
+                    root, payload.get("category"), payload.get("ids")
+                )
+            elif action == "alias":
+                result = folders_store.set_alias(
+                    root, payload.get("asset_path"), payload.get("alias")
+                )
+            elif action == "remove":
+                result = folders_store.remove_asset(root, payload.get("asset_path"))
+            else:
+                raise ApiError("E_USAGE", f"未知素材库操作：{action!r}")
+            design_events.emit(
+                design_events.ASSETS_CHANGED,
+                {
+                    "project": str(root),
+                    "action": f"folders:{action}",
+                    "folder_id": str(payload.get("folder_id") or ""),
+                    "asset_path": str(payload.get("asset_path") or ""),
+                },
+            )
+    except ValueError as exc:
+        raise ApiError("E_USAGE", str(exc)) from None
+    return result, []
+
+
+# --------------------------------------------------------------------------- #
 # 仪器读数导入（b-736 阶段 1a）：Feyond-A300 xlsx / 原生 JSON → 实验记录长表
 #
 # 解析在 ``core.calculators.plate.adapters.feyond_a300``（只读），join 只认 toxlib
@@ -4561,10 +4932,11 @@ def assets_raw_file(payload: dict) -> tuple[Any, list]:
 # 一条实验记录（板对象没有读数槽位，所以读数只能进记录长表）。
 # --------------------------------------------------------------------------- #
 def _instrument_source(payload: dict) -> Path:
-    """仪器文件：绝对路径 + 存在普通文件 + 非符号链接 + 非空 + 不超上限。
+    """仪器文件：绝对路径或项目内相对路径 + 存在普通文件 + 非符号链接 + 非空 + 不超上限。
 
-    校验口径与 ``adapters/storage/dir_manifest/raw_files.copy_raw_file`` 一致，
-    大小上限直接复用它的 ``MAX_RAW_FILE_BYTES``。预览不能落盘，所以只做校验。
+    相对路径口径与 ``_qpcr_source`` 对齐（b-1543）：``payload.path`` 是项目根
+    （存在 ``study.toxproj``）时走 ``resolve_inside``，越界报 E_SCHEMA_INVALID，
+    不存在报 E_IO；没有项目根时保持旧口径（必须是绝对路径）。
     """
     from adapters.storage.dir_manifest.raw_files import MAX_RAW_FILE_BYTES
 
@@ -4581,9 +4953,25 @@ def _instrument_source(payload: dict) -> Path:
             value = candidate
     if not value:
         raise ApiError("E_USAGE", "缺少 file（仪器文件的绝对路径）")
-    source = Path(str(value)).expanduser()
+    text = str(value)
+    source = Path(text).expanduser()
     if not source.is_absolute():
-        raise ApiError("E_USAGE", f"仪器文件必须是绝对路径：{value}")
+        root_value = payload.get("path")
+        project_root = None
+        if root_value:
+            candidate_root = Path(str(root_value)).expanduser()
+            if (candidate_root / PROJECT_FILE).is_file():
+                project_root = candidate_root
+        if project_root is None:
+            raise ApiError("E_USAGE", f"仪器文件必须是绝对路径：{value}")
+        try:
+            source = resolve_inside(project_root, text)
+        except PathEscape:
+            raise ApiError(
+                "E_SCHEMA_INVALID",
+                f"file 越出项目根：{text}",
+                hint="只接受项目内相对路径",
+            ) from None
     if source.is_symlink():
         raise ApiError("E_USAGE", f"不接受符号链接：{value}")
     if not source.is_file():
@@ -4712,6 +5100,442 @@ def instrument_import_parse(payload: dict) -> tuple[Any, list]:
     return data, warnings
 
 
+_WAVELENGTH_ASSAY = {"562": "BCA", "450": "SOD", "520": "CAT", "412": "GPx", "532": "MDA"}
+
+
+def _detect_instrument_assay(plate: Any, block: Any, parsed: Any) -> Optional[str]:
+    """按板 assay → 块名/程序名/series → 波长映射的顺序识别指标。"""
+    from core.calculators.assays.antioxidant_run import ASSAY_KEYS, canonical_assay
+
+    plate_assay = str(getattr(plate, "assay", "") or "").strip()
+    if plate_assay:
+        try:
+            return canonical_assay(plate_assay)
+        except ValueError:
+            pass
+    meta = getattr(parsed, "meta", None) or {}
+    texts = [str(getattr(block, "name", "") or ""), str(meta.get("program") or "")]
+    texts.extend(str(series or "") for series in (getattr(block, "series", None) or []))
+    for text in texts:
+        upper = text.upper()
+        for key in ASSAY_KEYS:
+            if key.upper() in upper:
+                return key
+    candidates = [str(item) for item in (meta.get("wavelengths") or [])]
+    candidates.extend(str(series or "") for series in (getattr(block, "series", None) or []))
+    for text in candidates:
+        match = re.search(r"(\d{3})", text)
+        if match and match.group(1) in _WAVELENGTH_ASSAY:
+            return _WAVELENGTH_ASSAY[match.group(1)]
+    return None
+
+
+def _select_antioxidant_block(parsed: Any, payload: dict) -> Any:
+    """单指标约束：一份文件只能是一个板的单指标测量。"""
+    blocks = list(getattr(parsed, "blocks", None) or [])
+    non_empty = [block for block in blocks if not getattr(block, "empty", False)]
+    wanted = str(
+        payload.get("block")
+        or payload.get("block_name")
+        or payload.get("source_block")
+        or ""
+    ).strip()
+    if wanted:
+        found = next((block for block in blocks if block.name == wanted), None)
+        if found is None:
+            raise ApiError("E_USAGE", f"选中的测量块不存在：{wanted}")
+        if getattr(found, "empty", False):
+            raise ApiError("E_USAGE", f"选中的测量块没有数据：{wanted}")
+        return found
+    if len(non_empty) > 1:
+        raise ApiError(
+            "E_USAGE",
+            "一份文件只能是一个板的单指标测量（文件里有多个非空测量块，请指定 block）",
+            hint="拆成单指标文件，或显式选择要计算的测量块",
+        )
+    if not non_empty:
+        raise ApiError("E_NO_DATA", "文件里没有可用的测量块（没有原始数据）")
+    return non_empty[0]
+
+
+def _auto_control_groups(plate: Any, assay: str) -> dict[str, Any]:
+    """板组里 type=空白 的组自动分配对照角色（面板显式给了 control_groups 则以面板为准）。"""
+    from core.calculators.assays.antioxidant_run import CONTROL_ROLES
+
+    blanks = [
+        group.name
+        for group in (getattr(plate, "groups", None) or [])
+        if str(getattr(group, "type", "") or "") == "空白"
+        and getattr(group, "name", None)
+    ]
+    if not blanks:
+        return {}
+    if assay == "SOD":
+        return dict(zip(CONTROL_ROLES["SOD"], blanks))
+    return {"blank": blanks}
+
+
+def _reject_manual_controls(payload: dict, *, where: str = "") -> None:
+    """b-1554：吸光度只能从原始数据文件读取，非空手动 controls 一律拒绝。"""
+    if not isinstance(payload, dict):
+        return
+    controls = payload.get("controls")
+    if controls is None:
+        return
+    if not isinstance(controls, dict):
+        raise ApiError("E_USAGE", "controls 必须是对象（角色 → OD）")
+    non_empty = False
+    for value in controls.values():
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        non_empty = True
+        break
+    if non_empty:
+        spec = f"（{where}）" if where else ""
+        raise ApiError(
+            "E_USAGE",
+            f"吸光度只能从原始数据文件读取，不支持手填对照 OD{spec}",
+            hint="用板上的空白组作为对照（control_groups），不要手填 OD",
+        )
+
+
+def _antiox_item_wells(
+    outcome: Any, control_groups: Any
+) -> dict[str, str]:
+    """b-1554：按 join 结果 + 板组 + 对照角色算出每孔状态（用于第二张结果板）。"""
+    control_labels: set[str] = set()
+    if isinstance(control_groups, dict):
+        for raw in control_groups.values():
+            if isinstance(raw, str):
+                control_labels.add(raw.strip())
+            elif isinstance(raw, (list, tuple)):
+                for item in raw:
+                    text = str(item or "").strip()
+                    if text:
+                        control_labels.add(text)
+    statuses: dict[str, str] = {}
+    for entry in getattr(outcome, "matched", None) or []:
+        well = str(entry.get("well") or "").strip()
+        if not well:
+            continue
+        group = str(entry.get("group") or "").strip()
+        group_type = str(entry.get("group_type") or "").strip()
+        if group_type == "SC":
+            statuses[well] = "sc"
+        elif group_type == "空白" or group in control_labels:
+            statuses[well] = "blank"
+        elif group_type in ("NTC", "NRT"):
+            statuses[well] = "blank"
+        else:
+            statuses[well] = "sample"
+    for well in getattr(outcome, "unmatched", None) or []:
+        statuses[str(well)] = "unmatched"
+    for well in getattr(outcome, "unmapped", None) or []:
+        statuses[str(well)] = "unmapped"
+    for well in getattr(outcome, "missing_in_result", None) or []:
+        statuses[str(well)] = "missing"
+    return statuses
+
+
+def _format_well_activity(value: Any) -> str:
+    """结果板孔内数值：4 位有效数字的紧凑写法。"""
+    number = float(value)
+    if number == 0:
+        return "0"
+    text = f"{number:.4g}"
+    if "e" in text or "E" in text:
+        text = f"{number:.6f}".rstrip("0").rstrip(".")
+    return text
+
+
+def _protein_by_group_from_rows(rows: Any) -> dict[str, float]:
+    """从记录的 series=BCA 结果行取每组均值（mg/mL）；原始 OD 行忽略。"""
+    buckets: dict[str, list[float]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("series") or "").strip().upper() != "BCA":
+            continue
+        group = str(row.get("group") or "").strip()
+        value = row.get("value")
+        if not group or value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(number):
+            continue
+        buckets.setdefault(group, []).append(number)
+    return {group: fmean(values) for group, values in buckets.items() if values}
+
+
+def _resolve_bca_protein_source(
+    root: Path,
+    exp_id: str,
+    requested_id: Optional[str] = None,
+) -> tuple[Optional[str], dict[str, float]]:
+    """同实验 BCA 蛋白来源：显式指定 > 最新 antioxidant_enzyme(assay=BCA) > 含 BCA 行的旧记录。"""
+    channel = get_record_channel(root, key="experiment_records")
+    if requested_id:
+        text = str(requested_id).strip()
+        record = channel.read(text)
+        if record is None:
+            raise ApiError("E_NOT_FOUND", f"BCA 蛋白来源记录不存在：{text}")
+        payload = record.get("payload") or {}
+        if payload.get("experiment") != exp_id:
+            raise ApiError(
+                "E_USAGE",
+                f"BCA 蛋白来源记录 {text} 属于实验 {payload.get('experiment')!r}，不是 {exp_id!r}",
+                hint="只能选同一实验的 BCA 记录",
+            )
+        return text, _protein_by_group_from_rows(record.get("rows") or [])
+    items = [item for item in channel.list() if item.get("experiment") == exp_id]
+    items.sort(key=lambda item: str(item.get("record_id") or ""), reverse=True)
+    for require_bca_kind in (True, False):
+        for item in items:
+            record_id = item.get("record_id")
+            if not record_id:
+                continue
+            record = channel.read(str(record_id))
+            if record is None:
+                continue
+            payload = record.get("payload") or {}
+            if require_bca_kind:
+                antioxidant = payload.get("antioxidant")
+                has_bca = False
+                if isinstance(antioxidant, dict):
+                    if str(antioxidant.get("assay") or "").upper() == "BCA":
+                        has_bca = True
+                    else:
+                        imports = antioxidant.get("imports")
+                        if isinstance(imports, list):
+                            has_bca = any(
+                                isinstance(item, dict)
+                                and str(item.get("assay") or "").upper() == "BCA"
+                                for item in imports
+                            )
+                if (
+                    str(payload.get("kind") or item.get("kind") or "") != "antioxidant_enzyme"
+                    or not has_bca
+                ):
+                    continue
+            protein = _protein_by_group_from_rows(record.get("rows") or [])
+            if protein:
+                return str(record_id), protein
+    return None, {}
+
+
+def _compute_antioxidant_for_import(
+    payload: dict,
+    *,
+    root: Path,
+    exp_id: str,
+    plate: Any,
+    plate_id: Optional[str],
+    parsed: Any,
+    block: Any,
+) -> dict[str, Any]:
+    """解析后的单块读数 → join → 抗氧化计算（不写盘）。"""
+    from core.calculators.assays.antioxidant_run import (
+        ASSAY_KEYS,
+        canonical_assay,
+        compute_antioxidant_assay,
+    )
+
+    _reject_manual_controls(payload)
+    raw_assay = str(payload.get("assay") or "").strip()
+    if raw_assay.lower() == "auto":
+        raw_assay = ""
+    if raw_assay:
+        try:
+            assay = canonical_assay(raw_assay)
+        except ValueError as exc:
+            raise ApiError("E_USAGE", str(exc)) from None
+    else:
+        assay = _detect_instrument_assay(plate, block, parsed)
+        if assay is None:
+            raise ApiError(
+                "E_USAGE",
+                "无法识别抗氧化指标，请选择 assay（BCA / MDA / SOD / GPx / CAT）",
+            )
+    outcome = join_instrument_block(block, plate)
+    if "control_groups" in payload and payload.get("control_groups") is not None:
+        control_groups = payload.get("control_groups")
+        if not isinstance(control_groups, dict):
+            raise ApiError("E_USAGE", "control_groups 必须是对象（对照角色 → 组名）")
+    elif assay in ("SOD", "GPx", "CAT"):
+        # BCA/MDA 的空白是可选扣减（标准曲线截距已含空白），未显式给不做自动选组。
+        control_groups = _auto_control_groups(plate, assay)
+    else:
+        control_groups = {}
+    standard_concentrations = payload.get("standard_concentrations") or {}
+    if not isinstance(standard_concentrations, dict):
+        raise ApiError("E_USAGE", "standard_concentrations 必须是对象（组名 → 浓度）")
+    controls = payload.get("controls") or {}
+    if not isinstance(controls, dict):
+        raise ApiError("E_USAGE", "controls 必须是对象（角色 → OD）")
+    normalized_sc: dict[str, float] = {}
+    for sc_label, sc_raw in standard_concentrations.items():
+        sc_name = str(sc_label).strip()
+        if not sc_name or sc_raw is None or (isinstance(sc_raw, str) and not sc_raw.strip()):
+            continue
+        try:
+            normalized_sc[sc_name] = float(sc_raw)
+        except (TypeError, ValueError):
+            raise ApiError(
+                "E_USAGE", f"standard_concentrations[{sc_name}] 必须是数字：{sc_raw!r}"
+            ) from None
+    reading_key = payload.get("reading_key") or (
+        block.series[0] if len(block.series) == 1 else None
+    )
+    protein_by_group = (
+        payload.get("protein_by_group")
+        if isinstance(payload.get("protein_by_group"), dict)
+        else None
+    )
+    protein_record_id = payload.get("protein_record_id")
+    if protein_record_id is not None and not str(protein_record_id).strip():
+        protein_record_id = None
+    if assay != "BCA" and not protein_by_group:
+        protein_record_id, protein_by_group = _resolve_bca_protein_source(
+            root, exp_id, protein_record_id
+        )
+    try:
+        computed = compute_antioxidant_assay(
+            assay,
+            outcome.matched,
+            params=payload.get("params") or {},
+            control_groups=control_groups,
+            controls=controls,
+            standard_concentrations=standard_concentrations,
+            protein_by_group=protein_by_group,
+            reading_key=reading_key,
+            source_block=block.name,
+        )
+    except ValueError as exc:
+        raise ApiError("E_USAGE", str(exc)) from None
+    computed["protein_record_id"] = protein_record_id if assay != "BCA" else None
+    computed["plate_id"] = plate_id
+    computed["experiment"] = exp_id
+    computed["block"] = block.name
+    computed["source_block"] = block.name
+    computed["assays"] = list(ASSAY_KEYS)
+    computed["control_groups"] = dict(control_groups or {})
+    computed["standard_concentrations"] = normalized_sc
+    computed["qc"] = {
+        "matched": len(outcome.matched),
+        "unmatched": list(outcome.unmatched),
+        "unmapped": list(outcome.unmapped),
+        "missing_in_result": list(outcome.missing_in_result),
+    }
+    computed["wells"] = _antiox_item_wells(outcome, control_groups)
+    return computed
+
+
+def instrument_import_compute(payload: dict) -> tuple[Any, list]:
+    """``POST /api/records/import-instrument/compute``：解析 + join + 计算，**不写盘**。"""
+    _reject_manual_controls(payload)
+    exp_id = str(payload.get("experiment") or payload.get("exp") or "").strip()
+    plate_id = str(payload.get("plate_id") or payload.get("plate") or "").strip()
+    if not plate_id and not exp_id:
+        raise ApiError("E_USAGE", "缺少 experiment 或 plate_id")
+    source = _instrument_source(payload)
+    parsed = _parse_instrument(source)
+    block = _select_antioxidant_block(parsed, payload)
+    with _read_session(payload.get("path")) as (root, store):
+        project = store.load()
+        if exp_id:
+            experiment, _entry, _path = _find_experiment(root, project, exp_id)
+            plate, resolved_plate_id = _plate_for(store, experiment, plate_id or None)
+        else:
+            try:
+                plate = store.load_plate(plate_id)
+            except NotFound:
+                raise ApiError("E_NOT_FOUND", f"板不存在：{plate_id}") from None
+            resolved_plate_id = plate.id
+        if resolved_plate_id is None:
+            raise ApiError("E_USAGE", "缺少 plate_id（要 join 的板 id）")
+        _check_duplicate_aliases_or_raise(
+            plate, action="导入记录", hint="先给重名的组改名，再导入记录"
+        )
+        computed = _compute_antioxidant_for_import(
+            payload,
+            root=root,
+            exp_id=exp_id,
+            plate=plate,
+            plate_id=resolved_plate_id,
+            parsed=parsed,
+            block=block,
+        )
+    outcome = join_instrument_block(block, plate)
+    block_info = block.to_dict()
+    block_info.update(
+        {
+            "matched": [dict(item) for item in outcome.matched],
+            "unmatched": list(outcome.unmatched),
+            "unmapped": list(outcome.unmapped),
+            "missing_in_result": list(outcome.missing_in_result),
+        }
+    )
+    computed["source_path"] = parsed.source_path
+    computed["parse_warnings"] = list(parsed.warnings)
+    computed["warnings"] = list(computed.get("warnings") or []) + list(parsed.warnings)
+    computed["kind"] = parsed.kind
+    computed["meta"] = parsed.meta
+    computed["blocks"] = [block_info]
+    computed["count"] = 1
+    computed["block"] = block.name
+    if computed.get("qc") is not None:
+        computed["qc"].update(
+            {
+                "unmatched": list(outcome.unmatched),
+                "unmapped": list(outcome.unmapped),
+                "missing_in_result": list(outcome.missing_in_result),
+            }
+        )
+    return computed, []
+
+
+def _computed_summary(computed: dict) -> dict:
+    """commit / compute 返回里 computed 的摘要形状（保持 b-1550 旧键 + b-1554 新键）。"""
+    return {
+        "assay": computed.get("assay"),
+        "reading_key": computed.get("reading_key"),
+        "params": computed.get("params") or {},
+        "standard": computed.get("standard") or {},
+        "controls": computed.get("controls") or {},
+        "protein_by_group": computed.get("protein_by_group") or {},
+        "protein_record_id": computed.get("protein_record_id"),
+        "results": computed.get("results") or {},
+        "formula": computed.get("formula") or "",
+        "well_activities": computed.get("well_activities") or {},
+        "wells": computed.get("wells") or {},
+        "control_groups": computed.get("control_groups") or {},
+    }
+
+
+def _antiox_assay_for_item(spec: dict, plate: Any, block: Any, parsed: Any) -> str:
+    """commit 前确定单个导入项的指标（显式 assay > 自动识别）。"""
+    from core.calculators.assays.antioxidant_run import canonical_assay
+
+    raw_assay = str(spec.get("assay") or "").strip()
+    if raw_assay and raw_assay.lower() != "auto":
+        try:
+            return canonical_assay(raw_assay)
+        except ValueError as exc:
+            raise ApiError("E_USAGE", str(exc)) from None
+    assay = _detect_instrument_assay(plate, block, parsed)
+    if assay is None:
+        raise ApiError(
+            "E_USAGE",
+            "无法识别抗氧化指标，请选择 assay（BCA / MDA / SOD / GPx / CAT）",
+        )
+    return assay
+
+
 def instrument_import_commit(payload: dict) -> tuple[Any, list]:
     """``POST /api/records/import-instrument/commit``：确认写入。
 
@@ -4724,202 +5548,758 @@ def instrument_import_commit(payload: dict) -> tuple[Any, list]:
 
     服务端**自己重新解析**，不信任客户端传来的读数。原始文件按 R11 落
     ``assets/raw/<exp>/``（保留原文件名），sha256 写进长表 note。
+
+    b-1550：给了 ``assay`` 时走抗氧化酶活性路径——服务端重解析、重 join、重计算，
+    写一条 ``kind=antioxidant_enzyme`` 记录（原始 OD 行 + 每组一行结果行，顶层
+    ``antioxidant`` 对象，``refs.plates`` 与 ``refs.raw`` 合并）。未给 ``assay``
+    时保持旧行为（``kind=general``，只写原始 OD 行）。
+
+    b-1554：支持 ``imports`` 批提交（无 ``imports`` 时旧单文件字段包成 1 项）；
+    每项各自重解析重算，两遍顺序先算 BCA 取得 ``protein_by_group`` 再算非 BCA；
+    同一记录内允许同一指标多个导入，但导入名称必须唯一；拒绝非空手动 controls。
     """
     from adapters.storage.dir_manifest.raw_files import RawFileError, copy_raw_file
 
     exp_id = str(payload.get("experiment") or payload.get("exp") or "").strip()
     if not exp_id:
         raise ApiError("E_USAGE", "缺少 experiment（实验 id）")
-    plate_id = str(payload.get("plate_id") or payload.get("plate") or "").strip()
-    if not plate_id:
-        raise ApiError("E_USAGE", "缺少 plate_id（要 join 的板 id）")
 
-    source = _instrument_source(payload)
-    parsed = _parse_instrument(source)
-
-    wanted = payload.get("blocks")
-    wanted_names: Optional[set[str]] = None
-    if wanted is not None:
-        if not isinstance(wanted, (list, tuple)) or not wanted:
-            raise ApiError("E_USAGE", "blocks 必须是非空的测量块名数组")
-        wanted_names = {str(name).strip() for name in wanted}
-        known = {block.name for block in parsed.blocks}
-        missing = sorted(wanted_names - known)
-        if missing:
-            raise ApiError(
-                "E_USAGE", f"选中的测量块不存在：{'、'.join(missing)}"
+    source: Optional[Path] = None
+    parsed: Any = None
+    item_specs: list[dict[str, Any]] = []
+    raw_imports = payload.get("imports")
+    if raw_imports is not None:
+        if not isinstance(raw_imports, list) or not raw_imports:
+            raise ApiError("E_USAGE", "imports 必须是非空数组")
+        _reject_manual_controls(payload)
+        seen_names: set[str] = set()
+        for index, raw in enumerate(raw_imports, start=1):
+            if not isinstance(raw, dict):
+                raise ApiError("E_USAGE", f"imports[{index}] 必须是对象")
+            _reject_manual_controls(raw, where=f"imports[{index}]")
+            file_value = str(raw.get("file") or payload.get("file") or "").strip()
+            if not file_value:
+                raise ApiError("E_USAGE", f"imports[{index}] 缺少 file（仪器文件）")
+            plate_value = str(
+                raw.get("plate")
+                or raw.get("plate_id")
+                or payload.get("plate_id")
+                or payload.get("plate")
+                or ""
+            ).strip()
+            if not plate_value:
+                raise ApiError("E_USAGE", f"imports[{index}] 缺少 plate（板 id）")
+            name = str(raw.get("name") or "").strip() or f"导入{index}"
+            if name in seen_names:
+                raise ApiError(
+                    "E_USAGE",
+                    f"导入名称重复：{name}",
+                    hint="同一记录内导入名称必须唯一，改一个导入名称再保存",
+                )
+            seen_names.add(name)
+            item = dict(raw)
+            item.update({"file": file_value, "plate": plate_value, "name": name})
+            item_specs.append(item)
+        antioxidant_mode = True
+        plate_id = ""
+    else:
+        plate_id = str(payload.get("plate_id") or payload.get("plate") or "").strip()
+        if not plate_id:
+            raise ApiError("E_USAGE", "缺少 plate_id（要 join 的板 id）")
+        source = _instrument_source(payload)
+        parsed = _parse_instrument(source)
+        antioxidant_mode = bool(str(payload.get("assay") or "").strip())
+        if antioxidant_mode:
+            _reject_manual_controls(payload)
+            item = dict(payload)
+            item.update(
+                {
+                    "file": str(source),
+                    "plate": plate_id,
+                    "name": str(payload.get("name") or "").strip() or "导入1",
+                }
             )
-    blocks = [
-        block
-        for block in parsed.blocks
-        if wanted_names is None or block.name in wanted_names
-    ]
-    if not blocks:
-        raise ApiError("E_NOT_FOUND", "没有可导入的测量块（文件里没有原始数据）")
+            item_specs = [item]
 
-    overrides = payload.get("series_overrides") or {}
-    if not isinstance(overrides, dict):
-        raise ApiError("E_USAGE", "series_overrides 必须是对象（块名 → 指标名数组）")
-    renames: dict[str, dict[str, str]] = {}
-    for block in blocks:
-        final = overrides.get(block.name)
-        if final is None:
-            continue
-        if not isinstance(final, (list, tuple)) or len(final) != len(block.series):
-            raise ApiError(
-                "E_USAGE",
-                f"series_overrides[{block.name}] 必须给出与解析结果等长"
-                f"（{len(block.series)} 个）的指标名数组",
+    if not antioxidant_mode:
+        wanted = payload.get("blocks")
+        wanted_names: Optional[set[str]] = None
+        if wanted is not None:
+            if not isinstance(wanted, (list, tuple)) or not wanted:
+                raise ApiError("E_USAGE", "blocks 必须是非空的测量块名数组")
+            wanted_names = {str(name).strip() for name in wanted}
+            known = {block.name for block in parsed.blocks}
+            missing = sorted(wanted_names - known)
+            if missing:
+                raise ApiError(
+                    "E_USAGE", f"选中的测量块不存在：{'、'.join(missing)}"
+                )
+        blocks = [
+            block
+            for block in parsed.blocks
+            if wanted_names is None or block.name in wanted_names
+        ]
+        if not blocks:
+            raise ApiError("E_NOT_FOUND", "没有可导入的测量块（文件里没有原始数据）")
+
+        overrides = payload.get("series_overrides") or {}
+        if not isinstance(overrides, dict):
+            raise ApiError("E_USAGE", "series_overrides 必须是对象（块名 → 指标名数组）")
+        renames: dict[str, dict[str, str]] = {}
+        for block in blocks:
+            final = overrides.get(block.name)
+            if final is None:
+                continue
+            if not isinstance(final, (list, tuple)) or len(final) != len(block.series):
+                raise ApiError(
+                    "E_USAGE",
+                    f"series_overrides[{block.name}] 必须给出与解析结果等长"
+                    f"（{len(block.series)} 个）的指标名数组",
+                )
+            cleaned = [str(name).strip() for name in final]
+            if any(not name for name in cleaned):
+                raise ApiError("E_USAGE", f"series_overrides[{block.name}] 含空指标名")
+            renames[block.name] = dict(zip(block.series, cleaned))
+
+        with _write_session(payload.get("path")) as (root, store):
+            project = store.load()
+            experiment, _entry, _exp_path = _find_experiment(root, project, exp_id)
+            try:
+                plate = store.load_plate(plate_id)
+            except NotFound:
+                raise ApiError("E_NOT_FOUND", f"板不存在：{plate_id}") from None
+            # b-900：真写入前拦重名组，避免把冲突别名带进记录。
+            _check_duplicate_aliases_or_raise(
+                plate, action="导入记录", hint="先给重名的组改名，再导入记录"
             )
-        cleaned = [str(name).strip() for name in final]
-        if any(not name for name in cleaned):
-            raise ApiError("E_USAGE", f"series_overrides[{block.name}] 含空指标名")
-        renames[block.name] = dict(zip(block.series, cleaned))
+            try:
+                asset, copied, asset_added = copy_raw_file(
+                    root,
+                    project,
+                    dest_dir=f"assets/raw/{exp_id}",
+                    source_path=source,
+                )
+            except RawFileError as exc:
+                raise ApiError(exc.code, exc.message) from None
+            except StorageError as exc:
+                raise ApiError(exc.code, exc.message) from None
+            if asset_added:
+                store.save(project)
 
+        unit = _instrument_unit(parsed.meta)
+        instrument = str(parsed.meta.get("instrument") or "")
+        rows = []
+        unmatched: list[dict[str, str]] = []
+        unmapped: list[dict[str, str]] = []
+        missing_in_result: dict[str, list[str]] = {}
+        for block in blocks:
+            outcome = join_instrument_block(block, plate)
+            rename = renames.get(block.name, {})
+            for item in outcome.matched:
+                for original, value in item["values"].items():
+                    rows.append(
+                        {
+                            "group": item["group"],
+                            "series": rename.get(original, original),
+                            "value": value,
+                            "unit": unit,
+                            "replicate": item["replicate"],
+                            "sample": None,
+                            "note": _instrument_note(
+                                item["well"],
+                                source.name,
+                                asset.sha256,
+                                block.name,
+                                instrument,
+                            ),
+                        }
+                    )
+            unmatched.extend(
+                {"block": block.name, "well": well} for well in outcome.unmatched
+            )
+            unmapped.extend({"block": block.name, "well": well} for well in outcome.unmapped)
+            if outcome.missing_in_result:
+                missing_in_result[block.name] = list(outcome.missing_in_result)
+
+        if not rows:
+            raise ApiError(
+                "E_NO_DATA",
+                "选中的测量块里没有能对应到板的孔，未写入记录",
+                hint="先在板上给孔分组（仪器侧的 Blk / Un / Pos / Neg 不认），再导入",
+            )
+
+        method = str(parsed.meta.get("type") or "").strip() or None
+        qc_parts = []
+        if unmatched:
+            qc_parts.append(f"未对应孔 {len(unmatched)} 个（跳过）")
+        if unmapped:
+            qc_parts.append(f"板上未分组孔 {len(unmapped)} 个（跳过）")
+        if missing_in_result:
+            qc_parts.append("板上有、文件里没有的孔已列出")
+        record, _record_warnings = experiment_record_add(
+            {
+                "path": str(root),
+                "experiment": exp_id,
+                "kind": "general",
+                "date": payload.get("date"),
+                "instrument": instrument or None,
+                "method": method,
+                "summary": (
+                    f"仪器读数导入：{source.name}（{len(blocks)} 个测量块，"
+                    f"{len(rows)} 行长表）"
+                ),
+                "notes": "；".join(qc_parts) or None,
+                "refs": {"plates": [plate_id]},
+                "rows": rows,
+            }
+        )
+
+        warnings = [_warn("W_INSTRUMENT_PARSE", message) for message in parsed.warnings]
+        if plate_id not in (experiment.plate_ids or []):
+            warnings.append(
+                _warn(
+                    "W_INSTRUMENT_PLATE_UNBOUND",
+                    f"板 {plate_id} 未挂在实验 {exp_id} 的 plate_ids 上",
+                )
+            )
+        if unmatched:
+            warnings.append(
+                _warn(
+                    "W_INSTRUMENT_UNMATCHED",
+                    f"{len(unmatched)} 个孔不在板上，已跳过",
+                    {"wells": unmatched},
+                )
+            )
+        if unmapped:
+            warnings.append(
+                _warn(
+                    "W_INSTRUMENT_UNMAPPED",
+                    f"{len(unmapped)} 个孔在板上但没有分组，已跳过",
+                    {"wells": unmapped},
+                )
+            )
+        if missing_in_result:
+            warnings.append(
+                _warn(
+                    "W_INSTRUMENT_MISSING_IN_RESULT",
+                    "板上有、文件里没有的孔已列出（未写入）",
+                    {"wells": missing_in_result},
+                )
+            )
+
+        data = {
+            "record_id": record["record_id"],
+            "imported_rows": len(rows),
+            "skipped": len(unmatched) + len(unmapped),
+            "unmatched": unmatched,
+            "unmapped": unmapped,
+            "missing_in_result": missing_in_result,
+            "raw_asset": {
+                "path": asset.path,
+                "sha256": asset.sha256,
+                "kind": asset.kind,
+                "copied": copied,
+            },
+            "blocks": [block.name for block in blocks],
+            "plate_id": plate_id,
+            "warnings": [item["message"] for item in warnings],
+        }
+        return data, warnings
+
+    # ── b-1550 / b-1554：抗氧化酶活性（单导入兼容 + imports[] 多导入批提交）──
+    prepared: list[dict[str, Any]] = []
     with _write_session(payload.get("path")) as (root, store):
         project = store.load()
         experiment, _entry, _exp_path = _find_experiment(root, project, exp_id)
-        try:
-            plate = store.load_plate(plate_id)
-        except NotFound:
-            raise ApiError("E_NOT_FOUND", f"板不存在：{plate_id}") from None
-        # b-900：真写入前拦重名组，避免把冲突别名带进记录。
-        _check_duplicate_aliases_or_raise(
-            plate, action="导入记录", hint="先给重名的组改名，再导入记录"
-        )
-        try:
-            asset, copied, asset_added = copy_raw_file(
-                root,
-                project,
-                dest_dir=f"assets/raw/{exp_id}",
-                source_path=source,
+        saved = False
+        for spec in item_specs:
+            source_path = _instrument_source(
+                {"path": payload.get("path"), "file": spec.get("file")}
             )
-        except RawFileError as exc:
-            raise ApiError(exc.code, exc.message) from None
-        except StorageError as exc:
-            raise ApiError(exc.code, exc.message) from None
-        if asset_added:
+            item_parsed = _parse_instrument(source_path)
+            block = _select_antioxidant_block(item_parsed, spec)
+            item_plate_id = str(spec.get("plate") or "").strip()
+            try:
+                plate = store.load_plate(item_plate_id)
+            except NotFound:
+                raise ApiError("E_NOT_FOUND", f"板不存在：{item_plate_id}") from None
+            _check_duplicate_aliases_or_raise(
+                plate, action="导入记录", hint="先给重名的组改名，再导入记录"
+            )
+            try:
+                asset, copied, asset_added = copy_raw_file(
+                    root,
+                    project,
+                    dest_dir=f"assets/raw/{exp_id}",
+                    source_path=source_path,
+                )
+            except RawFileError as exc:
+                raise ApiError(exc.code, exc.message) from None
+            except StorageError as exc:
+                raise ApiError(exc.code, exc.message) from None
+            if asset_added:
+                saved = True
+            assay_name = _antiox_assay_for_item(spec, plate, block, item_parsed)
+            prepared.append(
+                {
+                    "spec": spec,
+                    "parsed": item_parsed,
+                    "block": block,
+                    "plate": plate,
+                    "plate_id": item_plate_id,
+                    "asset": asset,
+                    "copied": copied,
+                    "source_name": source_path.name,
+                    "assay": assay_name,
+                }
+            )
+        if saved:
             store.save(project)
 
-    unit = _instrument_unit(parsed.meta)
-    instrument = str(parsed.meta.get("instrument") or "")
+    # 两遍顺序：先算本批 BCA 取得 protein_by_group，再算非 BCA（本批 BCA 优先）。
+    computed_list: list[Optional[dict[str, Any]]] = [None] * len(prepared)
+    bca_buckets: dict[str, list[float]] = {}
+    for index, prep in enumerate(prepared):
+        if prep["assay"] != "BCA":
+            continue
+        item_payload = dict(prep["spec"])
+        item_payload["assay"] = prep["assay"]
+        computed = _compute_antioxidant_for_import(
+            item_payload,
+            root=root,
+            exp_id=exp_id,
+            plate=prep["plate"],
+            plate_id=prep["plate_id"],
+            parsed=prep["parsed"],
+            block=prep["block"],
+        )
+        computed_list[index] = computed
+        for label, entry in (computed.get("results") or {}).items():
+            try:
+                value = float(entry["value"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            bca_buckets.setdefault(label, []).append(value)
+    protein_by_group = {
+        label: fmean(values) for label, values in bca_buckets.items() if values
+    }
+    for index, prep in enumerate(prepared):
+        if prep["assay"] == "BCA":
+            continue
+        item_payload = dict(prep["spec"])
+        item_payload["assay"] = prep["assay"]
+        if protein_by_group:
+            item_payload["protein_by_group"] = protein_by_group
+            item_payload["protein_record_id"] = None
+        computed_list[index] = _compute_antioxidant_for_import(
+            item_payload,
+            root=root,
+            exp_id=exp_id,
+            plate=prep["plate"],
+            plate_id=prep["plate_id"],
+            parsed=prep["parsed"],
+            block=prep["block"],
+        )
+
+    multi = len(prepared) > 1
     rows: list[dict[str, Any]] = []
-    unmatched: list[dict[str, str]] = []
-    unmapped: list[dict[str, str]] = []
-    missing_in_result: dict[str, list[str]] = {}
-    for block in blocks:
+    raw_rows: list[dict[str, Any]] = []
+    result_rows: list[dict[str, Any]] = []
+    import_records: list[dict[str, Any]] = []
+    raw_assets: list[dict[str, Any]] = []
+    item_summaries: list[dict[str, Any]] = []
+    all_unmatched: list[dict[str, Any]] = []
+    all_unmapped: list[dict[str, Any]] = []
+    missing_combined: dict[str, list[str]] = {}
+    all_parse_warnings: list[str] = []
+    all_compute_warnings: list[str] = []
+    plate_refs: list[str] = []
+    raw_refs: list[str] = []
+    for index, prep in enumerate(prepared):
+        computed = computed_list[index] or {}
+        spec = prep["spec"]
+        block = prep["block"]
+        plate = prep["plate"]
+        asset = prep["asset"]
+        item_parsed = prep["parsed"]
+        item_plate_id = prep["plate_id"]
+        assay_name = prep["assay"]
+        name = str(spec["name"])
+        source_name = prep["source_name"]
         outcome = join_instrument_block(block, plate)
-        rename = renames.get(block.name, {})
-        for item in outcome.matched:
-            for original, value in item["values"].items():
-                rows.append(
+        unit = _instrument_unit(item_parsed.meta)
+        instrument = str(item_parsed.meta.get("instrument") or "")
+        item_raw: list[dict[str, Any]] = []
+        for matched in outcome.matched:
+            for original, value in matched["values"].items():
+                item_raw.append(
                     {
-                        "group": item["group"],
-                        "series": rename.get(original, original),
+                        "group": matched["group"],
+                        "series": original,
                         "value": value,
                         "unit": unit,
-                        "replicate": item["replicate"],
+                        "replicate": matched["replicate"],
                         "sample": None,
                         "note": _instrument_note(
-                            item["well"],
-                            source.name,
+                            matched["well"],
+                            source_name,
                             asset.sha256,
                             block.name,
                             instrument,
-                        ),
+                        )
+                        + f"；导入={name}",
                     }
                 )
-        unmatched.extend(
+        if not item_raw:
+            raise ApiError(
+                "E_NO_DATA",
+                "选中的测量块里没有能对应到板的孔，未写入记录",
+                hint="先在板上给孔分组（仪器侧的 Blk / Un / Pos / Neg 不认），再导入",
+            )
+        item_results: list[dict[str, Any]] = []
+        for label, entry in (computed.get("results") or {}).items():
+            item_results.append(
+                {
+                    "group": label,
+                    "series": assay_name,
+                    "value": entry["value"],
+                    "unit": entry["unit"],
+                    "replicate": None,
+                    "sample": None,
+                    "note": f"derived=1；指标={assay_name}；导入={name}",
+                }
+            )
+        raw_rows.extend(item_raw)
+        result_rows.extend(item_results)
+        # 按 imports 顺序逐项 append（每项 raw 后 result）。
+        rows.extend(item_raw)
+        rows.extend(item_results)
+        compute_warnings = list(computed.get("warnings") or [])
+        control_groups_used = computed.get("control_groups") or {}
+        wells = computed.get("wells") or _antiox_item_wells(
+            outcome, control_groups_used
+        )
+        item_record: dict[str, Any] = {
+            "name": name,
+            "file": asset.path,
+            "plate": item_plate_id,
+            "assay": assay_name,
+            "reading_key": computed.get("reading_key"),
+            "block": block.name,
+            "source_block": block.name,
+            "params": computed.get("params") or {},
+            "control_groups": control_groups_used,
+            "standard_concentrations": computed.get("standard_concentrations") or {},
+            "standard": computed.get("standard") or {},
+            "results": computed.get("results") or {},
+            "warnings": compute_warnings,
+            "qc": {
+                "matched": len(outcome.matched),
+                "unmatched": list(outcome.unmatched),
+                "unmapped": list(outcome.unmapped),
+                "missing_in_result": list(outcome.missing_in_result),
+            },
+            "wells": wells,
+            "well_activities": computed.get("well_activities") or {},
+        }
+        if assay_name != "BCA":
+            item_record["protein_record_id"] = computed.get("protein_record_id")
+        import_records.append(item_record)
+        raw_asset_entry = {
+            "path": asset.path,
+            "sha256": asset.sha256,
+            "kind": asset.kind,
+            "copied": prep["copied"],
+        }
+        raw_assets.append(raw_asset_entry)
+        unmatched = [
             {"block": block.name, "well": well} for well in outcome.unmatched
-        )
-        unmapped.extend({"block": block.name, "well": well} for well in outcome.unmapped)
+        ]
+        unmapped = [{"block": block.name, "well": well} for well in outcome.unmapped]
+        if multi:
+            for entry in unmatched:
+                entry["import"] = name
+            for entry in unmapped:
+                entry["import"] = name
+        all_unmatched.extend(unmatched)
+        all_unmapped.extend(unmapped)
         if outcome.missing_in_result:
-            missing_in_result[block.name] = list(outcome.missing_in_result)
-
-    if not rows:
-        raise ApiError(
-            "E_NO_DATA",
-            "选中的测量块里没有能对应到板的孔，未写入记录",
-            hint="先在板上给孔分组（仪器侧的 Blk / Un / Pos / Neg 不认），再导入",
+            key = block.name
+            if key in missing_combined:
+                key = f"{name}:{block.name}"
+                suffix = 2
+                while key in missing_combined:
+                    key = f"{name}:{block.name} ({suffix})"
+                    suffix += 1
+            missing_combined[key] = list(outcome.missing_in_result)
+        if item_plate_id not in plate_refs:
+            plate_refs.append(item_plate_id)
+        if asset.path not in raw_refs:
+            raw_refs.append(asset.path)
+        all_parse_warnings.extend(item_parsed.warnings)
+        all_compute_warnings.extend(compute_warnings)
+        item_summaries.append(
+            {
+                "name": name,
+                "assay": assay_name,
+                "plate_id": item_plate_id,
+                "block": block.name,
+                "raw_rows": len(item_raw),
+                "results_count": len(item_results),
+                "raw_asset": raw_asset_entry,
+                "computed": _computed_summary(computed),
+                "wells": wells,
+                "qc": item_record["qc"],
+            }
         )
 
-    method = str(parsed.meta.get("type") or "").strip() or None
+    first_prep = prepared[0]
+    first_computed = computed_list[0] or {}
+    first_parsed = first_prep["parsed"]
+    assay_name = first_prep["assay"]
+    antioxidant: dict[str, Any] = {
+        "assay": assay_name,
+        "reading_key": first_computed.get("reading_key"),
+        "params": first_computed.get("params") or {},
+        "controls": first_computed.get("controls") or {},
+        "warnings": list(first_computed.get("warnings") or []),
+        "source_block": first_prep["block"].name,
+        "imports": import_records,
+    }
+    if first_computed.get("standard"):
+        antioxidant["standard"] = first_computed["standard"]
+    if assay_name != "BCA":
+        antioxidant["protein_record_id"] = first_computed.get("protein_record_id")
+
     qc_parts = []
-    if unmatched:
-        qc_parts.append(f"未对应孔 {len(unmatched)} 个（跳过）")
-    if unmapped:
-        qc_parts.append(f"板上未分组孔 {len(unmapped)} 个（跳过）")
-    if missing_in_result:
+    if all_unmatched:
+        qc_parts.append(f"未对应孔 {len(all_unmatched)} 个（跳过）")
+    if all_unmapped:
+        qc_parts.append(f"板上未分组孔 {len(all_unmapped)} 个（跳过）")
+    if missing_combined:
         qc_parts.append("板上有、文件里没有的孔已列出")
+    notes_value = str(payload.get("notes") or "").strip() or (
+        "；".join(qc_parts + all_compute_warnings) or None
+    )
+    exhibits = []
+    for prep in prepared:
+        if prep["assay"] not in exhibits:
+            exhibits.append(prep["assay"])
+    if len(prepared) == 1:
+        default_summary = (
+            f"抗氧化酶活性（{assay_name}）：{prepared[0]['source_name']}"
+            f"（{len(result_rows)} 组结果，{len(raw_rows)} 行原始）"
+        )
+    else:
+        default_summary = (
+            f"抗氧化酶活性（{len(prepared)} 个导入：{'、'.join(exhibits)}）："
+            f"{len(result_rows)} 组结果，{len(raw_rows)} 行原始"
+        )
+    summary_value = str(payload.get("summary") or "").strip() or default_summary
+    refs_value = dict(payload.get("refs") or {}) if isinstance(payload.get("refs"), dict) else {}
+    merged_plates = list(refs_value.get("plates") or [])
+    for item_plate in plate_refs:
+        if item_plate not in merged_plates:
+            merged_plates.append(item_plate)
+    refs_value["plates"] = merged_plates
+    merged_raw = list(refs_value.get("raw") or [])
+    for raw_rel in raw_refs:
+        if raw_rel not in merged_raw:
+            merged_raw.append(raw_rel)
+    refs_value["raw"] = merged_raw
     record, _record_warnings = experiment_record_add(
         {
             "path": str(root),
             "experiment": exp_id,
-            "kind": "general",
+            "kind": payload.get("kind") or "antioxidant_enzyme",
             "date": payload.get("date"),
-            "instrument": instrument or None,
-            "method": method,
-            "summary": (
-                f"仪器读数导入：{source.name}（{len(blocks)} 个测量块，"
-                f"{len(rows)} 行长表）"
-            ),
-            "notes": "；".join(qc_parts) or None,
-            "refs": {"plates": [plate_id]},
+            "date_end": payload.get("date_end"),
+            "operator": payload.get("operator"),
+            "title": payload.get("title"),
+            "summary": summary_value,
+            "notes": notes_value,
+            "objective_text": payload.get("objective_text"),
+            "materials_text": payload.get("materials_text"),
+            "results_text": payload.get("results_text"),
+            "analysis_text": payload.get("analysis_text"),
+            "method": payload.get("method")
+            or (str(first_parsed.meta.get("type") or "").strip() or None),
+            "instrument": payload.get("instrument")
+            or (str(first_parsed.meta.get("instrument") or "").strip() or None),
+            "refs": refs_value,
             "rows": rows,
+            "antioxidant": antioxidant,
         }
     )
 
-    warnings = [_warn("W_INSTRUMENT_PARSE", message) for message in parsed.warnings]
-    if plate_id not in (experiment.plate_ids or []):
-        warnings.append(
-            _warn(
-                "W_INSTRUMENT_PLATE_UNBOUND",
-                f"板 {plate_id} 未挂在实验 {exp_id} 的 plate_ids 上",
+    warnings = [_warn("W_INSTRUMENT_PARSE", message) for message in all_parse_warnings]
+    warnings.extend(
+        _warn("W_ANTIOXIDANT", message) for message in all_compute_warnings
+    )
+    for item_plate in plate_refs:
+        if item_plate not in (experiment.plate_ids or []):
+            warnings.append(
+                _warn(
+                    "W_INSTRUMENT_PLATE_UNBOUND",
+                    f"板 {item_plate} 未挂在实验 {exp_id} 的 plate_ids 上",
+                )
             )
-        )
-    if unmatched:
+    if all_unmatched:
         warnings.append(
             _warn(
                 "W_INSTRUMENT_UNMATCHED",
-                f"{len(unmatched)} 个孔不在板上，已跳过",
-                {"wells": unmatched},
+                f"{len(all_unmatched)} 个孔不在板上，已跳过",
+                {"wells": all_unmatched},
             )
         )
-    if unmapped:
+    if all_unmapped:
         warnings.append(
             _warn(
                 "W_INSTRUMENT_UNMAPPED",
-                f"{len(unmapped)} 个孔在板上但没有分组，已跳过",
-                {"wells": unmapped},
+                f"{len(all_unmapped)} 个孔在板上但没有分组，已跳过",
+                {"wells": all_unmapped},
             )
         )
-    if missing_in_result:
+    if missing_combined:
         warnings.append(
             _warn(
                 "W_INSTRUMENT_MISSING_IN_RESULT",
                 "板上有、文件里没有的孔已列出（未写入）",
-                {"wells": missing_in_result},
+                {"wells": missing_combined},
             )
         )
-
     data = {
         "record_id": record["record_id"],
         "imported_rows": len(rows),
-        "skipped": len(unmatched) + len(unmapped),
-        "unmatched": unmatched,
-        "unmapped": unmapped,
-        "missing_in_result": missing_in_result,
-        "raw_asset": {
-            "path": asset.path,
-            "sha256": asset.sha256,
-            "kind": asset.kind,
-            "copied": copied,
-        },
-        "blocks": [block.name for block in blocks],
-        "plate_id": plate_id,
+        "raw_rows": len(raw_rows),
+        "results_count": len(result_rows),
+        "skipped": len(all_unmatched) + len(all_unmapped),
+        "unmatched": all_unmatched,
+        "unmapped": all_unmapped,
+        "missing_in_result": missing_combined,
+        "raw_asset": raw_assets[0],
+        "raw_assets": raw_assets,
+        "blocks": [prep["block"].name for prep in prepared],
+        "plate_id": plate_refs[0],
+        "plates": plate_refs,
+        "assay": assay_name,
+        "computed": _computed_summary(first_computed),
+        "imports": item_summaries,
         "warnings": [item["message"] for item in warnings],
     }
     return data, warnings
+
+
+def instrument_import_board(payload: dict) -> tuple[Any, list]:
+    """``POST /api/records/import-instrument/board``：第二张结果板。
+
+    入参 ``{path, exp, plate, wells?, well_values?, unit?}``；按孔状态着色
+    （样品 / 标准曲线 / 空白 / 未对应 / 未分组 / 缺孔），样品孔内直接显示计算后
+    的酶活性数值（4 位有效数字），图例带状态孔数；返回 ``render_plate_svg`` 的
+    ``svg`` / ``legend`` / ``wells`` / ``counts``。
+    """
+    if not isinstance(payload, dict):
+        raise ApiError("E_USAGE", "payload 必须是对象")
+    exp_id = str(
+        payload.get("exp") or payload.get("experiment") or payload.get("exp_id") or ""
+    ).strip()
+    if not exp_id:
+        raise ApiError("E_USAGE", "缺少 exp 参数")
+    plate_id = str(payload.get("plate") or payload.get("plate_id") or "").strip() or None
+    wells_raw = payload.get("wells") or {}
+    if not isinstance(wells_raw, dict):
+        raise ApiError("E_USAGE", "wells 必须是对象（孔名 → 状态）")
+    values_raw = payload.get("well_values")
+    if values_raw is None:
+        values_raw = payload.get("well_activities") or {}
+    if not isinstance(values_raw, dict):
+        raise ApiError("E_USAGE", "well_values 必须是对象（孔名 → 数值）")
+    unit = str(payload.get("unit") or "").strip()
+    with _read_session(payload.get("path")) as (root, store):
+        experiment, _entry, _file = _find_experiment(root, store.load(), exp_id)
+        plate, _target = _plate_for(store, experiment, plate_id)
+    board = PlateBoard(plate)
+    status_by_well: dict[str, str] = {}
+    for well, status in wells_raw.items():
+        name = str(well or "").strip()
+        text = str(status or "").strip()
+        if name and text in ANTIOX_WELL_STATUS_COLORS:
+            status_by_well[name] = text
+    values: dict[str, float] = {}
+    for well, raw in values_raw.items():
+        name = str(well or "").strip()
+        if not name:
+            continue
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            values[name] = number
+            status_by_well.setdefault(name, "sample")
+    fills: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    for row in range(board.rows()):
+        for col in range(board.cols()):
+            well = f"{ROWS[row]}{col + 1}"
+            status = status_by_well.get(well)
+            if not status:
+                fills[well] = ANTIOX_NO_DATA_COLOR
+                continue
+            fills[well] = ANTIOX_WELL_STATUS_COLORS.get(
+                status, ANTIOX_NO_DATA_COLOR
+            )
+            if status == "sample" and well in values:
+                labels[well] = _format_well_activity(values[well])
+            else:
+                labels[well] = ANTIOX_WELL_STATUS_SHORT.get(status, "")
+    counts: dict[str, int] = {}
+    for status in status_by_well.values():
+        counts[status] = counts.get(status, 0) + 1
+    labels_override = payload.get("well_labels")
+    if isinstance(labels_override, dict):
+        for well, text_value in labels_override.items():
+            name = str(well or "").strip()
+            if name and text_value is not None:
+                labels[name] = str(text_value)
+    no_data = board.rows() * board.cols() - len(status_by_well)
+    legend: list[dict[str, str]] = []
+    for status, color in ANTIOX_WELL_STATUS_COLORS.items():
+        count = counts.get(status)
+        if not count:
+            continue
+        zh = ANTIOX_WELL_STATUS_LABELS.get(status, status)
+        if status == "sample" and unit:
+            label_text = f"{zh}：酶活性（{unit}）（{count} 孔）"
+        else:
+            label_text = f"{zh}（{count} 孔）"
+        legend.append({"label": label_text, "color": color})
+    if no_data > 0:
+        legend.append(
+            {"label": f"无数据（{no_data} 孔）", "color": ANTIOX_NO_DATA_COLOR}
+        )
+    svg = render_plate_svg(
+        plate,
+        mode="screen",
+        well_fills=fills,
+        well_labels=labels,
+        legend_items=legend,
+    )
+    return (
+        {
+            "exp_id": experiment.exp_id,
+            "plate": plate.id or None,
+            "svg": svg,
+            "wells": status_by_well,
+            "labels": labels,
+            "counts": counts,
+            "legend": legend,
+            "unit": unit,
+        },
+        [],
+    )
 
 
 def reference() -> tuple[Any, list]:
@@ -5126,6 +6506,21 @@ def _optional_int(value: Any) -> Optional[int]:
         number = int(value)
     except (TypeError, ValueError):
         raise ApiError("E_USAGE", f"数值参数不合法：{value!r}") from None
+    return number
+
+
+def _optional_number(value: Any) -> Optional[float]:
+    """请求体里的可选数字：缺省 / 空串 → None；非数字 / 非有限抛 ``E_USAGE``。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ApiError("E_USAGE", "数值参数不能是布尔值")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ApiError("E_USAGE", f"数值参数不合法：{value!r}") from None
+    if not math.isfinite(number):
+        raise ApiError("E_USAGE", f"数值参数不合法：{value!r}")
     return number
 
 
@@ -5452,6 +6847,7 @@ def plate_assign(payload: dict) -> tuple[Any, list]:
                 wells,
                 name=payload.get("name") or payload.get("alias"),
                 type=payload.get("type"),
+                dilution=_optional_number(payload.get("dilution")),
                 direction=payload.get("direction"),
                 color=payload.get("color"),
                 alias=payload.get("alias"),
@@ -5554,6 +6950,7 @@ def plate_generate_group(payload: dict) -> tuple[Any, list]:
                 wells,
                 name=alias,
                 type=payload.get("type") or "样品",
+                dilution=_optional_number(payload.get("dilution")),
                 direction=payload.get("direction"),
                 color=payload.get("color"),
                 alias=alias,
@@ -5682,6 +7079,11 @@ def plate_batch_alias(payload: dict) -> tuple[Any, list]:
                     wells,
                     name=alias,
                     type=item.get("type") or group.type,
+                    dilution=(
+                        _optional_number(item.get("dilution"))
+                        if "dilution" in item
+                        else group.dilution
+                    ),
                     direction=group.direction,
                     alias=alias,
                     bio_repeats=group.bio_repeats,
@@ -8862,6 +10264,11 @@ def record_groups_post(payload: dict) -> tuple[Any, list]:
                             hint="只能把记录归入同一实验的归类",
                         )
                 result = groups_store.assign_record(root, record_id, group_id)
+            elif action == "reorder":
+                # b-1543：归类文件夹拖拽排序 / 右键上移下移。
+                result = groups_store.reorder_groups(
+                    root, payload.get("experiment"), payload.get("ids")
+                )
             else:
                 raise ApiError("E_USAGE", f"未知归类操作：{action!r}")
             design_events.emit(
@@ -9251,6 +10658,7 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
         photos=payload.get("photos"),
         refs=_record_refs_payload(payload),
         lc50=payload.get("lc50"),
+        antioxidant=payload.get("antioxidant"),
         # b-1535：标题与四部分自由文本（可选；空值不落键）。
         title=payload.get("title"),
         objective_text=payload.get("objective_text"),
@@ -9275,6 +10683,8 @@ def experiment_record_add(payload: dict) -> tuple[Any, list]:
                     "exclusions": payload.get("exclusions"),
                     # b-1109 attempt-2：LC50 录入参数（可选；缺省不落键）。
                     "lc50": payload.get("lc50"),
+                    # b-1550：抗氧化酶活性参数与结果摘要（可选；缺省不落键）。
+                    "antioxidant": payload.get("antioxidant"),
                 }
             )
         except FormulaError as exc:
@@ -9365,6 +10775,10 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
             "refs": _record_refs_payload(payload, prior.get("refs")) if (supplied("refs") or supplied("raw")) else (prior.get("refs") or {}),
             # b-1109 attempt-2：LC50 录入参数未给时沿用旧版本；给对象则覆盖。
             "lc50": payload.get("lc50") if supplied("lc50") else prior.get("lc50"),
+            # b-1550：抗氧化酶活性对象未给时沿用旧版本；给对象则覆盖。
+            "antioxidant": (
+                payload.get("antioxidant") if supplied("antioxidant") else prior.get("antioxidant")
+            ),
             # b-1535：标题与四部分自由文本，未给时沿用旧版本。
             "title": payload.get("title") if supplied("title") else prior.get("title"),
             "objective_text": (
@@ -9426,6 +10840,7 @@ def experiment_record_revise(payload: dict) -> tuple[Any, list]:
                     "formulas": formulas,
                     "exclusions": exclusions,
                     "lc50": meta.get("lc50"),
+                    "antioxidant": meta.get("antioxidant"),
                 },
             )
         except FormulaError as exc:
@@ -10509,6 +11924,7 @@ MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 #: 20MB 原图编码后约 27.9MB，留一点 JSON 包装余量后在读体前拒绝更大的请求。
 _POST_BODY_LIMITS = {
     "/api/assets/raw": MAX_UPLOAD_BYTES,
+    "/api/assets/library": MAX_UPLOAD_BYTES,
     "/api/records/photo": MAX_PHOTO_BYTES * 4 // 3 + 64 * 1024,
     # b-1033：应用图标上传（主图 ≤5MB + 六张 ICO 源图合计 ≤2MB，base64 膨胀 + JSON 余量）。
     "/api/app/icon": (
@@ -11112,6 +12528,8 @@ _GET_ROUTES = {
     ),
     # b-1535：实验记录归类文件夹（项目根 record_groups.json）。
     "/api/record-groups": lambda q: record_groups_get(_param(q, "path")),
+    # b-1543：项目级素材库结构化列表（三类 / 归类 / 别名 / 移出过滤）。
+    "/api/assets/library": lambda q: assets_library_get(_param(q, "path")),
     "/api/qpcr/state": lambda q: qpcr_state(
         _param(q, "path"), _param(q, "exp")
     ),
@@ -11251,16 +12669,24 @@ def update_check(query: dict[str, list[str]]) -> tuple[Any, list]:
     return result, []
 
 
+_CANONICAL_VERSION_RE = re.compile(
+    r"(\d+(?:\.\d+)*)(-test(?:\.(\d+))?)?$", re.IGNORECASE
+)
+
+
 def _canonical_version_text(value: Any) -> Optional[str]:
-    """把配置里的版本串归一成 ``1.2.2`` 形式（安装器 / 测试可能带 ``toxlib`` 前缀）。"""
+    """把配置里的版本串归一成 ``1.2.2`` 或带测试版后缀的形式。
+
+    保留 ``-test`` / ``-test.N`` 后缀（不再用数字元组 join 折叠掉后缀）。
+    """
     if not isinstance(value, str) or not value.strip():
         return None
-    from adapters.updater import parse_version
-
-    parts = parse_version(value)
-    if parts:
-        return ".".join(str(part) for part in parts)
-    return value.strip()
+    text = value.strip().lstrip("vV")
+    match = _CANONICAL_VERSION_RE.search(text)
+    if match:
+        suffix = (match.group(2) or "").lower()
+        return match.group(1) + suffix
+    return text or None
 
 
 def _update_current_version(config: dict[str, Any]) -> Optional[str]:
@@ -11776,6 +13202,7 @@ _POST_ROUTES = {
     # b-981：项目包导出 / 导入（zip；导入的 scan 走原始字节通路，见 do_POST）。
     "/api/project/export/preview": project_export_preview,
     "/api/project/export-save": project_export_save,
+    "/api/project/import/scan-library": project_import_scan_library,
     "/api/project/import/commit": project_import_commit,
     "/api/experiment/rename": experiment_rename,
     # b-799：删除实验 → 项目回收站（文件先进 trash、索引后改）。
@@ -11794,6 +13221,10 @@ _POST_ROUTES = {
     # commit 落 assets/raw/<exp>/ 并写一条实验记录。
     "/api/records/import-instrument/parse": instrument_import_parse,
     "/api/records/import-instrument/commit": instrument_import_commit,
+    # b-1550：抗氧化酶活性计算预览（解析 + join + 计算，不写盘）。
+    "/api/records/import-instrument/compute": instrument_import_compute,
+    # b-1554：抗氧化酶活性结果板（第二张板：每孔酶活性数值 + 状态底色）。
+    "/api/records/import-instrument/board": instrument_import_board,
     "/api/records/revise": experiment_record_revise,
     "/api/records/photo": experiment_record_photo,
     # b-1535：实验记录归类文件夹写操作（create / rename / delete / assign）。
@@ -11859,6 +13290,9 @@ _POST_ROUTES = {
     "/api/analysis/rerender": analysis_rerender,
     # b-735：原始仪器文件落盘底座（保留原文件名 + sha256 + AssetRef）。
     "/api/assets/raw": assets_raw_file,
+    # b-1543：项目级素材库上传 / 归类 / 别名 / 移出。
+    "/api/assets/library": assets_library_upload,
+    "/api/assets/folders": assets_folders_post,
     # b-663：执行更新（GUI「立即更新」）。
     "/api/update/run": update_run,
     # b-1023 P3：关于页外链在默认浏览器打开（前缀白名单）。

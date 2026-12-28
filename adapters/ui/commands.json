@@ -304,14 +304,5 @@
     "scope": "view:records",
     "description": "打开实验记录里的新建记录表单",
     "action": "records-open-form"
-  },
-  {
-    "id": "records-import",
-    "title": "导入酶标仪",
-    "category": "实验记录",
-    "default": null,
-    "scope": "view:records",
-    "description": "打开实验记录里的导入酶标仪数据",
-    "action": "records-open-import"
   }
 ]

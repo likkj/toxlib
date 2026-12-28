@@ -66,13 +66,21 @@
       "样品": "样品",
       "NTC": "无模板对照（NTC）",
       "NRT": "无逆转录对照（NRT）",
-      "SC": "标准曲线（SC）"
+      "SC": "标准曲线（SC）",
+      "空白": "空白对照（空白）"
     },
     "unit": null,
     "en": "well type",
     "aliases": [
       "hole_type"
     ]
+  },
+  {
+    "code": "group.dilution",
+    "zh": "稀释倍数",
+    "definition": "SC 标准曲线组的标准浓度（或稀释值），写入组默认供读数 join 带出。",
+    "help": "SC 组标准浓度；其他组留空",
+    "unit": null
   },
   {
     "code": "group.name",
@@ -440,6 +448,13 @@
     "zh": "素材",
     "definition": "原始数据文件",
     "help": "只被引用的原始文件",
+    "unit": null
+  },
+  {
+    "code": "shell.tree.unlinked_plates",
+    "zh": "未挂接板",
+    "definition": "项目内未被任何实验引用的板",
+    "help": "未被任何实验挂接的板",
     "unit": null
   },
   {
@@ -878,6 +893,13 @@
     "unit": null
   },
   {
+    "code": "shell.attach.experiment",
+    "zh": "目标实验",
+    "definition": "选择要把未挂接板挂到的实验",
+    "help": "只列支持板挂接的实验（qPCR / 抗氧化能力）",
+    "unit": null
+  },
+  {
     "code": "shell.rename.title",
     "zh": "重命名",
     "definition": "修改显示名称",
@@ -924,6 +946,13 @@
     "zh": "挂接已有板",
     "definition": "把已有板挂到实验",
     "help": "把已有板挂到实验",
+    "unit": null
+  },
+  {
+    "code": "shell.action.attach_to_experiment",
+    "zh": "挂接到实验…",
+    "definition": "把未挂接板挂到选中的实验",
+    "help": "选择 qPCR 或抗氧化能力实验",
     "unit": null
   },
   {
@@ -4703,6 +4732,13 @@
     "unit": null
   },
   {
+    "code": "shell.tree.records_overview",
+    "zh": "实验记录概览",
+    "definition": "实验记录节点下的概览入口",
+    "help": "打开实验记录概览",
+    "unit": null
+  },
+  {
     "code": "shell.tool.records",
     "zh": "实验记录",
     "definition": "欢迎页工具：项目实验记录",
@@ -4755,7 +4791,7 @@
     "code": "records.kind",
     "zh": "记录类型",
     "definition": "记录的分类标签",
-    "help": "常规 / RNA / qPCR / LC50",
+    "help": "常规/RNA/qPCR/LC50/酶活性",
     "unit": null
   },
   {
@@ -4791,6 +4827,13 @@
     "zh": "LC50",
     "definition": "LC50 / 半致死结果记录（两块宽表展开的长表）",
     "help": "受试数/死亡数两块宽表",
+    "unit": null
+  },
+  {
+    "code": "records.kind.antioxidant_enzyme",
+    "zh": "抗氧化酶活性",
+    "definition": "抗氧化酶活性记录：仪器导出文件导入 + 自动计算 BCA/MDA/SOD/GPx/CAT 活性。",
+    "help": "导入仪器文件自动算酶活性",
     "unit": null
   },
   {
@@ -6242,216 +6285,6 @@
     "zh": "缺参考基因",
     "definition": "至少勾选一个参考基因。",
     "help": "内参基因可多选",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.action",
-    "zh": "导入酶标仪",
-    "definition": "把酶标仪导出的读数文件导入为一条实验记录。",
-    "help": "记录视图里的入口",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.title",
-    "zh": "导入读数",
-    "definition": "选择仪器文件与板，预览后确认导入。",
-    "help": "先预览再确认",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.file",
-    "zh": "文件路径",
-    "definition": "酶标仪导出文件的完整路径。",
-    "help": "可粘贴或点浏览",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.hint_file",
-    "zh": "选文件",
-    "definition": "粘贴仪器文件的完整路径，或点浏览选择。",
-    "help": "xlsx 或 JSON",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.filetype",
-    "zh": "仪器文件",
-    "definition": "酶标仪导出的数据文件。",
-    "help": "xlsx / xls / JSON",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.all_files",
-    "zh": "所有文件",
-    "definition": "不限制扩展名。",
-    "help": "兜底显示全部",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.browse",
-    "zh": "浏览",
-    "definition": "用系统文件选择器挑选文件。",
-    "help": "选本机文件",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.plate",
-    "zh": "测量板",
-    "definition": "导入读数要 join 的板。",
-    "help": "只能选已绑定的板",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.hint_plate",
-    "zh": "选板",
-    "definition": "从实验已绑定的板里选一块。",
-    "help": "读数按孔位 join",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.no_plate",
-    "zh": "未绑定板",
-    "definition": "该实验还没有绑定板，无法导入读数。",
-    "help": "先把板绑到实验",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.preview",
-    "zh": "预览",
-    "definition": "先解析文件，列出测量块与 QC。",
-    "help": "不写盘",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.confirm",
-    "zh": "确认导入",
-    "definition": "把选中的测量块写入实验记录。",
-    "help": "选定后才可点",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.cancel",
-    "zh": "取消",
-    "definition": "关闭导入弹层，不写入。",
-    "help": "不保存",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.loading",
-    "zh": "处理中…",
-    "definition": "正在解析或写入，请稍候。",
-    "help": "按钮已禁用",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.blocks",
-    "zh": "测量块",
-    "definition": "文件里的每次测量，可勾选与改名。",
-    "help": "空块不可勾",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.no_data",
-    "zh": "无数据",
-    "definition": "这一块没有读数，不能导入。",
-    "help": "自动跳过",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.wells",
-    "zh": "孔数",
-    "definition": "该测量块有 {count} 个孔。",
-    "help": "读数行数",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.file_only",
-    "zh": "未对应孔",
-    "definition": "文件里有、板上没有的孔。",
-    "help": "这些孔不会导入",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.missing",
-    "zh": "板上缺读",
-    "definition": "板上有、但文件里没有的孔。",
-    "help": "仅提示不写入",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.warnings",
-    "zh": "提示",
-    "definition": "解析与 join 的提示信息。",
-    "help": "不影响导入",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.meta",
-    "zh": "仪器信息",
-    "definition": "仪器：{instrument}；类型：{type}；波长：{wavelengths}；时间：{timestamp}",
-    "help": "确认来源无误",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.view",
-    "zh": "查看记录",
-    "definition": "打开刚写入的实验记录。",
-    "help": "回到列表",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_file_only",
-    "zh": "孔未对应",
-    "definition": "文件里有、板上没有的孔：{wells}；这些孔不会被导入。",
-    "help": "这些孔不会被导入",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_missing",
-    "zh": "板缺读",
-    "definition": "板上有、文件里没有的孔：{wells}。",
-    "help": "只提示不写入",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_success",
-    "zh": "导入完成",
-    "definition": "已导入 {rows} 行，记录 {record_id}。",
-    "help": "回到列表可看到新记录",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_skipped",
-    "zh": "已跳过",
-    "definition": "跳过 {count} 个孔：{wells}。",
-    "help": "不在板上或未分组",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_raw",
-    "zh": "原始文件",
-    "definition": "原始文件：{path}；sha256：{sha256}。",
-    "help": "已落盘存档",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_failed",
-    "zh": "导入失败",
-    "definition": "错误：{message}",
-    "help": "按提示修正后重试",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_need_file",
-    "zh": "缺文件",
-    "definition": "请先选择仪器文件。",
-    "help": "填路径或点浏览",
-    "unit": null
-  },
-  {
-    "code": "records.instrument_import.msg_need_exp",
-    "zh": "缺实验",
-    "definition": "请先在左侧选择一个实验，再导入读数。",
-    "help": "入口绑定当前实验",
     "unit": null
   },
   {
@@ -8238,7 +8071,7 @@
     "code": "shell.board.plate_linked",
     "zh": "已挂接",
     "definition": "板已挂到当前实验",
-    "help": "板已挂接到实验",
+    "help": "板已挂接到当前实验",
     "unit": null,
     "en": "plate linked"
   },
@@ -8246,9 +8079,23 @@
     "code": "shell.board.plate_unlinked",
     "zh": "未挂接",
     "definition": "板尚未挂到当前实验",
-    "help": "板尚未挂接到实验",
+    "help": "板尚未挂接到当前实验",
     "unit": null,
     "en": "plate not linked"
+  },
+  {
+    "code": "shell.board.attach_current",
+    "zh": "挂接到当前实验",
+    "definition": "把所选板挂接到板编辑器当前实验",
+    "help": "把所选板挂接到当前实验",
+    "unit": null
+  },
+  {
+    "code": "shell.board.detach_current",
+    "zh": "从当前实验移出",
+    "definition": "把所选板从板编辑器当前实验移出",
+    "help": "把所选板从当前实验移出（保留板）",
+    "unit": null
   },
   {
     "code": "shell.board.selected_head",
@@ -15122,6 +14969,20 @@
     "unit": null
   },
   {
+    "code": "shell.settings.general.font_scale",
+    "zh": "界面字号",
+    "definition": "宿主界面文字的缩放比例",
+    "help": "仅缩放宿主界面文字（85%–125%）",
+    "unit": null
+  },
+  {
+    "code": "shell.settings.general.font_scale_reset",
+    "zh": "恢复 100%",
+    "definition": "恢复默认的界面字号",
+    "help": "将界面字号恢复为 100%",
+    "unit": null
+  },
+  {
     "code": "shell.settings.general.theme_loading",
     "zh": "读取主题",
     "definition": "正在读取主题列表",
@@ -15490,6 +15351,580 @@
     "zh": "日期格式错误",
     "definition": "实验日期无法识别：单日用任意非减号分隔（如 2026.1.1、2026/1/1），区间用减号连接且减号前后都要是合法日期",
     "help": "减号前后都须为合法日期",
+    "unit": null
+  },
+  {
+    "code": "shell.asset.category.image",
+    "zh": "图片",
+    "definition": "素材库里按扩展名派生的图片类素材（png / jpg / jpeg / gif / webp / bmp / svg）。",
+    "help": "只读派生，不可手改",
+    "unit": null
+  },
+  {
+    "code": "shell.asset.category.excel",
+    "zh": "Excel",
+    "definition": "素材库里按扩展名派生的 Excel / 表格类素材（xls / xlsx / xlsm / csv / tsv）。",
+    "help": "csv / tsv 也归此类",
+    "unit": null
+  },
+  {
+    "code": "shell.asset.category.other",
+    "zh": "其他",
+    "definition": "素材库里不属于图片或 Excel 类别的其余素材。",
+    "help": "其余扩展名归此类",
+    "unit": null
+  },
+  {
+    "code": "records.qpcr.library",
+    "zh": "从素材库选择",
+    "definition": "从本项目素材库选择 qPCR 导出文件（.xls / .csv），写入项目内相对路径并自动计算。",
+    "help": "只列素材库的 .xls / .csv",
+    "unit": null
+  },
+  {
+    "code": "records.qpcr.library_pick",
+    "zh": "选择素材文件",
+    "definition": "选择素材库里的 qPCR 导出文件；选中后直接作为相对路径参与计算并保存进记录 refs.raw。",
+    "help": "不复制，引用素材库文件",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.title",
+    "zh": "抗氧化酶活性",
+    "definition": "导入仪器文件并计算抗氧化酶活性结果",
+    "help": "记录类型面板标题",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.hint",
+    "zh": "操作说明",
+    "definition": "选文件与板，解析预览后核对参数与对照，点计算再保存。",
+    "help": "先解析后计算",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.file",
+    "zh": "仪器文件",
+    "definition": "仪器导出的吸光度 xlsx / xls / json 文件路径。",
+    "help": "每个导入一份文件一块板",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.browse",
+    "zh": "浏览",
+    "definition": "从本机选择仪器导出文件。",
+    "help": "选择本机文件",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.library",
+    "zh": "从素材库选择",
+    "definition": "从项目素材库选择仪器导出文件（xlsx / xls / json）。",
+    "help": "只列素材库 xlsx/xls/json",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.library_pick",
+    "zh": "选择素材文件",
+    "definition": "选择素材库里的仪器导出文件；选中后填入文件路径。",
+    "help": "不选则用本机文件",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.plate",
+    "zh": "实验板",
+    "definition": "读数按这块板的孔位与组别匹配。",
+    "help": "选择该实验绑定的板",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.no_plate",
+    "zh": "无板",
+    "definition": "该实验还没有绑定板。",
+    "help": "先给实验挂一块板",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.assay",
+    "zh": "指标",
+    "definition": "本次计算的抗氧化酶活性指标。",
+    "help": "BCA/MDA/SOD/GPx/CAT",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.preview",
+    "zh": "解析预览",
+    "definition": "解析文件并对所选板做孔位匹配预览。",
+    "help": "只读预览，不写盘",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.status",
+    "zh": "状态",
+    "definition": "当前解析与计算状态。",
+    "help": "看步骤提示",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.qc",
+    "zh": "孔位质控",
+    "definition": "文件与板上孔位的未匹配 / 未分组提示。",
+    "help": "核对未匹配孔位",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.standards",
+    "zh": "标准曲线",
+    "definition": "SC 标准曲线组的浓度（板上有稀释值或在此填写）。",
+    "help": "每行一个 SC 组浓度",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.controls",
+    "zh": "空白对照",
+    "definition": "按指标选择板上的空白组作为对照。",
+    "help": "只从板上组选择",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.params",
+    "zh": "计算参数",
+    "definition": "本次计算使用的参数，每项都可自定义修改。",
+    "help": "默认按分析工作簿口径",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.protein",
+    "zh": "蛋白来源",
+    "definition": "非 BCA 指标做蛋白归一所用的 BCA 记录。",
+    "help": "选择同实验 BCA 记录",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.compute",
+    "zh": "计算活性",
+    "definition": "按当前参数与对照计算各组酶活性。",
+    "help": "不写盘，只计算",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.formula",
+    "zh": "公式",
+    "definition": "该指标的计算公式说明。",
+    "help": "来自指标描述符",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.results",
+    "zh": "计算结果",
+    "definition": "每组的酶活性结果、单位与警告。",
+    "help": "计算后显示",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.result_group",
+    "zh": "组别",
+    "definition": "结果对应的样品组别。",
+    "help": "样品组名",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.result_value",
+    "zh": "结果",
+    "definition": "计算得到的酶活性数值。",
+    "help": "酶活性结果值",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.result_unit",
+    "zh": "单位",
+    "definition": "酶活性结果的单位。",
+    "help": "结果单位",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.warnings",
+    "zh": "警告",
+    "definition": "计算或标准曲线产生的提醒。",
+    "help": "核对警告内容",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.empty",
+    "zh": "无结果",
+    "definition": "还没有计算结果，先解析并点击计算活性。",
+    "help": "先解析再计算",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.std_group",
+    "zh": "SC 组",
+    "definition": "标准曲线组名。",
+    "help": "来自板上 SC 组",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.std_conc",
+    "zh": "标准浓度",
+    "definition": "SC 组对应的标准浓度。",
+    "help": "单位与指标一致",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.role.blank",
+    "zh": "空白",
+    "definition": "空白对照孔（BCA/MDA/GPx/CAT）。",
+    "help": "单个空白组",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.role.blank1",
+    "zh": "空白1",
+    "definition": "SOD 空白对照 1。",
+    "help": "SOD 必需",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.role.blank2",
+    "zh": "空白2",
+    "definition": "SOD 空白对照 2。",
+    "help": "SOD 必需",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.role.blank3",
+    "zh": "空白3",
+    "definition": "SOD 空白对照 3（可选）。",
+    "help": "SOD 可选",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.sample_volume_ul",
+    "zh": "样品体积",
+    "definition": "每孔加入的样品体积（µl）。",
+    "help": "默认按分析工作簿",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.total_volume_ul",
+    "zh": "总体积µl",
+    "definition": "每孔反应总体积（µl）。",
+    "help": "BCA 默认 20",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.total_volume_ml",
+    "zh": "总体积ml",
+    "definition": "每反应体系总体积（ml）。",
+    "help": "SOD/GPx 默认 0.2",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.dilution_factor",
+    "zh": "稀释倍数",
+    "definition": "上板前额外稀释倍数。",
+    "help": "按指标默认",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.reaction_min",
+    "zh": "反应时间",
+    "definition": "CAT 反应分钟数。",
+    "help": "默认 5 min",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.incubation_min",
+    "zh": "孵育时间",
+    "definition": "GPx DTNB 前孵育分钟数。",
+    "help": "默认 25 min",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.epsilon_per_uM_cm",
+    "zh": "ε 系数",
+    "definition": "GPx 摩尔消光系数 µM⁻¹cm⁻¹。",
+    "help": "默认 0.0136",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.path_length_cm",
+    "zh": "光径",
+    "definition": "GPx 光径（cm）。",
+    "help": "默认 0.552",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.k",
+    "zh": "斜率 k",
+    "definition": "CAT 标准曲线斜率 k；留空由 SC 拟合。",
+    "help": "默认由 SC 拟合",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.param.b",
+    "zh": "截距 b",
+    "definition": "CAT 标准曲线截距 b；留空由 SC 拟合。",
+    "help": "默认由 SC 拟合",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_empty",
+    "zh": "缺结果",
+    "definition": "还没有抗氧化酶活性计算结果。",
+    "help": "先点计算活性",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_revise",
+    "zh": "改另存",
+    "definition": "修订记录时不重新计算；需要重算请新建记录。",
+    "help": "重算请新建记录",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_compute_required",
+    "zh": "需先计算",
+    "definition": "请先点「计算活性」得到结果再保存记录。",
+    "help": "先计算再保存",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_no_file",
+    "zh": "缺文件",
+    "definition": "请先选择仪器导出文件。",
+    "help": "点浏览或从素材库选",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.add_import",
+    "zh": "新建导入",
+    "definition": "新增一个导入项（一份文件 + 一块板 + 一个指标）。",
+    "help": "追加并展开新导入",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.list",
+    "zh": "导入列表",
+    "definition": "多导入项按顺序排列，可收起展开、排序与删除。",
+    "help": "每个导入独立计算",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.item_name",
+    "zh": "导入名称",
+    "definition": "导入项名称，同一条记录内必须唯一。",
+    "help": "默认 导入N，不可重名",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.move_up",
+    "zh": "上移",
+    "definition": "把当前导入项上移一位。",
+    "help": "调整导入顺序",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.move_down",
+    "zh": "下移",
+    "definition": "把当前导入项下移一位。",
+    "help": "调整导入顺序",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.remove",
+    "zh": "删除",
+    "definition": "删除当前导入项。",
+    "help": "移除该导入",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.expand",
+    "zh": "展开",
+    "definition": "展开当前导入项内容。",
+    "help": "展开查看与编辑",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.collapse",
+    "zh": "收起",
+    "definition": "收起当前导入项内容。",
+    "help": "收起只留标题摘要",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.summary",
+    "zh": "摘要",
+    "definition": "导入项标题栏摘要（名称/指标/板/结果数）。",
+    "help": "名称：指标·板·结果",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.analysis",
+    "zh": "分析",
+    "definition": "导入项计算后的板图、孔详情与分组结果。",
+    "help": "设计板与结果板",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.design_board",
+    "zh": "设计板",
+    "definition": "按组别着色的 96 孔板原图。",
+    "help": "首次板图（组别）",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.status_board",
+    "zh": "结果板",
+    "definition": "每孔显示计算后酶活性数值与状态底色。",
+    "help": "数值单位见图例",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_detail",
+    "zh": "孔详情",
+    "definition": "选中孔的信息、OD 来源与酶活性。",
+    "help": "点选或 Ctrl/Shift 多选",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_detail_empty",
+    "zh": "未选孔",
+    "definition": "还没有选中任何孔。",
+    "help": "点板图上的孔查看详情",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_status",
+    "zh": "孔状态",
+    "definition": "该孔在结果板上的状态（样品/标准/空白等）。",
+    "help": "见结果板底色",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_activity",
+    "zh": "酶活性",
+    "definition": "该孔按同一套公式计算得到的酶活性值。",
+    "help": "单位同组结果",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_od",
+    "zh": "原始OD",
+    "definition": "该孔来自原始数据文件的吸光度读数。",
+    "help": "只读原始文件",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_group",
+    "zh": "孔组别",
+    "definition": "该孔所在的板组名。",
+    "help": "来自板设计",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_type",
+    "zh": "组类型",
+    "definition": "该孔的板组类型（样品/SC/空白）。",
+    "help": "来自板组",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_replicate",
+    "zh": "重复",
+    "definition": "该孔在组内的重复序号。",
+    "help": "组内序号",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.well_dilution",
+    "zh": "稀释浓度",
+    "definition": "SC 标准孔的标准浓度。",
+    "help": "仅 SC 孔有",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.selection_count",
+    "zh": "已选孔",
+    "definition": "当前选中的孔数量。",
+    "help": "可多选统计",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.stats_mean",
+    "zh": "均值",
+    "definition": "所选有数值孔的酶活性均值。",
+    "help": "所选孔平均",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.stats_sd",
+    "zh": "标准差",
+    "definition": "所选有数值孔的酶活性标准差。",
+    "help": "所选孔 SD",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.groups_table",
+    "zh": "分组结果",
+    "definition": "每个样品组的酶活性结果、单位与警告。",
+    "help": "计算后显示",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.fit",
+    "zh": "拟合",
+    "definition": "标准曲线拟合摘要（斜率/截距/R²）。",
+    "help": "由标准点拟合",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.role_none",
+    "zh": "不使用",
+    "definition": "可选对照角色留空。",
+    "help": "不指定该对照",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_no_items",
+    "zh": "缺导入",
+    "definition": "至少需要一个导入项才能保存记录。",
+    "help": "先添加导入",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_item_incomplete",
+    "zh": "导入缺项",
+    "definition": "有导入项还没选文件或板。",
+    "help": "每个导入补齐文件与板",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_not_computed",
+    "zh": "未计算",
+    "definition": "有导入项还没有计算活性。",
+    "help": "逐项点计算活性",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_name_duplicate",
+    "zh": "重名",
+    "definition": "导入名称重名：同一条记录内名称必须唯一。",
+    "help": "每个导入名称唯一",
+    "unit": null
+  },
+  {
+    "code": "records.msg.antioxidant_controls_forbidden",
+    "zh": "禁手填OD",
+    "definition": "吸光度只能从原始数据文件读取。",
+    "help": "用板上空白组作对照",
+    "unit": null
+  },
+  {
+    "code": "records.antiox.uncomputed",
+    "zh": "未计算",
+    "definition": "导入项还没有计算结果。",
+    "help": "先选文件与板再计算",
     "unit": null
   }
 ]

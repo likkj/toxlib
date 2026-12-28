@@ -157,6 +157,8 @@
                 <p class="hint">选择要画的板</p>
               </div>
               <button data-tour="tour-board-new-plate" id="new-plate" class="secondary">新建板</button>
+              <button type="button" id="plate-attach-toggle" class="secondary" hidden="hidden">挂接到当前实验</button>
+              <p id="plate-attach-hint" class="hint" hidden="hidden"></p>
             </div>
 
             <div class="board-layout">
@@ -210,6 +212,11 @@
                     <label for="group-type">孔类型</label>
                     <select id="group-type"></select>
                     <p class="hint">孔在板上的角色，不是组别名</p>
+                  </div>
+                  <div class="field" data-field="group.dilution">
+                    <label for="group-dilution">稀释倍数</label>
+                    <input id="group-dilution" type="text" inputmode="decimal" placeholder="如 0.025" />
+                    <p class="hint">SC 组标准浓度；其他组留空</p>
                   </div>
                   <div class="field" data-field="group.direction">
                     <label for="group-direction">铺板方向</label>
@@ -696,16 +703,19 @@
           </div>
         </section>
 
-        <!-- 素材列表（树里「素材」子项） -->
+        <!-- 素材列表（树里「素材」子项；b-1543 素材库三类 / 归类 / 别名重写） -->
         <section id="view-assets" class="editor-view" role="tabpanel" aria-label="素材列表">
           <div class="view-head">
             <h2 data-tour="tour-assets-title" id="assets-title">素材列表</h2>
-            <p class="hint">项目引用的原始文件；路径来自项目文件。</p>
+            <p class="hint">素材库按扩展名分为图片、Excel、其他三类；把文件拖进窗口可上传到素材库，左侧素材树右键可新建归类、重命名或移出。</p>
           </div>
           <div class="view-body">
             <table data-tour="tour-assets-table" id="assets-table" class="data-table">
               <thead>
                 <tr>
+                  <th>名称</th>
+                  <th>类别</th>
+                  <th>归类</th>
                   <th>文件</th>
                   <th>操作</th>
                 </tr>
@@ -714,7 +724,7 @@
             </table>
             <div id="assets-empty" class="empty-state" hidden="hidden">
               <p>本项目还没有素材</p>
-              <p class="hint">界面暂不支持添加；可在项目文件里填写</p>
+              <p class="hint">把图片 / Excel / CSV 拖进窗口上传；右键左侧素材树可按类别新建归类文件夹。</p>
             </div>
           </div>
         </section>
@@ -1493,6 +1503,19 @@
   </div>
 </dialog>
 
+<!-- 未挂接板 → 挂接到实验（b-1569） -->
+<dialog id="attach-plate-exp-dialog" class="dialog">
+  <h2>挂接到实验</h2>
+  <div class="field" data-field="shell.attach.experiment">
+    <label for="attach-plate-exp-select">目标实验</label>
+    <select id="attach-plate-exp-select"></select>
+    <p class="hint">只列支持板挂接的实验（qPCR / 抗氧化能力）</p>
+  </div>
+  <div class="row">
+    <button type="button" id="attach-plate-exp-ok">挂接</button>
+  </div>
+</dialog>
+
 <!-- 导入化合物 -->
 <dialog id="entity-import-dialog" class="dialog">
   <h2>导入化合物</h2>
@@ -1678,6 +1701,16 @@
     <label for="import-project-target">目标项目</label>
     <select id="import-project-target"></select>
     <p class="hint">导入到选中项目；同名实验会逐项提示改名或跳过。</p>
+  </div>
+  <div class="field">
+    <label for="import-project-attach-exp">导入后挂接到实验（可选）</label>
+    <select id="import-project-attach-exp"></select>
+    <p class="hint">默认「不挂接」；只列支持板挂接的实验（qPCR / 抗氧化能力）</p>
+  </div>
+  <div class="field">
+    <label for="import-project-library">从素材库选择</label>
+    <select id="import-project-library"></select>
+    <p class="hint">列出目标项目素材库中的 zip 资产（.zip 归「其他」）；选中后与上传 zip 同一套解析 / 确认流程。</p>
   </div>
   <p id="import-project-status" class="hint" role="status" aria-live="polite"></p>
   <div id="import-project-members" class="check-list"></div>
@@ -1902,18 +1935,6 @@
   <p id="feedback-status" class="hint" role="status" aria-live="polite"></p>
 </dialog>
 
-<!-- 酶标仪读数导入（b-737）：实验记录视图的入口打开这个 <dialog>；
-     正文与控件由 records.js 动态建（避免 index 里出现静态 input 触发标签契约）。
-     标题 / 按钮的中文以 labels.json 的 records.instrument_import.* 为准，
-     这里只是未取到术语时的兜底。 -->
-<dialog id="instrument-import-dialog" class="dialog" aria-label="导入酶标仪数据">
-  <h2 id="instrument-import-title">导入酶标仪数据</h2>
-  <div id="instrument-import-body"></div>
-  <div class="row">
-    <button type="button" id="instrument-import-confirm">确认导入</button>
-  </div>
-</dialog>
-
 <!-- LC50 / probit 分析弹窗（b-746；b-1109 起只选已保存记录跑分析，数据录入在
      实验记录表单的 kind=lc50 面板）：急性视图的「LC50分析」按钮打开这个 <dialog>；
      正文与控件由 acute.js 动态建（避免 index 里出现静态输入控件、也就不用逐格挂
@@ -1925,6 +1946,21 @@
   <p id="acute-probit-message" class="muted"></p>
   <div class="row">
     <button type="button" id="acute-probit-run">运行分析</button>
+  </div>
+</dialog>
+
+<!-- 拖文件进窗口 → 选择目标项目素材库（b-1543）：文件列表与目标归类由 shell.js 动态建。 -->
+<dialog id="asset-drop-dialog" class="dialog asset-drop-dialog" aria-label="上传到素材库" data-tour="tour-assets-drop">
+  <h2 id="asset-drop-title">上传到素材库</h2>
+  <div id="asset-drop-body"></div>
+  <div class="field">
+    <label for="asset-drop-project">目标项目</label>
+    <select id="asset-drop-project"></select>
+    <p class="hint">上传的文件会登记到所选项目的素材库。</p>
+  </div>
+  <div class="row">
+    <button type="button" id="asset-drop-confirm">上传</button>
+    <button type="button" id="asset-drop-cancel" class="secondary">取消</button>
   </div>
 </dialog>
 

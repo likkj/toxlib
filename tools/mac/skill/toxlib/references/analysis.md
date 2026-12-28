@@ -189,9 +189,9 @@ toxlib analysis table --project P --record REC-1 --shape xy --json
 `stats.exe -production silent job.spj` 跑 `PROBIT ndead OF ntested WITH dose`，
 OXML 读 35 档 `Confidence Limits`、`ChiSquareTests` 拟合优度与 `Parameter Estimates`。
 
-- **输入口径**：从记录的逐重复长表取数（`kind=lc50` 记录，或带受试数 / 死亡数
-  series 且剂量写在数值列的 `kind=general` 记录，如示例 SAMPLE-ACUTE-01 的 24/48/96 h
-  三条记录），按 `(dose, replicate)` 校验
+- **输入口径**：从记录的逐重复长表取数（`kind=lc50` 记录，如示例 SAMPLE-ACUTE-01 的 24/48/96 h
+  三条记录；旧的带受试数 / 死亡数 series 且剂量写在数值列的 `kind=general` 记录仍兼容读取），
+  按 `(dose, replicate)` 校验
   受试数 / 死亡数两侧 series 成对（缺一侧报 `E_SCHEMA_INVALID`，**不按 0 补**），
   每个 replicate 一行提交 SPSS（**不按剂量汇总**，与 toxfig 一致；因此 GOF 的 df
   是逐重复行数 − 2，与内置 `probit` 的按档汇总 df 不同）。至少 3 个剂量档；

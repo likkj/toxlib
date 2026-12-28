@@ -35,7 +35,7 @@ from .objects import (
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_GROUP_TYPES = {"样品", "NTC", "NRT", "SC"}
+_GROUP_TYPES = {"样品", "NTC", "NRT", "SC", "空白"}
 _DIRECTIONS = set(ALL_DIRECTIONS)
 _ORDER_WITHIN_GROUPS = {"tech_first", "bio_first"}
 _ROLES = {"control", "test"}

@@ -60,6 +60,72 @@
       "sha256": "af0dbc601ebf7262112d92cc2914d9e4b6832d727de188634d8ca1f41630abd3",
       "kind": "qpcr_export",
       "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/qPCR导出原始数据.xls",
+      "sha256": "af0dbc601ebf7262112d92cc2914d9e4b6832d727de188634d8ca1f41630abd3",
+      "kind": "qpcr_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/酶活性检测原始数据.xlsx",
+      "sha256": "1ac89845a3870c91e1a81a0a7d87c005e9a50a23fab12d287a6c2e9c1caadb1e",
+      "kind": "instrument_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/BCA吸光度原始数据.xlsx",
+      "sha256": "53c29448d87a4ab0a380a4b6ecb0cff8bc6b3c3ac0a62f610f1683ee1ebf69b4",
+      "kind": "instrument_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/SOD吸光度原始数据.xlsx",
+      "sha256": "c9f9c004c078c3b425625e23286f9a829541aa20979a079e79c6cbb4b3212f6a",
+      "kind": "instrument_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/CAT吸光度原始数据.xlsx",
+      "sha256": "f0b7334c5808ee999fece0986e698ef71b3d930bbc1a64a8c088aa1d6d654407",
+      "kind": "instrument_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/GPx吸光度原始数据.xlsx",
+      "sha256": "d0e13c58384eda4cf0d10a5b74ce15b470945c68e1be6d6d825ed8e938691217",
+      "kind": "instrument_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/MDA吸光度原始数据.xlsx",
+      "sha256": "5be9e613b576b7b70fceeccf27c7550b146b0f0ff3d964e433823cadec826545",
+      "kind": "instrument_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/BCA蛋白定量分析.xlsx",
+      "sha256": "880ac14e837b9c5d18f0d17a878d6bf6829efc3a140273859cb40928234f86f7",
+      "kind": "library_asset",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/酶活性分析.xlsx",
+      "sha256": "f2243096ba45731f7523b45e73fbe71cfb66894526f0bc00a80b82ec9eec41b0",
+      "kind": "library_asset",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/excel/qPCR导出原始数据2.xls",
+      "sha256": "9bafa33949ad7039b0b3ff61882a8d4b9dfa5cb8fc4b3c8a9c444995a9dacfea",
+      "kind": "qpcr_export",
+      "added_at": "2026-12-01T08:00:00+08:00"
+    },
+    {
+      "path": "assets/library/other/qPCR示例板2项目包.zip",
+      "sha256": "b0b313df33cdcd7ddf3424f3da669e633982efd24afc0e2b4928f880f3818e30",
+      "kind": "library_asset",
+      "added_at": "2026-12-01T08:00:00+08:00"
     }
   ]
 }

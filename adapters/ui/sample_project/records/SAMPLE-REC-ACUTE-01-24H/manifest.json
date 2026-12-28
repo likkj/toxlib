@@ -3,24 +3,24 @@
   "kind": "experiment_record",
   "record_id": "SAMPLE-REC-ACUTE-01-24H",
   "experiment": "SAMPLE-ACUTE-01",
-  "record_kind": "general",
+  "record_kind": "lc50",
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "acute_toxicity",
-  "summary": "急性毒性 24 h 观察：空白/溶剂对照（剂量 0）+ 0.1/1/10 mg/L 处理组 × 3 重复，记录死亡率与逐重复受试数/死亡数（LC50 可用口径）。",
+  "summary": "急性毒性 24 h 观察：正剂量处理组 0.1/1/10 mg/L × 3 重复，逐重复记录受试数/死亡数（kind=lc50；对照留在设计组）。",
   "timepoint": 1,
   "created_at": "2026-12-01T08:00:00Z",
   "updated_at": "2026-12-01T08:00:00Z",
   "supersedes": null,
-  "row_count": 33,
+  "row_count": 18,
   "artifacts": [
     {
       "path": "record.json",
-      "sha256": "a6170d1c2bf008e59cd4e808908e062fba31f445e233a13f146c627d1cd92dd1"
+      "sha256": "5cfd8fa2800ffadff5eee36ba3d1b63f7fe04e923647c1c04f27bf50eb5aa019"
     },
     {
       "path": "data.csv",
-      "sha256": "b610216a3b9a7e08598543dc6143f68966816df82cc5ae90080fca5c52091cb8"
+      "sha256": "3faf0ce52b9ec43681fb91d2c56507a49b27598bb088554fea54e8ee241df28f"
     }
   ]
 }

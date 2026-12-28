@@ -9,6 +9,13 @@
 
 import * as app from './app.js';
 import { fetchQpcrRecord, loadQpcrDesign, loadQpcrRecords } from './qpcr_entry.mjs';
+import {
+  applySelection,
+  ensureStatusBoard,
+  renderGroupsTable,
+  renderWellDetail as renderSharedWellDetail,
+  numText,
+} from './qpcr_analysis.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,15 +50,6 @@ function term(code, fallback) {
 function termHelp(code, fallback) {
   const entry = app.state.labels[code];
   return (entry && entry.help) || fallback || '';
-}
-
-/** 数字显示：None → —，最多 4 位小数，去掉尾零。 */
-function num(value, digits) {
-  if (value === null || value === undefined || value === '') return '—';
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return String(value);
-  const shown = digits === undefined ? numeric : Number(numeric.toFixed(digits));
-  return Number.isInteger(shown) ? String(shown) : String(shown);
 }
 
 function showError(message) {
@@ -315,45 +313,23 @@ async function openRecord(recordId) {
 async function loadBoard() {
   const host = $('qpcr-board');
   if (!host || !view.results) return;
-  try {
-    const body = await app.api(
-      '/api/qpcr/board',
-      app.postOptions({
-        path: app.state.project,
-        exp: view.exp,
-        plate: view.plate || undefined,
-        results: view.results,
-      }),
-    );
-    const data = body.data || {};
-    host.innerHTML = data.svg || '';
-    renderLegend(data.legend || []);
-    restoreSelection();
-  } catch (err) {
-    host.textContent = app.msg('qpcr.l333_0');
-    app.handleError(err);
-  }
-}
-
-function renderLegend(items) {
-  const box = $('qpcr-legend');
-  if (!box) return;
-  box.innerHTML = '';
-  items.forEach((item) => {
-    const row = el('span', null, 'qpcr-legend-item');
-    const swatch = el('span', null, 'qpcr-swatch');
-    swatch.style.background = item.color || '#b8c2cc';
-    row.appendChild(swatch);
-    row.appendChild(document.createTextNode(item.label || ''));
-    box.appendChild(row);
+  await ensureStatusBoard({
+    api: app.api,
+    postOptions: app.postOptions,
+    project: app.state.project,
+    exp: view.exp,
+    plate: view.plate,
+    results: view.results,
+    containerId: 'qpcr-board',
+    legendId: 'qpcr-legend',
   });
+  restoreSelection();
 }
 
 function restoreSelection() {
-  const host = $('qpcr-board');
-  if (!host) return;
-  host.querySelectorAll('[data-well]').forEach((rect) => {
-    rect.classList.toggle('selected', rect.dataset.well === view.selectedWell);
+  applySelection({
+    containerIds: ['qpcr-board'],
+    selectedWell: view.selectedWell,
   });
 }
 
@@ -367,103 +343,28 @@ function onBoardClick(event) {
 
 /* ---------------- 孔详情 ---------------- */
 
-function flagText(flags) {
-  if (!flags) return app.term('qpcr.l371_0');
-  const names = Object.keys(flags).filter((name) => Boolean(flags[name]));
-  return names.length ? names.join(' / ') : app.term('qpcr.l373_0');
-}
-
-function metaRows(host, rows) {
-  const list = el('dl', null, 'meta-list');
-  rows.forEach(([key, value]) => {
-    list.appendChild(el('dt', key));
-    list.appendChild(el('dd', value === null || value === undefined || value === '' ? '—' : value));
-  });
-  host.appendChild(list);
-}
-
 function renderWellDetail() {
-  const box = $('qpcr-well-detail');
-  if (!box) return;
-  box.innerHTML = '';
-  box.appendChild(el('h3', term('qpcr.well_detail', '孔详情')));
-  const well = view.selectedWell;
-  if (!well) {
-    box.appendChild(el('p', app.msg('qpcr.l392_0'), 'hint'));
-    return;
-  }
-  const result = (view.results && view.results.wells ? view.results.wells : []).find(
-    (item) => item.well === well,
-  );
-  const design = view.boardWells[well] || {};
-  box.appendChild(el('p', well, 'selection-count'));
-
-  box.appendChild(el('h4', app.term('qpcr.l401_0')));
-  if (!result) {
-    box.appendChild(el('p', app.msg('qpcr.l403_0'), 'hint'));
-  } else {
-    const peaks = (result.melt_peaks || [])
-      .map((peak) => `${num(peak.tm)} °C / ${num(peak.height)}`)
-      .join('；');
-    metaRows(box, [
-      ['Ct', num(result.ct)],
-      [app.term('qpcr.l410_0'), result.amp_status || '—'],
-      [app.term('qpcr.l411_0'), result.status || '—'],
-      [app.msg('qpcr.l412_0'), peaks || `${num(result.melt_peak_tm)} °C / ${num(result.melt_peak_height)}`],
-      [app.opt('qpcr.detail', 'baseline'), `${num(result.baseline_start)} – ${num(result.baseline_end)}`],
-      [app.term('qpcr.l414_0'), num(result.ct_threshold)],
-      [app.term('qpcr.l415_0'), flagText(result.flags)],
-    ]);
-  }
-
-  box.appendChild(el('h4', app.term('qpcr.l419_0')));
-  const group = result && result.group_label
-    ? result.group_label
-    : design.group_label || design.group_name || design.group_alias;
-  const bio = result && result.replicate_bio !== undefined ? result.replicate_bio : design.replicate_bio;
-  const tech = result && result.replicate_tech !== undefined ? result.replicate_tech : design.replicate_tech;
-  const repeat = result && result.repeat !== undefined && result.repeat !== null ? result.repeat : null;
-  metaRows(box, [
-    [app.term('qpcr.l427_0'), group || '—'],
-    [app.term('qpcr.l428_0'), (result && result.gene) || design.gene || '—'],
-    [app.term('qpcr.l429_0'), num((result && result.dilution) || design.dilution)],
-    [app.term('qpcr.l430_0'), repeat || app.msg('qpcr.l430_1', { bio: num(bio), tech: num(tech) })],
-    [app.term('qpcr.l431_0'), (result && result.well_type) || design.well_type || '—'],
-    [app.term('qpcr.l432_0'), design.full_label || (result && result.full_label) || '—'],
-  ]);
-  if (result && result.aggregation_included === false) {
-    box.appendChild(el('p', app.msg('qpcr.l435_0', { skip_reason: result.skip_reason || '—' }), 'hint'));
-  }
+  renderSharedWellDetail({
+    box: $('qpcr-well-detail'),
+    results: view.results,
+    boardWells: view.boardWells,
+    selectedWell: view.selectedWell,
+    term: (code, fallback) => term(code, fallback),
+    msg: (code, vars) => app.msg(code, vars),
+    opt: (code, fallback) => app.opt(code, fallback),
+    num: numText,
+  });
 }
 
 /* ---------------- 分组聚合 / QC ---------------- */
 
 function renderGroups() {
-  const body = $('qpcr-groups-body');
-  const empty = $('qpcr-groups-empty');
-  const table = $('qpcr-groups-table');
-  if (!body || !empty || !table) return;
-  body.innerHTML = '';
-  const groups = (view.results && view.results.groups) || [];
-  empty.hidden = groups.length > 0;
-  table.hidden = groups.length === 0;
-  groups.forEach((group) => {
-    const row = document.createElement('tr');
-    const cells = [
-      group.group,
-      group.gene,
-      num(group.n),
-      num(group.valid),
-      num(group.mean_ct, 4),
-      num(group.sd, 4),
-      num(group.dct, 4),
-      num(group.ddct, 4),
-      num(group.rel_expr, 4),
-    ];
-    cells.forEach((value) => {
-      row.appendChild(el('td', value === null || value === undefined ? '—' : value));
-    });
-    body.appendChild(row);
+  renderGroupsTable({
+    body: $('qpcr-groups-body'),
+    table: $('qpcr-groups-table'),
+    empty: $('qpcr-groups-empty'),
+    results: view.results,
+    num: numText,
   });
 }
 

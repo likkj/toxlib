@@ -1,0 +1,350 @@
+{
+  "id": "SAMPLE-PLATE-ANTIOX-CAT",
+  "format": "96",
+  "groups": [
+    {
+      "id": "G1",
+      "name": "G1 空白对照",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "A1",
+        "A2",
+        "A3"
+      ],
+      "design_group_id": "G1"
+    },
+    {
+      "id": "G2",
+      "name": "G2 溶剂对照（DMSO）",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "B1",
+        "B2",
+        "B3"
+      ],
+      "design_group_id": "G2"
+    },
+    {
+      "id": "G3",
+      "name": "G3 低浓度 Low",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "C1",
+        "C2",
+        "C3"
+      ],
+      "design_group_id": "G3"
+    },
+    {
+      "id": "G4",
+      "name": "G4 中浓度 Medium",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "D1",
+        "D2",
+        "D3"
+      ],
+      "design_group_id": "G4"
+    },
+    {
+      "id": "G5",
+      "name": "G5 高浓度 High",
+      "type": "样品",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "E1",
+        "E2",
+        "E3"
+      ],
+      "design_group_id": "G5"
+    },
+    {
+      "id": "BLANK-CAT",
+      "name": "空白",
+      "type": "空白",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F1",
+        "F2",
+        "F3"
+      ]
+    },
+    {
+      "id": "SC-CAT-0",
+      "name": "SC-0",
+      "type": "SC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F5",
+        "G5",
+        "H5"
+      ],
+      "dilution": 0.0
+    },
+    {
+      "id": "SC-CAT-1",
+      "name": "SC-0.0025",
+      "type": "SC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F6",
+        "G6",
+        "H6"
+      ],
+      "dilution": 0.0025
+    },
+    {
+      "id": "SC-CAT-2",
+      "name": "SC-0.005",
+      "type": "SC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F7",
+        "G7",
+        "H7"
+      ],
+      "dilution": 0.005
+    },
+    {
+      "id": "SC-CAT-3",
+      "name": "SC-0.01",
+      "type": "SC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F8",
+        "G8",
+        "H8"
+      ],
+      "dilution": 0.01
+    },
+    {
+      "id": "SC-CAT-4",
+      "name": "SC-0.015",
+      "type": "SC",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F9",
+        "G9",
+        "H9"
+      ],
+      "dilution": 0.015
+    }
+  ],
+  "wells": [
+    {
+      "well": "A1",
+      "group_id": "G1",
+      "well_type": "样品",
+      "note": "G1 空白对照"
+    },
+    {
+      "well": "A2",
+      "group_id": "G1",
+      "well_type": "样品",
+      "note": "G1 空白对照"
+    },
+    {
+      "well": "A3",
+      "group_id": "G1",
+      "well_type": "样品",
+      "note": "G1 空白对照"
+    },
+    {
+      "well": "B1",
+      "group_id": "G2",
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）"
+    },
+    {
+      "well": "B2",
+      "group_id": "G2",
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）"
+    },
+    {
+      "well": "B3",
+      "group_id": "G2",
+      "well_type": "样品",
+      "note": "G2 溶剂对照（DMSO）"
+    },
+    {
+      "well": "C1",
+      "group_id": "G3",
+      "well_type": "样品",
+      "note": "G3 低浓度 Low"
+    },
+    {
+      "well": "C2",
+      "group_id": "G3",
+      "well_type": "样品",
+      "note": "G3 低浓度 Low"
+    },
+    {
+      "well": "C3",
+      "group_id": "G3",
+      "well_type": "样品",
+      "note": "G3 低浓度 Low"
+    },
+    {
+      "well": "D1",
+      "group_id": "G4",
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium"
+    },
+    {
+      "well": "D2",
+      "group_id": "G4",
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium"
+    },
+    {
+      "well": "D3",
+      "group_id": "G4",
+      "well_type": "样品",
+      "note": "G4 中浓度 Medium"
+    },
+    {
+      "well": "E1",
+      "group_id": "G5",
+      "well_type": "样品",
+      "note": "G5 高浓度 High"
+    },
+    {
+      "well": "E2",
+      "group_id": "G5",
+      "well_type": "样品",
+      "note": "G5 高浓度 High"
+    },
+    {
+      "well": "E3",
+      "group_id": "G5",
+      "well_type": "样品",
+      "note": "G5 高浓度 High"
+    },
+    {
+      "well": "F1",
+      "group_id": "BLANK-CAT",
+      "well_type": "空白",
+      "note": "空白"
+    },
+    {
+      "well": "F2",
+      "group_id": "BLANK-CAT",
+      "well_type": "空白",
+      "note": "空白"
+    },
+    {
+      "well": "F3",
+      "group_id": "BLANK-CAT",
+      "well_type": "空白",
+      "note": "空白"
+    },
+    {
+      "well": "F5",
+      "group_id": "SC-CAT-0",
+      "well_type": "SC",
+      "note": "SC-0"
+    },
+    {
+      "well": "G5",
+      "group_id": "SC-CAT-0",
+      "well_type": "SC",
+      "note": "SC-0"
+    },
+    {
+      "well": "H5",
+      "group_id": "SC-CAT-0",
+      "well_type": "SC",
+      "note": "SC-0"
+    },
+    {
+      "well": "F6",
+      "group_id": "SC-CAT-1",
+      "well_type": "SC",
+      "note": "SC-0.0025"
+    },
+    {
+      "well": "G6",
+      "group_id": "SC-CAT-1",
+      "well_type": "SC",
+      "note": "SC-0.0025"
+    },
+    {
+      "well": "H6",
+      "group_id": "SC-CAT-1",
+      "well_type": "SC",
+      "note": "SC-0.0025"
+    },
+    {
+      "well": "F7",
+      "group_id": "SC-CAT-2",
+      "well_type": "SC",
+      "note": "SC-0.005"
+    },
+    {
+      "well": "G7",
+      "group_id": "SC-CAT-2",
+      "well_type": "SC",
+      "note": "SC-0.005"
+    },
+    {
+      "well": "H7",
+      "group_id": "SC-CAT-2",
+      "well_type": "SC",
+      "note": "SC-0.005"
+    },
+    {
+      "well": "F8",
+      "group_id": "SC-CAT-3",
+      "well_type": "SC",
+      "note": "SC-0.01"
+    },
+    {
+      "well": "G8",
+      "group_id": "SC-CAT-3",
+      "well_type": "SC",
+      "note": "SC-0.01"
+    },
+    {
+      "well": "H8",
+      "group_id": "SC-CAT-3",
+      "well_type": "SC",
+      "note": "SC-0.01"
+    },
+    {
+      "well": "F9",
+      "group_id": "SC-CAT-4",
+      "well_type": "SC",
+      "note": "SC-0.015"
+    },
+    {
+      "well": "G9",
+      "group_id": "SC-CAT-4",
+      "well_type": "SC",
+      "note": "SC-0.015"
+    },
+    {
+      "well": "H9",
+      "group_id": "SC-CAT-4",
+      "well_type": "SC",
+      "note": "SC-0.015"
+    }
+  ],
+  "name": "CAT 过氧化氢酶示例板",
+  "assay": "CAT"
+}

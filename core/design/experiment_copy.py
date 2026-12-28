@@ -57,6 +57,8 @@ _META_KEYS = (
     "results_text",
     "analysis_text",
     "lc50",
+    # b-1554：抗氧化酶活性对象（含 imports[]）一并保留；protein_record_id 按 record_map 重映射。
+    "antioxidant",
 )
 _RECORD_PAYLOAD_KEYS = ("variables", "formulas", "exclusions")
 
@@ -439,6 +441,38 @@ def remap_record_meta(
     for key in _META_KEYS:
         if key in payload:
             meta[key] = payload.get(key)
+
+    # b-1554 / b-1557：antioxidant 深拷贝并按映射重写嵌套引用：
+    # imports[].plate 按 plate_map（未知 id 保持原值）；顶层与 imports[].protein_record_id
+    # 按 record_map（未知 / 缺省回退原值）。
+    if isinstance(meta.get("antioxidant"), Mapping):
+        antioxidant = copy.deepcopy(dict(meta["antioxidant"]))
+
+        def _remap_plate(value: Any) -> Any:
+            if not isinstance(value, str) or not value:
+                return value
+            return plate_map.get(value, value)
+
+        def _remap_protein(value: Any) -> Any:
+            if not isinstance(value, str) or not value.strip():
+                return value
+            return record_map.get(value.strip(), value)
+
+        if "protein_record_id" in antioxidant:
+            antioxidant["protein_record_id"] = _remap_protein(
+                antioxidant.get("protein_record_id")
+            )
+        imports = antioxidant.get("imports")
+        if isinstance(imports, list):
+            for item in imports:
+                if isinstance(item, dict):
+                    if "plate" in item:
+                        item["plate"] = _remap_plate(item.get("plate"))
+                    if "protein_record_id" in item:
+                        item["protein_record_id"] = _remap_protein(
+                            item.get("protein_record_id")
+                        )
+        meta["antioxidant"] = antioxidant
     meta["experiment"] = new_exp_id
     meta["refs"] = remapped
     return meta

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "analysis_id": "SAMPLE-AN-ACUTE-01-24H",
+  "created_at": "2026-12-01T08:00:00+00:00",
+  "method": "probit",
+  "method_version": "1.0.0",
+  "experiment": "SAMPLE-ACUTE-01",
+  "record_ids": [
+    "SAMPLE-REC-ACUTE-01-24H"
+  ],
+  "params": {
+    "ndead_series": "死亡数",
+    "ntested_series": "受试数",
+    "dose_column": "group",
+    "log_base": 10,
+    "level": 0.5,
+    "figure": true
+  },
+  "warnings": [],
+  "has_figure": true,
+  "artifacts": [
+    {
+      "name": "stats.json",
+      "path": "stats.json",
+      "sha256": "1d7bfbced9fd484a55a33ff7a2a4dcd92f829fe480a899b5b49e95e7c243eef4",
+      "size": 8361
+    },
+    {
+      "name": "figure.svg",
+      "path": "figure.svg",
+      "sha256": "419025368793e02bddfb21f53e5a79a6293ba15633a72e55efebfc1b852e93a4",
+      "size": 19013
+    }
+  ]
+}

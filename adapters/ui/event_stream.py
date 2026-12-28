@@ -75,6 +75,7 @@ TOPIC_AREAS: dict[str, tuple[str, ...]] = {
     design_events.REAGENTS_CHANGED: ("library",),
     design_events.COMPOUNDS_CHANGED: ("library",),
     design_events.RECORDS_CHANGED: ("records",),
+    design_events.ASSETS_CHANGED: ("tree",),
     design_events.ANALYSIS_COMPLETED: ("analysis",),
     design_events.PROJECT_OPENED: ("tree",),
 }

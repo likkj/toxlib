@@ -31,9 +31,10 @@
         "general",
         "rna",
         "qpcr",
-        "lc50"
+        "lc50",
+        "antioxidant_enzyme"
       ],
-      "description": "实验类别：元信息标签，不是不同通道；所有记录走同一条通道 experiment_records。rna 于 b-631 按用户拍板加回（RNA 测量以「一条记录=一批」并入记录层）。lc50 于 b-1109 加入：LC50 录入迁入实验记录表单（两块宽表 → 7 列长表），录入参数存顶层可选 lc50 对象（b-1109 attempt-2）。旧的 kind=general + refs.records 记录仍合法可读。"
+      "description": "实验类别：元信息标签，不是不同通道；所有记录走同一条通道 experiment_records。rna 于 b-631 按用户拍板加回（RNA 测量以「一条记录=一批」并入记录层）。lc50 于 b-1109 加入：LC50 录入迁入实验记录表单（两块宽表 → 7 列长表），录入参数存顶层可选 lc50 对象（b-1109 attempt-2）。antioxidant_enzyme 于 b-1550 加入：一份酶标仪导出文件 = 一个板 = 一个指标（BCA/MDA/SOD/GPx/CAT），自动算酶活性并写结果行，参数与结果摘要存顶层可选 antioxidant 对象。旧的 kind=general 记录（含旧仪器导入记录）不回溯改写、仍合法可读。"
     },
     "record_id": {
       "type": "string",
@@ -407,6 +408,280 @@
           "exclusiveMinimum": 0,
           "exclusiveMaximum": 1,
           "description": "LC 水平（0–1 之间，默认 0.5 即 LC50）。"
+        }
+      }
+    },
+    "antioxidant": {
+      "type": "object",
+      "description": "抗氧化酶活性检测参数与计算结果摘要（b-1550，可选；仅 kind=antioxidant_enzyme 记录写入，旧记录 / 其他 kind 缺该键仍合法）。b-1554 起支持 imports[] 多导入多指标，顶层旧字段为第一项的镜像。",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "assay"
+          ]
+        },
+        {
+          "required": [
+            "imports"
+          ]
+        }
+      ],
+      "properties": {
+        "assay": {
+          "type": "string",
+          "enum": [
+            "BCA",
+            "MDA",
+            "SOD",
+            "GPx",
+            "CAT"
+          ],
+          "description": "指标。"
+        },
+        "reading_key": {
+          "type": "string",
+          "description": "读数块里取哪一列系列（如 A562）。"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "本次计算使用的参数（体积/时间/稀释倍数/ε/光径/k/b 等）。"
+        },
+        "controls": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "空白对照 OD（blank / blank1 / blank2 / blank3）。"
+        },
+        "standard": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "标准曲线拟合摘要（BCA/MDA 标曲或 CAT 标准点）。",
+          "properties": {
+            "concentrations": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "responses": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "slope": {
+              "type": "number"
+            },
+            "intercept": {
+              "type": "number"
+            },
+            "r_squared": {
+              "type": "number"
+            }
+          }
+        },
+        "protein_record_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "非 BCA 指标的蛋白归一来源 BCA 记录 id；无则 null / 缺省。"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "计算警告。"
+        },
+        "source_block": {
+          "type": "string",
+          "description": "来源测量块名。"
+        },
+        "imports": {
+          "type": "array",
+          "minItems": 1,
+          "description": "多导入项（b-1554，有序）：每项一份原始文件 + 一块板 + 一个指标；同一指标允许多个导入项，但名称必须唯一。",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "assay",
+              "plate"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "导入名称（同一记录内唯一）。"
+              },
+              "file": {
+                "type": "string",
+                "description": "原始文件的项目内相对路径（assets/raw/<实验>/<名> 或 assets/library/...）。"
+              },
+              "plate": {
+                "type": "string",
+                "description": "关联板 id。"
+              },
+              "assay": {
+                "type": "string",
+                "enum": [
+                  "BCA",
+                  "MDA",
+                  "SOD",
+                  "GPx",
+                  "CAT"
+                ]
+              },
+              "reading_key": {
+                "type": "string"
+              },
+              "block": {
+                "type": "string"
+              },
+              "source_block": {
+                "type": "string"
+              },
+              "params": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "control_groups": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "standard_concentrations": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "controls": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                }
+              },
+              "standard": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "concentrations": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "responses": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "slope": {
+                    "type": "number"
+                  },
+                  "intercept": {
+                    "type": "number"
+                  },
+                  "r_squared": {
+                    "type": "number"
+                  }
+                }
+              },
+              "protein_record_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "results": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "value": {
+                      "type": "number"
+                    },
+                    "unit": {
+                      "type": "string"
+                    },
+                    "warnings": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              },
+              "warnings": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qc": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "matched": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "unmatched": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "unmapped": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "missing_in_result": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "wells": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": [
+                    "sample",
+                    "sc",
+                    "blank",
+                    "unmatched",
+                    "unmapped",
+                    "missing"
+                  ]
+                },
+                "description": "每孔状态（用于第二张结果板着色 / 孔详情）。"
+              },
+              "well_activities": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "number"
+                },
+                "description": "每个匹配样品孔计算后的酶活性值（孔名 → 数值）。"
+              }
+            }
+          }
         }
       }
     },

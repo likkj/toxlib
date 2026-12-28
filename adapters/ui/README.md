@@ -76,7 +76,7 @@ API 只做参数解析与调用 `core/` / `adapters/`，不重算、不另绘。
   （pointer events，无库）；`labels.json` 实测 1403 条（新增 4 条 `habit.global.*` 标签页习惯，
   右栏通用习惯 13 → 17）；左键点按仍按 b-432 策略覆盖 / 切回，板内 Ctrl+左键逐位编辑不变。
 - 2026-12-15（b-1054）：命令注册表 27 → 34 条（`commands.json` 实测；新增 open-help / open-feedback /
-  open-about / open-shortcuts / open-welcome 与 view:records 的 records-new / records-import）；
+  open-about / open-shortcuts / open-welcome 与 view:records 的 records-new）；
   `labels.json` 实测 1399 条（新增 `habit.*` / `shell.habits.*` / 快捷键分组标题）；静态资源表补
   `habits_data.mjs`（右栏通用习惯 / 本页习惯纯函数）。
 - 2026-12-07（b-680）：命令注册表 23 → 27 条（`commands.json` 实测）。
@@ -85,3 +85,10 @@ API 只做参数解析与调用 `core/` / `adapters/`，不重算、不另绘。
 - 2026-12-15（b-1051）：环境暴露拆为 `view_exposure_register` / `view_exposure`（数据库，保留旧 id）/
   `view_exposure_convert` / `view_exposure_reference` 4 个单一职责视图；左树顶层新增化合物库与环境暴露
   分组入口；`labels.json` 补 `shell.view.exposure_*` / `shell.tree.*` / `exposure.action.*` 等条目（1361 条）。
+
+
+## b-1554 抗氧化酶活性多导入面板
+
+- `#records-antiox-wrap` 内为 `#records-antiox-list` / `#records-antiox-add` / `#records-antiox-empty`；项级元素用 `data-antiox-item` / `data-antiox-role`，不再有项级静态 id。
+- 每项独立解析/计算（`/api/records/import-instrument/parse|compute`）；结果板由 `POST /api/records/import-instrument/board` 生成，孔内显示每孔酶活性数值 + 状态底色；空白对照只从板上组选择（无手填 OD）。
+- 保存提交 `imports[]` 由服务端重算；已存记录默认全部收起，展开懒加载两板/孔详情/分组结果表并只读。

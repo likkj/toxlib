@@ -548,6 +548,130 @@ function syncShellUiState(patch) {
   panel.onUiStateSync(patch);
 }
 
+/* ---------------- b-1573：界面字号缩放（0.85–1.25 步进 0.05；ui-state.font_scale） ----------------
+ * 只缩放宿主 --tox-font-size-* 基于 token 的文字（乘数写在 style.css 的 calc 里）；
+ * 即时应用到 html 根变量 --tox-ui-font-scale 并 POST /api/ui-state 持久化，失败回滚旧值。 */
+const FONT_SCALE_PERCENT_MIN = 85;
+const FONT_SCALE_PERCENT_MAX = 125;
+const FONT_SCALE_PERCENT_STEP = 5;
+let fontScalePersisted = null;
+let fontScaleChain = Promise.resolve();
+
+function normalizeFontScale(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 1;
+  const percent = Math.round(num * 100);
+  if (Math.abs(num * 100 - percent) > 1e-6) return 1;
+  if (
+    percent < FONT_SCALE_PERCENT_MIN ||
+    percent > FONT_SCALE_PERCENT_MAX ||
+    (percent - FONT_SCALE_PERCENT_MIN) % FONT_SCALE_PERCENT_STEP !== 0
+  ) {
+    return 1;
+  }
+  return percent / 100;
+}
+
+function currentFontScale() {
+  const root = themeDocumentElement();
+  try {
+    const raw = root && root.style && typeof root.style.getPropertyValue === 'function'
+      ? root.style.getPropertyValue('--tox-ui-font-scale')
+      : '';
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed)) return normalizeFontScale(parsed);
+  } catch (_) {
+    /* ignore */
+  }
+  return 1;
+}
+
+function applyFontScaleToDocument(value) {
+  const scale = normalizeFontScale(value);
+  const root = themeDocumentElement();
+  if (root && root.style && typeof root.style.setProperty === 'function') {
+    root.style.setProperty('--tox-ui-font-scale', String(scale));
+  }
+  return scale;
+}
+
+function saveFontScale(value) {
+  const next = normalizeFontScale(value);
+  if (fontScalePersisted == null) fontScalePersisted = currentFontScale();
+  applyFontScaleToDocument(next);
+  syncShellUiState({ font_scale: next });
+  const run = async () => {
+    const previous = fontScalePersisted;
+    try {
+      const body = await app.api('/api/ui-state', app.postOptions({ font_scale: next }));
+      const applied = normalizeFontScale(
+        body && body.data && body.data.font_scale !== undefined ? body.data.font_scale : next,
+      );
+      fontScalePersisted = applied;
+      applyFontScaleToDocument(applied);
+      syncShellUiState({ font_scale: applied });
+      return applied;
+    } catch (err) {
+      fontScalePersisted = previous;
+      applyFontScaleToDocument(previous);
+      syncShellUiState({ font_scale: previous });
+      status(app.msg('shell.font_scale.save_failed'), true);
+      return null;
+    }
+  };
+  const task = fontScaleChain.then(run, run);
+  fontScaleChain = task.catch(() => null);
+  return task;
+}
+
+function renderFontScaleSettings() {
+  const initial = currentFontScale();
+  const range = el('input', { className: 'font-scale-range', type: 'range' });
+  range.min = String(FONT_SCALE_PERCENT_MIN);
+  range.max = String(FONT_SCALE_PERCENT_MAX);
+  range.step = String(FONT_SCALE_PERCENT_STEP);
+  range.value = String(Math.round(initial * 100));
+  range.setAttribute('data-font-scale-range', '');
+  range.setAttribute('aria-label', term('shell.settings.general.font_scale', '界面字号'));
+  const valueEl = el('span', { className: 'font-scale-value', textContent: `${range.value}%` });
+  valueEl.setAttribute('data-font-scale-value', '');
+  const resetButton = el('button', {
+    type: 'button',
+    className: 'secondary font-scale-reset',
+    textContent: term('shell.settings.general.font_scale_reset', '恢复 100%'),
+  });
+  resetButton.setAttribute('data-font-scale-reset', '');
+  const applyControl = async (percent) => {
+    range.value = String(percent);
+    valueEl.textContent = `${percent}%`;
+    const applied = await saveFontScale(percent / 100);
+    if (Number(range.value) !== percent) return;
+    const appliedPercent = Math.round((applied == null ? currentFontScale() : applied) * 100);
+    range.value = String(appliedPercent);
+    valueEl.textContent = `${appliedPercent}%`;
+  };
+  range.addEventListener('input', () => {
+    void applyControl(Number(range.value));
+  });
+  range.addEventListener('change', () => {
+    void applyControl(Number(range.value));
+  });
+  resetButton.addEventListener('click', () => {
+    void applyControl(100);
+  });
+  const control = el('div', { className: 'font-scale-control' });
+  control.appendChild(range);
+  control.appendChild(valueEl);
+  control.appendChild(resetButton);
+  const box = fieldWithoutId(
+    'shell.settings.general.font_scale',
+    'shell.settings.general.font_scale',
+    control,
+  );
+  box.classList.add('font-scale-field');
+  return box;
+}
+
 function themeStylesheetHref(themeId, url) {
   /* b-1495：入口 URL 以服务端返回的 manifest.entry 为准（可含子目录）；缺失时回落 theme.css。 */
   if (typeof url === 'string' && url.startsWith('/themes/')) return url;
@@ -709,6 +833,7 @@ function renderThemeSettings() {
   return [
     fieldWithoutId('shell.settings.general.theme', 'shell.settings.general.theme', themeSelect),
     fieldWithoutId('shell.settings.general.appearance', 'shell.settings.general.appearance', appearanceSelect),
+    renderFontScaleSettings(),
     renderThemeManage(),
   ];
 }
@@ -2128,24 +2253,48 @@ function checkThrottled(lastStamp) {
   return elapsed < UPDATE_CHECK_THROTTLE_MS && elapsed >= -60 * 60 * 1000;
 }
 
-/** 版本号按数字元组比较（沿用 adapters/updater.py 的 parse_version / is_newer 语义）。 */
-function parseVersion(value) {
-  if (!value) return [];
-  const core = String(value).trim().replace(/^[vV]+/, '');
-  const parts = core.match(/\d+/g);
-  return parts ? parts.map((part) => Number(part)) : [];
+/** 版本排序键：核心数字元组 + 阶段 + 测试序号（与 adapters/updater.py version_sort_key 同口径）。
+ *  - 核心数字优先；同核心下正式版（stage=2）> 任意 -test（stage=1）；
+ *  - -test 之间按序号：无序号 [] < -test.1 < -test.2；
+ *  - 兼容 v/V 前缀、1.1.10 > 1.1.2、1.1 == 1.1.0（尾部 0 归一）。
+ */
+const TEST_SUFFIX_RE = /-test(?:\.(\d+))?$/i;
+
+export function parseVersion(value) {
+  if (!value) return { core: [], stage: 0, serial: [] };
+  let core = String(value).trim().replace(/^[vV]+/, '');
+  let stage = 2;
+  let serial = [];
+  const match = core.match(TEST_SUFFIX_RE);
+  if (match) {
+    stage = 1;
+    core = core.slice(0, match.index);
+    if (match[1]) serial = [Number(match[1])];
+  }
+  const parts = core.match(/\d+/g) || [];
+  const nums = parts.map((part) => Number(part));
+  while (nums.length && nums[nums.length - 1] === 0) nums.pop();
+  return { core: nums, stage, serial };
+}
+
+function compareVersionKeys(a, b) {
+  const coreLength = Math.max(a.core.length, b.core.length);
+  for (let i = 0; i < coreLength; i += 1) {
+    const left = a.core[i] || 0;
+    const right = b.core[i] || 0;
+    if (left !== right) return left > right ? 1 : -1;
+  }
+  if (a.stage !== b.stage) return a.stage > b.stage ? 1 : -1;
+  const serialA = a.serial.length ? a.serial[0] : -1;
+  const serialB = b.serial.length ? b.serial[0] : -1;
+  if (serialA !== serialB) return serialA > serialB ? 1 : -1;
+  return 0;
 }
 
 export function isNewerVersion(latest, current) {
   if (!latest) return false;
   if (!current) return true;
-  const a = parseVersion(latest);
-  const b = parseVersion(current);
-  const length = Math.min(a.length, b.length);
-  for (let i = 0; i < length; i += 1) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  return a.length > b.length;
+  return compareVersionKeys(parseVersion(latest), parseVersion(current)) > 0;
 }
 
 /** 设置页签角标：只由「已检查过且有新版」决定（样式沿用 .badge）。 */
@@ -3532,4 +3681,9 @@ export const THEME_FOR_TESTS = {
   uninstallTheme,
   reloadThemesAndSync,
   syncCurrentTheme,
+  normalizeFontScale,
+  currentFontScale,
+  applyFontScaleToDocument,
+  saveFontScale,
+  renderFontScaleSettings,
 };

@@ -65,7 +65,11 @@ registerView({
   },
   tree: {
     kind: 'plate',
+    kinds: ['unlinked_plate'],
     activate(node, host) {
+      if (node.kind === 'unlinked_plate' && !node.expId) {
+        return host.openUnlinkedPlate(node.plateId, { forceNew: host.forceNew });
+      }
       return host.openBoard(node.expId, node.plateId, { forceNew: host.forceNew });
     },
   },

@@ -66,6 +66,30 @@
         "E3"
       ],
       "design_group_id": "G5"
+    },
+    {
+      "id": "BLANK-SOD-1",
+      "name": "空白1",
+      "type": "空白",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "F1",
+        "F2",
+        "F3"
+      ]
+    },
+    {
+      "id": "BLANK-SOD-2",
+      "name": "空白2",
+      "type": "空白",
+      "replicate_count": 3,
+      "direction": "row_major",
+      "members": [
+        "G1",
+        "G2",
+        "G3"
+      ]
     }
   ],
   "wells": [
@@ -158,6 +182,42 @@
       "group_id": "G5",
       "well_type": "样品",
       "note": "G5 高浓度 High"
+    },
+    {
+      "well": "F1",
+      "group_id": "BLANK-SOD-1",
+      "well_type": "空白",
+      "note": "空白1"
+    },
+    {
+      "well": "F2",
+      "group_id": "BLANK-SOD-1",
+      "well_type": "空白",
+      "note": "空白1"
+    },
+    {
+      "well": "F3",
+      "group_id": "BLANK-SOD-1",
+      "well_type": "空白",
+      "note": "空白1"
+    },
+    {
+      "well": "G1",
+      "group_id": "BLANK-SOD-2",
+      "well_type": "空白",
+      "note": "空白2"
+    },
+    {
+      "well": "G2",
+      "group_id": "BLANK-SOD-2",
+      "well_type": "空白",
+      "note": "空白2"
+    },
+    {
+      "well": "G3",
+      "group_id": "BLANK-SOD-2",
+      "well_type": "空白",
+      "note": "空白2"
     }
   ],
   "name": "SOD 总超氧化物歧化酶示例板",

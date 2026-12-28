@@ -28,7 +28,18 @@ import {
   renderAnalysisResult,
 } from './analysis.js';
 import { fillUnitOptions, mountUnitField } from './unit_field.js';
-import { buildForest, filterTree, renderTree, defaultExpanded, treePrefix, projectNodeId, currentTreeNodeId } from './tree.js';
+import {
+  buildForest,
+  filterTree,
+  renderTree,
+  defaultExpanded,
+  treePrefix,
+  projectNodeId,
+  currentTreeNodeId,
+  ASSET_CATEGORIES,
+  assetCategoryOf,
+  assetCategoryLabel,
+} from './tree.js';
 import {
   highlightHtml,
   rankPaletteEntries,
@@ -190,6 +201,9 @@ const DEFAULT_UI_STATE = {
   appearance: 'system',
   /* b-1512：设置页左栏宽度（必须与 server.py UI_STATE_DEFAULTS 同名成对）。 */
   settings_nav_width: 168,
+  /* b-1573：宿主界面字号倍率（0.85–1.25 步进 0.05；必须与 server.py UI_STATE_DEFAULTS
+   * 同名成对；非法值回落 1，由 applyFontScaleToDocument 写入根变量）。 */
+  font_scale: 1,
 };
 
 const shell = {
@@ -233,6 +247,9 @@ const shell = {
   /* b-1535：记录归类（record_groups.json 读回）与记录列表（树平铺记录用）。 */
   recordGroups: { groups: [], assignments: {} },
   recordsItems: [],
+  /* b-1543：项目素材库结构化列表（三类 / 归类 / 别名）；素材拖文件上传弹窗状态。 */
+  assetLibrary: { assets: [], folders: [], categories: [] },
+  assetDrop: null,
   palette: {
     open: false,
     opener: null,
@@ -1298,6 +1315,9 @@ function setLocked(locked) {
 async function collectTreeData() {
   const exps = app.state.exps || [];
   const platesByExp = {};
+  let allPlates = null;
+  let plateReadsOk = true;
+  const linkedPlateIds = new Set();
   let latestCalc = null;
   await Promise.all(
     exps.map(async (exp) => {
@@ -1309,9 +1329,13 @@ async function collectTreeData() {
           .api(app.withQuery('/api/runs', { path: app.state.project, exp: exp.exp_id }))
           .catch(() => null),
       ]);
-      const linked = plateBody
-        ? (plateBody.data.plates || []).filter((plate) => plate.linked)
-        : [];
+      const items = plateBody ? (plateBody.data.plates || []) : [];
+      if (!plateBody) plateReadsOk = false;
+      if (plateBody && !allPlates) allPlates = items;
+      items.forEach((plate) => {
+        if (plate.linked) linkedPlateIds.add(plate.id);
+      });
+      const linked = items.filter((plate) => plate.linked);
       platesByExp[exp.exp_id] = linked;
       const runs = runBody ? runBody.data || [] : [];
       if (!latestCalc && runs.length) {
@@ -1321,17 +1345,32 @@ async function collectTreeData() {
       }
     }),
   );
-  /* b-1535：树里实验记录节点下平铺全部记录 + 归类文件夹。 */
+  /* b-1569：未挂接板 = 项目全部板 − 各实验 /api/plates?exp= 的 linked 并集。
+   * 无实验项目直接取 /api/plates 全量（全部未挂接）；有实验读取失败时宁可不出分组，
+   * 不把读不到挂接关系的板误报为未挂接。 */
+  if (!exps.length) {
+    const body = await app
+      .api(app.withQuery('/api/plates', { path: app.state.project }))
+      .catch(() => null);
+    allPlates = body ? body.data.plates || [] : [];
+    plateReadsOk = Boolean(body);
+  }
+  const unlinkedPlates = plateReadsOk && allPlates
+    ? allPlates.filter((plate) => !linkedPlateIds.has(plate.id))
+    : [];
+  /* b-1535：树里实验记录节点下平铺全部记录 + 归类文件夹；
+     b-1543：素材库结构化列表（三类 / 归类 / 别名）并行拉取，失败不阻断树。 */
   let recordsByExp = {};
   let recordGroups = { groups: [], assignments: {} };
+  let assetLibrary = { assets: [], folders: [], categories: [] };
   try {
-    const [recordsBody, groupsBody] = await Promise.all([
+    const [recordsBody, groupsBody, libraryBody] = await Promise.all([
       app.api(app.withQuery('/api/records', { path: app.state.project, exp: 'all' })),
       app.api(app.withQuery('/api/record-groups', { path: app.state.project })),
+      app.api(app.withQuery('/api/assets/library', { path: app.state.project })).catch(() => null),
     ]);
     const items = (recordsBody && recordsBody.data) || [];
     shell.recordsItems = Array.isArray(items) ? items : [];
-    recordsByExp = {};
     shell.recordsItems.forEach((item) => {
       if (!item || !item.experiment) return;
       if (!recordsByExp[item.experiment]) recordsByExp[item.experiment] = [];
@@ -1343,11 +1382,13 @@ async function collectTreeData() {
         assignments: groupsBody.data.assignments || {},
       };
     }
+    if (libraryBody && libraryBody.data) assetLibrary = libraryBody.data;
   } catch (error) {
     // 记录 / 归类读取失败不阻断树渲染（树退回无记录状态）。
   }
   shell.recordGroups = recordGroups;
-  return { platesByExp, latestCalc, recordsByExp, recordGroups };
+  shell.assetLibrary = assetLibrary;
+  return { platesByExp, unlinkedPlates, latestCalc, recordsByExp, recordGroups, assetLibrary };
 }
 
 /** 当前活动视图对应的树节点 id（b-1048）：按当前实验 / 板上下文推导，不改选中态。 */
@@ -1387,7 +1428,7 @@ async function refreshTree() {
      b-978 的「新建实验 → 从示例开始」要在 0 实验项目的「实验」分组上右键，
      清空森林会掐掉这条入口（browser_check check_sample_copy_dialog 实测）。 */
   treeEmpty.hidden = Boolean((app.state.exps || []).length);
-  const { platesByExp, latestCalc, recordsByExp, recordGroups } = await collectTreeData();
+  const { platesByExp, unlinkedPlates, latestCalc, recordsByExp, recordGroups, assetLibrary } = await collectTreeData();
   if (latestCalc) $('status-calc').textContent = `calc_version ${latestCalc}`;
   if (!shell.projects.length && !(await loadProjects()).length) {
     /* 注册表不可用时退化为当前项目单节点，树仍可用。 */
@@ -1414,10 +1455,12 @@ async function refreshTree() {
       activePath: app.state.project,
       experiments: app.state.exps,
       platesByExp,
+      unlinkedPlates,
       experimentTypes: app.state.experimentTypes,
       labels: app.state.labels,
       recordsByExp,
       recordGroups,
+      assetLibrary,
     },
     { contributions: treeContributions, context: treeContext },
   );
@@ -1434,8 +1477,16 @@ async function refreshTree() {
 }
 
 function handleNodeToggle(node) {
-  if (shell.expanded.has(node.id)) shell.expanded.delete(node.id);
-  else shell.expanded.add(node.id);
+  if (shell.expanded.has(node.id)) {
+    shell.expanded.delete(node.id);
+  } else {
+    shell.expanded.add(node.id);
+    /* b-1543：展开素材分组时把三类一并展开（素材节点直接可见；类别仍可单独收起）。 */
+    if (node.kind === 'assets') {
+      const prefix = treePrefix(app.state.project || '');
+      ASSET_CATEGORIES.forEach((category) => shell.expanded.add(`${prefix}assets:category:${category}`));
+    }
+  }
   refreshTree();
   persistTree();
 }
@@ -1496,6 +1547,13 @@ const TREE_GROUP_KINDS = new Set([
   'experiment',
   /* b-1535：记录归类文件夹节点只负责展开 / 折叠。 */
   'record_group',
+  /* b-1545：实验记录节点本身只负责展开 / 折叠，概览改由首位子节点打开。 */
+  'records_entry',
+  /* b-1543：素材库类别 / 归类文件夹节点只负责展开 / 折叠。 */
+  'asset_category',
+  'asset_folder',
+  /* b-1569：项目级「未挂接板」分组只负责展开 / 折叠。 */
+  'unlinked_plates',
 ]);
 
 /** 树节点激活的宿主上下文（b-522）：节点 → 视图的分派来自描述符。 */
@@ -1508,6 +1566,7 @@ function treeHost(desc, forceNew) {
     navToken: () => shell.navToken,
     selectExperiment,
     openBoard,
+    openUnlinkedPlate,
     activateSelf: (options) => activateView(desc.id, options),
   };
 }
@@ -1591,6 +1650,35 @@ async function openBoard(expId, plateId, options) {
     exp: expId,
     plate: plateId,
     history: options && options.history,
+  });
+  persist({ last_editor: 'board', last_board: { exp: expId, plate: plateId } });
+  await refreshTree();
+}
+
+/* b-1569：打开未挂接板（无 expId 节点）——板编辑器以当前活动实验为上下文按板 id 读取；
+ * 项目没有实验时提示先新建实验（board_data 需要实验上下文）。 */
+async function openUnlinkedPlate(plateId, options) {
+  const exps = app.state.exps || [];
+  const expId = (app.state.exp && exps.some((item) => item.exp_id === app.state.exp))
+    ? app.state.exp
+    : (exps[0] ? exps[0].exp_id : null);
+  if (!expId) {
+    app.notify(app.msg('shell.app.plate_open_need_exp'));
+    return;
+  }
+  const token = shell.navToken;
+  const forceNew = Boolean(options && options.forceNew);
+  if (app.state.exp !== expId) {
+    app.state.reagentPlanExp = null;
+    shell.overviewDetail = null;
+    shell.designDetail = null;
+  }
+  await app.activateExperiment(expId, plateId);
+  if (shell.navToken !== token) return;
+  activateView('board', {
+    forceNew,
+    exp: expId,
+    plate: plateId,
   });
   persist({ last_editor: 'board', last_board: { exp: expId, plate: plateId } });
   await refreshTree();
@@ -1680,6 +1768,208 @@ registerContextMenuItem({
         await deleteRecordGroup(node.groupId);
       },
       { okText: term('records.group.delete', '删除归类'), focusCancel: true },
+    );
+  },
+});
+
+/* b-1543：记录归类文件夹快捷上移 / 下移（与拖拽排序等价）。 */
+function recordGroupsForExperiment(expId) {
+  return ((shell.recordGroups && shell.recordGroups.groups) || [])
+    .filter((group) => group.experiment === expId)
+    .slice()
+    .sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+function recordGroupCanMove(node, delta) {
+  if (!node || !node.groupId) return false;
+  const groups = recordGroupsForExperiment(node.expId);
+  const index = groups.findIndex((group) => group.id === node.groupId);
+  if (index < 0) return false;
+  const next = index + delta;
+  return next >= 0 && next < groups.length;
+}
+async function moveRecordGroupBy(node, delta) {
+  if (!recordGroupCanMove(node, delta)) return;
+  const groups = recordGroupsForExperiment(node.expId);
+  const index = groups.findIndex((group) => group.id === node.groupId);
+  const ids = groups.map((group) => group.id);
+  const [moved] = ids.splice(index, 1);
+  ids.splice(index + delta, 0, moved);
+  await postRecordGroup({ action: 'reorder', experiment: node.expId, ids });
+}
+registerContextMenuItem({
+  id: 'tree.record_group.move_up',
+  kind: 'record_group',
+  label: '上移',
+  fallback: '上移',
+  token: 'project',
+  disabled: (node) => !recordGroupCanMove(node, -1),
+  run: (node) => moveRecordGroupBy(node, -1),
+});
+registerContextMenuItem({
+  id: 'tree.record_group.move_down',
+  kind: 'record_group',
+  label: '下移',
+  fallback: '下移',
+  token: 'project',
+  disabled: (node) => !recordGroupCanMove(node, 1),
+  run: (node) => moveRecordGroupBy(node, 1),
+});
+
+/* b-1543：项目素材库 — 归类 / 别名 / 移出（sidecar asset_folders.json）。 */
+function assetFoldersForCategory(category) {
+  return ((shell.assetLibrary && shell.assetLibrary.folders) || [])
+    .filter((folder) => folder.category === category)
+    .slice()
+    .sort((a, b) => ((a.order || 0) - (b.order || 0)) || String(a.id).localeCompare(String(b.id)));
+}
+async function postAssetFolder(payload) {
+  const body = await app.api('/api/assets/folders', app.postOptions({
+    path: app.state.project,
+    ...payload,
+  }));
+  await refreshTree();
+  if (shell.activeView === 'assets') await renderAssetList();
+  return body && body.data;
+}
+async function createAssetFolder(category, name) {
+  return postAssetFolder({ action: 'create', category, name });
+}
+async function renameAssetFolder(folderId, name) {
+  return postAssetFolder({ action: 'rename', folder_id: folderId, name });
+}
+async function deleteAssetFolder(folderId) {
+  return postAssetFolder({ action: 'delete', folder_id: folderId });
+}
+async function assignAssetToFolder(assetPath, folderId) {
+  return postAssetFolder({ action: 'assign', asset_path: assetPath, folder_id: folderId || '' });
+}
+async function renameAssetAlias(assetPath, alias) {
+  return postAssetFolder({ action: 'alias', asset_path: assetPath, alias });
+}
+async function removeAssetFromLibrary(assetPath) {
+  return postAssetFolder({ action: 'remove', asset_path: assetPath });
+}
+async function reorderAssetFolders(category, ids) {
+  return postAssetFolder({ action: 'reorder', category, ids });
+}
+function promptNewAssetFolder(node) {
+  if (!node || !node.category) return;
+  app.openRenameDialog('asset_folder_new', node.category, '');
+}
+function promptRenameAssetFolder(node) {
+  if (!node || !node.folderId) return;
+  app.openRenameDialog('asset_folder', node.folderId, node.label || '');
+}
+function promptRenameAsset(node) {
+  if (!node || !node.assetPath) return;
+  const library = shell.assetLibrary || { assets: [] };
+  const item = (library.assets || []).find((asset) => asset.path === node.assetPath);
+  const current = item ? (item.alias || item.name || '') : (node.label || '');
+  app.openRenameDialog('asset_alias', node.assetPath, current);
+}
+function assetFolderCanMove(node, delta) {
+  if (!node || !node.folderId) return false;
+  const folders = assetFoldersForCategory(node.category);
+  const index = folders.findIndex((folder) => folder.id === node.folderId);
+  if (index < 0) return false;
+  const next = index + delta;
+  return next >= 0 && next < folders.length;
+}
+async function moveAssetFolderBy(node, delta) {
+  if (!assetFolderCanMove(node, delta)) return;
+  const folders = assetFoldersForCategory(node.category);
+  const index = folders.findIndex((folder) => folder.id === node.folderId);
+  const ids = folders.map((folder) => folder.id);
+  const [moved] = ids.splice(index, 1);
+  ids.splice(index + delta, 0, moved);
+  await reorderAssetFolders(node.category, ids);
+}
+app.registerRenameHandler('asset_folder_new', (target, value) => createAssetFolder(target.id, value));
+app.registerRenameHandler('asset_folder', (target, value) => renameAssetFolder(target.id, value));
+app.registerRenameHandler('asset_alias', (target, value) => renameAssetAlias(target.id, value));
+registerContextMenuItem({
+  id: 'tree.asset_category.new_folder',
+  kind: 'asset_category',
+  label: 'records.group.new',
+  fallback: '新建归类',
+  token: 'project',
+  run: (node) => promptNewAssetFolder(node),
+});
+registerContextMenuItem({
+  id: 'tree.asset_folder.rename',
+  kind: 'asset_folder',
+  label: 'shell.action.rename',
+  fallback: '重命名',
+  token: 'project',
+  run: (node) => promptRenameAssetFolder(node),
+});
+registerContextMenuItem({
+  id: 'tree.asset_folder.delete',
+  kind: 'asset_folder',
+  label: 'records.group.delete',
+  fallback: '删除归类',
+  token: 'project',
+  run: (node) => {
+    if (!node || !node.folderId) return;
+    app.askConfirm(
+      '删除这个素材归类文件夹？其中的素材回到未归类，素材本身不会被移出或删除。',
+      async () => {
+        app.closeConfirm();
+        await deleteAssetFolder(node.folderId);
+      },
+      { okText: term('records.group.delete', '删除归类'), focusCancel: true },
+    );
+  },
+});
+registerContextMenuItem({
+  id: 'tree.asset_folder.move_up',
+  kind: 'asset_folder',
+  label: '上移',
+  fallback: '上移',
+  token: 'project',
+  disabled: (node) => !assetFolderCanMove(node, -1),
+  run: (node) => moveAssetFolderBy(node, -1),
+});
+registerContextMenuItem({
+  id: 'tree.asset_folder.move_down',
+  kind: 'asset_folder',
+  label: '下移',
+  fallback: '下移',
+  token: 'project',
+  disabled: (node) => !assetFolderCanMove(node, 1),
+  run: (node) => moveAssetFolderBy(node, 1),
+});
+registerContextMenuItem({
+  id: 'tree.asset.rename',
+  kind: 'asset',
+  label: 'shell.action.rename',
+  fallback: '重命名',
+  token: 'project',
+  run: (node) => promptRenameAsset(node),
+});
+registerContextMenuItem({
+  id: 'tree.asset.reveal',
+  kind: 'asset',
+  label: 'shell.action.reveal',
+  fallback: '在文件夹中显示',
+  token: 'project',
+  run: (node) => app.revealInFileManager(node.assetPath || ''),
+});
+registerContextMenuItem({
+  id: 'tree.asset.remove',
+  kind: 'asset',
+  label: '移出素材库',
+  fallback: '移出素材库',
+  token: 'project',
+  run: (node) => {
+    if (!node || !node.assetPath) return;
+    app.askConfirm(
+      '把这个素材移出素材库？只从素材库列表与树隐藏，磁盘文件不会删除，已引用它的记录不受影响。',
+      async () => {
+        app.closeConfirm();
+        await removeAssetFromLibrary(node.assetPath);
+      },
+      { okText: '移出素材库', focusCancel: true },
     );
   },
 });
@@ -1854,6 +2144,15 @@ registerContextMenuItem({
   token: 'plate',
   run: (node) => app.detachPlateFromExperiment(node.expId, node.plateId),
 });
+/* b-1569：项目级未挂接板节点右键「挂接到实验…」（只列声明 plates 步骤的实验）。 */
+registerContextMenuItem({
+  id: 'tree.unlinked_plate.attach',
+  kind: 'unlinked_plate',
+  label: 'shell.action.attach_to_experiment',
+  fallback: '挂接到实验…',
+  token: 'project',
+  run: (node) => app.openAttachToExperimentDialog(node.plateId),
+});
 
 function showContextMenu(node, event) {
   /* b-976：非活动项目节点只有「点击切换」一个动作，不套用活动项目的右键菜单。 */
@@ -1887,6 +2186,28 @@ function showContextMenu(node, event) {
         : [],
     );
   }
+  /* b-1543：素材节点右键——按类别动态列出「归入归类」/「移出归类」。 */
+  if (node.kind === 'asset' && node.assetPath) {
+    const category = node.category || assetCategoryOf(node.assetPath);
+    const folders = assetFoldersForCategory(category);
+    const current = node.folderId || '';
+    actions = actions.concat(
+      folders.map((folder) => ({
+        label: `归入「${folder.name}」`,
+        fallback: `归入「${folder.name}」`,
+        token: 'project',
+        run: () => assignAssetToFolder(node.assetPath, folder.id),
+      })),
+      current
+        ? [{
+            label: 'records.group.unassign',
+            fallback: '移出归类',
+            token: 'project',
+            run: () => assignAssetToFolder(node.assetPath, ''),
+          }]
+        : [],
+    );
+  }
   const menu = $('tree-menu');
   menu.innerHTML = '';
   if (!actions.length) {
@@ -1903,10 +2224,13 @@ function showContextMenu(node, event) {
     button.setAttribute('role', 'menuitem');
     button.textContent = term(action.label, action.fallback || action.label);
     const state = evaluateContext(action.token || 'always', ctx);
-    if (!state.enabled) {
+    const extraDisabled = typeof action.disabled === 'function' && action.disabled(node);
+    if (!state.enabled || extraDisabled) {
       button.disabled = true;
       button.setAttribute('aria-disabled', 'true');
-      button.title = disabledReason(state.reason);
+      button.title = !state.enabled
+        ? disabledReason(state.reason)
+        : button.textContent;
     }
     button.addEventListener('click', async () => {
       if (button.disabled) return;
@@ -3160,34 +3484,410 @@ function initReagentViews() {
   }
 }
 
+let assetTableBound = false;
+
+async function loadAssetLibrary(projectPath) {
+  const target = projectPath || app.state.project;
+  if (!target) return { assets: [], folders: [], categories: [] };
+  try {
+    const body = await app.api(app.withQuery('/api/assets/library', { path: target }));
+    return (body && body.data) || { assets: [], folders: [], categories: [] };
+  } catch (err) {
+    return { assets: [], folders: [], categories: [] };
+  }
+}
+
+function assetCategoryText(category) {
+  const labels = (app.state && app.state.labels) || {};
+  return assetCategoryLabel(labels, category);
+}
+
 async function renderAssetList() {
   setListViewTitle('assets', 'assets-title');
-  const data = await loadProjectListData();
-  const assets = data.assets || [];
+  ensureAssetTableBound();
+  let library = await loadAssetLibrary();
+  if (Array.isArray(library.categories) && library.categories.length) shell.assetLibrary = library;
+  let assets = Array.isArray(library.assets) ? library.assets.slice() : [];
+  const folders = Array.isArray(library.folders) ? library.folders.slice() : [];
+  if (!assets.length && !folders.length) {
+    /* 接口不可用时退回 /api/project 的路径数组，保证旧项目仍可见。 */
+    const data = await loadProjectListData();
+    const paths = Array.isArray(data.assets) ? data.assets : [];
+    assets = paths.map((value) => {
+      const path = typeof value === 'string' ? value : String((value && value.path) || '');
+      const parts = path.replace(/\\/g, '/').split('/').filter(Boolean);
+      return {
+        path,
+        name: parts.length ? parts[parts.length - 1] : path,
+        alias: '',
+        category: assetCategoryOf(path),
+        folder_id: '',
+      };
+    }).filter((item) => item.path);
+  }
+  const folderById = new Map(folders.map((folder) => [folder.id, folder]));
   const tbody = $('assets-body');
   if (tbody) {
     tbody.innerHTML = '';
-    assets.forEach((value) => {
-      const path = String(value);
-      const row = document.createElement('tr');
-      const nameCell = document.createElement('td');
-      nameCell.textContent = path;
-      row.appendChild(nameCell);
-      const actionCell = document.createElement('td');
+    const makeCell = (target, text) => {
+      const td = document.createElement('td');
+      if (text !== undefined && text !== null) td.textContent = String(text);
+      target.appendChild(td);
+      return td;
+    };
+    const makeButton = (target, labelText, dataKey, dataValue, extraClass) => {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'secondary mini-btn';
-      button.textContent = term('shell.action.reveal', '在文件夹中显示');
-      button.addEventListener('click', () => app.revealInFileManager(path));
-      actionCell.appendChild(button);
-      row.appendChild(actionCell);
+      button.className = `secondary mini-btn${extraClass ? ` ${extraClass}` : ''}`;
+      button.textContent = labelText;
+      button.dataset[dataKey] = dataValue;
+      target.appendChild(button);
+      return button;
+    };
+    const renderAssetRow = (item) => {
+      const row = document.createElement('tr');
+      row.className = 'asset-row';
+      row.dataset.assetPath = item.path;
+      const display = item.alias || item.name || item.path;
+      const nameCell = makeCell(row, display);
+      if (item.alias && item.name && item.alias !== item.name) {
+        const raw = document.createElement('span');
+        raw.className = 'hint asset-raw-name';
+        raw.textContent = `（${item.name}）`;
+        nameCell.appendChild(raw);
+      }
+      makeCell(row, assetCategoryText(item.category || assetCategoryOf(item.path)));
+      const folder = folderById.get(item.folder_id);
+      makeCell(row, folder ? folder.name : '—');
+      const pathCell = makeCell(row, item.path);
+      pathCell.className = 'asset-path-cell';
+      const actionCell = makeCell(row, '');
+      makeButton(actionCell, term('shell.action.reveal', '在文件夹中显示'), 'assetReveal', item.path);
+      makeButton(actionCell, '重命名', 'assetRename', item.path);
+      makeButton(actionCell, '移出素材库', 'assetRemove', item.path);
       tbody.appendChild(row);
+    };
+    ASSET_CATEGORIES.forEach((category) => {
+      const catFolders = folders
+        .filter((folder) => folder.category === category)
+        .slice()
+        .sort((a, b) => ((a.order || 0) - (b.order || 0)) || String(a.id).localeCompare(String(b.id)));
+      const catAssets = assets.filter((item) => (item.category || assetCategoryOf(item.path)) === category);
+      const knownFolderIds = new Set(catFolders.map((folder) => folder.id));
+      const unassigned = catAssets.filter((item) => !knownFolderIds.has(item.folder_id));
+      if (!catFolders.length && !catAssets.length) return;
+      const head = document.createElement('tr');
+      head.className = 'asset-category-row';
+      head.dataset.assetCategory = category;
+      const headCell = makeCell(head, `${assetCategoryText(category)}（${catAssets.length}）`);
+      headCell.colSpan = 4;
+      const headAction = makeCell(head, '');
+      makeButton(headAction, '新建归类', 'assetNewFolder', category);
+      tbody.appendChild(head);
+      catFolders.forEach((folder) => {
+        const folderRow = document.createElement('tr');
+        folderRow.className = 'asset-folder-row';
+        folderRow.dataset.assetFolderId = folder.id;
+        const members = catAssets.filter((item) => item.folder_id === folder.id);
+        const cell = makeCell(folderRow, `${folder.name}（${members.length}）`);
+        cell.colSpan = 4;
+        const folderAction = makeCell(folderRow, '');
+        makeButton(folderAction, '重命名', 'assetRenameFolder', folder.id);
+        makeButton(folderAction, '删除', 'assetDeleteFolder', folder.id);
+        tbody.appendChild(folderRow);
+        members.forEach(renderAssetRow);
+      });
+      unassigned.forEach(renderAssetRow);
     });
   }
-  $('assets-table').hidden = assets.length === 0;
-  $('assets-empty').hidden = assets.length > 0;
+  const empty = assets.length === 0 && folders.length === 0;
+  $('assets-table').hidden = empty;
+  $('assets-empty').hidden = !empty;
   updateStatus();
   applyMenuContext();
+}
+
+function ensureAssetTableBound() {
+  if (assetTableBound) return;
+  const tbody = $('assets-body');
+  if (!tbody) return;
+  assetTableBound = true;
+  tbody.addEventListener('click', async (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.assetNewFolder) {
+      promptNewAssetFolder({ category: button.dataset.assetNewFolder });
+      return;
+    }
+    if (button.dataset.assetRenameFolder) {
+      const folder = ((shell.assetLibrary && shell.assetLibrary.folders) || [])
+        .find((item) => item.id === button.dataset.assetRenameFolder);
+      promptRenameAssetFolder({ folderId: button.dataset.assetRenameFolder, label: (folder && folder.name) || '' });
+      return;
+    }
+    if (button.dataset.assetDeleteFolder) {
+      const folderId = button.dataset.assetDeleteFolder;
+      app.askConfirm(
+        '删除这个素材归类文件夹？其中的素材回到未归类，素材本身不会被移出或删除。',
+        async () => {
+          app.closeConfirm();
+          await deleteAssetFolder(folderId);
+        },
+        { okText: term('records.group.delete', '删除归类'), focusCancel: true },
+      );
+      return;
+    }
+    if (button.dataset.assetReveal) {
+      app.revealInFileManager(button.dataset.assetReveal);
+      return;
+    }
+    if (button.dataset.assetRename) {
+      promptRenameAsset({ assetPath: button.dataset.assetRename });
+      return;
+    }
+    if (button.dataset.assetRemove) {
+      const assetPath = button.dataset.assetRemove;
+      app.askConfirm(
+        '把这个素材移出素材库？只从素材库列表与树隐藏，磁盘文件不会删除，已引用它的记录不受影响。',
+        async () => {
+          app.closeConfirm();
+          await removeAssetFromLibrary(assetPath);
+        },
+        { okText: '移出素材库', focusCancel: true },
+      );
+    }
+  });
+}
+
+/* ---------------- b-1543：全站拖入文件 → 弹窗选择目标项目素材库 ---------------- */
+function eventHasFiles(event) {
+  const dt = event && event.dataTransfer;
+  if (!dt) return false;
+  const types = Array.from(dt.types || []);
+  return types.includes('Files') || Boolean(dt.files && dt.files.length);
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result || '');
+      const comma = text.indexOf(',');
+      resolve(comma >= 0 ? text.slice(comma + 1) : text);
+    };
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function ensureAssetDropDialog() {
+  return $('asset-drop-dialog');
+}
+
+function renderAssetDropDialog() {
+  const entry = shell.assetDrop;
+  const dialog = ensureAssetDropDialog();
+  if (!entry || !dialog) return;
+  const body = $('asset-drop-body');
+  const projectSelect = $('asset-drop-project');
+  if (projectSelect) {
+    const current = entry.target || app.state.project || '';
+    projectSelect.innerHTML = '';
+    const seen = new Set();
+    (entry.projects || []).forEach((project) => {
+      if (!project || !project.path || seen.has(project.path)) return;
+      seen.add(project.path);
+      const option = document.createElement('option');
+      option.value = project.path;
+      option.textContent = project.name || project.study_id || project.path;
+      if (project.path === current) option.selected = true;
+      projectSelect.appendChild(option);
+    });
+    if (current && !seen.has(current)) {
+      const option = document.createElement('option');
+      option.value = current;
+      option.textContent = current;
+      option.selected = true;
+      projectSelect.appendChild(option);
+    }
+  }
+  if (!body) return;
+  body.innerHTML = '';
+  const list = document.createElement('div');
+  list.className = 'asset-drop-list';
+  const folders = (entry.library && entry.library.folders) || [];
+  entry.files.forEach((item, index) => {
+    const row = document.createElement('div');
+    row.className = 'asset-drop-row';
+    row.dataset.assetDropIndex = String(index);
+    const name = document.createElement('span');
+    name.className = 'asset-drop-name';
+    name.textContent = item.name;
+    row.appendChild(name);
+    const category = document.createElement('span');
+    category.className = 'asset-drop-category';
+    category.textContent = assetCategoryText(item.category);
+    row.appendChild(category);
+    const select = document.createElement('select');
+    select.className = 'asset-drop-folder';
+    select.dataset.assetDropIndex = String(index);
+    select.disabled = Boolean(entry.busy);
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '不归入归类';
+    select.appendChild(none);
+    folders
+      .filter((folder) => folder && folder.category === item.category)
+      .forEach((folder) => {
+        const option = document.createElement('option');
+        option.value = folder.id;
+        option.textContent = folder.name;
+        if (folder.id === item.folder_id) option.selected = true;
+        select.appendChild(option);
+      });
+    row.appendChild(select);
+    list.appendChild(row);
+  });
+  body.appendChild(list);
+  if (entry.error) {
+    const err = document.createElement('p');
+    err.className = 'notice error';
+    err.textContent = entry.error;
+    body.appendChild(err);
+  }
+  const confirm = $('asset-drop-confirm');
+  if (confirm) confirm.disabled = Boolean(entry.busy) || !entry.files.length;
+  const cancel = $('asset-drop-cancel');
+  if (cancel) cancel.disabled = Boolean(entry.busy);
+}
+
+async function reloadAssetDropFolders() {
+  const entry = shell.assetDrop;
+  if (!entry) return;
+  entry.library = await loadAssetLibrary(entry.target);
+  entry.files.forEach((item) => {
+    const folders = (entry.library.folders || []).filter((folder) => folder.category === item.category);
+    if (!folders.some((folder) => folder.id === item.folder_id)) item.folder_id = '';
+  });
+}
+
+async function openAssetDropDialog(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  await loadProjects();
+  const target = app.state.project || '';
+  shell.assetDrop = {
+    target,
+    projects: (shell.projects || []).slice(),
+    files: files.map((file) => ({
+      file,
+      name: file.name || '未命名文件',
+      size: Number(file.size) || 0,
+      category: assetCategoryOf(file.name || ''),
+      folder_id: '',
+    })),
+    library: { assets: [], folders: [], categories: [] },
+    busy: false,
+    error: '',
+  };
+  const entry = shell.assetDrop;
+  if (target) await reloadAssetDropFolders();
+  const dialog = ensureAssetDropDialog();
+  if (!dialog) return;
+  const projectSelect = $('asset-drop-project');
+  if (projectSelect && !projectSelect.dataset.assetDropBound) {
+    projectSelect.dataset.assetDropBound = '1';
+    projectSelect.addEventListener('change', async () => {
+      const state = shell.assetDrop;
+      if (!state || state.busy) return;
+      state.target = projectSelect.value;
+      await reloadAssetDropFolders();
+      renderAssetDropDialog();
+    });
+  }
+  const confirm = $('asset-drop-confirm');
+  if (confirm && !confirm.dataset.assetDropBound) {
+    confirm.dataset.assetDropBound = '1';
+    confirm.addEventListener('click', () => confirmAssetDropUpload());
+  }
+  const cancel = $('asset-drop-cancel');
+  if (cancel && !cancel.dataset.assetDropBound) {
+    cancel.dataset.assetDropBound = '1';
+    cancel.addEventListener('click', () => {
+      const dialogEl = ensureAssetDropDialog();
+      if (dialogEl) dialogEl.close();
+    });
+  }
+  const body = $('asset-drop-body');
+  if (body && !body.dataset.assetDropBound) {
+    body.dataset.assetDropBound = '1';
+    body.addEventListener('change', (event) => {
+      const state = shell.assetDrop;
+      const select = event.target.closest('.asset-drop-folder');
+      if (!state || !select) return;
+      const index = Number(select.dataset.assetDropIndex);
+      if (Number.isInteger(index) && state.files[index]) state.files[index].folder_id = select.value;
+    });
+  }
+  renderAssetDropDialog();
+  if (!dialog.open) dialog.showModal();
+}
+
+async function confirmAssetDropUpload() {
+  const entry = shell.assetDrop;
+  if (!entry || entry.busy || !entry.target || !entry.files.length) return;
+  entry.busy = true;
+  entry.error = '';
+  renderAssetDropDialog();
+  try {
+    for (const item of entry.files) {
+      const dataBase64 = await fileToBase64(item.file);
+      const body = await app.api('/api/assets/library', app.postOptions({
+        path: entry.target,
+        filename: item.name,
+        data_base64: dataBase64,
+        folder_id: item.folder_id || undefined,
+      }));
+      if (!body || !body.ok) throw new Error((body && body.error && body.error.message) || '上传失败');
+    }
+    const target = entry.target;
+    entry.busy = false;
+    const dialog = ensureAssetDropDialog();
+    if (dialog) dialog.close();
+    shell.assetDrop = null;
+    app.notify('素材已上传到素材库');
+    if (target === app.state.project) {
+      await loadProjectListData();
+      await refreshTree();
+      if (shell.activeView === 'assets') await renderAssetList();
+    }
+  } catch (err) {
+    entry.busy = false;
+    entry.error = (err && err.body && err.body.error && err.body.error.message) || (err && err.message) || '上传失败';
+    renderAssetDropDialog();
+  }
+}
+
+function initGlobalAssetDrop() {
+  const hasFiles = (event) => eventHasFiles(event);
+  window.addEventListener('dragenter', (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+  });
+  window.addEventListener('dragover', (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('drop', (event) => {
+    if (!hasFiles(event)) return;
+    const target = event.target;
+    /* 记录表单照片区优先走既有照片 drop 逻辑，不重复弹素材库上传。 */
+    if (target && target.closest && target.closest('#records-photo-drop')) return;
+    event.preventDefault();
+    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+    if (files.length) void openAssetDropDialog(files);
+  });
 }
 
 /* ---------------- 回收站（b-799） ---------------- */
@@ -5174,6 +5874,38 @@ function syncLayoutButtons(states) {
   });
 }
 
+/* ---------------- 宿主界面字号缩放（b-1573） ----------------
+ * ui-state.font_scale（0.85–1.25，步进 0.05）→ html 根变量 --tox-ui-font-scale；
+ * 宿主 --tox-font-size-* 用法全部是 calc(var(--tox-font-size-X) * var(--tox-ui-font-scale))，
+ * 主题覆盖的 --tox-font-size-* 作为基数仍生效；非法值回落 1。 */
+const FONT_SCALE_PERCENT_MIN = 85;
+const FONT_SCALE_PERCENT_MAX = 125;
+const FONT_SCALE_PERCENT_STEP = 5;
+
+function normalizeFontScale(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 1;
+  const percent = Math.round(num * 100);
+  if (Math.abs(num * 100 - percent) > 1e-6) return 1;
+  if (
+    percent < FONT_SCALE_PERCENT_MIN ||
+    percent > FONT_SCALE_PERCENT_MAX ||
+    (percent - FONT_SCALE_PERCENT_MIN) % FONT_SCALE_PERCENT_STEP !== 0
+  ) {
+    return 1;
+  }
+  return Math.round(percent) / 100;
+}
+
+function applyFontScaleToDocument(value) {
+  const scale = normalizeFontScale(value);
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (root && root.style && typeof root.style.setProperty === 'function') {
+    root.style.setProperty('--tox-ui-font-scale', String(scale));
+  }
+  return scale;
+}
+
 /* ---------------- 左侧资源管理器拖宽（b-1516） ----------------
  * 右边缘 .explorer-resizer（class-only，无静态 id）：宽度 200..400，持久化到
  * ui-state.sidebar_width（默认 260）；拖动中只改样式，pointerup / pointercancel 才落盘。 */
@@ -6377,10 +7109,6 @@ const NON_VIEW_ACTIONS = {
     const button = $('records-create');
     if (button) button.click();
   },
-  'records-open-import': () => {
-    const button = $('records-import-instrument');
-    if (button) button.click();
-  },
 };
 
 /* b-1088 attempt-2：登记内置动作全集（非视图动作表 + 内置视图 actions）供
@@ -7124,6 +7852,10 @@ function focusFirstField(dialog) {
  * 无第三方库、不改 tree.js 事件结构。只在 #tree 上做一次委托，不按行重复绑定。 */
 const TREE_DRAG_DELAY = 100;
 const TREE_DRAG_SLOP = 6;
+/* b-1543：树内拖拽的起点白名单：record_entry 与 record_group（文件夹）；
+ * asset 与 asset_folder（素材归类）；其余分组 kind 仍只展开 / 折叠。 */
+const TREE_DRAGGABLE_GROUP_KINDS = new Set(['record_group', 'asset_folder']);
+const TREE_DROP_MARK_CLASSES = ['tree-drop-target', 'tree-drop-before', 'tree-drop-after', 'tree-drop-invalid'];
 const treeDrag = {
   pointerId: null,
   node: null,
@@ -7135,6 +7867,8 @@ const treeDrag = {
   dragging: false,
   suppressClick: false,
   suppressTimer: null,
+  dropRow: null,
+  dropPlan: null,
 };
 
 function findTreeNode(id) {
@@ -7159,6 +7893,13 @@ function clearTreeDragMarks() {
   const area = document.querySelector('.editor-area');
   if (area) area.classList.remove('drop-target');
   if (treeDrag.row) treeDrag.row.classList.remove('drag-armed');
+  if (treeDrag.dropRow) {
+    TREE_DROP_MARK_CLASSES.forEach((name) => treeDrag.dropRow.classList.remove(name));
+  }
+  document.querySelectorAll('.tree-row.tree-drop-target, .tree-row.tree-drop-before, .tree-row.tree-drop-after, .tree-row.tree-drop-invalid')
+    .forEach((row) => TREE_DROP_MARK_CLASSES.forEach((name) => row.classList.remove(name)));
+  treeDrag.dropRow = null;
+  treeDrag.dropPlan = null;
 }
 
 function resetTreeDrag() {
@@ -7188,6 +7929,182 @@ function treeDropAreaAt(x, y) {
   return el && el.closest ? el.closest('.editor-area') : null;
 }
 
+function treeRowTargetAt(x, y) {
+  const el = document.elementFromPoint(x, y);
+  const row = el && el.closest ? el.closest('#tree .tree-row') : null;
+  if (!row) return null;
+  const node = findTreeNode(row.dataset.nodeId);
+  return node ? { row, node } : null;
+}
+
+function recordCurrentGroupId(recordId) {
+  return ((shell.recordGroups && shell.recordGroups.assignments) || {})[recordId] || '';
+}
+
+/** b-1543：拖拽落点判定（纯函数式，不改数据）。
+ *  规则：
+ *  - 记录 → 同实验归类文件夹（assign 到该组）/ 同实验「实验记录」节点（移出归类）；
+ *  - 归类文件夹 → 同实验另一个归类文件夹，按落点相对行中点决定前插 / 后插；
+ *  - 素材 → 所属类别的归类文件夹（归入）/ 所属类别节点（移出归类）；
+ *  - 素材归类文件夹 → 同类别另一个归类文件夹（前插 / 后插）；
+ *  - 跨实验 / 跨类别 / 其他目标一律 invalid（前端提示，不改数据）。 */
+function treeDropPlanFor(node, x, y, target) {
+  if (!node || !target || !target.node) return { type: 'none' };
+  const targetNode = target.node;
+  if (node.kind === 'record_entry') {
+    if (targetNode.kind === 'record_group') {
+      if (targetNode.expId !== node.expId) {
+        return { type: 'invalid', message: '只能把记录归入同一实验的归类文件夹' };
+      }
+      if (recordCurrentGroupId(node.recordId) === targetNode.groupId) return { type: 'noop' };
+      return {
+        type: 'record-assign',
+        recordId: node.recordId,
+        groupId: targetNode.groupId,
+        expandId: targetNode.id,
+      };
+    }
+    if (targetNode.kind === 'records_entry') {
+      if (targetNode.expId !== node.expId) {
+        return { type: 'invalid', message: '记录只能拖到同一实验的「实验记录」节点' };
+      }
+      if (!recordCurrentGroupId(node.recordId)) return { type: 'noop' };
+      return {
+        type: 'record-assign',
+        recordId: node.recordId,
+        groupId: '',
+        expandId: targetNode.id,
+      };
+    }
+    return { type: 'invalid', message: '记录只能拖到同一实验的归类文件夹或「实验记录」节点' };
+  }
+  if (node.kind === 'record_group') {
+    if (targetNode.kind !== 'record_group') {
+      return { type: 'invalid', message: '归类文件夹只能拖到同一实验的另一个归类文件夹' };
+    }
+    if (targetNode.expId !== node.expId) {
+      return { type: 'invalid', message: '只能在同一实验内排序归类文件夹' };
+    }
+    if (targetNode.groupId === node.groupId) return { type: 'noop' };
+    const rect = target.row.getBoundingClientRect();
+    const position = y < rect.top + rect.height / 2 ? 'before' : 'after';
+    return {
+      type: 'record-group-reorder',
+      experiment: node.expId,
+      groupId: node.groupId,
+      targetId: targetNode.groupId,
+      position,
+    };
+  }
+  if (node.kind === 'asset') {
+    if (targetNode.kind === 'asset_folder') {
+      if (targetNode.category !== node.category) {
+        return { type: 'invalid', message: '素材只能归入所属类别的归类文件夹' };
+      }
+      if ((node.folderId || '') === targetNode.folderId) return { type: 'noop' };
+      return {
+        type: 'asset-assign',
+        assetPath: node.assetPath,
+        folderId: targetNode.folderId,
+        expandId: targetNode.id,
+      };
+    }
+    if (targetNode.kind === 'asset_category') {
+      if (targetNode.category !== node.category) {
+        return { type: 'invalid', message: '素材只能拖到所属类别的类别节点' };
+      }
+      if (!node.folderId) return { type: 'noop' };
+      return {
+        type: 'asset-assign',
+        assetPath: node.assetPath,
+        folderId: '',
+        expandId: targetNode.id,
+      };
+    }
+    return { type: 'invalid', message: '素材只能拖到所属类别的归类文件夹或类别节点' };
+  }
+  if (node.kind === 'asset_folder') {
+    if (targetNode.kind !== 'asset_folder') {
+      return { type: 'invalid', message: '归类文件夹只能拖到同一类别的另一个归类文件夹' };
+    }
+    if (targetNode.category !== node.category) {
+      return { type: 'invalid', message: '归类文件夹只能在同一类别内排序' };
+    }
+    if (targetNode.folderId === node.folderId) return { type: 'noop' };
+    const rect = target.row.getBoundingClientRect();
+    const position = y < rect.top + rect.height / 2 ? 'before' : 'after';
+    return {
+      type: 'asset-folder-reorder',
+      category: node.category,
+      folderId: node.folderId,
+      targetId: targetNode.folderId,
+      position,
+    };
+  }
+  return { type: 'none' };
+}
+
+function applyTreeDropHighlight(target, plan) {
+  if (treeDrag.dropRow && (!target || treeDrag.dropRow !== target.row)) {
+    TREE_DROP_MARK_CLASSES.forEach((name) => treeDrag.dropRow.classList.remove(name));
+    treeDrag.dropRow = null;
+  }
+  treeDrag.dropPlan = plan || null;
+  if (!target || !plan) return;
+  treeDrag.dropRow = target.row;
+  if (plan.type === 'record-group-reorder' || plan.type === 'asset-folder-reorder') {
+    target.row.classList.add(plan.position === 'before' ? 'tree-drop-before' : 'tree-drop-after');
+  } else if (plan.type === 'invalid') {
+    target.row.classList.add('tree-drop-invalid');
+  } else if (plan.type !== 'none' && plan.type !== 'noop') {
+    target.row.classList.add('tree-drop-target');
+  }
+}
+
+async function applyTreeDropPlan(node, plan) {
+  if (!plan || plan.type === 'none' || plan.type === 'noop') return;
+  if (plan.type === 'invalid') {
+    app.notify(plan.message || '不能拖到这里');
+    return;
+  }
+  try {
+    if (plan.type === 'record-assign') {
+      if (plan.expandId) shell.expanded.add(plan.expandId);
+      await assignRecordToGroup(plan.recordId, plan.groupId);
+      persistTree();
+      return;
+    }
+    if (plan.type === 'record-group-reorder') {
+      const groups = recordGroupsForExperiment(plan.experiment);
+      const ids = groups.map((group) => group.id).filter((id) => id !== plan.groupId);
+      let index = ids.indexOf(plan.targetId);
+      if (index < 0) return;
+      if (plan.position === 'after') index += 1;
+      ids.splice(index, 0, plan.groupId);
+      await postRecordGroup({ action: 'reorder', experiment: plan.experiment, ids });
+      return;
+    }
+    if (plan.type === 'asset-assign') {
+      if (plan.expandId) shell.expanded.add(plan.expandId);
+      await postAssetFolder({ action: 'assign', asset_path: plan.assetPath, folder_id: plan.folderId });
+      persistTree();
+      return;
+    }
+    if (plan.type === 'asset-folder-reorder') {
+      const folders = assetFoldersForCategory(plan.category);
+      const ids = folders.map((folder) => folder.id).filter((id) => id !== plan.folderId);
+      let index = ids.indexOf(plan.targetId);
+      if (index < 0) return;
+      if (plan.position === 'after') index += 1;
+      ids.splice(index, 0, plan.folderId);
+      await reorderAssetFolders(plan.category, ids);
+    }
+  } catch (err) {
+    app.handleError(err);
+    await refreshTree();
+  }
+}
+
 function onTreePointerDown(event) {
   if (event.button !== 0) return;
   if (event.pointerType === 'touch') return;
@@ -7198,7 +8115,7 @@ function onTreePointerDown(event) {
   if (!row) return;
   const node = findTreeNode(row.dataset.nodeId);
   if (!node || node.disabled) return;
-  if (TREE_GROUP_KINDS.has(node.kind)) return;
+  if (TREE_GROUP_KINDS.has(node.kind) && !TREE_DRAGGABLE_GROUP_KINDS.has(node.kind)) return;
   if (node.kind === 'project' && node.projectPath && node.projectPath !== app.state.project) return;
   resetTreeDrag();
   treeDrag.pointerId = event.pointerId;
@@ -7227,7 +8144,19 @@ function onTreePointerMove(event) {
     treeDrag.dragging = true;
   }
   const area = document.querySelector('.editor-area');
-  if (area) area.classList.toggle('drop-target', Boolean(treeDropAreaAt(event.clientX, event.clientY)));
+  const overEditor = Boolean(treeDropAreaAt(event.clientX, event.clientY));
+  if (area) area.classList.toggle('drop-target', overEditor);
+  if (overEditor) {
+    applyTreeDropHighlight(null, null);
+    return;
+  }
+  const target = treeRowTargetAt(event.clientX, event.clientY);
+  if (!target || target.row === treeDrag.row) {
+    applyTreeDropHighlight(null, null);
+    return;
+  }
+  const plan = treeDropPlanFor(treeDrag.node, event.clientX, event.clientY, target);
+  applyTreeDropHighlight(target, plan);
 }
 
 function finishTreeDrag(event) {
@@ -7235,19 +8164,27 @@ function finishTreeDrag(event) {
   if (event && treeDrag.pointerId !== null && event.pointerId !== treeDrag.pointerId) return;
   const node = treeDrag.node;
   const dragging = treeDrag.dragging;
-  const dropped = Boolean(
-    dragging
-    && event
-    && event.type === 'pointerup'
-    && treeDropAreaAt(event.clientX, event.clientY),
-  );
+  const isUp = Boolean(event && event.type === 'pointerup');
+  const dropped = Boolean(dragging && isUp && treeDropAreaAt(event.clientX, event.clientY));
+  let plan = null;
+  if (dragging && isUp && !dropped) {
+    const target = treeRowTargetAt(event.clientX, event.clientY);
+    if (target && target.row !== treeDrag.row) {
+      plan = treeDropPlanFor(node, event.clientX, event.clientY, target);
+    }
+  }
   resetTreeDrag();
   if (dragging) suppressTreeDragClick();
-  if (dropped) void handleNodeActivate(node, { ctrlKey: true });
+  if (dropped) {
+    if (!TREE_GROUP_KINDS.has(node.kind)) void handleNodeActivate(node, { ctrlKey: true });
+    return;
+  }
+  if (plan) void applyTreeDropPlan(node, plan);
 }
 
 function bindShellEvents() {
   /* b-1057：左树行长按拖动到主编辑区 → 新标签打开（委托 + 一次性 click 抑制）。 */
+  initGlobalAssetDrop();
   const treeBox = $('tree');
   if (treeBox) treeBox.addEventListener('pointerdown', onTreePointerDown);
   document.addEventListener('pointermove', onTreePointerMove);
@@ -8439,6 +9376,8 @@ async function boot() {
   if (['system', 'light', 'dark'].includes(shell.uiState.appearance)) {
     document.documentElement.dataset.appearance = shell.uiState.appearance;
   }
+  /* b-1573：字号倍率以 ui-state 为准（服务端已首屏注入，这里兜底同步并归一非法值）。 */
+  shell.uiState.font_scale = applyFontScaleToDocument(shell.uiState.font_scale);
   /* b-1493：主题列表只在启动时拉一次，设置 → 通用渲染时同步读取（渲染不触发请求）。 */
   try {
     const themeBody = await app.api('/api/themes');

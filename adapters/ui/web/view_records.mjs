@@ -54,8 +54,9 @@ registerView({
   tree: {
     kind: 'records_entry',
     /* b-1535：树里「实验记录」节点打开概览；其记录子节点（kind=record_entry）
-       打开该记录的独立标签页。RNA 测量录入 / qPCR结果录入 子入口已删除。 */
-    kinds: ['record_entry'],
+       打开该记录的独立标签页。RNA 测量录入 / qPCR结果录入 子入口已删除。
+       b-1545：实验记录节点本身只展开 / 折叠，概览由首位子节点 records_overview 打开。 */
+    kinds: ['records_overview', 'record_entry'],
     activate(node, host) {
       /* 入口挂在实验节点下（b-583）：先切到该实验再打开本视图，
          列表据此按实验过滤（照 RNA 视图的 activate 形态）。 */
@@ -70,11 +71,10 @@ registerView({
         });
         return;
       }
-      /* 点「实验记录」节点与其他树节点走同一个默认 chooseTab 行为
-         ——已有概览标签（无 key）就切过去，没有就替换当前活动标签，不强制新开。 */
+      /* b-1545：点「实验记录概览」子节点走默认 chooseTab 行为——已有概览标签（无 key）
+         就切过去，没有就替换当前活动标签，不强制新开；只有 Ctrl / 中键才新开。 */
       host.activateSelf({
-        forceNew: Boolean(host.forceNew),
-        recordKind: node.recordKind,
+        forceNew: host.forceNew,
       });
     },
   },

@@ -52,7 +52,8 @@ SCHEMA_VERSION = "1.0"
 #: ``kind`` 闭集：元信息标签，不代表通道。
 #: b-1109：LC50 录入迁入实验记录表单，新增 ``lc50``（记录内容 = 受试数 / 死亡数两块宽表
 #: 展开后的 7 列长表）；旧的 ``kind=general`` + ``refs.records`` 关联记录仍可读、可分析。
-RECORD_KINDS = ("general", "rna", "qpcr", "lc50")
+#: b-1550：抗氧化酶活性（酶标仪导出文件导入 + 自动计算 BCA/MDA/SOD/GPx/CAT）。
+RECORD_KINDS = ("general", "rna", "qpcr", "lc50", "antioxidant_enzyme")
 DEFAULT_KIND = "general"
 
 #: 数据长表的列（内部真源，按此顺序落盘）。
@@ -128,6 +129,58 @@ PHOTO_FIELDS = ("path", "sha256")
 LC50_FIELDS = ("log_base", "level")
 DEFAULT_LC50_LOG_BASE = 10
 DEFAULT_LC50_LEVEL = 0.5
+
+#: 抗氧化酶活性检测参数（b-1550）：顶层可选 ``antioxidant`` 对象的 assay 闭集与字段。
+#: 仅 kind=antioxidant_enzyme 记录写入；旧记录 / 其他 kind 缺该键仍合法。
+ANTIOXIDANT_ASSAYS = ("BCA", "MDA", "SOD", "GPx", "CAT")
+ANTIOXIDANT_FIELDS = (
+    "assay",
+    "reading_key",
+    "params",
+    "controls",
+    "standard",
+    "protein_record_id",
+    "warnings",
+    "source_block",
+    # b-1554：多导入项（有序）；顶层旧字段保留为第一项镜像。
+    "imports",
+)
+ANTIOXIDANT_STANDARD_FIELDS = (
+    "concentrations",
+    "responses",
+    "slope",
+    "intercept",
+    "r_squared",
+)
+#: b-1554：antioxidant.imports 单项字段闭集与孔状态闭集。
+ANTIOXIDANT_IMPORT_FIELDS = (
+    "name",
+    "file",
+    "plate",
+    "assay",
+    "reading_key",
+    "block",
+    "source_block",
+    "params",
+    "control_groups",
+    "standard_concentrations",
+    "standard",
+    "controls",
+    "results",
+    "warnings",
+    "qc",
+    "wells",
+    "well_activities",
+    "protein_record_id",
+)
+ANTIOXIDANT_WELL_STATUSES = (
+    "sample",
+    "sc",
+    "blank",
+    "unmatched",
+    "unmapped",
+    "missing",
+)
 
 #: 数据禁用标记（b-880）：记录级 ``exclusions`` 数组的元素字段。
 #:
@@ -453,6 +506,386 @@ def normalize_lc50(value: Any) -> Optional[dict[str, Any]]:
     return {"log_base": log_base, "level": level}
 
 
+_ANTIOXIDANT_NUMBER_MAP = ("params", "controls")
+
+
+def _normalize_antioxidant_numbers(
+    value: Any, field: str, *, prefix: str = "antioxidant"
+) -> dict[str, float]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix}.{field} 必须是对象（键 → 数字）")
+    normalized: dict[str, float] = {}
+    for key, raw in value.items():
+        name = _optional_text(key)
+        if name is None:
+            raise ValueError(f"{prefix}.{field} 的键不能为空")
+        if isinstance(raw, bool):
+            raise ValueError(f"{prefix}.{field}.{name} 必须是数字：{raw!r}")
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{prefix}.{field}.{name} 必须是数字：{raw!r}"
+            ) from None
+        if not math.isfinite(number):
+            raise ValueError(f"{prefix}.{field}.{name} 必须是有限数字：{raw!r}")
+        normalized[name] = number
+    return normalized
+
+
+def _normalize_antioxidant_string_map(
+    value: Any, field: str, *, prefix: str = "antioxidant"
+) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix}.{field} 必须是对象（键 → 文本）")
+    normalized: dict[str, str] = {}
+    for key, raw in value.items():
+        name = _optional_text(key)
+        if name is None:
+            raise ValueError(f"{prefix}.{field} 的键不能为空")
+        text = _optional_text(raw)
+        if text is None:
+            raise ValueError(f"{prefix}.{field}.{name} 必须是非空文本：{raw!r}")
+        normalized[name] = text
+    return normalized
+
+
+def _normalize_antioxidant_warnings(
+    value: Any, *, prefix: str = "antioxidant"
+) -> list[str]:
+    raw = value
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{prefix}.warnings 必须是字符串数组")
+    return [text for item in raw if (text := _optional_text(item)) is not None]
+
+
+def _normalize_antioxidant_standard(
+    value: Any, *, prefix: str = "antioxidant"
+) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix}.standard 必须是对象")
+    unknown = sorted(set(value) - set(ANTIOXIDANT_STANDARD_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"{prefix}.standard 含未知字段：{', '.join(unknown)}；"
+            f"可用：{', '.join(ANTIOXIDANT_STANDARD_FIELDS)}"
+        )
+    normalized: dict[str, Any] = {}
+    for key in ("concentrations", "responses"):
+        if key not in value or value.get(key) is None:
+            continue
+        raw_list = value.get(key)
+        if not isinstance(raw_list, (list, tuple)):
+            raise ValueError(f"{prefix}.standard.{key} 必须是数字数组")
+        numbers: list[float] = []
+        for item in raw_list:
+            if isinstance(item, bool):
+                raise ValueError(f"{prefix}.standard.{key} 含非数字：{item!r}")
+            try:
+                number = float(item)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"{prefix}.standard.{key} 含非数字：{item!r}"
+                ) from None
+            if not math.isfinite(number):
+                raise ValueError(f"{prefix}.standard.{key} 含非有限数字：{item!r}")
+            numbers.append(number)
+        normalized[key] = numbers
+    for key in ("slope", "intercept", "r_squared"):
+        if key not in value or value.get(key) is None:
+            continue
+        raw = value.get(key)
+        if isinstance(raw, bool):
+            raise ValueError(f"{prefix}.standard.{key} 必须是数字：{raw!r}")
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{prefix}.standard.{key} 必须是数字：{raw!r}") from None
+        if not math.isfinite(number):
+            raise ValueError(f"{prefix}.standard.{key} 必须是有限数字：{raw!r}")
+        normalized[key] = number
+    return normalized
+
+
+def _normalize_antioxidant_results(
+    value: Any, *, prefix: str = "antioxidant"
+) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix}.results 必须是对象（组名 → 结果）")
+    normalized: dict[str, dict[str, Any]] = {}
+    for label, raw in value.items():
+        name = _optional_text(label)
+        if name is None:
+            raise ValueError(f"{prefix}.results 的组名不能为空")
+        if not isinstance(raw, dict):
+            raise ValueError(f"{prefix}.results.{name} 必须是对象")
+        unknown = sorted(set(raw) - {"value", "unit", "warnings"})
+        if unknown:
+            raise ValueError(
+                f"{prefix}.results.{name} 含未知字段：{', '.join(unknown)}"
+            )
+        if "value" not in raw or raw.get("value") is None:
+            raise ValueError(f"{prefix}.results.{name}.value 必填")
+        raw_value = raw.get("value")
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{prefix}.results.{name}.value 必须是数字：{raw_value!r}")
+        try:
+            number = float(raw_value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"{prefix}.results.{name}.value 必须是数字：{raw_value!r}"
+            ) from None
+        if not math.isfinite(number):
+            raise ValueError(
+                f"{prefix}.results.{name}.value 必须是有限数字：{raw_value!r}"
+            )
+        entry: dict[str, Any] = {"value": number}
+        unit = _optional_text(raw.get("unit"))
+        if unit is not None:
+            entry["unit"] = unit
+        if raw.get("warnings") is not None or "warnings" in raw:
+            entry["warnings"] = _normalize_antioxidant_warnings(
+                raw.get("warnings"), prefix=f"{prefix}.results.{name}"
+            )
+        normalized[name] = entry
+    return normalized
+
+
+def _normalize_antioxidant_qc(
+    value: Any, *, prefix: str = "antioxidant"
+) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix}.qc 必须是对象")
+    unknown = sorted(
+        set(value) - {"matched", "unmatched", "unmapped", "missing_in_result"}
+    )
+    if unknown:
+        raise ValueError(f"{prefix}.qc 含未知字段：{', '.join(unknown)}")
+    normalized: dict[str, Any] = {}
+    if value.get("matched") is not None:
+        raw = value.get("matched")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError(f"{prefix}.qc.matched 必须是非负整数：{raw!r}")
+        normalized["matched"] = raw
+    for key in ("unmatched", "unmapped", "missing_in_result"):
+        if value.get(key) is None:
+            continue
+        raw = value.get(key)
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError(f"{prefix}.qc.{key} 必须是字符串数组")
+        normalized[key] = [
+            text for item in raw if (text := _optional_text(item)) is not None
+        ]
+    return normalized
+
+
+def _normalize_antioxidant_wells(
+    value: Any, *, prefix: str = "antioxidant"
+) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix}.wells 必须是对象（孔名 → 状态）")
+    normalized: dict[str, str] = {}
+    for key, raw in value.items():
+        well = _optional_text(key)
+        if well is None:
+            raise ValueError(f"{prefix}.wells 的孔名不能为空")
+        status = _optional_text(raw)
+        if status not in ANTIOXIDANT_WELL_STATUSES:
+            raise ValueError(
+                f"{prefix}.wells.{well} 必须是 "
+                f"{'/'.join(ANTIOXIDANT_WELL_STATUSES)} 之一：{raw!r}"
+            )
+        normalized[well] = status
+    return normalized
+
+
+def normalize_antioxidant_import(
+    value: Any, index: int = 1, *, prefix: Optional[str] = None
+) -> dict[str, Any]:
+    """校验并归一一个导入项（b-1554）；保持字段原样、不重排数组。"""
+    where = prefix or f"antioxidant.imports[{index}]"
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} 必须是对象")
+    unknown = sorted(set(value) - set(ANTIOXIDANT_IMPORT_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"{where} 含未知字段：{', '.join(unknown)}；"
+            f"可用：{', '.join(ANTIOXIDANT_IMPORT_FIELDS)}"
+        )
+    assay_text = _optional_text(value.get("assay"))
+    if assay_text is None:
+        raise ValueError(f"{where}.assay 必填")
+    assay = next(
+        (name for name in ANTIOXIDANT_ASSAYS if name.lower() == assay_text.lower()),
+        None,
+    )
+    if assay is None:
+        raise ValueError(
+            f"{where}.assay 未知：{assay_text!r}；可用：{', '.join(ANTIOXIDANT_ASSAYS)}"
+        )
+    plate = _optional_text(value.get("plate"))
+    if plate is None:
+        raise ValueError(f"{where}.plate 必填")
+    normalized: dict[str, Any] = {"assay": assay, "plate": plate}
+    for key in ("name", "file", "reading_key", "block", "source_block"):
+        text = _optional_text(value.get(key))
+        if text is not None:
+            normalized[key] = text
+    for field in ("params", "controls", "standard_concentrations", "well_activities"):
+        numbers = _normalize_antioxidant_numbers(
+            value.get(field), field, prefix=where
+        )
+        if numbers:
+            normalized[field] = numbers
+    control_groups = _normalize_antioxidant_string_map(
+        value.get("control_groups"), "control_groups", prefix=where
+    )
+    if control_groups:
+        normalized["control_groups"] = control_groups
+    standard = _normalize_antioxidant_standard(value.get("standard"), prefix=where)
+    if standard:
+        normalized["standard"] = standard
+    results = _normalize_antioxidant_results(value.get("results"), prefix=where)
+    if results:
+        normalized["results"] = results
+    if "protein_record_id" in value:
+        normalized["protein_record_id"] = _optional_text(value.get("protein_record_id"))
+    if value.get("warnings") is not None:
+        normalized["warnings"] = _normalize_antioxidant_warnings(
+            value.get("warnings"), prefix=where
+        )
+    qc = _normalize_antioxidant_qc(value.get("qc"), prefix=where)
+    if qc:
+        normalized["qc"] = qc
+    wells = _normalize_antioxidant_wells(value.get("wells"), prefix=where)
+    if wells:
+        normalized["wells"] = wells
+    return normalized
+
+
+def normalize_antioxidant_imports(value: Any) -> list[dict[str, Any]]:
+    """归一 ``antioxidant.imports``：至少 1 项、顺序保留、导入名称唯一。"""
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("antioxidant.imports 必填且至少 1 项")
+    items = [
+        normalize_antioxidant_import(item, index=index)
+        for index, item in enumerate(value, start=1)
+    ]
+    seen: set[str] = set()
+    for item in items:
+        name = item.get("name")
+        if name is None:
+            continue
+        if name in seen:
+            raise ValueError(f"antioxidant.imports 名称重复：{name}")
+        seen.add(name)
+    return items
+
+
+def normalize_antioxidant(value: Any) -> Optional[dict[str, Any]]:
+    """把抗氧化酶活性对象归一成 ``{assay, reading_key?, params?, ...}``；``None`` 返回 ``None``。
+
+    b-1550：``assay`` 必填且在 ``ANTIOXIDANT_ASSAYS`` 内；``params`` / ``controls`` 是
+    数字映射；``standard`` 是标曲摘要；``warnings`` 是字符串数组。其余可选字段缺省
+    不落键（旧记录 / 其他 kind 不写该键）。
+    b-1554：可含有序 ``imports[]``（每项完整导入）；顶层旧字段保留为第一项镜像，
+    同时给顶层 assay 与 imports 时要求一致。旧单对象输入输出形状不变。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("antioxidant 必须是对象：{assay, ...}")
+    unknown = sorted(set(value) - set(ANTIOXIDANT_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"antioxidant 含未知字段：{', '.join(unknown)}；"
+            f"可用：{', '.join(ANTIOXIDANT_FIELDS)}"
+        )
+    imports: Optional[list[dict[str, Any]]] = None
+    if "imports" in value and value.get("imports") is not None:
+        imports = normalize_antioxidant_imports(value.get("imports"))
+    assay_text = _optional_text(value.get("assay"))
+    if assay_text is None:
+        if imports is None:
+            raise ValueError("antioxidant.assay 必填")
+        assay = imports[0]["assay"]
+    else:
+        assay = next(
+            (name for name in ANTIOXIDANT_ASSAYS if name.lower() == assay_text.lower()),
+            None,
+        )
+        if assay is None:
+            raise ValueError(
+                f"antioxidant.assay 未知：{assay_text!r}；可用：{', '.join(ANTIOXIDANT_ASSAYS)}"
+            )
+        if imports is not None and imports[0]["assay"] != assay:
+            raise ValueError(
+                f"antioxidant.assay（{assay}）与 imports[0].assay"
+                f"（{imports[0]['assay']}）不一致"
+            )
+    source = imports[0] if imports else {}
+    normalized: dict[str, Any] = {"assay": assay}
+    if "reading_key" in value:
+        reading_key = _optional_text(value.get("reading_key"))
+    elif imports:
+        reading_key = _optional_text(source.get("reading_key"))
+    else:
+        reading_key = None
+    if reading_key is not None:
+        normalized["reading_key"] = reading_key
+    for field in _ANTIOXIDANT_NUMBER_MAP:
+        if field in value:
+            numbers = _normalize_antioxidant_numbers(value.get(field), field)
+        elif imports:
+            numbers = dict(source.get(field) or {})
+        else:
+            numbers = {}
+        if numbers:
+            normalized[field] = numbers
+    if "standard" in value:
+        standard = _normalize_antioxidant_standard(value.get("standard"))
+    elif imports:
+        standard = _normalize_antioxidant_standard(source.get("standard"))
+    else:
+        standard = {}
+    if standard:
+        normalized["standard"] = standard
+    if "protein_record_id" in value:
+        protein_id = _optional_text(value.get("protein_record_id"))
+        normalized["protein_record_id"] = protein_id
+    elif imports and "protein_record_id" in source:
+        normalized["protein_record_id"] = source.get("protein_record_id")
+    if value.get("warnings") is not None:
+        normalized["warnings"] = _normalize_antioxidant_warnings(value.get("warnings"))
+    elif imports and "warnings" in source:
+        normalized["warnings"] = list(source.get("warnings") or [])
+    if "source_block" in value:
+        source_block = _optional_text(value.get("source_block"))
+    elif imports:
+        source_block = _optional_text(source.get("source_block"))
+    else:
+        source_block = None
+    if source_block is not None:
+        normalized["source_block"] = source_block
+    if imports is not None:
+        normalized["imports"] = imports
+    return normalized
+
+
 def normalize_meta(
     *,
     experiment: Any = None,
@@ -469,6 +902,7 @@ def normalize_meta(
     photos: Any = None,
     refs: Any = None,
     lc50: Any = None,
+    antioxidant: Any = None,
     title: Any = None,
     objective_text: Any = None,
     materials_text: Any = None,
@@ -513,6 +947,7 @@ def normalize_meta(
         "photos": normalize_photos(photos),
         "refs": normalize_refs(refs),
         "lc50": normalize_lc50(lc50),
+        "antioxidant": normalize_antioxidant(antioxidant),
         "title": _optional_text(title),
         "objective_text": rich_objective,
         "materials_text": rich_materials,
@@ -606,6 +1041,14 @@ __all__ = [
     "DEFAULT_LC50_LOG_BASE",
     "DEFAULT_LC50_LEVEL",
     "normalize_lc50",
+    "ANTIOXIDANT_ASSAYS",
+    "ANTIOXIDANT_FIELDS",
+    "ANTIOXIDANT_STANDARD_FIELDS",
+    "ANTIOXIDANT_IMPORT_FIELDS",
+    "ANTIOXIDANT_WELL_STATUSES",
+    "normalize_antioxidant",
+    "normalize_antioxidant_import",
+    "normalize_antioxidant_imports",
     "EXCLUSION_FIELDS",
     "META_FIELDS",
     "RECORD_TEXT_FIELDS",

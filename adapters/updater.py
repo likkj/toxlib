@@ -23,7 +23,7 @@
     → 生成文件集清单（新增/覆盖/删除）
     → 进程退出后由外部 helper（%TEMP%）调用新版本代码：
       备份受影响旧文件到 backup/<stamp>/ → 逐文件覆写/删除源码集
-      → 仅在 pyproject.toml 依赖声明变化时对既有 .venv 做增量 uv pip install
+      → 仅在 pyproject.toml 依赖声明变化（忽略 version 行/无关字段）时对既有 .venv 做增量 uv pip install
       → 写回版本记录 → 保留上一版 zip 到 rollback/ → 清理 staging/backup 与旧兄弟 -staging/-versions
 
 Windows 旧布局（b-930 的 ``<root>\\toxlib\\toxlib.exe``）在应用更新前自动迁移到
@@ -71,6 +71,7 @@ __all__ = [
     "mark_feedback_resolved",
     "maybe_check_and_prefetch",
     "parse_version",
+    "version_sort_key",
     "prefetch_after_check",
     "prefetch_enabled",
     "prepare_update",
@@ -335,10 +336,24 @@ def resolve_install_dir(explicit: Optional[str] = None) -> Optional[Path]:
     return _install_root_at(fallback)
 
 
+def _normalize_extra_sources(values: list[Any], primary: str) -> list[str]:
+    """归一、去重、剔除与主源相同的附源（保持原顺序）。"""
+    cleaned: list[str] = []
+    primary_norm = normalize_source(primary)
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        source = normalize_source(item)
+        if source and source != primary_norm and source not in cleaned:
+            cleaned.append(source)
+    return cleaned
+
+
 def load_config() -> dict[str, Any]:
     """读 ``installer.json``，缺字段用默认值；环境变量优先于文件。"""
     config: dict[str, Any] = {
         "source": DEFAULT_SOURCE,
+        "extra_sources": [],
         "install_dir": _default_install_dir(),
         "data_dir": DEFAULT_DATA_DIR,
         "app_dir": "~/Applications",
@@ -357,8 +372,12 @@ def load_config() -> dict[str, Any]:
             value = raw.get(key)
             if isinstance(value, str) and value:
                 config[key] = value
+        raw_extra = raw.get("extra_sources")
+        if isinstance(raw_extra, list):
+            config["extra_sources"] = raw_extra
     # b-1026：installer.json 里的历史默认 source 单向迁到 DEFAULT_SOURCE；
     # 不写盘（load_config 有只读调用方），显式 TOXLIB_SOURCE 仍在下面覆盖。
+    # 附源不做历史源迁移，只做主源去重。
     if _is_legacy_source(config.get("source")):
         config["source"] = DEFAULT_SOURCE
     for env_key, config_key in (
@@ -369,6 +388,13 @@ def load_config() -> dict[str, Any]:
         value = os.environ.get(env_key)
         if value:
             config[config_key] = value
+    extra_values = list(config.get("extra_sources") or [])
+    env_extra = os.environ.get("TOXLIB_EXTRA_SOURCES")
+    if env_extra:
+        extra_values.extend(env_extra.split(","))
+    config["extra_sources"] = _normalize_extra_sources(
+        extra_values, config.get("source") or DEFAULT_SOURCE
+    )
     return config
 
 
@@ -396,13 +422,43 @@ def join_url(base: str, name: str) -> str:
     return b + "/" + n
 
 
-def parse_version(text: Optional[str]) -> tuple[int, ...]:
-    """把 ``v1.2.3`` / ``1.2.3-beta`` 归一成可比较的数字元组。"""
+#: 测试版后缀：绑定在核心号末尾（``-test`` 或 ``-test.N``）。
+_TEST_SUFFIX_RE = re.compile(r"-test(?:\.(\d+))?$", re.IGNORECASE)
+
+
+def version_sort_key(
+    text: Optional[str],
+) -> tuple[tuple[int, ...], int, tuple[int, ...]]:
+    """版本排序键：``(核心数字元组, 阶段, 测试序号)``。
+
+    - 核心数字优先（``1.8.2*`` > ``1.8.1``）；
+    - 同核心下正式版（阶段 2）> 任意 ``-test``（阶段 1）；
+    - ``-test`` 之间按序号：无序号 ``()`` < ``-test.1`` < ``-test.2``；
+    - 兼容旧行为：``v``/``V`` 前缀、``1.1.10 > 1.1.2``、``1.1 == 1.1.0``（尾部 0 归一）。
+    """
     if not text:
-        return ()
-    core = text.strip().lstrip("vV")
-    parts = re.split(r"[^0-9]+", core)
-    return tuple(int(part) for part in parts if part.isdigit())
+        return ((), 0, ())
+    core = str(text).strip().lstrip("vV")
+    stage = 2
+    serial: tuple[int, ...] = ()
+    match = _TEST_SUFFIX_RE.search(core)
+    if match:
+        stage = 1
+        core = core[: match.start()]
+        if match.group(1):
+            serial = (int(match.group(1)),)
+    nums = [int(part) for part in re.findall(r"\d+", core)]
+    while nums and nums[-1] == 0:
+        nums.pop()
+    return (tuple(nums), stage, serial)
+
+
+def parse_version(text: Optional[str]) -> tuple[int, ...]:
+    """把 ``v1.2.3`` / 带 ``-test`` 后缀的版本号归一成可比较的核心数字元组。
+
+    只返回核心数字（不含测试版语义）；完整比较请用 :func:`version_sort_key`。
+    """
+    return version_sort_key(text)[0]
 
 
 def is_newer(latest: Optional[str], current: Optional[str]) -> bool:
@@ -410,7 +466,7 @@ def is_newer(latest: Optional[str], current: Optional[str]) -> bool:
         return False
     if not current:
         return True
-    return parse_version(latest) > parse_version(current)
+    return version_sort_key(latest) > version_sort_key(current)
 
 
 def select_asset(
@@ -1233,13 +1289,58 @@ def _rollback_files(
     return errors
 
 
-def _pyproject_digest(path: Path) -> Optional[str]:
-    """依赖声明指纹：归一 CRLF→LF 后取 sha256（只用于判断是否需要增量装依赖）。"""
+def _dependency_declaration(path: Path) -> Optional[str]:
+    """依赖声明指纹（b-1563）：只取会影响依赖安装的字段，忽略 ``version`` 等。
+
+    比较 ``[project]`` 的 dependencies / optional-dependencies / requires-python、
+    ``[project.optional-dependencies]``、``[build-system]`` 与 ``[dependency-groups]``。
+    旧实现按 pyproject.toml 整文件 sha 比较，发布包只改 ``version`` 行（如测试版
+    覆盖）也会触发增量 ``uv pip install``；这里只看依赖声明本身。读不到返回 None。
+    """
     try:
-        data = Path(path).read_bytes()
-    except OSError:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
-    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10 无 tomllib：文本归一回退
+        return _dependency_declaration_text(text)
+    try:
+        data = tomllib.loads(text)
+    except Exception:  # noqa: BLE001 - 损坏的 TOML 视为无声明
+        return None
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    picked = {
+        "dependencies": project.get("dependencies"),
+        "optional-dependencies": project.get("optional-dependencies"),
+        "requires-python": project.get("requires-python"),
+        "build-system": data.get("build-system"),
+        "dependency-groups": data.get("dependency-groups"),
+    }
+    return json.dumps(picked, sort_keys=True, ensure_ascii=False)
+
+
+_DEPENDENCY_FALLBACK_TABLES = frozenset(
+    {"project", "project.optional-dependencies", "build-system", "dependency-groups"}
+)
+
+
+def _dependency_declaration_text(text: str) -> str:
+    """``_dependency_declaration`` 的 Python 3.10 回退：去 ``[project]`` 的 version 行。"""
+    lines: list[str] = []
+    table = ""
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            table = stripped[1:-1].strip()
+            lines.append(stripped)
+            continue
+        if table not in _DEPENDENCY_FALLBACK_TABLES:
+            continue
+        if table == "project" and re.match(r"^version\s*=", stripped):
+            continue
+        lines.append(re.sub(r"\s+", " ", stripped))
+    return "\n".join(lines)
 
 
 def _venv_python(install: Path) -> Optional[Path]:
@@ -1303,7 +1404,9 @@ def _install_dependencies(install: Path) -> None:
 def _archive_matches_version(name: str, version: str) -> bool:
     if not version:
         return False
-    pattern = r"(?<![0-9A-Za-z.])" + re.escape(version) + r"(?![0-9A-Za-z.])"
+    # 版本号后不能紧跟字母数字/点，也不能紧跟测试版后缀段：
+    # 查正式版时不得命中同核心的测试版文件名。
+    pattern = r"(?<![0-9A-Za-z.])" + re.escape(version) + r"(?![0-9A-Za-z.]|-test)"
     return re.search(pattern, name) is not None
 
 
@@ -3839,6 +3942,10 @@ def _record_check(state: dict[str, Any], result: dict[str, Any]) -> None:
         "notes": release_notes,
         "release_notes": release_notes,
         "checked_at": state["last_check_at"],
+        # 多源探测：胜出源与逐源结果（单源与老状态缺字段时前端忽略即可）。
+        "source": result.get("source"),
+        "sources": list(result.get("sources") or []),
+        "warnings": list(result.get("warnings") or []),
     }
 
 
@@ -4638,7 +4745,7 @@ def _apply_update_in_place(
     失败时用备份 + 清单回滚文件并恢复 applied-manifest，抛 ``E_UPDATE_INSTALL``
     （消息含「已回滚」）；回滚本身不完整时抛 ``E_UPDATE_ROLLBACK`` 并保留备份目录。
     运行时（.venv/.python/r_portable/薄壳/uv.exe/uninstaller.exe）不在源码覆写与回滚
-    范围内；依赖声明（pyproject.toml）变化且既有 .venv 存在时才增量 ``uv pip install``。
+    范围内；依赖声明（pyproject.toml，忽略 version 行/无关字段）变化且既有 .venv 存在时才增量 ``uv pip install``。
     更新成功后（b-1140）``ensure_r_packages`` 只检测并补装缺失 R 目标包到既有
     ``r_portable/library``（只增不改；失败只记 warning，不拖垮更新）。
     """
@@ -4698,11 +4805,10 @@ def _apply_update_in_place(
     )
     backup_dir: Optional[Path] = None
     backup_manifest: Optional[dict[str, Any]] = None
-    old_pyproject = install / "pyproject.toml"
-    old_pyproject_sha = _pyproject_digest(old_pyproject)
+    old_deps_fp = _dependency_declaration(install / "pyproject.toml")
     staged_pyproject = staged / "pyproject.toml"
-    new_pyproject_sha = (
-        _pyproject_digest(staged_pyproject) if staged_pyproject.is_file() else None
+    new_deps_fp = (
+        _dependency_declaration(staged_pyproject) if staged_pyproject.is_file() else None
     )
     try:
         emit("备份受影响的旧文件")
@@ -4767,8 +4873,9 @@ def _apply_update_in_place(
             details={"cleared": pycache_cleared},
         )
         deps_updated = False
+        # b-1563：只看依赖声明本身，仅 version 行变化（测试版打包覆盖）不触发重装。
         pyproject_changed = (
-            old_pyproject_sha != new_pyproject_sha and new_pyproject_sha is not None
+            old_deps_fp != new_deps_fp and new_deps_fp is not None
         )
         if pyproject_changed and (install / ".venv").is_dir():
             emit("依赖声明已变化，增量更新虚拟环境")
@@ -4787,7 +4894,7 @@ def _apply_update_in_place(
                 "skipped",
                 version=version,
                 details={
-                    "pyproject_changed": bool(pyproject_changed),
+                    "deps_changed": bool(pyproject_changed),
                     "venv_exists": (install / ".venv").is_dir(),
                 },
             )
@@ -6745,7 +6852,16 @@ def run_update(
     """
     emit = stage or (lambda _message: None)
     config = load_config()
-    resolved_source = normalize_source(source or config["source"])
+    if source:
+        # 显式 source（CLI --source / payload.source）仍是单源，语义不变。
+        candidate_sources = [normalize_source(source)]
+    else:
+        primary = normalize_source(config["source"])
+        candidate_sources = [primary]
+        for extra in config.get("extra_sources") or []:
+            normalized = normalize_source(extra)
+            if normalized and normalized not in candidate_sources:
+                candidate_sources.append(normalized)
     resolved_install = resolve_install_dir(install_dir)
     resolved_data = Path(_expand(data_dir or config["data_dir"]))
     default_platform, default_arch = host_platform()
@@ -6757,24 +6873,73 @@ def run_update(
         or config.get("version")
     )
 
-    emit(f"获取版本清单：{join_url(resolved_source, MANIFEST_NAME)}")
-    manifest = fetch_manifest(resolved_source)
-    latest = manifest["version"]
-    asset = select_asset(
-        manifest["assets"], platform=asset_platform, arch=asset_arch
-    )
-    if asset is None:
-        names = ", ".join(str(item.get("name")) for item in manifest["assets"])
+    source_entries: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    first_error: Optional[UpdateError] = None
+    chosen: Optional[tuple[str, dict[str, Any], dict[str, Any]]] = None
+    for candidate_source in candidate_sources:
+        emit(f"获取版本清单：{join_url(candidate_source, MANIFEST_NAME)}")
+        try:
+            fetched_manifest = fetch_manifest(candidate_source)
+            fetched_asset = select_asset(
+                fetched_manifest["assets"], platform=asset_platform, arch=asset_arch
+            )
+            if fetched_asset is None:
+                names = ", ".join(
+                    str(item.get("name")) for item in fetched_manifest["assets"]
+                )
+                raise UpdateError(
+                    "E_UPDATE_ASSET",
+                    f"清单里没有 {asset_platform}/{asset_arch} 资产（有：{names}）",
+                    details={
+                        "assets": names,
+                        "platform": asset_platform,
+                        "arch": asset_arch,
+                    },
+                )
+        except UpdateError as exc:
+            if first_error is None:
+                first_error = exc
+            source_entries.append(
+                {
+                    "source": candidate_source,
+                    "ok": False,
+                    "error": exc.code,
+                    "message": exc.message,
+                }
+            )
+            warnings.append(f"{candidate_source}：{exc.message}")
+            continue
+        source_entries.append(
+            {
+                "source": candidate_source,
+                "ok": True,
+                "version": fetched_manifest["version"],
+            }
+        )
+        if chosen is None or version_sort_key(fetched_manifest["version"]) > version_sort_key(
+            chosen[1]["version"]
+        ):
+            chosen = (candidate_source, fetched_manifest, fetched_asset)
+
+    if chosen is None:
+        assert first_error is not None
+        if len(candidate_sources) == 1:
+            raise first_error
         raise UpdateError(
-            "E_UPDATE_ASSET",
-            f"清单里没有 {asset_platform}/{asset_arch} 资产（有：{names}）",
+            first_error.code,
+            f"所有发布源都失败：{first_error.message}",
+            hint=first_error.hint,
             details={
-                "assets": names,
-                "platform": asset_platform,
-                "arch": asset_arch,
+                "failures": [
+                    entry for entry in source_entries if not entry.get("ok")
+                ],
+                "first_error": first_error.details,
             },
         )
 
+    resolved_source, manifest, asset = chosen
+    latest = manifest["version"]
     available = is_newer(latest, current) or (force and current is not None)
     result: dict[str, Any] = {
         "current_version": current,
@@ -6786,6 +6951,7 @@ def run_update(
         "defer_apply": defer_apply,
         "install_dir": str(resolved_install) if resolved_install is not None else "",
         "source": resolved_source,
+        "sources": source_entries,
         "asset": {
             "name": asset.get("name"),
             "size": asset.get("size"),
@@ -6798,7 +6964,7 @@ def run_update(
         "release_notes": manifest.get("notes") or "",
         # b-712：清单里「本版本已解决的反馈 id」；老清单纯空列表。
         "resolved_feedback_ids": list(manifest.get("resolved_feedback_ids") or []),
-        "warnings": [],
+        "warnings": warnings,
     }
 
     if not available:

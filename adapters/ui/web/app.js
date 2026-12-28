@@ -580,6 +580,7 @@ async function loadExperimentTypes() {
   } catch (err) {
     state.experimentTypes = null;
   }
+  updatePlateAttachButton();
 }
 
 function applyLabels() {
@@ -790,7 +791,10 @@ export async function loadExperiments() {
 }
 
 export async function loadPlates() {
-  if (!state.project) return;
+  if (!state.project) {
+    updatePlateAttachButton();
+    return;
+  }
   try {
     const params = { path: state.project };
     if (state.exp) params.exp = state.exp;
@@ -815,9 +819,74 @@ export async function loadPlates() {
       state.plate = linked.find((id) => ids.includes(id)) || ids[0] || null;
     }
     if (select) select.value = state.plate || '';
+    updatePlateAttachButton();
   } catch (err) {
     handleError(err);
   }
+}
+
+/* b-1569：板编辑器工具栏「挂接到当前实验 / 从当前实验移出」按钮。
+ * 仅对声明了 plates 树步骤的实验目的可用（注册表 tree_steps 判定，不判目的字面串）。 */
+export function purposeDeclaresPlateStep(purpose) {
+  const spec = state.experimentTypes && state.experimentTypes[purpose];
+  const steps = spec && Array.isArray(spec.tree_steps) ? spec.tree_steps : [];
+  return steps.some((step) => step && step.kind === 'plates' && ((step.host || 'top') === 'top'));
+}
+
+export function experimentDeclaresPlateStep(expId) {
+  const exp = (state.exps || []).find((item) => item.exp_id === expId);
+  if (!exp) return false;
+  return purposeDeclaresPlateStep(exp.purpose || exp.type);
+}
+
+export function updatePlateAttachButton() {
+  const button = $('plate-attach-toggle');
+  if (!button) return;
+  const hintEl = $('plate-attach-hint');
+  const plate = (state.plates || []).find((item) => item.id === state.plate);
+  const hideHint = () => {
+    if (!hintEl) return;
+    hintEl.hidden = true;
+    hintEl.textContent = '';
+  };
+  if (!state.project || !state.exp || !plate) {
+    button.hidden = true;
+    button.disabled = false;
+    delete button.dataset.mode;
+    hideHint();
+    return;
+  }
+  button.hidden = false;
+  const linked = Boolean(plate.linked);
+  button.textContent = linked
+    ? term('shell.board.detach_current', '从当前实验移出')
+    : term('shell.board.attach_current', '挂接到当前实验');
+  button.dataset.mode = linked ? 'detach' : 'attach';
+  const allowed = experimentDeclaresPlateStep(state.exp);
+  button.disabled = !allowed;
+  if (allowed) {
+    button.title = msg(linked ? 'shell.board.attach_hint_detach' : 'shell.board.attach_hint_attach');
+    hideHint();
+  } else {
+    const text = msg('shell.board.attach_purpose_unsupported');
+    button.title = text;
+    if (hintEl) {
+      hintEl.textContent = text;
+      hintEl.hidden = false;
+    }
+  }
+}
+
+async function toggleCurrentPlateAttach() {
+  if (!state.project || !state.exp || !state.plate) return;
+  if (!experimentDeclaresPlateStep(state.exp)) {
+    updatePlateAttachButton();
+    return;
+  }
+  const plate = (state.plates || []).find((item) => item.id === state.plate);
+  if (!plate) return;
+  if (plate.linked) await detachPlateFromExperiment(state.exp, state.plate);
+  else await attachPlateToExperiment(state.exp, state.plate);
 }
 
 /** 切到某个实验 / 板（树节点与顶部下拉共用）。 */
@@ -1869,6 +1938,9 @@ function editGroup(group) {
   state.editingGroupId = group.id;
   $('group-name').value = group.alias || group.name;
   $('group-type').value = group.type;
+  if ($('group-dilution')) {
+    $('group-dilution').value = group.dilution == null ? '' : String(group.dilution);
+  }
   $('group-direction').value = normalizeDirection(group.direction);
   $('group-bio').value = String(group.bio || 1);
   $('group-tech').value = String(group.tech || group.replicate_count || 1);
@@ -2355,6 +2427,7 @@ async function assignGroup(mode) {
     fieldError(termHelp('shell.board.well_paste_no_board'));
     return;
   }
+  const dilutionText = $('group-dilution') ? $('group-dilution').value.trim() : '';
   const payload = {
     path: state.project,
     exp: state.exp,
@@ -2363,6 +2436,7 @@ async function assignGroup(mode) {
     name,
     alias: name,
     type: $('group-type').value,
+    dilution: dilutionText === '' ? null : Number(dilutionText),
     direction: $('group-direction').value,
     wells,
     on_conflict: mode || 'ask',
@@ -2431,6 +2505,7 @@ async function generateGroup(mode) {
     fieldError(termHelp('shell.board.well_paste_no_board'));
     return;
   }
+  const dilutionText = $('group-dilution') ? $('group-dilution').value.trim() : '';
   const payload = {
     path: state.project,
     exp: state.exp,
@@ -2438,6 +2513,7 @@ async function generateGroup(mode) {
     group_id: state.editingGroupId || alias,
     alias,
     type: $('group-type').value,
+    dilution: dilutionText === '' ? null : Number(dilutionText),
     direction: $('group-direction').value,
     bio,
     tech,
@@ -4730,7 +4806,10 @@ export async function attachPlateToExperiment(expId, plateId) {
     );
     notify(msg('shell.app.plate_attached'));
     $('attach-plate-dialog').close();
-    if (state.onDataChanged) state.onDataChanged();
+    const expDialog = $('attach-plate-exp-dialog');
+    if (expDialog && typeof expDialog.close === 'function') expDialog.close();
+    await loadPlates();
+    if (state.onDataChanged) await state.onDataChanged();
   } catch (err) {
     handleError(err);
   }
@@ -4753,7 +4832,8 @@ export async function detachPlateFromExperiment(expId, plateId) {
         }),
       );
       notify(msg('shell.app.plate_detached'));
-      if (state.onDataChanged) state.onDataChanged();
+      await loadPlates();
+      if (state.onDataChanged) await state.onDataChanged();
     } catch (err) {
       handleError(err);
     }
@@ -5355,6 +5435,64 @@ async function refreshImportPreview() {
   }
 }
 
+async function fillImportLibraryZips(target) {
+  const select = $('import-project-library');
+  if (!select) return;
+  select.innerHTML = '';
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '从素材库选择 zip…';
+  select.appendChild(placeholder);
+  if (!target) {
+    select.disabled = true;
+    return;
+  }
+  let assets = [];
+  try {
+    const body = await api(withQuery('/api/assets/library', { path: target }));
+    assets = (body.data && body.data.assets) || [];
+  } catch (err) {
+    assets = [];
+  }
+  const zips = assets.filter((item) => /\.zip$/i.test(String(item.path || item.name || '')));
+  zips.forEach((item) => {
+    const option = document.createElement('option');
+    option.value = item.path;
+    option.textContent = item.display_name || item.name || item.path;
+    select.appendChild(option);
+  });
+  select.disabled = zips.length === 0;
+}
+
+function applyImportScanResult(data) {
+  importPackage = data;
+  importAssetActions = {};
+  renderImportMembers();
+  $('import-project-status').textContent = `解析到 ${importPackage.members.length} 项。`;
+}
+
+async function scanImportLibrary(rel) {
+  const status = $('import-project-status');
+  const target = importTargetPath();
+  if (!target || !rel) {
+    status.textContent = '请先选择目标项目与素材库里的 zip。';
+    return;
+  }
+  status.textContent = '正在解析 zip…';
+  $('import-project-confirm').disabled = true;
+  try {
+    const body = await api(
+      '/api/project/import/scan-library',
+      postOptions({ path: target, file: rel }),
+    );
+    applyImportScanResult(body.data);
+  } catch (err) {
+    importPackage = null;
+    handleError(err);
+    status.textContent = err.message || '解析失败';
+  }
+}
+
 async function scanImportPackage(file) {
   const status = $('import-project-status');
   const target = importTargetPath();
@@ -5369,15 +5507,43 @@ async function scanImportPackage(file) {
       withQuery('/api/project/import/scan', { path: target }),
       { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file },
     );
-    importPackage = body.data;
-    importAssetActions = {};
-    renderImportMembers();
-    status.textContent = `解析到 ${importPackage.members.length} 项。`;
+    applyImportScanResult(body.data);
   } catch (err) {
     importPackage = null;
     handleError(err);
     status.textContent = err.message || '解析失败';
   }
+}
+
+async function fillImportAttachExperiments() {
+  const select = $('import-project-attach-exp');
+  if (!select) return;
+  select.innerHTML = '';
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = '不挂接（仅导入板）';
+  select.appendChild(none);
+  const target = importTargetPath();
+  if (!target) {
+    select.value = '';
+    return;
+  }
+  let exps = [];
+  try {
+    const body = await api(withQuery('/api/experiments', { path: target }));
+    exps = (body && body.data) || [];
+  } catch (err) {
+    exps = [];
+  }
+  exps
+    .filter((exp) => purposeDeclaresPlateStep(exp.purpose || exp.type))
+    .forEach((exp) => {
+      const option = document.createElement('option');
+      option.value = exp.exp_id;
+      option.textContent = exp.title ? `${exp.title}（${exp.exp_id}）` : exp.exp_id;
+      select.appendChild(option);
+    });
+  select.value = '';
 }
 
 async function confirmImportProject() {
@@ -5386,6 +5552,7 @@ async function confirmImportProject() {
   const selection = checkedKeysIn($('import-project-members'));
   if (!selection.length) return;
   const target = importTargetPath();
+  const attachExp = ($('import-project-attach-exp') && $('import-project-attach-exp').value) || '';
   try {
     const preview = await api(
       '/api/project/import/commit',
@@ -5428,15 +5595,57 @@ async function confirmImportProject() {
     $('import-project-dialog').close();
     importPackage = null;
     importAssetActions = {};
+    const createdPlates = (body.data && body.data.plates) || [];
+    const attachFailures = [];
+    if (attachExp && createdPlates.length) {
+      for (const plateId of createdPlates) {
+        try {
+          await api(
+            '/api/plate/attach',
+            postOptions({ path: target, exp: attachExp, plate: plateId }),
+          );
+        } catch (err) {
+          const apiError = err && err.body && err.body.error ? err.body.error : null;
+          attachFailures.push({
+            plate: plateId,
+            code: apiError ? apiError.code : '',
+            message: (apiError && apiError.message) || (err && err.message) || '',
+          });
+        }
+      }
+    }
     const counts = (body.data && body.data.written_counts) || {};
-    notify(term('shell.project.imported', '项目包已导入'));
+    if (attachFailures.length) {
+      attachFailures.forEach((item) => {
+        pushProblem({
+          code: item.code || '',
+          message: msg('shell.project.import_attach_failed', {
+            plate: item.plate,
+            exp: attachExp,
+            message: item.message,
+          }),
+          severity: 'error',
+        });
+      });
+      notify(msg('shell.project.import_attach_failed_summary', {
+        failed: attachFailures.length,
+        exp: attachExp,
+      }));
+    } else if (attachExp && createdPlates.length) {
+      notify(msg('shell.project.import_attached', {
+        count: createdPlates.length,
+        exp: attachExp,
+      }));
+    } else {
+      notify(term('shell.project.imported', '项目包已导入'));
+    }
     pushOutput(
       `导入 ${counts.experiments || 0} 实验 / ${counts.plates || 0} 板 / `
         + `${counts.records || 0} 记录 / ${counts.analyses || 0} 分析`,
     );
     await loadExperiments();
     await loadPlates();
-    if (state.onDataChanged) state.onDataChanged();
+    if (state.onDataChanged) await state.onDataChanged();
   } catch (err) {
     handleError(err);
     status.textContent = err.message || '导入失败';
@@ -5445,6 +5654,7 @@ async function confirmImportProject() {
 
 export async function openImportProjectDialog() {
   $('import-project-file').value = '';
+  $('import-project-library').innerHTML = '';
   $('import-project-members').innerHTML = '';
   $('import-project-conflicts').hidden = true;
   $('import-project-status').textContent = '';
@@ -5454,7 +5664,12 @@ export async function openImportProjectDialog() {
   $('import-project-dialog').showModal();
   $('import-project-cancel').onclick = () => $('import-project-dialog').close();
   await fillImportTargets();
+  await fillImportLibraryZips(importTargetPath());
+  await fillImportAttachExperiments();
   $('import-project-target').onchange = () => {
+    $('import-project-library').value = '';
+    void fillImportLibraryZips(importTargetPath());
+    void fillImportAttachExperiments();
     if (importPackage) {
       importPackage = null;
       importAssetActions = {};
@@ -5466,6 +5681,10 @@ export async function openImportProjectDialog() {
   $('import-project-file').onchange = (event) => {
     const file = event.target.files && event.target.files[0];
     if (file) scanImportPackage(file);
+  };
+  $('import-project-library').onchange = (event) => {
+    const rel = event.target.value;
+    if (rel) scanImportLibrary(rel);
   };
   $('import-project-confirm').onclick = confirmImportProject;
 }
@@ -5645,7 +5864,29 @@ export async function revealInFileManager(target) {
 }
 
 let attachExpId = null;
+let attachPlateIdForExp = null;
 let renameTarget = null;
+
+/* b-1569：未挂接板右键「挂接到实验…」——目标实验只列声明了 plates 树步骤的。 */
+export function openAttachToExperimentDialog(plateId) {
+  if (!state.project || !plateId) return;
+  const candidates = (state.exps || []).filter((exp) =>
+    purposeDeclaresPlateStep(exp.purpose || exp.type));
+  if (!candidates.length) {
+    notify(msg('shell.app.no_attachable_experiment'));
+    return;
+  }
+  attachPlateIdForExp = plateId;
+  const select = $('attach-plate-exp-select');
+  select.innerHTML = '';
+  candidates.forEach((exp) => {
+    const option = document.createElement('option');
+    option.value = exp.exp_id;
+    option.textContent = exp.title ? `${exp.title}（${exp.exp_id}）` : exp.exp_id;
+    select.appendChild(option);
+  });
+  $('attach-plate-exp-dialog').showModal();
+}
 
 export async function openAttachDialog(expId) {
   if (!state.project || !expId) return;
@@ -6028,6 +6269,16 @@ export function initDataViews() {
       attachPlateToExperiment(attachExpId, $('attach-plate-select').value);
     });
   }
+  if ($('attach-plate-exp-ok')) {
+    $('attach-plate-exp-ok').addEventListener('click', () => {
+      const expId = $('attach-plate-exp-select').value;
+      const plateId = attachPlateIdForExp;
+      if (expId && plateId) attachPlateToExperiment(expId, plateId);
+    });
+  }
+  if ($('plate-attach-toggle')) {
+    $('plate-attach-toggle').addEventListener('click', toggleCurrentPlateAttach);
+  }
   if ($('rename-ok')) {
     $('rename-ok').addEventListener('click', () => {
       const value = $('rename-value').value.trim();
@@ -6084,6 +6335,7 @@ export function initBoardEditor() {
   $('plate-select').addEventListener('change', async (event) => {
     state.plate = event.target.value || null;
     state.focusWell = null;
+    updatePlateAttachButton();
     await refreshBoard();
     if (state.onDataChanged) state.onDataChanged();
   });

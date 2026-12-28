@@ -1,5 +1,18 @@
 # 29 · Windows 首装下载器
 
+> **2026-12-28 · v1.33｜b-1575：1.8.2 正式版发布。** Windows 安装器用 1.8.2 源码重建（`toxlib-installer.exe`，
+> `INSTALLER_VERSION` = 1.8.2，FileVersion / ProductVersion 1.8.2），上传 GitHub Release v1.8.2；Windows
+> 本机安装根经更新器由 1.8.2 测试版升到正式 1.8.2（check-only 双源报 1.8.2，update_available=false）。安装器
+> 逻辑未改（`--source` / 多源配置口径沿用）。详见 `23`/`25`/`27` 文档与 `docs/releases/1.8.2-更新说明.txt`。
+>
+> **2026-12-28 · v1.32｜b-1571：测试版（test.3）发布（自建源）。Windows 本机经更新器由 test.2
+> 升到 test.3（check-only 多源报 GitHub 1.8.1 + 自建源 test.3）；安装器本体未改、不重建、不发布。
+> `adapters/updater.py` 新增 `extra_sources` / `TOXLIB_EXTRA_SOURCES` 多源探测（逐源失败回退、tie 主源优先、
+> 下载用胜出源）与 `-test`/`-test.N` 版本比较；测试版只发自建源、不构建 installer、不改四处真源。Windows
+> 首装下载器只负责首次安装（`--source` 写入 `installer.json`）；**重跑安装器会重写 `installer.json` 并丢
+> `extra_sources`**（用户拍板不处理，重装后手配）。详见 §3 与 `23`/`25`/`27` 文档。本批不改 `installer.py`
+> 逻辑、不重建安装器、不发布；已发布 1.8.1 资产不变。
+
 > **2026-12-25 · v1.30｜b-1481：第一批借鉴 W1–W4（clash-verge-rev 对照，W5 DPI 暂不动）。**
 > W1：WebView2 Runtime 只读检测（winreg 查 `EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`
 > 的 `pv`，覆盖 HKLM 64 位 / WOW6432Node / HKCU；已装记版本，缺失记 `[WARN]` + 官方引导链接，
@@ -351,7 +364,13 @@ WindowsTerminal.exe 承载控制台，`ShowWindow(SW_HIDE)` 只会把终端最�
 ## 3. 默认下载源与清单协议
 
 - 默认源是 **GitHub Releases** 常量：`https://github.com/likkj/toxlib/releases/latest/download`；
-  `--source` 可覆盖。
+  `--source` 可覆盖（首装写入 `installer.json` 的 `source`）。
+- **多源更新（b-1560，主体 app 的 `adapters/updater.py`，不在本安装器内）**：`installer.json` 可加
+  `extra_sources` 列表或设 `TOXLIB_EXTRA_SOURCES`（逗号分隔）追加自建源；`run_update` 逐源探测取最高
+  （同版本 tie 取主源优先、单源失败记 warning 继续、全部失败才报错）；显式 `--source` 仍单源。
+  自建源 HTTP 无鉴权，靠内网可达性隔离。**重跑本安装器会重写 `installer.json` 固定键并丢 `extra_sources`**，
+  重装后需重新手配。测试版只发自建源（不构建本安装器、不改四处真源）；正式版与测试版同号并统一用公开
+  快照 `--pack` 的 3 件 + 两个 installer（见 `27_打包与发布流程.md` §10、`25_版本号规则.md` §9）。
 - 1.0.0 起默认源已指向公开 GitHub release URL（`.../releases/latest/download`），**协议不改**；
   老自架源只作已装 0.12.0 用户的迁移桥，之后冻结。
 - 清单与资产 URL 形状与 `adapters/updater.py` 完全一致：
@@ -1397,6 +1416,15 @@ Windows 只是额外多一步旧薄壳布局迁移。**不再整根 rename、不
   mock RM，不写真实 HKCU）。
 
 ## 变更日志
+- **2026-12-28（b-1575，v1.33）**：1.8.2 正式版发布——`INSTALLER_VERSION` 同步 1.8.2 并用 1.8.2 源码重建
+  Windows 安装器上传 GitHub Release v1.8.2；Windows 本机升到 1.8.2；多源更新指向 GitHub 1.8.2 与自建源
+  1.8.2。安装器逻辑未改。为什么：用户授权发正式 1.8.2（跳过 test.4）。影响面：`toxlib-installer.exe` 资产、
+  GitHub Release v1.8.2、Windows 安装根与 `installer.json`。
+- **2026-12-28（b-1560，v1.31）**：不改安装器代码 / 不重建 / 不发布。§3 补多源更新（`extra_sources` /
+  `TOXLIB_EXTRA_SOURCES`）、重跑安装器会丢 `extra_sources`、自建源无鉴权信任边界与测试版/正式版发布口径；
+  文档 25/27/23 与 `router/context.md` 同步测试版 `-test`/`-test.N` 语义与两阶段发布流程。为什么：用户拍板
+  允许 `-test.N`、两台机器多源取最新与测试版只发自建源。影响面：仅文档与 updater/打包脚本（`installer.py`
+  未改，`--source` 行为不变）。
 
 - **2026-12-25 · b-1483（仍 1.7.3，不升版本）**：按用户拍板「复审完后依旧覆盖上传」，以主分支
   `90e3304`（含 b-1477 薄壳 A+C+B/Restart Manager 预检/CJK 字体/GUI 重试 + b-1480 F1–F3 fix +

@@ -81,6 +81,122 @@ function reagentLabel(value) {
   return String(value);
 }
 
+/* b-1543：素材库三类（按扩展名派生；csv/tsv 归 Excel/表格类）。 */
+export const ASSET_CATEGORIES = Object.freeze(['image', 'excel', 'other']);
+const ASSET_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
+const ASSET_EXCEL_EXTS = new Set(['.xls', '.xlsx', '.xlsm', '.csv', '.tsv']);
+const ASSET_CATEGORY_FALLBACK = { image: '图片', excel: 'Excel', other: '其他' };
+
+export function assetCategoryOf(path) {
+  const clean = String(path || '').split(/[?#]/)[0].toLowerCase();
+  const dot = clean.lastIndexOf('.');
+  const ext = dot >= 0 ? clean.slice(dot) : '';
+  if (ASSET_IMAGE_EXTS.has(ext)) return 'image';
+  if (ASSET_EXCEL_EXTS.has(ext)) return 'excel';
+  return 'other';
+}
+
+export function assetCategoryLabel(labels, category) {
+  return term(labels, `shell.asset.category.${category}`, ASSET_CATEGORY_FALLBACK[category] || category);
+}
+
+function basenameOf(path) {
+  const parts = String(path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path || '');
+}
+
+function normalizeAssetItems(projectAssets, assetLibrary) {
+  if (assetLibrary && Array.isArray(assetLibrary.assets)) {
+    return assetLibrary.assets
+      .filter((item) => item && item.path)
+      .map((item) => ({
+        ...item,
+        name: item.name || basenameOf(item.path),
+        alias: item.alias || '',
+        category: item.category || assetCategoryOf(item.path),
+        folder_id: item.folder_id || '',
+      }));
+  }
+  return (projectAssets || []).map((value) => {
+    const path = typeof value === 'string'
+      ? value
+      : String((value && (value.path || value.name)) || '');
+    return {
+      path,
+      name: basenameOf(path),
+      alias: '',
+      category: assetCategoryOf(path),
+      folder_id: '',
+    };
+  }).filter((item) => item.path);
+}
+
+/** b-1543：素材树 = 图片 / Excel / 其他三类 + 类别内用户归类文件夹 + 素材节点。
+ *  空素材库仍保留旧的「暂无素材」占位行（兼容旧验收）。 */
+function assetLibraryChildren(prefix, labels, projectAssets, assetLibrary, opensFor) {
+  const items = normalizeAssetItems(projectAssets, assetLibrary);
+  const rawFolders = (assetLibrary && Array.isArray(assetLibrary.folders)) ? assetLibrary.folders : [];
+  const folders = rawFolders.filter((folder) => folder && folder.id && ASSET_CATEGORIES.includes(folder.category));
+  if (!items.length && !folders.length) {
+    return [
+      {
+        id: `${prefix}assets:empty`,
+        kind: 'empty',
+        emptyFor: 'assets',
+        label: term(labels, 'shell.tree.assets_empty', '暂无素材'),
+        icon: 'circle-small',
+      },
+    ];
+  }
+  const folderById = new Map(folders.map((folder) => [folder.id, folder]));
+  items.forEach((item) => {
+    const folder = folderById.get(item.folder_id);
+    if (!folder || folder.category !== item.category) item.folder_id = '';
+  });
+  const assetNode = (item) => ({
+    id: `${prefix}assets:asset:${item.path}`,
+    kind: 'asset',
+    assetPath: item.path,
+    category: item.category,
+    folderId: item.folder_id || '',
+    label: item.alias || item.name || basenameOf(item.path),
+    tooltip: item.path,
+    icon: 'circle-small',
+    opens: opensFor('asset'),
+  });
+  return ASSET_CATEGORIES.map((category) => {
+    const catFolders = folders
+      .filter((folder) => folder.category === category)
+      .slice()
+      .sort((a, b) => ((a.order || 0) - (b.order || 0)) || String(a.id).localeCompare(String(b.id)));
+    const catItems = items.filter((item) => item.category === category);
+    const children = [];
+    catFolders.forEach((folder) => {
+      const members = catItems.filter((item) => item.folder_id === folder.id);
+      children.push({
+        id: `${prefix}assets:folder:${folder.id}`,
+        kind: 'asset_folder',
+        folderId: folder.id,
+        category,
+        label: folder.name || folder.id,
+        icon: 'folder',
+        children: members.length ? members.map(assetNode) : undefined,
+      });
+    });
+    catItems
+      .filter((item) => !item.folder_id)
+      .forEach((item) => children.push(assetNode(item)));
+    return {
+      id: `${prefix}assets:category:${category}`,
+      kind: 'asset_category',
+      category,
+      label: assetCategoryLabel(labels, category),
+      icon: 'folder',
+      children: children.length ? children : undefined,
+    };
+  });
+}
+
 /** 该实验目的的有序树步骤；没有时回落单「设计」一步（b-542）。 */
 function stepsOf(exp, experimentTypes) {
   const spec = experimentTypes && experimentTypes[exp.type];
@@ -125,6 +241,19 @@ function plateNode(exp, plate, prefix) {
     id: `${prefix || ''}exp:${exp.exp_id}:plate:${plate.id}`,
     kind: 'plate',
     expId: exp.exp_id,
+    plateId: plate.id,
+    label: plate.name || plate.id,
+    icon: 'layout-grid',
+    tooltip: [plate.id, app.msg('tree.l117_0', { groups: plate.groups }), app.msg('tree.l117_1', { wells: plate.wells })].join(' · '),
+  };
+}
+
+/* b-1569：项目级「未挂接板」分组节点——项目内未被任何实验 plate_ids 引用的板。
+ * 未挂接板没有 expId，点击走板编辑器（以当前实验为上下文打开该板）。 */
+function unlinkedPlateNode(plate, prefix) {
+  return {
+    id: `${prefix || ''}unlinked:plate:${plate.id}`,
+    kind: 'unlinked_plate',
     plateId: plate.id,
     label: plate.name || plate.id,
     icon: 'layout-grid',
@@ -180,7 +309,9 @@ function recordNode(exp, item, prefix) {
 }
 
 /** b-1535：实验记录节点的子项 = 该实验全部记录（按归类文件夹分组，未归类平铺）。
- *  文件夹单层、按实验作用域；没有记录时返回空数组（节点保持普通入口）。 */
+ *  文件夹单层、按实验作用域；没有记录时返回空数组。
+ *  b-1545：实验记录节点首位固定子节点「实验记录概览」（records_overview）打开概览，
+ *  节点本身只展开 / 折叠；其余子项（归类文件夹 + 记录）顺序不变。 */
 function recordTreeChildren(exp, labels, recordsByExp, recordGroups, prefix) {
   const records = ((recordsByExp && recordsByExp[exp.exp_id]) || []).slice();
   const groups = ((recordGroups && recordGroups.groups) || [])
@@ -229,11 +360,13 @@ function buildTreeBase({
   project,
   experiments,
   platesByExp,
+  unlinkedPlates = [],
   experimentTypes,
   labels,
   prefix = '',
   recordsByExp = {},
   recordGroups = null,
+  assetLibrary = null,
 }) {
   const exps = experiments || [];
   const expNodes = exps.map((exp) => {
@@ -278,7 +411,18 @@ function buildTreeBase({
           label: term(labels, 'shell.tree.records', 'records'),
           icon: 'pencil',
           opens: opensFor('records_entry'),
-          children: recordsChildren.length ? recordsChildren : undefined,
+          /* b-1545：记录节点改作展开 / 折叠分组；首位子节点打开概览。 */
+          children: [
+            {
+              id: `${prefix}exp:${exp.exp_id}:records:overview`,
+              kind: 'records_overview',
+              expId: exp.exp_id,
+              label: term(labels, 'shell.tree.records_overview', '实验记录概览'),
+              icon: 'info',
+              opens: opensFor('records_overview'),
+            },
+            ...recordsChildren,
+          ],
         },
         /* 分析入口（b-596）：与记录一样对所有实验目的都可用，固定挂在实验节点下。
            b-643：qPCR 分析作为它的子项（分析消费实验记录里的数据）。 */
@@ -300,7 +444,6 @@ function buildTreeBase({
   });
 
   const reagentValues = (project && project.reagents) || [];
-  const assetValues = (project && project.assets) || [];
   /* 溶液配制入口（b-404）：与项目试剂列表并列，常驻可点。 */
   const solutionEntry = {
     id: `${prefix}reagents:solution`,
@@ -330,23 +473,20 @@ function buildTreeBase({
           },
         ],
   );
-  const assetChildren = assetValues.length
-    ? assetValues.map((value, index) => ({
-        id: `${prefix}asset:${index}`,
-        kind: 'asset',
-        label: reagentLabel(value),
-        icon: 'circle-small',
-        opens: opensFor('asset'),
-      }))
-    : [
-        {
-          id: `${prefix}assets:empty`,
-          kind: 'empty',
-          emptyFor: 'assets',
-          label: term(labels, 'shell.tree.assets_empty', '暂无素材'),
-          icon: 'circle-small',
-        },
-      ];
+  const assetChildren = assetLibraryChildren(
+    prefix, labels, project && project.assets, assetLibrary, opensFor,
+  );
+  /* b-1569：仅存在未挂接板时显示项目级「未挂接板」分组。 */
+  const unlinkedPlateNodes = (unlinkedPlates || []).map((plate) => unlinkedPlateNode(plate, prefix));
+  const unlinkedGroup = unlinkedPlateNodes.length
+    ? [{
+        id: `${prefix}group:unlinked_plates`,
+        kind: 'unlinked_plates',
+        label: term(labels, 'shell.tree.unlinked_plates', '未挂接板'),
+        icon: 'layout-grid',
+        children: unlinkedPlateNodes,
+      }]
+    : [];
 
   return [
     {
@@ -371,6 +511,7 @@ function buildTreeBase({
           icon: 'test-tube-diagonal',
           children: expNodes,
         },
+        ...unlinkedGroup,
         {
           id: `${prefix}group:reagents`,
           kind: 'reagents',
@@ -416,10 +557,12 @@ function buildForestBase({
   activePath,
   experiments,
   platesByExp,
+  unlinkedPlates = [],
   experimentTypes,
   labels,
   recordsByExp = {},
   recordGroups = null,
+  assetLibrary = null,
 }) {
   let activeNode = null;
   const otherNodes = [];
@@ -436,11 +579,13 @@ function buildForestBase({
         },
         experiments,
         platesByExp,
+        unlinkedPlates,
         experimentTypes,
         labels,
         prefix: treePrefix(path),
         recordsByExp,
         recordGroups,
+        assetLibrary,
       });
       root.projectPath = path;
       root.active = true;
@@ -750,6 +895,7 @@ export function filterTree(nodes, query) {
 function nodeInView(node, view, context) {
   const owner = viewForTreeKind(node.kind);
   if (!owner || owner.id !== view) return false;
+  if (node.kind === 'unlinked_plate') return node.plateId === context.plateId;
   if (node.expId != null && node.expId !== context.expId) return false;
   if (node.kind === 'plate' && node.plateId !== context.plateId) return false;
   return true;
@@ -901,8 +1047,11 @@ export function renderTree(container, nodes, options) {
 /** 默认展开：项目森林根、活动项目、实验分组、以及指定实验。
  *  prefix 由 buildForest 的项目命名空间给出（b-976）；不传时保持旧的单项目 id。 */
 export function defaultExpanded(expId, prefix = '') {
-  /* b-1051：顶层共享「环境暴露」分组默认展开（共享入口不在项目前缀下）。 */
-  const set = new Set(['projects', `${prefix}project`, `${prefix}group:experiments`, 'shared:exposure']);
+  /* b-1051：顶层共享「环境暴露」分组默认展开（共享入口不在项目前缀下）。
+     b-1569：项目级「未挂接板」分组默认展开（仅节点存在时渲染）。 */
+  const set = new Set(['projects', `${prefix}project`, `${prefix}group:experiments`, `${prefix}group:unlinked_plates`, 'shared:exposure']);
+  /* b-1543：素材三类默认展开，素材节点直接可见（归类文件夹仍在各自类别下）。 */
+  ASSET_CATEGORIES.forEach((category) => set.add(`${prefix}assets:category:${category}`));
   if (expId) set.add(`${prefix}exp:${expId}`);
   return set;
 }

@@ -4,17 +4,19 @@
   "created_at": "2026-12-01T08:00:00Z",
   "updated_at": "2026-12-01T08:00:00Z",
   "experiment": "SAMPLE-ANTIOX-01",
-  "kind": "general",
+  "kind": "antioxidant_enzyme",
   "date": "2026-12-01",
   "operator": "示例数据",
   "purpose": "antioxidant_capacity",
-  "summary": "抗氧化能力：空白对照 / 溶剂对照（DMSO）/ 低中高浓度处理组共 5 组各 3 重复，BCA 蛋白定量 + MDA + SOD（3 块板孔位与记录 1:1）。",
+  "summary": "抗氧化酶活性（5 个导入：BCA、SOD、MDA、CAT、GPx）：25 组结果，150 行原始",
   "notes": "示例项目自带记录；可整体复制到自己的项目。",
   "refs": {
     "plates": [
       "SAMPLE-PLATE-ANTIOX",
+      "SAMPLE-PLATE-ANTIOX-SOD",
       "SAMPLE-PLATE-ANTIOX-MDA",
-      "SAMPLE-PLATE-ANTIOX-SOD"
+      "SAMPLE-PLATE-ANTIOX-CAT",
+      "SAMPLE-PLATE-ANTIOX-GPx"
     ],
     "reagents": [
       "DEP-WORKING-1MGML",
@@ -24,7 +26,626 @@
       "cmp-6781",
       "cmp-679"
     ],
-    "samples": []
+    "samples": [],
+    "raw": [
+      "assets/library/excel/BCA吸光度原始数据.xlsx",
+      "assets/library/excel/SOD吸光度原始数据.xlsx",
+      "assets/library/excel/MDA吸光度原始数据.xlsx",
+      "assets/library/excel/CAT吸光度原始数据.xlsx",
+      "assets/library/excel/GPx吸光度原始数据.xlsx"
+    ]
+  },
+  "antioxidant": {
+    "assay": "BCA",
+    "reading_key": "A562",
+    "params": {
+      "sample_volume_ul": 5.0,
+      "total_volume_ul": 20.0,
+      "dilution_factor": 1.0
+    },
+    "standard": {
+      "concentrations": [
+        0.0,
+        0.025,
+        0.05,
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5
+      ],
+      "responses": [
+        0.08733333333333333,
+        0.12433333333333334,
+        0.15833333333333333,
+        0.23133333333333336,
+        0.37233333333333335,
+        0.5166666666666667,
+        0.6596666666666667,
+        0.8026666666666668
+      ],
+      "slope": 1.4298424943747994,
+      "intercept": 0.08758309225329475,
+      "r_squared": 0.999992439152706
+    },
+    "warnings": [
+      "BCA: 未提供对照/空白参数（BC/VC 缺失），结果按未扣空白计算"
+    ],
+    "source_block": "SAMPLE-ANTIOX-BCA-562",
+    "imports": [
+      {
+        "assay": "BCA",
+        "plate": "SAMPLE-PLATE-ANTIOX",
+        "name": "导入1",
+        "file": "assets/library/excel/BCA吸光度原始数据.xlsx",
+        "reading_key": "A562",
+        "block": "SAMPLE-ANTIOX-BCA-562",
+        "source_block": "SAMPLE-ANTIOX-BCA-562",
+        "params": {
+          "sample_volume_ul": 5.0,
+          "total_volume_ul": 20.0,
+          "dilution_factor": 1.0
+        },
+        "well_activities": {
+          "A1": 1.230113,
+          "A2": 1.249975,
+          "A3": 1.239904,
+          "B1": 1.220042,
+          "B2": 1.239904,
+          "B3": 1.230113,
+          "C1": 1.159895,
+          "C2": 1.190108,
+          "C3": 1.169966,
+          "D1": 1.079887,
+          "D2": 1.1101,
+          "D3": 1.089958,
+          "E1": 0.999878,
+          "E2": 1.030091,
+          "E3": 1.009949
+        },
+        "standard": {
+          "concentrations": [
+            0.0,
+            0.025,
+            0.05,
+            0.1,
+            0.2,
+            0.3,
+            0.4,
+            0.5
+          ],
+          "responses": [
+            0.08733333333333333,
+            0.12433333333333334,
+            0.15833333333333333,
+            0.23133333333333336,
+            0.37233333333333335,
+            0.5166666666666667,
+            0.6596666666666667,
+            0.8026666666666668
+          ],
+          "slope": 1.4298424943747994,
+          "intercept": 0.08758309225329475,
+          "r_squared": 0.999992439152706
+        },
+        "results": {
+          "G1 空白对照": {
+            "value": 1.239997,
+            "unit": "mg/mL",
+            "warnings": []
+          },
+          "G2 溶剂对照（DMSO）": {
+            "value": 1.23002,
+            "unit": "mg/mL",
+            "warnings": []
+          },
+          "G3 低浓度 Low": {
+            "value": 1.173323,
+            "unit": "mg/mL",
+            "warnings": []
+          },
+          "G4 中浓度 Medium": {
+            "value": 1.093315,
+            "unit": "mg/mL",
+            "warnings": []
+          },
+          "G5 高浓度 High": {
+            "value": 1.013306,
+            "unit": "mg/mL",
+            "warnings": []
+          }
+        },
+        "warnings": [
+          "BCA: 未提供对照/空白参数（BC/VC 缺失），结果按未扣空白计算"
+        ],
+        "qc": {
+          "matched": 42,
+          "unmatched": [],
+          "unmapped": [],
+          "missing_in_result": []
+        },
+        "wells": {
+          "A1": "sample",
+          "A2": "sample",
+          "A3": "sample",
+          "B1": "sample",
+          "B2": "sample",
+          "B3": "sample",
+          "C1": "sample",
+          "C2": "sample",
+          "C3": "sample",
+          "D1": "sample",
+          "D2": "sample",
+          "D3": "sample",
+          "E1": "sample",
+          "E2": "sample",
+          "E3": "sample",
+          "F1": "sc",
+          "G1": "sc",
+          "H1": "sc",
+          "F2": "sc",
+          "G2": "sc",
+          "H2": "sc",
+          "F3": "sc",
+          "G3": "sc",
+          "H3": "sc",
+          "F4": "sc",
+          "G4": "sc",
+          "H4": "sc",
+          "F5": "sc",
+          "G5": "sc",
+          "H5": "sc",
+          "F6": "sc",
+          "G6": "sc",
+          "H6": "sc",
+          "F7": "sc",
+          "G7": "sc",
+          "H7": "sc",
+          "F8": "sc",
+          "G8": "sc",
+          "H8": "sc",
+          "F9": "blank",
+          "G9": "blank",
+          "H9": "blank"
+        }
+      },
+      {
+        "assay": "SOD",
+        "plate": "SAMPLE-PLATE-ANTIOX-SOD",
+        "name": "导入2",
+        "file": "assets/library/excel/SOD吸光度原始数据.xlsx",
+        "reading_key": "A450",
+        "block": "SAMPLE-ANTIOX-SOD-450",
+        "source_block": "SAMPLE-ANTIOX-SOD-450",
+        "params": {
+          "sample_volume_ul": 20.0,
+          "total_volume_ml": 0.2,
+          "dilution_factor": 2.0
+        },
+        "well_activities": {
+          "A1": 83.082857,
+          "A2": 84.995735,
+          "A3": 84.211045,
+          "B1": 82.391557,
+          "B2": 84.288,
+          "B3": 83.510096,
+          "C1": 91.508084,
+          "C2": 94.013868,
+          "C3": 92.791316,
+          "D1": 103.616477,
+          "D2": 106.417328,
+          "D3": 104.984695,
+          "E1": 118.180604,
+          "E2": 121.493504,
+          "E3": 119.799018
+        },
+        "control_groups": {
+          "blank1": "空白1",
+          "blank2": "空白2"
+        },
+        "results": {
+          "G1 空白对照": {
+            "value": 84.0928,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G2 溶剂对照（DMSO）": {
+            "value": 83.392869,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G3 低浓度 Low": {
+            "value": 92.765208,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G4 中浓度 Medium": {
+            "value": 104.999512,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G5 高浓度 High": {
+            "value": 119.816004,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          }
+        },
+        "protein_record_id": null,
+        "warnings": [],
+        "qc": {
+          "matched": 21,
+          "unmatched": [],
+          "unmapped": [],
+          "missing_in_result": []
+        },
+        "wells": {
+          "A1": "sample",
+          "A2": "sample",
+          "A3": "sample",
+          "B1": "sample",
+          "B2": "sample",
+          "B3": "sample",
+          "C1": "sample",
+          "C2": "sample",
+          "C3": "sample",
+          "D1": "sample",
+          "D2": "sample",
+          "D3": "sample",
+          "E1": "sample",
+          "E2": "sample",
+          "E3": "sample",
+          "F1": "blank",
+          "F2": "blank",
+          "F3": "blank",
+          "G1": "blank",
+          "G2": "blank",
+          "G3": "blank"
+        }
+      },
+      {
+        "assay": "MDA",
+        "plate": "SAMPLE-PLATE-ANTIOX-MDA",
+        "name": "导入3",
+        "file": "assets/library/excel/MDA吸光度原始数据.xlsx",
+        "reading_key": "A532",
+        "block": "SAMPLE-ANTIOX-MDA-532",
+        "source_block": "SAMPLE-ANTIOX-MDA-532",
+        "params": {
+          "sample_volume_ul": 100.0,
+          "dilution_factor": 1.0
+        },
+        "well_activities": {
+          "A1": 0.001548,
+          "A2": 0.001596,
+          "A3": 0.001525,
+          "B1": 0.00152,
+          "B2": 0.001569,
+          "B3": 0.001503,
+          "C1": 0.001346,
+          "C2": 0.001397,
+          "C3": 0.001322,
+          "D1": 0.001181,
+          "D2": 0.001226,
+          "D3": 0.001143,
+          "E1": 0.001056,
+          "E2": 0.001094,
+          "E3": 0.001018
+        },
+        "standard": {
+          "concentrations": [
+            1.0,
+            2.0,
+            5.0,
+            10.0,
+            20.0,
+            50.0
+          ],
+          "responses": [
+            0.08949999999999998,
+            0.118,
+            0.20350000000000001,
+            0.34600000000000003,
+            0.631,
+            1.486
+          ],
+          "slope": 0.028499999999999998,
+          "intercept": 0.06100000000000011,
+          "r_squared": 1.0
+        },
+        "results": {
+          "G1 空白对照": {
+            "value": 0.001556,
+            "unit": "µmol/mg 蛋白",
+            "warnings": []
+          },
+          "G2 溶剂对照（DMSO）": {
+            "value": 0.001531,
+            "unit": "µmol/mg 蛋白",
+            "warnings": []
+          },
+          "G3 低浓度 Low": {
+            "value": 0.001355,
+            "unit": "µmol/mg 蛋白",
+            "warnings": []
+          },
+          "G4 中浓度 Medium": {
+            "value": 0.001183,
+            "unit": "µmol/mg 蛋白",
+            "warnings": []
+          },
+          "G5 高浓度 High": {
+            "value": 0.001056,
+            "unit": "µmol/mg 蛋白",
+            "warnings": []
+          }
+        },
+        "protein_record_id": null,
+        "warnings": [
+          "MDA: 未提供对照/空白参数（BC/VC 缺失），结果按未扣空白计算"
+        ],
+        "qc": {
+          "matched": 36,
+          "unmatched": [],
+          "unmapped": [],
+          "missing_in_result": []
+        },
+        "wells": {
+          "A1": "sample",
+          "A2": "sample",
+          "A3": "sample",
+          "B1": "sample",
+          "B2": "sample",
+          "B3": "sample",
+          "C1": "sample",
+          "C2": "sample",
+          "C3": "sample",
+          "D1": "sample",
+          "D2": "sample",
+          "D3": "sample",
+          "E1": "sample",
+          "E2": "sample",
+          "E3": "sample",
+          "F1": "blank",
+          "F2": "blank",
+          "F3": "blank",
+          "F5": "sc",
+          "G5": "sc",
+          "H5": "sc",
+          "F6": "sc",
+          "G6": "sc",
+          "H6": "sc",
+          "F7": "sc",
+          "G7": "sc",
+          "H7": "sc",
+          "F8": "sc",
+          "G8": "sc",
+          "H8": "sc",
+          "F9": "sc",
+          "G9": "sc",
+          "H9": "sc",
+          "F10": "sc",
+          "G10": "sc",
+          "H10": "sc"
+        }
+      },
+      {
+        "assay": "CAT",
+        "plate": "SAMPLE-PLATE-ANTIOX-CAT",
+        "name": "导入4",
+        "file": "assets/library/excel/CAT吸光度原始数据.xlsx",
+        "reading_key": "A520",
+        "block": "SAMPLE-ANTIOX-CAT-520",
+        "source_block": "SAMPLE-ANTIOX-CAT-520",
+        "params": {
+          "sample_volume_ul": 5.0,
+          "reaction_min": 5.0,
+          "dilution_factor": 250.0,
+          "k": 70.28,
+          "b": 0.060333333333333294
+        },
+        "well_activities": {
+          "A1": 44.499515,
+          "A2": 45.199482,
+          "A3": 44.797862,
+          "B1": 44.004463,
+          "B2": 44.802651,
+          "B3": 44.293661,
+          "C1": 48.495554,
+          "C2": 49.599104,
+          "C3": 47.99835,
+          "D1": 53.801401,
+          "D2": 55.102838,
+          "D3": 52.903409,
+          "E1": 60.09959,
+          "E2": 61.798667,
+          "E3": 59.299198
+        },
+        "control_groups": {
+          "blank": "空白"
+        },
+        "standard": {
+          "concentrations": [
+            0.0,
+            0.0025,
+            0.005,
+            0.01,
+            0.015
+          ],
+          "responses": [
+            0.06033333333333333,
+            0.23603333333333332,
+            0.4117333333333333,
+            0.7631333333333333,
+            1.1145333333333334
+          ],
+          "slope": 70.28,
+          "intercept": 0.060333333333333294,
+          "r_squared": 1.0
+        },
+        "results": {
+          "G1 空白对照": {
+            "value": 44.832286,
+            "unit": "units/mg 蛋白",
+            "warnings": []
+          },
+          "G2 溶剂对照（DMSO）": {
+            "value": 44.366925,
+            "unit": "units/mg 蛋白",
+            "warnings": []
+          },
+          "G3 低浓度 Low": {
+            "value": 48.697669,
+            "unit": "units/mg 蛋白",
+            "warnings": []
+          },
+          "G4 中浓度 Medium": {
+            "value": 53.935883,
+            "unit": "units/mg 蛋白",
+            "warnings": []
+          },
+          "G5 高浓度 High": {
+            "value": 60.399151,
+            "unit": "units/mg 蛋白",
+            "warnings": []
+          }
+        },
+        "protein_record_id": null,
+        "warnings": [],
+        "qc": {
+          "matched": 33,
+          "unmatched": [],
+          "unmapped": [],
+          "missing_in_result": []
+        },
+        "wells": {
+          "A1": "sample",
+          "A2": "sample",
+          "A3": "sample",
+          "B1": "sample",
+          "B2": "sample",
+          "B3": "sample",
+          "C1": "sample",
+          "C2": "sample",
+          "C3": "sample",
+          "D1": "sample",
+          "D2": "sample",
+          "D3": "sample",
+          "E1": "sample",
+          "E2": "sample",
+          "E3": "sample",
+          "F1": "blank",
+          "F2": "blank",
+          "F3": "blank",
+          "F5": "sc",
+          "G5": "sc",
+          "H5": "sc",
+          "F6": "sc",
+          "G6": "sc",
+          "H6": "sc",
+          "F7": "sc",
+          "G7": "sc",
+          "H7": "sc",
+          "F8": "sc",
+          "G8": "sc",
+          "H8": "sc",
+          "F9": "sc",
+          "G9": "sc",
+          "H9": "sc"
+        }
+      },
+      {
+        "assay": "GPx",
+        "plate": "SAMPLE-PLATE-ANTIOX-GPx",
+        "name": "导入5",
+        "file": "assets/library/excel/GPx吸光度原始数据.xlsx",
+        "reading_key": "A412",
+        "block": "SAMPLE-ANTIOX-GPx-412",
+        "source_block": "SAMPLE-ANTIOX-GPx-412",
+        "params": {
+          "sample_volume_ul": 3.0,
+          "total_volume_ml": 0.2,
+          "dilution_factor": 1.0,
+          "incubation_min": 25.0,
+          "epsilon_per_uM_cm": 0.0136,
+          "path_length_cm": 0.552
+        },
+        "well_activities": {
+          "A1": 0.045003,
+          "A2": 0.044201,
+          "A3": 0.045806,
+          "B1": 0.044589,
+          "B2": 0.045397,
+          "B3": 0.044791,
+          "C1": 0.052496,
+          "C2": 0.053797,
+          "C3": 0.05189,
+          "D1": 0.061211,
+          "D2": 0.062998,
+          "D3": 0.060398,
+          "E1": 0.07351,
+          "E2": 0.075999,
+          "E3": 0.072003
+        },
+        "control_groups": {
+          "blank": "空白"
+        },
+        "results": {
+          "G1 空白对照": {
+            "value": 0.045003,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G2 溶剂对照（DMSO）": {
+            "value": 0.044926,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G3 低浓度 Low": {
+            "value": 0.052728,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G4 中浓度 Medium": {
+            "value": 0.061535,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          },
+          "G5 高浓度 High": {
+            "value": 0.073838,
+            "unit": "U/mg 蛋白",
+            "warnings": []
+          }
+        },
+        "protein_record_id": null,
+        "warnings": [],
+        "qc": {
+          "matched": 18,
+          "unmatched": [],
+          "unmapped": [],
+          "missing_in_result": []
+        },
+        "wells": {
+          "A1": "sample",
+          "A2": "sample",
+          "A3": "sample",
+          "B1": "sample",
+          "B2": "sample",
+          "B3": "sample",
+          "C1": "sample",
+          "C2": "sample",
+          "C3": "sample",
+          "D1": "sample",
+          "D2": "sample",
+          "D3": "sample",
+          "E1": "sample",
+          "E2": "sample",
+          "E3": "sample",
+          "F1": "blank",
+          "F2": "blank",
+          "F3": "blank"
+        }
+      }
+    ]
   },
   "data": {
     "file": "data.csv",
@@ -37,11 +658,18 @@
       "sample",
       "note"
     ],
-    "rows": 45,
+    "rows": 175,
     "series": [
+      "A562",
       "BCA",
+      "A450",
+      "SOD",
+      "A532",
       "MDA",
-      "SOD"
+      "A520",
+      "CAT",
+      "A412",
+      "GPx"
     ]
   }
 }
