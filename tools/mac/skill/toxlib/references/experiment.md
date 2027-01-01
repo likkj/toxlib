@@ -8,7 +8,7 @@
 ```bash
 toxlib experiment init  --project P --exp EXP-1 --purpose chronic_toxicity --title "..." --json
 toxlib experiment list  --project P --json
-toxlib experiment show  --project P EXP-1 --json
+toxlib experiment show  --project P EXP-1 --json   # EXP_ID 是位置参数（没有 --id，传 --id 会 E_USAGE）
 toxlib experiment rename --project P --exp EXP-1 --title "慢性 28 天" --json
 toxlib experiment add-plate --project P --exp EXP-1 --plate plate-1 --json
 ```
@@ -65,8 +65,8 @@ toxlib experiment design set --project P --exp EXP-1 --value '{
 | `uses_vehicle` / `vehicle_concentration` | 溶剂对照用 |
 
 约束：`--treatnum` 与 `groups` 同时给时必须等于组数；`groups` 不能为空；
-`biological` / `technical` 必须是正整数。**先 `--dry-run`** 看 `issues` 与
-`written:false`，再真写。
+`biological` / `technical` 必须是正整数。需要预览时可先 `--dry-run` 看 `issues` 与
+`written:false`（不预览时直接执行，失败零落盘）。
 
 ### 撤销 / 重做
 
@@ -98,7 +98,7 @@ toxlib experiment design undo --project P --exp EXP-1 --mode redo --json
   `endpoints`（`[{name, unit, timepoints}]`，`name` 与记录 `series` 字字对齐）、
   `duration_days` / `protocol`。软件只存结构、不自动展开日程、不判合规。
 - 这是**声明层 / GUI 显隐**：`design_write` 按固定键读 payload，未知顶层键被忽略；
-  写回前仍走 `validate_experiment`，**先 `--dry-run` 看 `issues`**。
+  写回前仍走 `validate_experiment`，需要预览时用 `--dry-run` 看 `issues`。
 
 ## 两层试剂引用
 
@@ -135,16 +135,18 @@ toxlib experiment design undo --project P --exp EXP-1 --mode redo --json
 
 ```bash
 # 删除（默认记撤销快照；--plates 指定要一并删除的板，逗号分隔或重复）
-toxlib experiment trash --project P --exp EXP-1 --records --runs --analysis --json
-toxlib experiment trash --project P --exp EXP-1 --plates plate-1,plate-2 --no-undo --json
+toxlib experiment trash --project P --exp EXP-1 --records all --runs --analysis --json
+toxlib experiment trash --project P --exp EXP-1 --records current --plates plate-1,plate-2 --no-undo --json
 
 # 恢复（位置参数：一个或多个 trash_id）
 toxlib experiment restore --project P <trash_id> --json
 toxlib experiment restore --project P <trash_id-1> <trash_id-2> --json
 ```
 
-- `--plates` 给出时连同这些板一起移入回收站；`--records` / `--runs` / `--analysis` /
-  `--assets` 分别勾选记录、run、分析、附件。
+- `--plates` 给出时连同这些板一起移入回收站；`--records` **必填且带值**（`current` 只带当前版本 /
+  `all` 带当前与历史版本 / `none` 不带记录）；`--runs` / `--analysis` / `--assets` 是勾选开关，
+  分别带走 run、分析、附件。`--records --runs` 这种不给值的写法会触发 argparse `E_USAGE`。
+- `experiment show` 的 `EXP_ID` 是位置参数（`--project P EXP-1`），没有 `--id` 选项。
 - `--no-undo` 不记撤销快照（默认记）。
 - 恢复时目标路径已被占用 → 该条进 `conflicts`，其余照常恢复，warning `W_TRASH_CONFLICT`。
 - 回收站的**列表 / 永久清理**是顶层 `trash` 组，见 `references/project.md`。

@@ -13,7 +13,8 @@
         "A2",
         "A3"
       ],
-      "design_group_id": "G1"
+      "design_group_id": "G1",
+      "alias": "SMP-BCA-G1"
     },
     {
       "id": "G2",
@@ -26,7 +27,8 @@
         "B2",
         "B3"
       ],
-      "design_group_id": "G2"
+      "design_group_id": "G2",
+      "alias": "SMP-BCA-G2"
     },
     {
       "id": "G3",
@@ -39,7 +41,8 @@
         "C2",
         "C3"
       ],
-      "design_group_id": "G3"
+      "design_group_id": "G3",
+      "alias": "SMP-BCA-G3"
     },
     {
       "id": "G4",
@@ -52,7 +55,8 @@
         "D2",
         "D3"
       ],
-      "design_group_id": "G4"
+      "design_group_id": "G4",
+      "alias": "SMP-BCA-G4"
     },
     {
       "id": "G5",
@@ -65,7 +69,8 @@
         "E2",
         "E3"
       ],
-      "design_group_id": "G5"
+      "design_group_id": "G5",
+      "alias": "SMP-BCA-G5"
     },
     {
       "id": "SC-BCA-0",
@@ -78,7 +83,8 @@
         "G1",
         "H1"
       ],
-      "dilution": 0.0
+      "dilution": 0.0,
+      "alias": "SC-BCA-0"
     },
     {
       "id": "SC-BCA-1",
@@ -91,7 +97,8 @@
         "G2",
         "H2"
       ],
-      "dilution": 0.025
+      "dilution": 0.025,
+      "alias": "SC-BCA-1"
     },
     {
       "id": "SC-BCA-2",
@@ -104,7 +111,8 @@
         "G3",
         "H3"
       ],
-      "dilution": 0.05
+      "dilution": 0.05,
+      "alias": "SC-BCA-2"
     },
     {
       "id": "SC-BCA-3",
@@ -117,7 +125,8 @@
         "G4",
         "H4"
       ],
-      "dilution": 0.1
+      "dilution": 0.1,
+      "alias": "SC-BCA-3"
     },
     {
       "id": "SC-BCA-4",
@@ -130,7 +139,8 @@
         "G5",
         "H5"
       ],
-      "dilution": 0.2
+      "dilution": 0.2,
+      "alias": "SC-BCA-4"
     },
     {
       "id": "SC-BCA-5",
@@ -143,7 +153,8 @@
         "G6",
         "H6"
       ],
-      "dilution": 0.3
+      "dilution": 0.3,
+      "alias": "SC-BCA-5"
     },
     {
       "id": "SC-BCA-6",
@@ -156,7 +167,8 @@
         "G7",
         "H7"
       ],
-      "dilution": 0.4
+      "dilution": 0.4,
+      "alias": "SC-BCA-6"
     },
     {
       "id": "SC-BCA-7",
@@ -169,7 +181,8 @@
         "G8",
         "H8"
       ],
-      "dilution": 0.5
+      "dilution": 0.5,
+      "alias": "SC-BCA-7"
     },
     {
       "id": "BLANK-BCA",
@@ -181,7 +194,8 @@
         "F9",
         "G9",
         "H9"
-      ]
+      ],
+      "alias": "BLK-BCA-null"
     }
   ],
   "wells": [

@@ -12,6 +12,12 @@
 ``registry_choices`` 选择后插件生效），不引入自动抢占。
 
 本模块只放**契约与注册表**：不 import adapters、不依赖 matplotlib。
+
+b-1581 起另加通用绘图引擎契约 ``core.design.plot_engine``（``PlotEngine`` /
+``plot_request`` / ``register_plot_engine``，默认 key=``builtin``）覆盖全部 9 个
+宿主 ``render_*`` 与 plot-toolkit 的 boxplot / line_chart；本模块的 5 方法
+``FigureRenderer`` 契约与 ``default`` 注册表**保留作向后兼容**（旧调用点、插件
+替换与回归测试继续可用），新代码优先走 ``plot_engine``。
 """
 
 from __future__ import annotations

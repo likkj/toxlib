@@ -24,23 +24,27 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 「删除实验」「回收站里有什么」「恢复实验」 | `experiment trash` / `trash list` / `experiment restore` | `references/project.md` / `references/experiment.md` |
 | 「查一下这个化合物」「把 PubChem 的化合物导进来」「归档化合物」 | `compound …` | `references/library.md` |
 | 「建一条试剂」「配母液」「稀释到 10 µM」「mg/L 换成 µM」「改一条试剂」 | `reagent …` | `references/library.md` |
-| 「发布一份溶液产物」 | `solution publish` | `references/library.md` |
+| 「发布一份溶液产物」「列出 / 读回已发布的溶液产物」 | `solution publish` / `solution list` / `solution show` | `references/library.md` |
+| 「上传素材 / 新建素材归类 / 改别名 / 移出素材库」 | `asset list` / `add` / `folder` / `alias` / `remove` | `references/library.md` |
 | 「有哪些检测项」「这个实验目的该测哪些指标」 | `assay …` / `rules …` | `references/library.md` |
 | 「这个急性设计合不合 TG 202 判据」「TG 202 怎么说」 | `acute check`（`acute check --project P --exp EXP-ID`） | `references/exposure-acute.md`（`rules list` 无 TG 202 条目，`rules show tg_202` 会 `E_USAGE`） |
 | 「新建实验」「把设计改成 5 个处理」「慢性 28 天怎么配」「母液 / 工作液怎么挂」 | `experiment …` / `experiment design set` | `references/experiment.md` |
 | 「撤销设计」「重做设计」 | `experiment design undo` | `references/experiment.md` |
 | 「建一块板」「铺孔」「生成组」「批量别名」「同步设计」「板改名」「撤销板操作」「导 7 列 CSV / SVG」 | `plate …` | `references/plate.md` |
 | 「录一条记录」「录 LC50」「慢性第 28 天记一条」「把这批长表录进去」「导 xlsx」「修订记录」 | `record add` / `list` / `revise`（`record list` 必填 `--exp <id>|all`，缺了会吃 argparse `E_USAGE` 且无 hint） | `references/records.md` |
+| 「建记录归类」「把记录归入 / 移出归类」「归类改名 / 删除 / 排序」 | `record group list` / `create` / `rename` / `delete` / `assign` / `reorder` | `references/records.md` |
 | 「预处理 / 公式校验 / 派生预览」 | `record preprocess` | `references/records.md` |
 | 「导酶标仪数据」「把仪器读数录成实验记录」 | `record import-instrument` | `references/records.md` |
-| 「发布一次 run」「这条记录关联到另一条」 | `run record` / `record --record-ref` | `references/records.md` |
+| 「发布一次 run」「这条记录关联到另一条」「看 run 产物 / 计划产物」 | `run record` / `run show`（`--outputs` / `--output` / `--plan`）/ `record --record-ref` | `references/records.md` |
 | 「跑 qPCR」「仪器 .xls 跟板设计 join」「算 ΔΔCt / 相对表达量」「录 RNA / 配引物 / 算 Master Mix」 | `qpcr …` | `references/qpcr.md` |
-| 「跑 t 检验 / ANOVA / 剂量效应」「按组×时点分组」「传分析参数」 | `analysis run` | `references/analysis.md` |
+| 「跑 t 检验 / ANOVA / 剂量效应」「按组×时点分组」「传分析参数」「重绘分析图参数 / 自动图」 | `analysis run` / `analysis rerender` | `references/analysis.md` |
 | 「有哪些分析方法」「把记录投成数据表」「导出分析数据表 / 图（xlsx / prism / svg）」 | `analysis methods` / `analysis table` / `analysis export` | `references/analysis.md` |
 | 「跑 LC50 / probit」「查急性设计合不合 TG 202」 | `analysis crosscheck-probit` / `acute check` | `references/analysis.md` / `references/exposure-acute.md` |
 | 「登记一条环境暴露基准」「按基准换算浓度」 | `exposure …` | `references/exposure-acute.md` |
 | 「装插件」「启停插件」「卸载插件」「重启插件」「看注册表」「调插件动作」 | `plugin …` | `references/plugin.md` |
-| 「看界面状态」「截一张界面图」「写前先看用户正在编辑的草稿」「把草稿字段写回当前表单（只填不保存）」 | `ui state` / `ui screenshot` / `plugin action ui-inspector.draft.apply`（写记录 / 设计 / 板前先跑 `ui state --json` 看 `draft`） | `references/plugin.md` / `references/parity.md` |
+| 「看界面状态」「截一张界面图」「写前先看用户正在编辑的草稿」「把记录草稿字段写回当前打开的记录表单（只填不保存）」 | `ui state` / `ui screenshot` / `plugin action ui-inspector.draft.apply`（写记录 / 设计 / 板前先跑 `ui state --json` 看 `draft`；返回业务在 `data.front.state`，不是 `data.front`；**draft.apply 仅支持 records 表单**，project/design/analysis/board 的 `drafts.*` 只读，改数据走对应 CLI） | `references/plugin.md` / `references/parity.md` |
+| 「在界面里打开某个视图 / 记录 / 分析结果 / 运行 / 板」「打开新建记录表单」「把工作台切到某标签」「没开界面就帮我把界面拉起来」 | `ui open <view>`（默认无界面自动拉起桌面 GUI；`--no-launch` 只报 `E_NO_WINDOW`；新建记录表单：`ui open records --key record:new --new`，同界面多开用 `record:new:<seq>`） | `references/plugin.md` |
+| 「关掉当前 / 指定 / 某个视图的标签」「关闭其他 / 关闭右侧标签」「重新打开刚关掉的标签」 | `ui close`（`--tab` / `--current` / `--view`+`--key` / `--others` / `--right` / `--reopen`；GUI 关闭含未保存草稿的标签会弹确认弹窗：可保存的单标签给「保存并关闭 / 不保存关闭 / 取消」，不可保存或批量只给「不保存关闭 / 取消」；CLI 默认拒绝 `E_UNSAVED_DRAFT`，加 `--force` 按不保存关闭；`--dry-run` 只预览 `would_dispatch` 与 `draft_guard`） | `references/plugin.md` / `references/parity.md` |
 | 「改本机设置」「备份保留几天」「换端口」 | `settings set`（白名单不含 `providers` / `ui` / `install`，写这些节静默无效） | `references/settings.md` |
 | 「面板里 Claude/Codex/dsh/Hermes 装没装」「检查更新」「装/升级/修依赖」「看安装任务」「开关 provider 显示」 | `agent …`（probe / updates / plan / start / cancel / job / upgrade-all / enable / disable） | `references/agent.md` |
 | 「提交反馈」「看反馈列表」「标记已解决」「导出反馈 zip」 | `feedback submit` / `list` / `resolve` / `export` | `references/settings.md` |
@@ -64,10 +68,10 @@ allowed-tools: [Bash, Read, Glob, Grep, Write, Edit, AskUserQuestion]
 | 1 | **项目命令一律显式 `--project <项目根>`**（或先设 `TOXLIB_PROJECT`） | CLI **不读 GUI 上次打开的项目**，也不从 cwd 向上找 `study.toxproj`；没给就退 1 `E_PROJECT_NOT_FOUND`。不存在「默认项目」，先确认路径，别猜。`project list` / `settings` / `plugin` / `update` / `external` / `ui` / `feedback` / `assay` / `rules` 是本机级命令，不需要项目；`project list` 给了 `--project` 只用来标 `active`。 |
 | 2 | **机器读一律 `--json`**，stdout 只有一个 `{ok,data,error,warnings}` 信封 | 人读格式会变，信封字段不会。用 `data`，别解析人类视图。 |
 | 3 | **看退出码分支**：`0` 成功 / `1` 用户或参数错误 / `2` 环境错误（锁、IO、权限）/ `3` 降级或部分完成 | 仅 warning 不算失败仍退 0；降级由命令显式定义。`error.code` 稳定，`error.message` 不承诺稳定。 |
-| 4 | **写命令先 `--dry-run`**：只校验、返回 `written:false` / `would_write` | **dry-run 也会取写锁**（写实现先拿锁再校验）。锁被别人占着时 dry-run 一样退 2，不代表命令写坏了。个别命令没有预览实现（如 `plate undo --mode record`）会**拒绝** dry-run，不静默写盘。 |
+| 4 | **写命令默认直接执行**（正式命令自身会在写入前校验，失败零落盘）；仅在以下情况先 `--dry-run`：(a) 需要先看预览再决策（将要写入的 outputs/inputs/冲突计划/would_dispatch/草稿保护）；(b) 覆盖已存在文件、批量、删除、导入迁移等低可逆操作前要用户确认；(c) 只想校验/试算而不产生任何写入；(d) 不确定是否会冲突（如 `--out` 已存在、`run --output` 与自动产物同名）想先看计划。 | 支持矩阵见 `references/dry-run.md`（按第 1/2/3/4 类列支持 / 拒绝 / 只读 / 未实现）。多数预览命令仍取写锁（锁被占时 dry-run 也退 2）；`analysis run` / `reagent add` / `exposure convert` 的 dry-run 走只读校验、不建目录不写 task-status。个别命令没有预览实现（如 `plate undo --mode record`、`experiment rename`、`plate unassign`）会**直接拒绝** `E_USAGE`，不静默写盘；还有少数写命令未实现 dry-run（矩阵里单列），不要以为加了 `--dry-run` 就不写。 |
 | 5 | **不手改项目文件**；所有写操作走 CLI | 校验、锁、备份轮转、撤销快照都在这条路上。 |
 | 6 | **撞锁不重试**：退 2 `E_PROJECT_LOCKED` 就是有人正在写 | 不要循环重试轰炸。`error.details` 里有持有者信息；改用只读命令，或等人关掉 GUI。 |
-| 7 | **动手写记录 / 设计 / 板前先读 UI 状态**：`toxlib ui state --json` 看 `formOpen` / `editingId` / `draft`（及各视图 `drafts.*`） | 用户可能正在编辑表单，先按草稿内容继续（或提醒用户），别把表单当空白另建一条。b-1452 起可用 `toxlib plugin action ui-inspector.draft.apply` 只填**当前打开**的记录表单（不保存、不落盘；`base` 不等拒绝 `E_CONFLICT` 零部分修改；`photos` 只读；`lc50` 不改 `columns`）。字段与错误码见 `references/plugin.md` 与 `references/records.md`。 |
+| 7 | **动手写记录 / 设计 / 板前先读 UI 状态**：`toxlib ui state --json` 看 `formOpen` / `editingId` / `draft`（及各视图 `drafts.*`） | 用户可能正在编辑表单，先按草稿内容继续（或提醒用户），别把表单当空白另建一条。b-1452 起可用 `toxlib plugin action ui-inspector.draft.apply` 只填**当前打开的 records 记录表单**（**仅 records**，其余视图的 `drafts.*` 只读；不保存、不落盘；标量含 `title` / `objective_text` 等 13 项，`purpose` 写回同一 `objective_text` 富文本；`base` 不等拒绝 `E_CONFLICT` 零部分修改；`photos` / `refs` / `antioxidant` 只读；`lc50` 不改 `columns`）。字段与错误码见 `references/plugin.md` 与 `references/records.md`。 |
 
 **需人明确确认后才做**：安装 / 升级 / 改配置类动作（`toxlib agent start`、
 `toxlib agent upgrade-all --execute`、`toxlib agent enable|disable`、`toxlib update`、带 `--force`
@@ -157,17 +161,18 @@ CC Switch 的探测、更新检查、安装计划与任务、provider 显示开�
 | 场景 | 读这个 |
 |:--|:--|
 | 建项目 / 看项目 / **多项目列表** / **示例重置** / **项目包导出导入** / **回收站** / 目录布局 | `references/project.md` |
-| 化合物库 / 试剂（母液、稀释、换算、编辑）/ 溶液发布 / 检测项 / 规则条文 | `references/library.md` |
+| 化合物库 / 试剂（母液、稀释、换算、编辑）/ 溶液发布 / 素材库（上传、归类、别名、移出）/ 检测项 / 规则条文 | `references/library.md` |
 | 实验生命周期 / **五目的** / **设计写回** / **撤销重做** / **慢性时点** / **两层试剂引用** / **删除恢复** | `references/experiment.md` |
 | 板：建 / 铺孔 / **移出** / **生成组** / **批量别名** / **同步设计** / **撤销** / 注释 / 改名 / 卸挂 / 7 列 CSV | `references/plate.md` |
-| 实验记录（长表、**时点**、备注、照片、xlsx、修订、**预处理**、仪器读数导入）与不可变 run | `references/records.md` |
+| 实验记录（长表、**时点**、备注、照片、xlsx、修订、**预处理**、**记录归类**、仪器读数导入）与不可变 run | `references/records.md` |
 | 分析（统计 / **分组** / **参数** / **方法清单** / **数据表** / 剂量效应 / **probit** / 导出）与外部命令 | `references/analysis.md` |
+| 选统计方法与图型（**先图后方法**）：读 `analysis_choice_index` → 数据形状×目标选 1–2 张卡 → 先读图表卡、再读方法卡 → `toxlib analysis run --method <key>`（无 key 族 `in_toxlib=false`） | `references/analysis.md` |
 | qPCR：解析 / join / ΔΔCt / 三份 CSV / RNA / 引物 / Master Mix | `references/qpcr.md` |
 | 环境暴露基准与换算 / 急性 TG 202 判据 | `references/exposure-acute.md` |
 | 插件安装 / 启停 / **卸载** / **重启** / **注册表** / 调动作 / **UI 状态读取与截图** | `references/plugin.md` |
 | 本机设置（端口、路径迁移、备份保留）/ 本机反馈（提交 / 列表 / 解决 / 导出）/ **更新与重建应用** | `references/settings.md` |
 | **Agent 面板安装与依赖**（`agent` 组 9 动词 / 四 provider 含 Hermes / 计划 confirmToken / 需人确认边界 / 错误码） | `references/agent.md` |
-| **UI 操作 ↔ CLI 对等矩阵**（6 状态、豁免与 defer 理由；含 `ui state` / `ui screenshot`） | `references/parity.md` |
+| **UI 操作 ↔ CLI 对等矩阵**（6 状态、豁免与 defer 理由；含 `ui state` / `ui screenshot` / `ui open` / `ui close`） | `references/parity.md` |
 | **报错、锁、R/drc、中文方框** | `references/troubleshooting.md` |
 
 > 本 skill 不抄子命令参数——参数以 `toxlib <组> <动词> --help` 为准，抄了就会过期。

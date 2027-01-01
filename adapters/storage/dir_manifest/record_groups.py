@@ -122,6 +122,9 @@ def create_group(root: Path | str, experiment: str, name: str) -> tuple[dict[str
     data = read_record_groups(root)
     existing_ids = {g["id"] for g in data["groups"]}
     same_exp = [g for g in data["groups"] if g["experiment"] == exp]
+    # b-1715 F6：同一实验下归类不允许重名（去空白后比较），失败不写盘。
+    if any(g["name"] == label for g in same_exp):
+        raise ValueError(f"实验 {exp!r} 下已有同名归类：{label!r}")
     order = max((g["order"] for g in same_exp), default=-1) + 1
     group = {
         "id": _new_group_id(existing_ids),
@@ -145,6 +148,16 @@ def rename_group(root: Path | str, group_id: str, name: str) -> dict[str, Any]:
     target = next((g for g in data["groups"] if g["id"] == gid), None)
     if target is None:
         raise ValueError(f"归类不存在：{gid!r}")
+    # b-1715 F6：改名同样拒绝同实验同名（剔除自身，改成自己旧名视为不变）。
+    if any(
+        g["id"] != gid
+        and g["experiment"] == target["experiment"]
+        and g["name"] == label
+        for g in data["groups"]
+    ):
+        raise ValueError(
+            f"实验 {target['experiment']!r} 下已有同名归类：{label!r}"
+        )
     target["name"] = label
     return write_record_groups(root, data)
 
@@ -152,10 +165,15 @@ def rename_group(root: Path | str, group_id: str, name: str) -> dict[str, Any]:
 def delete_group(root: Path | str, group_id: str) -> dict[str, Any]:
     gid = _clean_text(group_id)
     data = read_record_groups(root)
-    before = len(data["groups"])
-    data["groups"] = [g for g in data["groups"] if g["id"] != gid]
-    if len(data["groups"]) == before:
+    target = next((g for g in data["groups"] if g["id"] == gid), None)
+    if target is None:
         raise ValueError(f"归类不存在：{gid!r}")
+    experiment = target["experiment"]
+    data["groups"] = [g for g in data["groups"] if g["id"] != gid]
+    # b-1715 F6：同实验剩余归类按原相对顺序重写 order 0..n-1；其他实验不动。
+    rest = [g for g in data["groups"] if g["experiment"] == experiment]
+    for index, group in enumerate(rest):
+        group["order"] = index
     data["assignments"] = {
         rid: assign for rid, assign in data["assignments"].items() if assign != gid
     }

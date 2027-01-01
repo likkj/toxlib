@@ -257,6 +257,11 @@ function renderList() {
   view.records.forEach((record) => {
     const row = document.createElement('tr');
     row.appendChild(el('td', record.group || '—'));
+    row.appendChild(el('td', record.well || '—'));
+    row.appendChild(el('td', record.replicate != null ? String(record.replicate) : '—'));
+    row.appendChild(el('td', num(record.a230)));
+    row.appendChild(el('td', num(record.a260)));
+    row.appendChild(el('td', num(record.a280)));
     row.appendChild(el('td', `${num(record.concentration_ng_ul)} ng/µL`));
     row.appendChild(el('td', record.measured_date || '—'));
     row.appendChild(el('td', record.source || '—'));

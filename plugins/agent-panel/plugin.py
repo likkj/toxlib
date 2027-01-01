@@ -717,6 +717,15 @@ def _events(ctx: Any) -> None:
     try:
         ctx.write(b"retry: 1000\n\n")
         snapshot = runtime.snapshot()
+        # b-1656：subscribe 先于 snapshot，其间 emit 的事件会同时进快照 recentEvents 与订阅队列；
+        # 记录快照最新 seq，队列里 seq<=快照最新 seq 的事件跳过，消除重复投递。
+        snapshot_seq = 0
+        recent_events = snapshot.get("recentEvents") if isinstance(snapshot, dict) else None
+        if isinstance(recent_events, list):
+            for item in recent_events:
+                seq = item.get("seq") if isinstance(item, dict) else None
+                if isinstance(seq, int) and not isinstance(seq, bool) and seq > snapshot_seq:
+                    snapshot_seq = seq
         snapshot_message = {
             "sessionId": session_id,
             "type": "snapshot",
@@ -736,10 +745,21 @@ def _events(ctx: Any) -> None:
                     last_write = time.monotonic()
                 continue
             event_type = str(message.get("type") or "message")
+            event = message.get("event") if isinstance(message.get("event"), dict) else {}
+            stalled = event_type == "session_state" and str(event.get("state") or "") == "stopped"
+            seq = event.get("seq")
+            if (
+                snapshot_seq
+                and isinstance(seq, int)
+                and not isinstance(seq, bool)
+                and seq <= snapshot_seq
+            ):
+                if stalled:
+                    break
+                continue
             _sse_write(ctx, event_type, redact_obj(message, material))
             last_write = time.monotonic()
-            event = message.get("event") if isinstance(message.get("event"), dict) else {}
-            if event_type == "session_state" and str(event.get("state") or "") == "stopped":
+            if stalled:
                 break
     finally:
         sessions.unsubscribe_events(runtime, sub)
@@ -817,6 +837,33 @@ register_plugin_route("GET", "events", _events, stream=True)
 register_plugin_route("GET", "updates", _updates)
 register_plugin_route("POST", "open-external", _open_external)
 register_plugin_route("GET", "models", _models)
+
+# E4（b-1625 / b-1627）：只在真正的界面进程（``python -m adapters.ui``，含 Windows/macOS
+# 启动器与重启子进程）加载插件后触发一次保活会话恢复；任意 ``toxlib`` CLI / 工具 / 测试
+# 进程同样经 ``load_plugins()`` 导入本模块，import 期不得恢复、不得 build_client、不得改写
+# 共享 sessions.json（b-1626 C1）。
+def _is_ui_process() -> bool:
+    """当前进程是否为界面入口（``-m adapters.ui`` 或直接运行 ``adapters/ui/__main__.py``）。"""
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    # ``python -m adapters.ui`` 下 ``__main__.__spec__.name`` 实测为 ``adapters.ui.__main__``。
+    if str(getattr(spec, "name", "") or "") in ("adapters.ui", "adapters.ui.__main__"):
+        return True
+    main_file = str(getattr(main_mod, "__file__", "") or "").replace("\\", "/")
+    return main_file.endswith("/adapters/ui/__main__.py")
+
+
+def _maybe_start_boot_restore() -> bool:
+    """界面进程加载插件后触发一次启动恢复（幂等）；非界面进程零副作用并返回 False。"""
+    if not _is_ui_process():
+        return False
+    try:
+        return bool(sessions.start_boot_restore_async())
+    except Exception:  # noqa: BLE001 - 启动恢复异常不得影响插件加载
+        return False
+
+
+_maybe_start_boot_restore()
 
 
 # --------------------------------------------------------------------------- #

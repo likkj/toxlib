@@ -95,7 +95,9 @@ def metric_rows(
     return rows
 
 
-def rna_batch_to_rows(batch: Mapping[str, Any]) -> list[dict[str, Any]]:
+def rna_batch_to_rows(
+    batch: Mapping[str, Any], *, keep_blank: bool = False
+) -> list[dict[str, Any]]:
     """RNA 批量表格 → 记录长表。
 
     ``batch`` 形状::
@@ -107,8 +109,10 @@ def rna_batch_to_rows(batch: Mapping[str, Any]) -> list[dict[str, Any]]:
         ]}
 
     - ``group`` 由界面下拉自 design.groups 选出；
-    - ``instrument`` / ``well`` 写进每条的 ``note``；
-    - ``blank`` 行**直接跳过**（blank 对照不入库）；
+    - ``instrument`` / ``well`` / ``notes`` 写进每条的 ``note``；
+    - ``blank`` 行默认**直接跳过**（blank 对照不入库）；b-1604 F18② 起 CLI
+      ``qpcr rna add`` 传 ``keep_blank=True``，blank 行保留并在 note 写 ``空白=是``；
+    - 行内显式 ``replicate`` 优先，否则按批内行序 ``index+1``；
     - 同一批的所有行共享记录级日期 / 照片 / 来源，不在这里重复。
     """
     source = _text(batch.get("source")) or None
@@ -116,7 +120,8 @@ def rna_batch_to_rows(batch: Mapping[str, Any]) -> list[dict[str, Any]]:
     for index, row in enumerate(batch.get("rows") or []):
         if not isinstance(row, Mapping):
             continue
-        if row.get("blank"):
+        is_blank = bool(row.get("blank"))
+        if is_blank and not keep_blank:
             continue
         values = row.get("values")
         if not isinstance(values, Mapping):
@@ -124,17 +129,21 @@ def rna_batch_to_rows(batch: Mapping[str, Any]) -> list[dict[str, Any]]:
         if all(_number(values.get(series)) is None for series in RNA_SERIES):
             continue
         group = _text(row.get("group")) or UNGROUPED
+        explicit_rep = _text(row.get("replicate"))
+        replicate: Any = explicit_rep if explicit_rep is not None else index + 1
         note = _note(
             (
                 ("仪器", _text(row.get("instrument"))),
                 ("孔位", _text(row.get("well"))),
                 ("来源", source),
+                ("备注", _text(row.get("notes"))),
+                ("空白", "是" if is_blank else None),
             )
         )
         out.extend(
             metric_rows(
                 group=group,
-                replicate=index + 1,
+                replicate=replicate,
                 note=note,
                 values=values,
             )
@@ -164,7 +173,7 @@ def rows_to_rna_batch(rows: Optional[Iterable[Mapping[str, Any]]]) -> dict[str, 
                 "group": _text(row.get("group")) or UNGROUPED,
                 "instrument": note.get("仪器") or "",
                 "well": note.get("孔位") or "",
-                "blank": False,
+                "blank": note.get("空白") == "是",
                 "values": {},
             }
             buckets[index] = entry
@@ -221,7 +230,7 @@ def rows_to_rna_measurement(rows: Optional[Iterable[Mapping[str, Any]]]) -> Opti
         note = note or parse_note(row.get("note"))
     if not values and not sample_id:
         return None
-    return {
+    out: dict[str, Any] = {
         "sample_id": sample_id or (note.get("样品") or "—"),
         "concentration_ng_ul": values.get("浓度"),
         "a260_280": values.get("A260/280"),
@@ -229,6 +238,18 @@ def rows_to_rna_measurement(rows: Optional[Iterable[Mapping[str, Any]]]) -> Opti
         "source": note.get("来源") or "手打",
         "notes": note.get("备注"),
     }
+    # b-1604 F18②：原始吸光度与孔位 / blank 读回（旧记录缺这些 series 时不写该键）。
+    if values.get("A230") is not None:
+        out["a230"] = values.get("A230")
+    if values.get("A260") is not None:
+        out["a260"] = values.get("A260")
+    if values.get("A280") is not None:
+        out["a280"] = values.get("A280")
+    if note.get("孔位"):
+        out["well"] = note.get("孔位")
+    if note.get("空白") == "是":
+        out["blank"] = True
+    return out
 
 
 def rows_to_rna_measurements(
@@ -241,8 +262,9 @@ def rows_to_rna_measurements(
     用户模型只有组和重复（b-641）：组名只进 ``group`` 键，不再冒充 ``sample_id``；
     ``sample_id`` 只留给老记录里真实录入过的样本名（界面不展示）。
     """
-    buckets: dict[int, list[Mapping[str, Any]]] = {}
-    groups: dict[int, str] = {}
+    buckets: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
+    groups: dict[tuple[int, str], str] = {}
+    order: list[tuple[int, str]] = []
     for row in rows or []:
         if not isinstance(row, Mapping):
             continue
@@ -253,16 +275,23 @@ def rows_to_rna_measurements(
             index = int(str(row.get("replicate") or "1"))
         except (TypeError, ValueError):
             index = 1
-        buckets.setdefault(index, []).append(row)
-        if index not in groups:
-            groups[index] = _text(row.get("group"))
+        group = _text(row.get("group")) or ""
+        # b-1604 F18②：同批可有多个组共用同一重复号（如每组 repeat 1..3），
+        # 桶键 = (replicate, group)；旧记录 group 恒同 → 行为不变。
+        key = (index, group)
+        if key not in buckets:
+            buckets[key] = []
+            groups[key] = group
+            order.append(key)
+        buckets[key].append(row)
 
     out: list[dict[str, Any]] = []
-    for index in sorted(buckets):
-        measurement = rows_to_rna_measurement(buckets[index])
+    for key in order:
+        index, _ = key
+        measurement = rows_to_rna_measurement(buckets[key])
         if measurement is None:
             continue
-        group = groups.get(index) or ""
+        group = groups.get(key) or ""
         if group:
             measurement["group"] = group
         measurement["replicate"] = index

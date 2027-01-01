@@ -261,10 +261,25 @@ function buildSentences(method, data, ctx) {
           return out;
         }
         /* 方向只从「检验统计量的符号」推：t>0 表示第一组均值更高（Welch / Student
-           的 t=(x̄₁−x̄₂)/SE；配对 t 为差值均值 / SE），这是算术事实，不是推测。 */
-        const tValue = Number(data.statistic);
-        if (Number.isFinite(tValue) && tValue !== 0) {
-          const [higher, lower] = tValue > 0 ? [groups[0], groups[1]] : [groups[1], groups[0]];
+           的 t=(x̄₁−x̄₂)/SE）。b-1587：配对 t 按 Prism 口径取正、不再带方向，
+           方向改看均值差（A−B）。b-1592：difference.estimate 会随
+           difference_order=second_minus_first 翻成 B−A，不能直接当方向；始终优先
+           按 mean[0]−mean[1] 判定，缺均值时才按 difference_order 归一 estimate。 */
+        let signed = Number(data.statistic);
+        if (String(code) === 'paired') {
+          const meanDiff = Number(pickAt(data.mean, 0)) - Number(pickAt(data.mean, 1));
+          if (Number.isFinite(meanDiff) && meanDiff !== 0) {
+            signed = meanDiff;
+          } else {
+            const estRaw = data.difference && typeof data.difference === 'object'
+              ? Number(data.difference.estimate) : NaN;
+            const order = String(data.difference_order || '').toLowerCase();
+            const est = order === 'second_minus_first' ? -estRaw : estRaw;
+            signed = Number.isFinite(est) ? est : 0;
+          }
+        }
+        if (Number.isFinite(signed) && signed !== 0) {
+          const [higher, lower] = signed > 0 ? [groups[0], groups[1]] : [groups[1], groups[0]];
           emit('analysis.interpret.direction_higher', {
             test_name: testName(data.test),
             higher,

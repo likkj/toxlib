@@ -1747,6 +1747,16 @@ export function buildGeneralSettingsPatch(raw) {
     if (parsed.errors.length) return { error: parsed.errors.join('；') };
     patch.sharedEnvironmentVariables = sharedText;
   }
+  if (input.maxBackgroundSessions !== undefined && input.maxBackgroundSessions !== null
+    && String(input.maxBackgroundSessions).trim() !== '') {
+    const rawText = String(input.maxBackgroundSessions).trim();
+    if (!/^\d+$/.test(rawText)) return { error: '后台保活上限必须是 0..8 的整数' };
+    const maxBg = Number(rawText);
+    if (!Number.isInteger(maxBg) || maxBg < 0 || maxBg > 8) {
+      return { error: '后台保活上限必须是 0..8 的整数' };
+    }
+    patch.session = { maxBackgroundSessions: maxBg };
+  }
   return { patch };
 }
 

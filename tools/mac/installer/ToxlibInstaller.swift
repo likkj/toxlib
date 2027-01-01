@@ -36,7 +36,7 @@ import AppKit
 // Swift 编译期读不到 core/version.py，所以发布时人工与 TOOL_VERSION_NUMBER 同步；
 // build-installer.sh 会校验它与从 core/version.py 派生的版本一致，不一致即拒绝构建
 // （防止 ToxlibInstaller.app 的 Finder 版本与二进制自报版本漂移，b-718）。
-let kInstallerVersion = "1.8.2"
+let kInstallerVersion = "1.8.3"
 let kConfigSchema = "toxlib.installer/1"
 let kManifestSchema = "toxlib.dist/1"
 let kManifestName = "versions.json"
@@ -116,7 +116,7 @@ let kAgentHomeClaudeMdTemplate = """
   也可读 `~/.toxlib/installer.json` 的 `install_dir` 再拼 `.venv` 下的入口。
 - **没有默认项目**：`TOXLIB_PROJECT` 未设置。项目命令一律显式 `--project <项目根>`；
   不要从本目录或 cwd 猜项目。不知道项目在哪就 `toxlib project list --json` 或问用户。
-- 机器读一律加 `--json`；写命令先 `--dry-run`（详见 skill 的硬规则）。
+- 机器读一律加 `--json`；写命令默认直接执行（正式命令自身会在写入前校验，失败零落盘；详见 skill 的硬规则 #4）。
 
 ## toxlib agent（安装与依赖）
 
@@ -486,6 +486,8 @@ func parseRunningToxlibPids(_ output: String, installDir: String, appPath: Strin
     }
     let expandedApp = expandPath(appPath)
     if !expandedApp.isEmpty { markers.append(expandedApp + "/Contents/MacOS/toxlib") }
+    // b-1700 P6：execv 后进程命令行是 .../Contents/MacOS/toxlib-py（也含上面的前缀，显式列出）。
+    if !expandedApp.isEmpty { markers.append(expandedApp + "/Contents/MacOS/toxlib-py") }
     var processes: [RunningToxlibProcess] = []
     var seen = Set<Int32>()
     for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -3045,6 +3047,7 @@ final class Installer {
             plan("swiftc -O -swift-version 5 -framework Foundation \(sourceFile) -o \(executable)")
             plan("写 \(appPath)/Contents/Info.plist（版本 \(appVersion)）")
             plan("写 \(appPath)/Contents/Resources/installdir = \(installDir)")
+            plan("ln -sf \(installDir)/.venv/bin/python \(appPath)/Contents/MacOS/toxlib-py（b-1700 P6 薄壳 execv 软链）")
             plan("从 \(installDir)/tools/mac/launcher/AppIcon.png 生成图标（有 sips/iconutil 时 .icns）")
             plan("codesign --force --deep --sign - \(appPath)")
             return
@@ -3139,6 +3142,7 @@ final class Installer {
                 <key>CFBundleShortVersionString</key><string>\(appVersion)</string>
                 <key>CFBundleVersion</key><string>1</string>
             \(iconEntry)
+                <key>ToxlibLauncherProtocol</key><string>p6-execv</string>
                 <key>LSMinimumSystemVersion</key><string>11.0</string>
                 <key>NSHighResolutionCapable</key><true/>
             </dict>
@@ -3146,6 +3150,21 @@ final class Installer {
             """
             try plist.write(toFile: appPath + "/Contents/Info.plist", atomically: true, encoding: .utf8)
             try (installDir + "\n").write(toFile: appPath + "/Contents/Resources/installdir", atomically: true, encoding: .utf8)
+            // b-1700 F1（P6）：Contents/MacOS/toxlib-py → <installDir>/.venv/bin/python 软链；
+            // 薄壳最终 execv 该软链，进程身份归 Toxlib.app（Dock 显示 toxlib）。缺失只 WARN，
+            // 薄壳启动时会尝试自愈，再不行回退旧的 Process spawn。
+            let pythonLinkTarget = installDir + "/.venv/bin/python"
+            let pythonLink = appPath + "/Contents/MacOS/toxlib-py"
+            if fileExists(pythonLinkTarget) {
+                try? FileManager.default.removeItem(atPath: pythonLink)
+                do {
+                    try FileManager.default.createSymbolicLink(atPath: pythonLink, withDestinationPath: pythonLinkTarget)
+                } catch {
+                    print("[WARN] 创建 toxlib-py 软链失败（薄壳启动时会自愈）：\(error)")
+                }
+            } else {
+                print("[WARN] \(pythonLinkTarget) 不存在，未创建 toxlib-py 软链（薄壳启动时会自愈）")
+            }
             if let codesign = firstExecutable(["/usr/bin/codesign"]) {
                 let sign = runCommand(codesign, ["--force", "--deep", "--sign", "-", appPath])
                 if !sign.ok { print("[WARN] ad-hoc 签名失败（可忽略）：\(tailText(sign.output, lines: 5))") }

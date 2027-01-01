@@ -21,7 +21,7 @@ toxlib plate unassign --project P --plate plate-1 --wells A1:H1 --json
 toxlib plate generate-group --project P --exp EXP-1 --plate plate-1 \
   --group T1 --alias T1 --bio 3 --tech 3 --wells A1:F1 --json
 toxlib plate batch-alias --project P --exp EXP-1 --plate plate-1 \
-  --value '[{"alias":"A","wells":["A1","A2"]},{"alias":"B","wells":["B1","B2"]}]' --json
+  --value '{"groups":[{"group_id":"T1","alias":"T1x","wells":["A1","A2","A3"]},{"group_id":"T2","alias":"T2x","wells":["B1","B2","B3"]}]}' --json
 toxlib plate sync-design --project P --exp EXP-1 --plate plate-1 --json
 toxlib plate undo    --project P --plate plate-1 --mode undo --json
 toxlib plate export seven-column --project P --plate plate-1 --out board.csv --json
@@ -51,15 +51,35 @@ toxlib plate assign --project P --plate plate-1 \
 | `--bio` / `--tech` / `--order` | 生物学 / 技术重复；`tech_first` / `bio_first` |
 | `--on-conflict` | 默认 `error`；`skip` 跳过已占孔；`overwrite` 覆盖 |
 
-冲突策略是**显式**的：不传就报错，不会静默覆盖。`--on-conflict skip` 只跳过冲突孔，
-其余照铺——这种部分完成由命令显式定义，按退出码判断。
+**组别前缀分段数必须一致**：同一块板所有组的组别前缀按 `-` 分段后，段数必须相同（段内只允许
+字母、数字、下划线、点；空位写 `null` 或 `空` 占位）。例如示例板已有组前缀 `ACUTE-G1`（2 段），
+新组就要写 `ACUTE-TMP`（不能只写 `TMP`）。报错里的「N 位」= 分段数：段数不符报
+`E_ALIAS_FORMAT`（`组别前缀 'TMP' 有 1 位，本板统一为 2 位`）；同板出现两种及以上段数写法报
+`E_SEGMENT_COUNT`（`本板有 1 位与 2 位两种写法，请统一`）；`plate assign` / `plate generate-group` /
+`plate batch-alias` 保存前做板完整性检查，这两类问题会以 `E_BOARD_INTEGRITY` 报出（`details.issues`
+里是上述明细错误码）。
+
+冲突策略是**显式**的：不传就报错，不会静默覆盖。`--on-conflict skip` 只跳过冲突孔、
+其余照铺——但**同时给了 `--bio` / `--tech` 且存在冲突孔时直接退 1 `E_USAGE`**（不再半铺）：
+只铺剩余孔会让 `replicate_count` 与 `生物重复 × 技术重复` 不一致。此时改用
+`--on-conflict overwrite`、换无冲突孔位，或去掉 `--bio` / `--tech`。
 
 ### 移出 / 生成组 / 批量别名 / 同步设计
 
 - `plate unassign --wells`：把孔移出组（`server.plate_unassign()`）；组因此变空则删组。
+  **两层重复组（带 `bio_repeats` × `tech_repeats`）只能按完整生物学重复单元**
+  （同一 bio 序号的该组全部技术重复孔）、**完整技术重复单元或整组移出**；移出后自动把
+  `bio_repeats` / `tech_repeats` 与 `replicate_count` 同步缩减。只移一个孔或不足一整单元 →
+  退 1 `E_BOARD_INTEGRITY` 并写明约束（零部分修改）。单层组（无 bio/tech）仍可任意移孔。
+  `plate unassign` 不支持 `--dry-run`（直接 `E_USAGE`）。
 - `plate generate-group`：按组别名 + `--bio`/`--tech` 生成两层组（选区孔数 = bio × tech，
   见 `server.plate_generate_group()`）；`--on-conflict` 取 `ask` / `skip` / `overwrite` / `error`。
-- `plate batch-alias --value`：整批改组别前缀，payload 是 `[{alias, wells}]`（`server.plate_batch_alias()`）。
+- `plate batch-alias --value`：整批改组别前缀（`server.plate_batch_alias()`）。payload 是**对象**
+  `{"groups":[{"group_id":"T1","alias":"T1x","wells":["A1","A2","A3"]}]}`（不是顶层数组）：
+  `group_id` 与 `alias` 必填，`wells` 必须等于该组当前**完整成员**（只给子集会报 `E_USAGE`，
+  因为选区即成员集会释放未选中的孔）；alias 段格式错报 `E_ALIAS_FORMAT`（分段数须与同板其它组一致，
+  见上文「组别前缀分段数必须一致」）；整批校验不过零写盘；
+  该命令拒绝 `--dry-run`（`E_USAGE`）。
 - `plate sync-design`：把板组同步为当前实验设计（清空板组后按设计组 auto_fill，
   `server.plate_sync_design()`）。
 

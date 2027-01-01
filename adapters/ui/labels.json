@@ -5306,6 +5306,13 @@
     "unit": null
   },
   {
+    "code": "records.msg.draft_empty",
+    "zh": "草稿为空",
+    "definition": "记录表单已打开，但界面没有上报可写回的草稿。",
+    "help": "等界面重新上报草稿后再试",
+    "unit": null
+  },
+  {
     "code": "records.msg.draft_record_changed",
     "zh": "记录已切换",
     "definition": "当前编辑的记录已变化，未写回草稿。",
@@ -5464,7 +5471,7 @@
   {
     "code": "stats.kruskal",
     "zh": "克鲁斯卡尔检验",
-    "definition": "三组及以上比较的非参数检验，是单因素方差分析的秩版本。如何选：多组独立样本不满足正态 / 方差齐性、数据有序或有离群值时用；近似正态且方差齐时 ANOVA 效能在高；它只给整体差异，显著后做两两比较用 Dunn（常配 Holm 校正）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
+    "definition": "三组及以上比较的非参数检验，是单因素方差分析的秩版本。如何选：多组独立样本不满足正态 / 方差齐性、数据有序或有离群值时用；近似正态且方差齐时 ANOVA 效能在高；它只给整体差异，显著后做两两比较用 Dunn（常配 Bonferroni 校正）。 参考独立开源实现（不复制源码）：scipy（BSD-3-Clause，https://github.com/scipy/scipy，参考日期 2026-12-18）。",
     "help": "多组非参数，替代 ANOVA。",
     "unit": null,
     "en": "Kruskal-Wallis test",
@@ -5548,7 +5555,7 @@
   {
     "code": "stats.dunn",
     "zh": "Dunn 检验",
-    "definition": "Kruskal-Wallis 之后的两两秩比较，常配 Holm 校正。如何选：非参数多组检验（Kruskal-Wallis）显著后的两两比较用；等方差正态数据用 Tukey 等参数法；Dunn 对组样本量差异较敏感，应同时报告校正后的 p。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
+    "definition": "Kruskal-Wallis 之后的两两秩比较，常配 Bonferroni 校正。如何选：非参数多组检验（Kruskal-Wallis）显著后的两两比较用；等方差正态数据用 Tukey 等参数法；Dunn 对组样本量差异较敏感，应同时报告校正后的 p。 参考独立开源实现（不复制源码）：scikit-posthocs（MIT，https://github.com/maximtrp/scikit-posthocs，参考日期 2026-12-18）。",
     "help": "K-W 之后的非参数两两比较。",
     "unit": null,
     "en": "Dunn's test",
@@ -6962,9 +6969,9 @@
   {
     "code": "analysis.interpret.direction_higher",
     "zh": "差异方向",
-    "definition": "由检验统计量符号给出的组间方向（仅 t 检验可用）",
-    "help": "由统计量符号判断哪组更高",
-    "template": "差异方向：由{test_name}统计量的符号判断，「{higher}」的均值高于「{lower}」。",
+    "definition": "按均值差或检验统计量符号给出的组间方向（仅 t 检验可用；配对 t 按第一组−第二组均值差判定，不受 difference_order 影响）",
+    "help": "按均值差 / 统计量符号判断哪组更高",
+    "template": "差异方向：由{test_name}的均值差判断，「{higher}」的均值高于「{lower}」。",
     "unit": null
   },
   {
@@ -7662,8 +7669,8 @@
   {
     "code": "shell.board.group_info",
     "zh": "逐位统一编辑",
-    "definition": "按选区里的组逐位比较并统一修改取值一致的位",
-    "help": "Ctrl（Mac 为 Cmd）+左键点选区内孔",
+    "definition": "右键菜单「属性」或 Ctrl+E 打开；按选区里的组逐位比较并统一修改取值一致的位",
+    "help": "右键菜单「属性」或 Ctrl+E",
     "unit": null,
     "en": "batch edit by segment"
   },
@@ -7850,6 +7857,54 @@
     "help": "选已赋组的孔再复制",
     "unit": null,
     "en": "no group in selection"
+  },
+  {
+    "code": "shell.board.well_cut_done",
+    "zh": "剪切完成",
+    "definition": "已把选中孔的赋组信息放进板内快照，确认后移出选中孔",
+    "help": "选目标孔后粘贴",
+    "unit": null,
+    "en": "well cut done"
+  },
+  {
+    "code": "shell.board.menu.label",
+    "zh": "孔操作菜单",
+    "definition": "右键选中孔弹出的板内小菜单",
+    "help": "复制 / 剪切 / 粘贴 / 属性",
+    "unit": null,
+    "en": "well menu"
+  },
+  {
+    "code": "shell.board.menu.copy",
+    "zh": "复制",
+    "definition": "把选中孔的赋组信息存进板内快照",
+    "help": "复制选中孔",
+    "unit": null,
+    "en": "copy"
+  },
+  {
+    "code": "shell.board.menu.cut",
+    "zh": "剪切",
+    "definition": "复制选中孔后确认移出，可一步撤销",
+    "help": "剪切选中孔",
+    "unit": null,
+    "en": "cut"
+  },
+  {
+    "code": "shell.board.menu.paste",
+    "zh": "粘贴",
+    "definition": "把板内快照按相对位置铺到目标选区",
+    "help": "粘贴到选中孔",
+    "unit": null,
+    "en": "paste"
+  },
+  {
+    "code": "shell.board.menu.properties",
+    "zh": "属性",
+    "definition": "打开选中已赋组孔的逐位统一编辑弹窗",
+    "help": "打开逐位统一编辑",
+    "unit": null,
+    "en": "properties"
   },
   {
     "code": "shell.board.well_paste_empty",
@@ -10702,7 +10757,7 @@
   {
     "code": "habit.global.tree_click_new",
     "zh": "新标签打开",
-    "definition": "按住 Ctrl 左键点按左树节点或入口在新标签页打开；板内 Ctrl+左键仍用于选区内孔逐位编辑",
+    "definition": "按住 Ctrl 左键点按左树节点或入口在新标签页打开；板内 Ctrl+左键只切换选孔，逐位编辑用右键菜单或 Ctrl+E",
     "help": "Ctrl+左键",
     "unit": null
   },
@@ -10730,21 +10785,21 @@
   {
     "code": "habit.board.segment_edit",
     "zh": "逐位编辑",
-    "definition": "Ctrl+左键点选区内孔打开逐位统一编辑，可改组前缀与孔类型，不改选区",
-    "help": "Ctrl+左键选区内孔",
+    "definition": "右键选中孔选「属性」或按 Ctrl+E 打开逐位统一编辑，可改组前缀与孔类型，不改选区",
+    "help": "右键属性 / Ctrl+E",
     "unit": null
   },
   {
     "code": "habit.board.copy_paste",
     "zh": "复制粘贴",
-    "definition": "板内复制与粘贴选区，隐式新组，不写系统剪贴板",
-    "help": "Ctrl+C / Ctrl+V",
+    "definition": "板内复制、剪切与粘贴选区，隐式新组，不写系统剪贴板",
+    "help": "Ctrl+C / Ctrl+X / Ctrl+V",
     "unit": null
   },
   {
     "code": "habit.board.undo_redo",
     "zh": "板级撤销重做",
-    "definition": "板级撤销与重做粘贴快照",
+    "definition": "板级撤销与重做粘贴 / 剪切快照",
     "help": "Ctrl+Z / Ctrl+Shift+Z",
     "unit": null
   },
@@ -10772,8 +10827,8 @@
   {
     "code": "habit.board.context",
     "zh": "右键菜单",
-    "definition": "板内右键只拦浏览器默认菜单，不弹自定义框",
-    "help": "右键",
+    "definition": "右键选中孔弹出菜单：复制、剪切、粘贴、属性",
+    "help": "右键选中孔",
     "unit": null
   },
   {
@@ -11273,7 +11328,7 @@
   {
     "code": "analysis.help.group_by",
     "zh": "分组方式",
-    "definition": "决定数据分组维度。",
+    "definition": "决定数据分组维度。缺省时若所选 series 的行内 sample 有 ≥2 个不同非空值会自动按 group,sample 分组；需要仅按 group 请显式 --group-by group。",
     "help": "选择分组方式",
     "unit": null,
     "en": "",
@@ -15926,5 +15981,653 @@
     "definition": "导入项还没有计算结果。",
     "help": "先选文件与板再计算",
     "unit": null
+  },
+  {
+    "code": "stats.pearson_correlation",
+    "zh": "皮尔逊相关",
+    "definition": "Pearson 积矩相关系数，衡量两变量线性相关强度。",
+    "help": "参数法：Pearson r",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.spearman_correlation",
+    "zh": "斯皮尔曼相关",
+    "definition": "Spearman 秩相关系数，衡量单调关系。",
+    "help": "非参数法：Spearman ρ",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.correlation",
+    "zh": "相关分析",
+    "definition": "两个及以上变量的两两相关矩阵。",
+    "help": "Pearson / Spearman 相关",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.chi_square",
+    "zh": "卡方检验",
+    "definition": "Pearson 卡方独立性检验，比较行×列列联表的观测与期望频数。",
+    "help": "卡方检验 χ²",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.fisher_exact",
+    "zh": "Fisher精确",
+    "definition": "固定边际的精确检验，适合小样本或期望频数小的列联表。",
+    "help": "Fisher 精确检验",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.roc_curve",
+    "zh": "ROC 曲线",
+    "definition": "受试者工作特征曲线：不同阈值下敏感度与 (1−特异度) 的轨迹。",
+    "help": "ROC 曲线与阈值表",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.auc",
+    "zh": "AUC",
+    "definition": "ROC 曲线下面积，等于 Mann–Whitney U/(n₁n₀)。",
+    "help": "曲线下面积",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.bland_altman",
+    "zh": "一致性分析",
+    "definition": "两种测量方法的差值均值与一致性限，评估一致性。",
+    "help": "Bland–Altman 分析",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.rout",
+    "zh": "ROUT 离群值",
+    "definition": "稳健非线性回归残差 + FDR 的离群值识别（本实现为经验近似）。",
+    "help": "ROUT 离群值识别",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.grubbs",
+    "zh": "Grubbs",
+    "definition": "检验单点离群值的 Grubbs G 统计量与临界值。",
+    "help": "Grubbs 单点检验",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.grubbs_multiple",
+    "zh": "迭代Grubbs",
+    "definition": "迭代删除最大偏离点直到不再超过临界值。",
+    "help": "迭代 Grubbs 检验",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.outlier",
+    "zh": "离群值",
+    "definition": "显著偏离其余观测的数值。",
+    "help": "离群值",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.deming",
+    "zh": "Deming",
+    "definition": "Model II 线性回归，允许 X 与 Y 都有测量误差。",
+    "help": "Deming 回归",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "stats.logistic_regression",
+    "zh": "逻辑回归",
+    "definition": "以 logit 链接拟合 0/1 二分类结果的回归。",
+    "help": "简单逻辑回归",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.correlation_method",
+    "zh": "相关方法",
+    "definition": "选择 Pearson（参数）或 Spearman（非参数）相关。",
+    "help": "选择相关方法",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.correlation_method",
+    "zh": "相关方法说明",
+    "definition": "Pearson 衡量线性相关；Spearman 用秩衡量单调相关。",
+    "help": "相关方法说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.variables",
+    "zh": "变量",
+    "definition": "参与相关矩阵的变量（series）多选；留空取表中全部变量。",
+    "help": "选择参与分析的变量",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.variables",
+    "zh": "变量说明",
+    "definition": "多选：勾选哪些 series 进入相关矩阵；未加载数据时可用逗号分隔填写。",
+    "help": "变量多选说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.exclude_incomplete",
+    "zh": "排除不完整行",
+    "definition": "勾选时只要任一选中变量缺失就整行剔除；不勾选时按成对可用值计算。",
+    "help": "缺失值处理",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.exclude_incomplete",
+    "zh": "缺失值处理说明",
+    "definition": "默认勾选（listwise）；取消后每对变量各自用成对完整数据。",
+    "help": "缺失值处理说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.columns",
+    "zh": "列",
+    "definition": "参与列联表的列标签（series）多选；留空取全部列。",
+    "help": "选择列联表的列",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.columns",
+    "zh": "列说明",
+    "definition": "多选：列联表用哪些 series 作列；group 作行标签、value 作计数。",
+    "help": "列联表列选择说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.correction",
+    "zh": "Yates 校正",
+    "definition": "仅在 2×2 卡方检验时生效。",
+    "help": "Yates 连续性校正",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.correction",
+    "zh": "Yates 说明",
+    "definition": "默认不校正（与 Prism 卡方实测一致）；勾选后 2×2 做 Yates 校正。",
+    "help": "Yates 校正说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.negative_group",
+    "zh": "阴性组",
+    "definition": "ROC 中作为阴性（对照）的组名；留空取第一组。",
+    "help": "阴性组名",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.negative_group",
+    "zh": "阴性组说明",
+    "definition": "留空时取第一组；也可指定分组列里的组名。",
+    "help": "阴性组说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.positive_group",
+    "zh": "阳性组",
+    "definition": "ROC 中作为阳性（病例）的组名；留空取第二组。",
+    "help": "阳性组名",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.positive_group",
+    "zh": "阳性组说明",
+    "definition": "留空时取第二组；也可指定分组列里的组名。",
+    "help": "阳性组说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.report_results_as",
+    "zh": "结果刻度",
+    "definition": "敏感度/特异度按百分比还是 0–1 小数输出。",
+    "help": "结果刻度",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.report_results_as",
+    "zh": "结果刻度说明",
+    "definition": "percentage=百分比（Prism 默认）；decimal=小数。",
+    "help": "结果刻度说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.ci_method",
+    "zh": "AUC 置信区间",
+    "definition": "选择 AUC 的标准误/置信区间算法。",
+    "help": "AUC CI 方法",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.ci_method",
+    "zh": "AUC CI说明",
+    "definition": "Wilson/Brown（默认，经验 Hanley–McNeil 方差）、DeLong 或 Hanley–McNeil。",
+    "help": "AUC CI 方法说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.method_a_series",
+    "zh": "方法 A 序列",
+    "definition": "Bland–Altman 中方法 A 的 series 名；留空取第一条。",
+    "help": "方法 A 序列",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.method_a_series",
+    "zh": "方法 A 序列",
+    "definition": "从当前表的 series 中选择；留空自动取第一条序列。",
+    "help": "方法 A 序列说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.method_b_series",
+    "zh": "方法 B 序列",
+    "definition": "Bland–Altman 中方法 B 的 series 名；留空取第二条。",
+    "help": "方法 B 序列",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.method_b_series",
+    "zh": "方法 B 序列",
+    "definition": "从当前表的 series 中选择；留空自动取另一条序列。",
+    "help": "方法 B 序列说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.diff_order",
+    "zh": "差值方向",
+    "definition": "差值 A−B 或 B−A。",
+    "help": "差值方向",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.diff_order",
+    "zh": "差值方向说明",
+    "definition": "a_minus_b（默认）或 b_minus_a。",
+    "help": "差值方向说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.outlier_method",
+    "zh": "离群值方法",
+    "definition": "选择 ROUT、Grubbs 或迭代 Grubbs。",
+    "help": "离群值方法",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.outlier_method",
+    "zh": "离群值方法说明",
+    "definition": "ROUT 为经验近似；Grubbs 与迭代 Grubbs 用闭式临界值。",
+    "help": "离群值方法说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.q",
+    "zh": "ROUT Q 值",
+    "definition": "ROUT 的假发现率百分数，默认 1.0%。",
+    "help": "ROUT Q 值",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.q",
+    "zh": "ROUT Q",
+    "definition": "仅 ROUT 使用；值域 0.01–50（%）。",
+    "help": "ROUT Q 说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.max_iterations",
+    "zh": "最大迭代次数",
+    "definition": "迭代 Grubbs 的最大删除轮数。",
+    "help": "最大迭代次数",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.max_iterations",
+    "zh": "最大迭代说明",
+    "definition": "默认 10；仅迭代 Grubbs 使用。",
+    "help": "最大迭代说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.logistic_roc",
+    "zh": "ROC 分析",
+    "definition": "是否附预测概率的 ROC（AUC 与 CI）。",
+    "help": "输出 ROC",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.logistic_roc",
+    "zh": "ROC 说明",
+    "definition": "默认勾选；预测概率 ROC 复用 ROC 曲线实现。",
+    "help": "逻辑回归 ROC 说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.sd_type",
+    "zh": "SD 口径",
+    "definition": "Deming 回归的误差方差比 λ 来源。",
+    "help": "SD 口径",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.sd_type",
+    "zh": "SD 口径说明",
+    "definition": "equal_sd（λ=1）、ratio（λ=(y_sd/x_sd)²）或 from_replicates（同样用给定 SD）。",
+    "help": "SD 口径说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.x_sd",
+    "zh": "X 的 SD",
+    "definition": "ratio / from_replicates 时 X 的测量误差标准差；默认 1。",
+    "help": "X 的 SD",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.x_sd",
+    "zh": "X SD 说明",
+    "definition": "仅 ratio / from_replicates 使用；必须 > 0。",
+    "help": "X 的 SD 说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.y_sd",
+    "zh": "Y 的 SD",
+    "definition": "ratio / from_replicates 时 Y 的测量误差标准差；默认 1。",
+    "help": "Y 的 SD",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.y_sd",
+    "zh": "Y SD 说明",
+    "definition": "仅 ratio / from_replicates 使用；必须 > 0。",
+    "help": "Y 的 SD 说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.y_ci",
+    "zh": "Y 预测区间",
+    "definition": "是否计算指定 X 处的 Y 预测值及区间（经验近似）。",
+    "help": "Y 预测区间",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.y_ci",
+    "zh": "Y 预测区间说明",
+    "definition": "默认不勾选；勾选后用留一 jackknife SE 近似。",
+    "help": "Y 预测区间说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.y_ci_x",
+    "zh": "预测 X",
+    "definition": "Y 预测区间对应的 X 值，默认 0。",
+    "help": "预测 X",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.y_ci_x",
+    "zh": "预测 X 说明",
+    "definition": "仅勾选 Y 预测区间时使用。",
+    "help": "预测 X 说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.placeholder.group_auto",
+    "zh": "留空=第一/二组",
+    "definition": "留空自动取分组顺序里的第一组（阴性）/第二组（阳性）。",
+    "help": "留空自动",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.report_percentage",
+    "zh": "百分比（%）",
+    "definition": "输出 0–100 的百分比。",
+    "help": "百分比",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.report_decimal",
+    "zh": "小数（0–1）",
+    "definition": "输出 0–1 的小数。",
+    "help": "小数",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.ci_wilson_brown",
+    "zh": "Wilson区间",
+    "definition": "经验 Hanley–McNeil 方差 + 正态 Wald。",
+    "help": "Wilson/Brown",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.ci_delong",
+    "zh": "DeLong",
+    "definition": "DeLong U-统计量方差。",
+    "help": "DeLong",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.ci_hanley_mcneil",
+    "zh": "Hanley区间",
+    "definition": "Hanley–McNeil 1982 指数近似。",
+    "help": "Hanley–McNeil",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.diff_a_minus_b",
+    "zh": "A − B",
+    "definition": "差值按方法 A 减方法 B。",
+    "help": "A − B",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.diff_b_minus_a",
+    "zh": "B − A",
+    "definition": "差值按方法 B 减方法 A。",
+    "help": "B − A",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.sd_equal",
+    "zh": "等SD(λ=1)",
+    "definition": "两组测量误差方差相等。",
+    "help": "等 SD",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.sd_ratio",
+    "zh": "按 SD 比值",
+    "definition": "λ=(y_sd/x_sd)²。",
+    "help": "SD 比值",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.opt.sd_replicates",
+    "zh": "由重复值估计",
+    "definition": "用给定 x_sd / y_sd 计算 λ。",
+    "help": "重复值 SD",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.ctrl.contingency_test",
+    "zh": "检验方法",
+    "definition": "列联表检验：卡方或 Fisher 精确检验。",
+    "help": "选择卡方或 Fisher",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "analysis.help.contingency",
+    "zh": "列联表检验说明",
+    "definition": "输入：group 作行标签、series 作列标签、value 作非负整数计数。",
+    "help": "列联表输入与检验说明",
+    "unit": null,
+    "en": "",
+    "aliases": []
+  },
+  {
+    "code": "shell.tab_close.save",
+    "zh": "保存并关闭",
+    "definition": "关闭标签确认弹窗的保存按钮",
+    "help": "先保存当前标签再关闭",
+    "unit": null,
+    "en": "save and close",
+    "aliases": []
+  },
+  {
+    "code": "shell.tab_close.discard",
+    "zh": "不保存关闭",
+    "definition": "关闭标签确认弹窗的丢弃按钮",
+    "help": "不保存草稿直接关闭标签",
+    "unit": null,
+    "en": "close without saving",
+    "aliases": []
+  },
+  {
+    "code": "shell.tab_close.list_sep",
+    "zh": "、",
+    "definition": "批量关闭确认里多个标签标题之间的分隔符",
+    "help": "分隔多个标签标题",
+    "unit": null,
+    "en": ", ",
+    "aliases": []
   }
 ]

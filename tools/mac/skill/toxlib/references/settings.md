@@ -102,7 +102,8 @@ toxlib feedback export --all --out all-feedback.zip --json
   （PNG / JPEG / WebP / BMP，≤ 20 MB，否则 `E_FEEDBACK_IMAGE`；文件不存在 → `E_IO` 退 2）；
   `--context` 给 JSON 对象（内联或文件），`--view` 是写入 `context.view` 的快捷写法。
 - `list`：时间倒序，每条含 `id / created_at / description / screenshot_count / view /
-  resolved / resolved_at`。
+  resolved / resolved_at`。`--limit N` 只回最近 N 条（并带 `total` 总数）；`--summary` 把
+  `description` 折叠为单行短摘要（≤80 字 + `…`）；两者都不传时保持全量全文。
 - `resolve`：按 id 精确标记已解决（幂等，不存在进 `missing`）；`--unresolve` 取消标记。
 - `export`：`--ids`（可重复或逗号分隔）或 `--all`（互斥）；`--out` 必填（zip 路径，已存在需
   `--force`）；单条 zip 平铺 `feedback.json` + `screenshot-*`，多条每条一个 `<id>/` 子目录；
@@ -113,4 +114,4 @@ toxlib feedback export --all --out all-feedback.zip --json
 - `design_undo_limit=99` → `E_USAGE`（1–10）；`backup_keep=500` → `E_USAGE`（1–200）。
 - `--set server.port=9000` 的 `9000` 按 JSON 解析成数字；写 `"9000"` 也能被校验转成数字。
 - 设置写入是**本机全局**的，不是项目级；换项目不会带过去。
-- 先 `--dry-run` 看合并结果（`written:false`），再真写。
+- 需要先看合并结果时用 `--dry-run`（`written:false`）；直接执行同样先校验，失败不写盘。

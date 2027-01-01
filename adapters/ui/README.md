@@ -74,7 +74,8 @@ API 只做参数解析与调用 `core/` / `adapters/`，不重算、不另绘。
 - 2026-12-15（b-1057）：命令注册表 34 → 35 条（新增 `open-tab`，默认 `Ctrl+T`，新开欢迎标签页；
   浏览器模式可能被浏览器占用，可在设置改键）；左树行左键长按 ≥100ms 拖到主编辑区在新标签页打开
   （pointer events，无库）；`labels.json` 实测 1403 条（新增 4 条 `habit.global.*` 标签页习惯，
-  右栏通用习惯 13 → 17）；左键点按仍按 b-432 策略覆盖 / 切回，板内 Ctrl+左键逐位编辑不变。
+  右栏通用习惯 13 → 17）；左键点按仍按 b-432 策略覆盖 / 切回；板内 Ctrl+左键自 b-1617 起只切换选孔（toggle），
+  逐位统一编辑用右键选中孔菜单「属性」或 Ctrl/Cmd+E。
 - 2026-12-15（b-1054）：命令注册表 27 → 34 条（`commands.json` 实测；新增 open-help / open-feedback /
   open-about / open-shortcuts / open-welcome 与 view:records 的 records-new）；
   `labels.json` 实测 1399 条（新增 `habit.*` / `shell.habits.*` / 快捷键分组标题）；静态资源表补

@@ -4,7 +4,7 @@
 
 96 孔板与 7 列 CSV · 试剂与溶液 · 仪器读数与 qPCR · 统计、剂量反应与作图 · CLI 与 AI 助手协作 · 插件扩展
 
-当前版本 1.8.2 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
+当前版本 1.8.3 · Windows 11 x64 / macOS arm64 · 本地优先，数据留在本机项目目录 · GPL-3.0
 
 [核心流程](#核心流程) · [核心能力](#核心能力) · [插件生态](#插件生态) · [快速开始](#快速开始) · [进阶使用](#进阶使用) · [技术栈](#技术栈) · [数据与限制](#数据与限制) · [文档与许可](#文档与许可)
 
@@ -95,11 +95,12 @@ Windows 11 x64 与 Apple 芯片 Mac 首装向导；软件内校验 sha256 更新
 **统计、剂量反应与作图**
 
 - 描述统计；t 检验（Student / Welch / 配对及对数正态、比值配对、Mann–Whitney / Wilcoxon 等扩展，效应量 / AICc / 残差诊断）；单样本 t / Wilcoxon；秩检验 Mann–Whitney / Kruskal–Wallis；方差齐性 Levene / Bartlett / Fligner；正态性 Shapiro / D'Agostino / Anderson；多重比较与 FDR Tukey / Dunn / Games–Howell / Dunnett / Bonferroni / Holm–Šidák / BH / BY（含紧凑字母标记与效应量）。
+- 相关分析（Pearson / Spearman 矩阵）；列联表（卡方 / Fisher 精确，2×2 效应量）；ROC 曲线（AUC / 阈值表 / CI）；Bland–Altman 一致性；离群值识别（ROUT / Grubbs / 迭代 Grubbs）；简单逻辑回归（OR / 伪 R² / ROC）；Deming 回归（闭式 + jackknife CI）。
 - ANOVA：经典单因素、Welch、重复测量（Mauchly 球形检验，Greenhouse–Geisser / Huynh–Feldt 校正与事后比较）、混合模型（R `lme4` / `lmerTest` / `pbkrtest` / `emmeans`）。
 - 线性回归 / 标准曲线（斜率、截距与置信区间、R²、按 Y 反推 X 及 95% CI）；内置 probit LC50（35 档概率、拟合优度、置信区间；`analysis crosscheck-probit` 与 R 交叉复核）；内置插件 `spss-engine` 另提供 `spss_probit`（调用本机 SPSS production 模式，逐重复行提交，OXML 读 35 档 LCx 与拟合优度，需本机安装 SPSS）；R `drc` 剂量反应（LL.4 / LL.3 / W1.4 / BC.5，ED10/50/90、平行性与相对毒力）。
 - 作图：分组柱图、剂量反应曲线、qPCR 三图、箱线图、折线图（误差线 SD / SEM 与原始点叠加）；自动图（残差图 / QQ 图 / 差异 CI 图 / 回归残差图，默认关）；受控重绘只改格式 / 坐标轴 / 标注 / 字母分组，不重算统计、不覆盖旧结果（写新 `analysis_id`）。
 - `analysis export` 一次导出 xlsx 数据表、`.prism` 数据表 zip 与 SVG 图；`analysis methods` 列当前可用方法。
-- 分析结果页「进入 Prism 修改图」：按当前分析生成含数据表与分析节点（不含图、不预写计算结果）的 `.prism` 与同名 `.json` 旁注，另存后按系统文件关联打开，打开后需在 Prism 中点开分析表触发重算；尚未支持的统计方法按钮置灰并给出中文原因（宿主不含 Prism 知识，能力由 `analysis-toolkit` 插件提供）。结果页顶部标签超长时在展示层单行省略（悬停看全文，页内 h2 与状态栏保留完整标题）；结果页新手教程 5 步覆盖结果标签 / 内容 / 工具栏 / 自动建图与应用 / 进入 Prism 修改图。
+- 分析结果页「进入 Prism 修改图」（build-prism）不计划实现（已取消），不再作为延后项；需要数据表可用 `analysis export --format prism` 导出 `.prism` 数据表 zip（不含 analyses / graphs）。结果页顶部标签超长时在展示层单行省略（悬停看全文，页内 h2 与状态栏保留完整标题）；结果页新手教程覆盖结果标签 / 内容 / 工具栏 / 自动建图与应用等步骤。
 
 </td>
 </tr>
@@ -159,7 +160,7 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 </details>
 
 > [!NOTE]
-> 统计与绘图是可插拔的分析后端，不替代专用统计软件，也不是通用科学计算器。内置方法暂不含双向 ANOVA、相关分析、广义线性模型、卡方、生存分析等（以 `toxlib analysis methods --json` 为准）；R 剂量效应需要本机 R 与 `drc` 包；R 剂量效应与 qPCR 三图不支持受控重绘；`analysis export` 的 `.prism` 只写数据表 zip，不含 analyses / graphs；结果页「进入 Prism 修改图」生成的 `.prism` 含数据表 + 分析节点但不含图、不预写计算结果，打开后需在 Prism 中触发重算，未支持的方法置灰（Prism 实机自动重算与版本差异未纳入自动化验证）。
+> 统计与绘图是可插拔的分析后端，不替代专用统计软件，也不是通用科学计算器。内置方法已含相关、列联表、ROC、Bland–Altman、离群值、简单逻辑回归与 Deming 回归；暂不含双向 / 三因素 ANOVA、广义线性模型、生存分析、PCA 等（以 `toxlib analysis methods --json` 为准）；R 剂量效应需要本机 R 与 `drc` 包；R 剂量效应与 qPCR 三图不支持受控重绘；`analysis export` 的 `.prism` 只写数据表 zip，不含 analyses / graphs；结果页「进入 Prism 修改图」（build-prism）不计划实现（已取消），可改用 `analysis export --format prism` 导出数据表 zip。
 
 ---
 
@@ -168,7 +169,7 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 内置统计和界面不够时，可以用插件扩展分析后端、绘图与前端界面；软件自带 8 个插件，也能从 zip 安装自己的插件。
 
 - **`demo-overview`** — 示例插件：概览附注与注册表示例。
-- **`analysis-toolkit`** — 内置分析与 xlsx / prism / svg 导出，以及分析结果页「进入 Prism 修改图」。
+- **`analysis-toolkit`** — 内置分析与 xlsx / prism / svg 导出（结果页「进入 Prism 修改图」不计划实现（已取消），数据表可用 `analysis export --format prism` 导出数据表 zip）。
 - **`plot-toolkit`** — 箱线图 / 折线图。
 - **`live-follow`** — 只读实时跟随与任务进度，默认启用、可停用。
 - **`ui-inspector`** — 界面状态与截图，默认启用、可停用。
@@ -181,7 +182,7 @@ python -m adapters.cli plate assign --project demo --plate p1 --group G1 --wells
 **信任模型**：插件后端与宿主同进程运行——不是安全沙箱，可读写文件与网络，只安装可信来源的插件。扩展点与状态目录见「核心能力」折叠块；制作方法见《插件制作指南》。
 
 > [!WARNING]
-> 插件更新尚无后端；Prism / toxfig 外部引擎插件尚未内置，SPSS 仅内置 `spss-engine` 的 LC50 probit（`spss_probit`）与可用性检测，通用 SPSS 分析未接（`analysis-toolkit` 可按分析生成含数据表与分析节点的 `.prism` 并按系统文件关联打开，但不含图、方法支持范围有限且未支持的方法置灰；toxfig 表投影目前只有定义与测试，未接导出）。
+> 插件更新尚无后端；Prism / toxfig 外部引擎插件尚未内置，SPSS 仅内置 `spss-engine` 的 LC50 probit（`spss_probit`）与可用性检测，通用 SPSS 分析未接（`analysis-toolkit` 的「进入 Prism 修改图」不计划实现（已取消），数据表可用 `analysis export --format prism` 导出数据表 zip；toxfig 表投影目前只有定义与测试，未接导出）。
 
 ---
 
@@ -296,9 +297,9 @@ toxlib 以 Python 实现、界面为原生前端，运行期第三方依赖只�
 
 | 方面 | 已知限制 |
 |---|---|
-| 内置统计 | 暂不含双向 ANOVA、相关分析、广义线性模型、卡方、生存分析等；当前方法清单以 `toxlib analysis methods --json` 为准。 |
-| 分析与导出 | `analysis export` 的 `.prism` 只写数据表 zip，不含 analyses / graphs；结果页「进入 Prism 修改图」生成的分析节点 `.prism` 不含图、不预写结果，打开后需在 Prism 中触发重算，未支持的方法置灰；R 剂量效应与 qPCR 三图不支持受控重绘；R 剂量效应需本机 R 与 `drc` 包。 |
-| 外部引擎插件 | 内置 `spss-engine` 仅覆盖 LC50 probit（需本机已装 SPSS，通过 `TOXLIB_SPSS_EXE` 或默认路径定位，通用 SPSS 分析未接）；Prism / toxfig 外部引擎插件尚未内置（`analysis-toolkit` 可按分析生成数据表 + 分析节点 `.prism` 并按系统文件关联打开，未支持的方法置灰；toxfig 表投影目前只有定义与测试，未接导出）。 |
+| 内置统计 | 已含相关、列联表、ROC、Bland–Altman、离群值、简单逻辑回归与 Deming 回归；暂不含双向 / 三因素 ANOVA、广义线性模型、生存分析、PCA 等；当前方法清单以 `toxlib analysis methods --json` 为准。 |
+| 分析与导出 | `analysis export` 的 `.prism` 只写数据表 zip，不含 analyses / graphs；结果页「进入 Prism 修改图」（build-prism）不计划实现（已取消），可改用 `analysis export --format prism` 导出数据表 zip；R 剂量效应与 qPCR 三图不支持受控重绘；R 剂量效应需本机 R 与 `drc` 包。 |
+| 外部引擎插件 | 内置 `spss-engine` 仅覆盖 LC50 probit（需本机已装 SPSS，通过 `TOXLIB_SPSS_EXE` 或默认路径定位，通用 SPSS 分析未接）；Prism / toxfig 外部引擎插件尚未内置（「进入 Prism 修改图」不计划实现（已取消），数据表可用 `analysis export --format prism` 导出；toxfig 表投影目前只有定义与测试，未接导出）。 |
 | 回收站与试剂导出 | CLI `trash purge` 无法把条目送系统回收站（报 `E_TRASH_SYSTEM_UNAVAILABLE` 并保留条目；界面「回收站」页删除所选可送系统回收站）；试剂表 xlsx 未实现（`reagent plan` 可导 md / html）。 |
 | 插件 | 插件后端与宿主同进程运行（非沙箱，可读写文件 / 网络），只安装可信来源的插件；插件更新尚无后端。 |
 | 实时跟随 | 单向只读展示，不是双向协同编辑，也不做版本合并；保存冲突为 last-writer-wins（靠 `.toxlocal/backups` 兜底）；多标签页各自连接（流式并发上限 16）；自身写约 1.2 秒回声抑制可能少刷新一次同区外部写入。 |

@@ -31,6 +31,12 @@ DIRECTIONS = ALL_DIRECTIONS  # 旧 row/column 仍合法，写入时归一到 *_m
 CONFLICT_POLICIES = ("ask", "overwrite", "skip", "cancel")
 
 
+class RepeatConflictError(ValueError):
+    """``on_conflict=skip`` 遇冲突且组带生物/技术重复数：拒绝半铺（b-1598 F15）。"""
+
+    code = "E_USAGE"
+
+
 @dataclass(frozen=True)
 class Conflict:
     """目标孔已被别的组占用（09 §5 ③）。"""
@@ -131,6 +137,20 @@ def assign_group(
     if conflicts and on_conflict in ("ask", "cancel"):
         result.cancelled = on_conflict == "cancel"
         return result
+
+    # b-1598 F15：skip 会只铺剩余孔；若同时给了生物学 / 技术重复数，
+    # replicate_count 必然与 bio × tech 不一致，直接明确拒绝、不再半铺。
+    if (
+        conflicts
+        and on_conflict == "skip"
+        and (bio_repeats is not None or tech_repeats is not None)
+    ):
+        blocked = ", ".join(conflict.well for conflict in conflicts)
+        raise RepeatConflictError(
+            f"孔 {blocked} 已被其它组占用：给了生物/技术重复数时不能用 skip 只铺剩余孔"
+            "（replicate_count 会与 生物重复×技术重复 不一致）；请改用 overwrite、"
+            "换无冲突的孔位，或不指定 --bio/--tech"
+        )
 
     targets = selected
     if conflicts and on_conflict == "skip":

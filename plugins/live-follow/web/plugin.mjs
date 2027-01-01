@@ -108,7 +108,7 @@ function injectStyle() {
 .live-follow-notice span { flex: 1; min-width: 0; }
 .live-follow-status-button { border: 0; background: transparent; color: inherit; padding: 0;
   font: inherit; text-decoration: underline; cursor: pointer; }
-.live-follow-status-button:hover { color: var(--tox-color-fg); }
+.live-follow-status-button:hover { color: var(--tox-color-on-accent); }
 .live-follow-status[data-state="connected"] { color: var(--tox-color-on-accent); }
 .live-follow-status[data-state="reconnecting"],
 .live-follow-status[data-state="error"] { color: var(--tox-color-on-accent-danger); }

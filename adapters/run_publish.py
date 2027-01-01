@@ -68,6 +68,18 @@ def publish_run(
             "E_SCHEMA_INVALID",
             f"status {status!r} 不在 {list(RUN_STATUSES)} 内",
         )
+    # b-1598 F14：calc_version 必须是对象（键值均为字符串）；字符串等非对象形状报
+    # E_SCHEMA_INVALID 并给示例，不让 dict() 抛裸 ValueError。
+    if calc_version is not None:
+        if not isinstance(calc_version, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in calc_version.items()
+        ):
+            raise RunPublishError(
+                "E_SCHEMA_INVALID",
+                f"calc_version 必须是对象（如 {{\"core\":\"1.8.2\"}}），收到 {type(calc_version).__name__}",
+                hint='{"core":"1.8.2"}',
+            )
     inputs: list[RunInput] = []
     for rel in input_paths or []:
         if not isinstance(rel, str) or not rel:

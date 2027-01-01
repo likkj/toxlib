@@ -20,6 +20,7 @@
       "gene": "Vtg",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G1-Vtg",
       "bio_repeats": 3,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -39,6 +40,7 @@
       "gene": "GAPDH",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G1-GAPDH",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -58,6 +60,7 @@
       "gene": "RPL13",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G1-RPL13",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -81,6 +84,7 @@
       "gene": "Vtg",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G2-Vtg",
       "bio_repeats": 3,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -101,6 +105,7 @@
       "gene": "GAPDH",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G2-GAPDH",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -121,6 +126,7 @@
       "gene": "RPL13",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G2-RPL13",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -143,6 +149,7 @@
       "gene": "Vtg",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G3-Vtg",
       "bio_repeats": 3,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -162,6 +169,7 @@
       "gene": "GAPDH",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G3-GAPDH",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -181,6 +189,7 @@
       "gene": "RPL13",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G3-RPL13",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -203,6 +212,7 @@
       "gene": "Vtg",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G4-Vtg",
       "bio_repeats": 3,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -222,6 +232,7 @@
       "gene": "GAPDH",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G4-GAPDH",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -241,6 +252,7 @@
       "gene": "RPL13",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G4-RPL13",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -263,6 +275,7 @@
       "gene": "Vtg",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G5-Vtg",
       "bio_repeats": 3,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -282,6 +295,7 @@
       "gene": "GAPDH",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G5-GAPDH",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -301,6 +315,7 @@
       "gene": "RPL13",
       "dilution": 1,
       "well_type": "样品",
+      "alias": "G5-RPL13",
       "bio_repeats": 3,
       "tech_repeats": 1,
       "order_within_group": "tech_first"
@@ -325,6 +340,7 @@
       ],
       "gene": "Vtg",
       "well_type": "SC",
+      "alias": "SC-Vtg",
       "bio_repeats": 5,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -349,6 +365,7 @@
       ],
       "gene": "GAPDH",
       "well_type": "SC",
+      "alias": "SC-GAPDH",
       "bio_repeats": 5,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -373,6 +390,7 @@
       ],
       "gene": "RPL13",
       "well_type": "SC",
+      "alias": "SC-RPL13",
       "bio_repeats": 5,
       "tech_repeats": 2,
       "order_within_group": "tech_first"
@@ -388,6 +406,7 @@
         "G11",
         "H11"
       ],
+      "alias": "NTC-null",
       "bio_repeats": 1,
       "tech_repeats": 3
     },
@@ -402,6 +421,7 @@
         "G12",
         "H12"
       ],
+      "alias": "NRT-null",
       "bio_repeats": 1,
       "tech_repeats": 3
     }

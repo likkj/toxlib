@@ -13,7 +13,8 @@ toxlib exposure baseline-add --project P --compound CMP-1 --name "某化合物" 
 
 # 查
 toxlib exposure baseline-list --project P --q 某 --site 某河 \
-  --sampled-after 2026-01-01 --sampled-before 2026-12-31 --json
+  --sampled-after 2026-01-01 --sampled-before 2026-12-31 \
+  --layer project --json          # 可选 --layer project|shared，与 baseline-add 对齐
 toxlib exposure baseline-show --project P ENV-1 --json
 toxlib exposure baseline-ref ENV-1 --project P --exp EXP-1 --json   # 不给 --exp 则引用到 Study
 toxlib exposure methods --json                                      # logKoc 经验式与核查状态
@@ -38,6 +39,8 @@ toxlib exposure record --project P <record_id> --json
 - `--out-unit` 默认 `ug/l`；`--multipliers` 默认 `0.1,1,10,100`。
 - 基准默认写共享库；没设置共享库时加 `--shared PATH` 或 `--layer project`。
 - 换算记录是**独立于实验记录**的一类（`exposure records` 查），不进 `records/`。
+- `exposure convert --dry-run`：完成校验与换算后只返回预览（`dry_run:true`、`written:false`、
+  `would_write:["baselines/"]`），**不落换算记录、不返回 record_id**；随后真跑成功。
 
 ## 急性毒性判据（acute）
 
@@ -52,6 +55,8 @@ toxlib acute check --project P --exp EXP-1 --json
 - 全局「默认不适用」规则集在设置 `acute.not_applicable_rules`
   （`toxlib settings set --set acute.not_applicable_rules='["..."]'`），`acute check` 会读它。
 - 返回 `findings`、`summary`、`overrides`（设计里的覆盖理由）。
+- 实验目的不是 `acute_toxicity` 时仍返回 findings，但额外带 `W_ACUTE_NOT_ACUTE` warning
+  （提醒该判据只作参考；急性实验不带这条）。
 - 急性设计字段（`route` / `phase` / `observation_hours` / `exposure_mode` /
   `renewal_frequency` / `animals_per_unit` / `vehicle` / `acute_enabled_rules` 等）
   由目的注册表声明，见 `references/experiment.md` 的「按目的显隐」。

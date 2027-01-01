@@ -141,41 +141,90 @@ def _validate_spec(spec: QpcrSpec) -> None:
         )
 
 
+def _pair_identity(design: Any) -> Optional[str]:
+    """设计组身份（b-1598 F10）：优先 ``design_group_key``，否则退回 ``group_label``。"""
+    if design is None:
+        return None
+    key = getattr(design, "design_group_key", None)
+    if key:
+        return key
+    return getattr(design, "group_label", None)
+
+
+def _display_name(design: Any) -> Optional[str]:
+    """设计组显示名：去基因后缀的组名，缺省退回组身份。"""
+    if design is None:
+        return None
+    return getattr(design, "design_group_name", None) or _pair_identity(design)
+
+
+def _pair_key(design: Any) -> Optional[tuple]:
+    """配对键 = (设计组身份, 生物学重复序号)；单层 / CSV 的序号为 ``None``。"""
+    identity = _pair_identity(design)
+    if identity is None:
+        return None
+    return (identity, getattr(design, "bio_index", None))
+
+
 def _resolve_calibrators(
     joined: JoinResult, spec: QpcrSpec
-) -> tuple[List[str], List[str]]:
-    """返回（生效的校准组标签, 警告列表）。"""
+) -> tuple[List[str], List[str], List[str]]:
+    """返回（生效的校准组身份列表, 显示标签列表, 警告列表）。
+
+    b-1598 F10：校准组按设计组身份去重（同一设计组的多基因 / 多生物重复算一个组），
+    不再把 ``G2...-Vtg-1`` / ``G2...-GAPDH-1`` 当成多个校准组。
+    """
     warnings: List[str] = []
+    identity_to_display: Dict[str, str] = {}
+    label_to_identity: Dict[str, str] = {}
+    for item in joined.wells:
+        design = item.design
+        identity = _pair_identity(design)
+        if not identity:
+            continue
+        identity_to_display.setdefault(identity, _display_name(design) or identity)
+        label = getattr(design, "group_label", None)
+        if label:
+            label_to_identity.setdefault(label, identity)
+
+    def _display_for(identity: str) -> str:
+        return identity_to_display.get(identity, identity)
+
     if spec.calibrator:
         requested = (
             [spec.calibrator]
             if isinstance(spec.calibrator, str)
             else [str(item) for item in spec.calibrator]
         )
-        known = {
-            item.design.group_label
-            for item in joined.wells
-            if item.design is not None and item.design.group_label
-        }
-        matched = [label for label in requested if label in known]
-        for label in requested:
-            if label not in known:
-                warnings.append(f"指定的校准组 {label!r} 不在数据中")
+        matched: List[str] = []
+        for item in requested:
+            identity = None
+            if item in identity_to_display:
+                identity = item
+            elif item in label_to_identity:
+                identity = label_to_identity[item]
+            if identity is None:
+                warnings.append(f"指定的校准组 {item!r} 不在数据中")
+                continue
+            if identity not in matched:
+                matched.append(identity)
         if not matched:
             warnings.append("未找到可用的校准组，ΔΔCt 与相对表达量未计算")
-        return matched, warnings
+        return matched, [_display_for(item) for item in matched], warnings
 
-    labels: List[str] = []
+    identities: List[str] = []
     for item in joined.wells:
         design = item.design
-        if design is not None and design.calibrator is True and design.group_label:
-            if design.group_label not in labels:
-                labels.append(design.group_label)
-    if not labels:
+        if design is not None and design.calibrator is True:
+            identity = _pair_identity(design)
+            if identity and identity not in identities:
+                identities.append(identity)
+    displays = [_display_for(item) for item in identities]
+    if not identities:
         warnings.append("未指定校准组，ΔΔCt 与相对表达量未计算")
-    elif len(labels) > 1:
-        warnings.append(f"发现多个校准组 {labels}，ΔΔCt 以第一个为基准")
-    return labels, warnings
+    elif len(identities) > 1:
+        warnings.append(f"发现多个校准组 {displays}，ΔΔCt 以第一个为基准")
+    return identities, displays, warnings
 
 
 def _control_label(group_label: Optional[str], well_type: Optional[str]) -> Optional[str]:
@@ -210,9 +259,23 @@ def aggregate(joined: JoinResult, spec: Optional[QpcrSpec] = None) -> QpcrResult
     _validate_spec(spec)
     refs = {str(gene).strip().upper() for gene in spec.reference_genes if str(gene).strip()}
 
-    calibrator_labels, warnings = _resolve_calibrators(joined, spec)
+    calibrator_ids, calibrator_labels, warnings = _resolve_calibrators(joined, spec)
     warnings = list(joined.qc.get("warnings", [])) + warnings
-    calibrator_set = set(calibrator_labels)
+    calibrator_set = set(calibrator_ids)
+
+    # b-1598 F10：展示标签 → 配对键 / 设计组身份（配对键与展示分离）。
+    pair_by_label: Dict[str, tuple] = {}
+    identity_by_label: Dict[str, str] = {}
+    for item in joined.wells:
+        design = item.design
+        if design is None or not design.group_label:
+            continue
+        pair = _pair_key(design)
+        identity = _pair_identity(design)
+        if pair is not None:
+            pair_by_label.setdefault(design.group_label, pair)
+        if identity:
+            identity_by_label.setdefault(design.group_label, identity)
 
     well_flags: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
@@ -282,18 +345,20 @@ def aggregate(joined: JoinResult, spec: Optional[QpcrSpec] = None) -> QpcrResult
     if design_genes and all(gene.upper() in refs for gene in design_genes):
         warnings.append("本板没有靶基因（所有基因均为内参），ΔCt 无法计算")
 
-    # 组内内参聚合 Ct：该组全部内参基因有效孔 Ct 的均值。
-    ref_by_group: Dict[str, Optional[float]] = {}
+    # 组内内参聚合 Ct：按配对键（设计组身份 + 生物重复序号）汇总全部内参基因有效孔。
+    ref_by_pair: Dict[tuple, Optional[float]] = {}
     for group_label, gene in totals:
-        if group_label in ref_by_group:
+        pair = pair_by_label.get(group_label) or (group_label, None)
+        if pair in ref_by_pair:
             continue
         values = [
             value
             for (bucket_group, bucket_gene), bucket in buckets.items()
-            if bucket_group == group_label and bucket_gene.upper() in refs
+            if (pair_by_label.get(bucket_group) or (bucket_group, None)) == pair
+            and bucket_gene.upper() in refs
             for value in bucket
         ]
-        ref_by_group[group_label] = statistics.fmean(values) if values else None
+        ref_by_pair[pair] = statistics.fmean(values) if values else None
 
     groups: List[QpcrGroup] = []
     for (group_label, gene), total in totals.items():
@@ -301,7 +366,8 @@ def aggregate(joined: JoinResult, spec: Optional[QpcrSpec] = None) -> QpcrResult
         mean_ct = statistics.fmean(values) if values else None
         sd = statistics.stdev(values) if len(values) > 1 else None
         is_reference = gene.upper() in refs
-        ref_ct = None if is_reference else ref_by_group.get(group_label)
+        pair = pair_by_label.get(group_label) or (group_label, None)
+        ref_ct = None if is_reference else ref_by_pair.get(pair)
         dct = None
         if not is_reference and mean_ct is not None and ref_ct is not None:
             dct = mean_ct - ref_ct
@@ -315,21 +381,27 @@ def aggregate(joined: JoinResult, spec: Optional[QpcrSpec] = None) -> QpcrResult
                 sd=sd,
                 ref_ct=ref_ct,
                 dct=dct,
-                calibrator=group_label in calibrator_set,
+                calibrator=identity_by_label.get(group_label) in calibrator_set,
             )
         )
 
-    # 校准组每个基因的 ΔCt（多校准组时取第一个，已有 warning）。
-    calibrator_dct: Dict[str, float] = {}
+    # 校准组每个基因的 ΔCt：两层重复按同一生物重复序号对齐基准，单层 / 缺失时取第一个。
+    calibrator_dct_slot: Dict[tuple, float] = {}
+    calibrator_dct_gene: Dict[str, float] = {}
     for group in groups:
         if group.calibrator and group.dct is not None:
-            calibrator_dct.setdefault(group.gene.upper(), group.dct)
+            pair = pair_by_label.get(group.group) or (group.group, None)
+            calibrator_dct_slot.setdefault((group.gene.upper(), pair[1]), group.dct)
+            calibrator_dct_gene.setdefault(group.gene.upper(), group.dct)
 
-    if calibrator_labels:
+    if calibrator_ids:
         for group in groups:
             if group.dct is None:
                 continue
-            base = calibrator_dct.get(group.gene.upper())
+            pair = pair_by_label.get(group.group) or (group.group, None)
+            base = calibrator_dct_slot.get((group.gene.upper(), pair[1]))
+            if base is None:
+                base = calibrator_dct_gene.get(group.gene.upper())
             if base is None:
                 continue
             group.ddct = group.dct - base
@@ -343,7 +415,7 @@ def aggregate(joined: JoinResult, spec: Optional[QpcrSpec] = None) -> QpcrResult
         "status_counts": status_counts,
         "contamination": contamination,
         "suspect_readings": suspect_readings,
-        "calibrator_missing": not calibrator_labels,
+        "calibrator_missing": not calibrator_ids,
         "calibrators": list(calibrator_labels),
         "missing_in_result": list(joined.qc.get("missing_in_result", [])),
         "missing_in_design": list(joined.qc.get("missing_in_design", [])),
@@ -401,6 +473,30 @@ def _group_sem(values: Sequence[float]) -> tuple[Optional[float], Optional[float
     return mean, (variance / len(nums)) ** 0.5
 
 
+def _is_control_well(well: Mapping[str, Any], group: str) -> bool:
+    """SC（标准曲线）/ NTC / NRT 对照孔：不参与相对表达量配对与警告（b-1655 F3）。
+
+    判定口径沿用 aggregate()：NTC/NRT 按 ``well_type`` / 组别前缀（见 ``_control_label``）；
+    SC 额外按 ``well_type='SC'`` 或组标签 / 设计组身份 ``SC`` / ``SC-`` / ``SC_`` 前缀识别
+    （示例板 well_type='SC'、group_label='SC-Vtg-1'、design_group_key='SC'）。
+    """
+    values = (
+        well.get("well_type"),
+        group,
+        well.get("design_group_key"),
+        well.get("design_group_name"),
+    )
+    for value in values:
+        text = str(value or "").strip().upper()
+        if not text:
+            continue
+        if text.startswith("NTC") or text.startswith("NRT"):
+            return True
+        if text == "SC" or text.startswith(("SC-", "SC_", "SC ")):
+            return True
+    return False
+
+
 def per_well_relative_expression(
     result: Any, spec: Optional[QpcrSpec] = None
 ) -> Dict[str, Any]:
@@ -443,8 +539,12 @@ def per_well_relative_expression(
 
     warnings: List[str] = []
     group_order: List[str] = []
-    target_wells: Dict[str, List[Mapping[str, Any]]] = {}
-    ref_values: Dict[str, List[float]] = {}
+    pair_order: List[tuple] = []
+    pair_display: Dict[tuple, str] = {}
+    target_wells: Dict[tuple, List[Mapping[str, Any]]] = {}
+    ref_values: Dict[tuple, List[float]] = {}
+    # 展示标签 / 设计组身份 → 图上的分组显示名（b-1655 F3）。
+    label_to_display: Dict[str, str] = {}
 
     for well in _canonical_wells(data):
         if well.get("aggregation_included") is False:
@@ -455,41 +555,72 @@ def per_well_relative_expression(
         if not group or not gene or ct is None:
             continue
         group = str(group)
+        if _is_control_well(well, group):
+            continue
         gene = str(gene)
         try:
             ct = float(ct)
         except (TypeError, ValueError):
             continue
-        if group not in group_order:
-            group_order.append(group)
-        if gene.upper() in refs:
-            ref_values.setdefault(group, []).append(ct)
+        design_key = str(well.get("design_group_key") or "").strip()
+        if design_key:
+            # 有设计组身份（b-1655 F3）：按 (设计组身份, 生物重复) 配对，
+            # 图上按设计组显示名聚合（两层逐基因板不再按 group_label 拆成 15 组）。
+            bio_raw = well.get("bio_index")
+            try:
+                bio_index = int(bio_raw) if bio_raw is not None else None
+            except (TypeError, ValueError):
+                bio_index = None
+            pair = ("design", design_key, bio_index)
+            display = str(well.get("design_group_name") or design_key)
         else:
-            target_wells.setdefault(group, []).append(
+            # 旧记录 / 7 列 CSV 没有设计组身份：退回按 group_label 配对（旧行为）。
+            pair = ("label", group, None)
+            display = group
+        label_to_display.setdefault(group, display)
+        label_to_display.setdefault(display, display)
+        if design_key:
+            label_to_display.setdefault(design_key, display)
+        if pair not in pair_display:
+            pair_display[pair] = display
+            pair_order.append(pair)
+        if display not in group_order:
+            group_order.append(display)
+        if gene.upper() in refs:
+            ref_values.setdefault(pair, []).append(ct)
+        else:
+            target_wells.setdefault(pair, []).append(
                 {"well": well.get("well"), "gene": gene, "ct": ct}
             )
 
-    ref_mean: Dict[str, Optional[float]] = {
-        group: (statistics.fmean(values) if values else None)
-        for group, values in ref_values.items()
+    ref_mean: Dict[tuple, Optional[float]] = {
+        pair: (statistics.fmean(values) if values else None)
+        for pair, values in ref_values.items()
     }
-    for group in group_order:
-        if group not in ref_mean or ref_mean[group] is None:
-            if target_wells.get(group):
-                warnings.append(f"{group} 没有可用的内参孔（{'/'.join(reference_genes)}），ΔCt 无法计算")
+    warned_pairs: set = set()
+    for pair in pair_order:
+        if ref_mean.get(pair) is None and target_wells.get(pair):
+            message = (
+                f"{pair_display[pair]} 没有可用的内参孔"
+                f"（{'/'.join(reference_genes)}），ΔCt 无法计算"
+            )
+            if message not in warned_pairs:
+                warned_pairs.add(message)
+                warnings.append(message)
 
     # 每孔 ΔCt。
     per_well: List[Dict[str, Any]] = []
-    for group in group_order:
-        base = ref_mean.get(group)
-        for item in target_wells.get(group, []):
+    for pair in pair_order:
+        display = pair_display[pair]
+        base = ref_mean.get(pair)
+        for item in target_wells.get(pair, []):
             if base is None:
                 continue
             dct = item["ct"] - base
             per_well.append(
                 {
                     "well": item["well"],
-                    "group": group,
+                    "group": display,
                     "gene": item["gene"],
                     "ct": item["ct"],
                     "dct": dct,
@@ -498,7 +629,17 @@ def per_well_relative_expression(
                 }
             )
 
-    calibrator_set = set(calibrators)
+    # 校准组按设计组身份匹配（b-1655 F3）：记录还原后的校准组可能是一串
+    # group_label（如 G2-Vtg-1…），归一到图上显示名（G2）再去重。
+    resolved_calibrators: List[str] = []
+    for item in calibrators:
+        name = str(item)
+        mapped = label_to_display.get(name)
+        if mapped is None:
+            mapped = name
+        if mapped not in resolved_calibrators:
+            resolved_calibrators.append(mapped)
+    calibrator_set = set(resolved_calibrators)
     if not calibrators:
         warnings.append("未指定校准组，ΔΔCt 与相对表达量未计算")
     baseline: Dict[str, List[float]] = {}
@@ -517,7 +658,7 @@ def per_well_relative_expression(
             item["ddct"] = ddct
             item["rel_expr"] = 2.0 ** (-ddct)
 
-    # 组×基因汇总（只汇总算得出 rel_expr 的孔）。
+    # 组×基因汇总（只汇总算得出 rel_expr 的孔；按图上显示名聚合）。
     gene_order: Dict[str, List[str]] = {}
     for item in per_well:
         genes = gene_order.setdefault(item["group"], [])
@@ -554,7 +695,7 @@ def per_well_relative_expression(
 
     return {
         "reference_genes": reference_genes,
-        "calibrators": list(calibrators),
+        "calibrators": resolved_calibrators,
         "wells": per_well,
         "groups": groups_out,
         "warnings": warnings,

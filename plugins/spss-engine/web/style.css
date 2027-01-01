@@ -98,7 +98,7 @@
 }
 
 .spss-engine-links a {
-  color: var(--accent);
+  color: var(--tox-color-link);
   overflow-wrap: anywhere;
 }
 

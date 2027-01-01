@@ -111,6 +111,8 @@ def write_analysis(
     warnings: Sequence[str] = (),
     graph_specs: Mapping[str, Any] | None = None,
     rerendered_from: str | None = None,
+    engine: str | None = None,
+    figure_engine: str | None = None,
 ) -> dict[str, Any]:
     """落一份分析产物并返回 manifest；同 id 已存在时拒绝（由调用方换 id）。
 
@@ -190,6 +192,15 @@ def write_analysis(
         # b-1149：可选图规格（不传不写，旧 manifest 逐字兼容）。
         if graph_specs:
             manifest["graph_specs"] = dict(graph_specs)
+        # b-1581：可选引擎元数据（不传不写，旧 manifest 逐字兼容；缺省 figure_engine=builtin）。
+        if engine is not None:
+            if not isinstance(engine, str) or not engine.strip():
+                raise AnalysisStorageError("engine 必须是非空字符串")
+            manifest["engine"] = engine.strip()
+        if figure_engine is not None:
+            if not isinstance(figure_engine, str) or not figure_engine.strip():
+                raise AnalysisStorageError("figure_engine 必须是非空字符串")
+            manifest["figure_engine"] = figure_engine.strip()
         if rerendered_from:
             manifest["rerendered_from"] = str(rerendered_from)
         (staging / MANIFEST_NAME).write_bytes(_json_bytes(manifest))
@@ -230,6 +241,13 @@ def list_analyses(
     for entry in sorted(analysis_dir.iterdir()):
         if not entry.is_dir() or entry.name.startswith(STAGING_PREFIX):
             continue
+        # b-1655 F4：空目录（旧示例 / 复制残留的空壳）静默跳过，不当损坏告警；
+        # 非空目录缺 / 坏 manifest 仍记 warning。
+        try:
+            if next(entry.iterdir(), None) is None:
+                continue
+        except OSError:
+            pass
         try:
             manifest = json.loads((entry / MANIFEST_NAME).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -339,6 +357,9 @@ def read_analysis(root: Path | str, analysis_id: str) -> dict[str, Any]:
         "figure": figure,
         "figures": figures,
         "warnings": [str(item) for item in (manifest.get("warnings") or [])],
+        # b-1581：可选引擎元数据（旧 manifest 无此键 → None；缺省绘图引擎 builtin）。
+        "engine": manifest.get("engine"),
+        "figure_engine": manifest.get("figure_engine"),
     }
 
 

@@ -20,6 +20,16 @@
     },
     "method": { "type": "string", "minLength": 1 },
     "method_version": { "type": "string", "minLength": 1 },
+    "engine": {
+      "type": "string",
+      "minLength": 1,
+      "description": "可选：分析引擎标识（b-1581；取自 AnalysisResult.engine 或 data['engine']，如 spss_probit 写 spss）。旧 manifest 无此键。"
+    },
+    "figure_engine": {
+      "type": "string",
+      "minLength": 1,
+      "description": "可选：绘图引擎 key（b-1581；params.plot_engine 选择时落盘，缺省 builtin 不写此键）。旧 manifest 无此键。"
+    },
     "experiment": { "type": ["string", "null"] },
     "record_ids": {
       "type": "array",

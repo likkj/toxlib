@@ -44,6 +44,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+import ask_diag
 import attachments as attachment_payloads
 import proc_util
 from client_base import (
@@ -381,6 +382,7 @@ class ClaudeClient:
         secrets: Any = (),
         spawn_fn: Optional[Callable[..., Any]] = None,
         argv_override: Optional[list[str]] = None,
+        diag_session_id: str = "",
     ) -> None:
         self.cli_path = str(cli_path)
         self.cwd = str(cwd)
@@ -397,6 +399,8 @@ class ClaudeClient:
         self.enable_chrome = bool(enable_chrome)
         self.sink = EventSink(on_event, secrets=secrets)
         self.secrets = tuple(secrets or ())
+        # F09：AskUserQuestion 脱敏诊断日志用的面板会话 id（只用于日志归属）
+        self.diag_session_id = str(diag_session_id or "")
         self._spawn_fn = spawn_fn or proc_util.spawn_process
         self._argv_override = list(argv_override) if argv_override else None
 
@@ -876,6 +880,20 @@ class ClaudeClient:
             lowered = tool_name.lower()
             questions = input_data.get("questions")
             turn_id = str(request.get("turn_id") or request.get("turnId") or "")
+            diag_route = ask_diag._route_for(tool_name, input_data, questions)
+            # F09：只记形状不记正文；失败静默，不影响 question/approval/plan 事件流
+            ask_diag.record_can_use_tool(
+                session_id=self.diag_session_id,
+                native_session_id=str(self.native_session_id or ""),
+                request_id=request_id,
+                tool_use_id=tool_use_id,
+                turn_id=turn_id,
+                tool_name=tool_name,
+                raw_input=raw_input,
+                input_data=input_data,
+                route=diag_route,
+                interaction_id=interaction_id,
+            )
             if lowered in ("askuserquestion", "ask_user_question") and isinstance(questions, list):
                 with self._lock:
                     self._pending[interaction_id]["kind"] = "question"
@@ -967,6 +985,41 @@ class ClaudeClient:
             }
         )
 
+    def _has_stream_block(self, kind: str) -> bool:
+        return any(
+            isinstance(entry, dict) and entry.get("type") == kind
+            for entry in self._stream_blocks.values()
+        )
+
+    def _match_stream_block(self, index: int, kind: str) -> tuple[bool, Optional[dict[str, Any]]]:
+        """b-1656：按块类型匹配未被本帧消费的流式条目。
+
+        返回 (covered, entry)：covered=True 表示该块已有同类型流式条目（或已被消费/已 finalize），
+        完整 assistant 帧不得再走 _block_text 发 plain 重述；entry 非 None 时才需要 finalize。
+        """
+        preferred = self._stream_blocks.get(index)
+        if (
+            isinstance(preferred, dict)
+            and preferred.get("type") == kind
+            and preferred.get("consumed") is not True
+        ):
+            preferred["consumed"] = True
+            return True, preferred
+        for idx in sorted(self._stream_blocks):
+            if idx == index:
+                continue
+            entry = self._stream_blocks.get(idx)
+            if (
+                isinstance(entry, dict)
+                and entry.get("type") == kind
+                and entry.get("consumed") is not True
+            ):
+                entry["consumed"] = True
+                return True, entry
+        if self._has_stream_block(kind):
+            return True, None
+        return False, None
+
     def _block_text(self, block: Any) -> None:
         if not isinstance(block, dict):
             return
@@ -974,10 +1027,16 @@ class ClaudeClient:
         if block_type == "text":
             text = block.get("text")
             if isinstance(text, str) and text:
+                # b-1656：已有流式条目的块由 _finalize_stream_block 发唯一 final:true 汇总，
+                # 兜底路径不再重发无 final 的 plain 完整重述（避免前端 ephemeral 增量后再 += 整段）。
+                if self._has_stream_block("text"):
+                    return
                 self.sink.emit({"type": "text_delta", "text": text})
         elif block_type == "thinking":
             text = block.get("thinking")
             if isinstance(text, str) and text:
+                if self._has_stream_block("thinking"):
+                    return
                 self.sink.emit({"type": "thinking_delta", "text": text})
         elif block_type == "tool_use":
             tool_id = str(block.get("id") or "")
@@ -1021,24 +1080,25 @@ class ClaudeClient:
             for index, block in enumerate(content):
                 block_type = str(block.get("type") or "") if isinstance(block, dict) else ""
                 if block_type in ("text", "thinking", "redacted_thinking"):
-                    entry = self._stream_blocks.get(index)
-                    if entry is not None:
-                        if entry.get("finalized") is not True:
-                            if block_type == "text":
+                    kind = "text" if block_type == "text" else "thinking"
+                    covered, entry = self._match_stream_block(index, kind)
+                    if covered:
+                        if entry is not None and entry.get("finalized") is not True:
+                            if kind == "text":
                                 full_text = block.get("text")
-                                kind = "text"
-                            else:
+                            elif block_type == "thinking":
                                 full_text = block.get("thinking")
-                                kind = "thinking"
-                            if isinstance(full_text, str) and full_text:
-                                self._finalize_stream_block(
-                                    {**entry, "type": kind, "text": full_text, "finalized": False}
-                                )
                             else:
-                                self._finalize_stream_block(entry)
+                                full_text = None
+                            if isinstance(full_text, str) and full_text:
+                                entry["type"] = kind
+                                entry["text"] = full_text
+                            self._finalize_stream_block(entry)
                         continue
                 self._block_text(block)
-            self._stream_blocks = {}
+            # b-1656：不再在每个 assistant 帧后清空 _stream_blocks（per-block 帧下标恒为 0，
+            # 会在文本流式期间清掉未完成的 text 条目导致丢 final/回落 plain 重述）；
+            # 只在 message_start / result / 新用户消息时清理。
         session_id = frame.get("session_id")
         if isinstance(session_id, str) and session_id:
             self.native_session_id = session_id

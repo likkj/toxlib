@@ -34,6 +34,7 @@ except Exception:
     pass
 
 from . import settings as settings_store
+from . import ui_runtime
 from adapters.plugins import load_plugins
 from adapters.resource_paths import bundle_root
 from .server import (
@@ -200,6 +201,7 @@ def _restart_command(argv_list: list[str]) -> list[str]:
     3. ``sys.argv[0]`` 是一个**可执行文件**（薄壳 .app 的 Mach-O、控制台脚本）：
        直接重新拉起它——薄壳自己会把参数转给 ``python -m adapters.ui``；
     4. 开发态 ``python -m adapters.ui``（``argv[0]`` 是 ``__main__.py``）：
+       darwin 上先试 Toxlib.app 薄壳（b-1700 P6，身份归 toxlib），找不到才用
        ``[sys.executable, "-m", "adapters.ui", *args]``。
 
     以前无条件用第 4 种：薄壳下 ``sys.executable`` 是 app 自己，``-m adapters.ui``
@@ -218,6 +220,12 @@ def _restart_command(argv_list: list[str]) -> list[str]:
         and os.access(argv0, os.X_OK)
     ):
         return [argv0, *argv_list]
+    # b-1700 F1（P6）：darwin 且能定位 Toxlib.app 薄壳时优先拉起薄壳（身份归 toxlib），
+    # 不再裸 python 拉起（Dock 会显示 python3.12）。
+    if sys.platform == "darwin":
+        app_launcher = ui_runtime.find_macos_app_launcher()
+        if app_launcher:
+            return [app_launcher, *argv_list]
     return [sys.executable, "-m", "adapters.ui", *argv_list]
 
 
@@ -759,6 +767,19 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
+    # b-1611：写运行时实例文件（<state_home>/run/ui-server-<pid>.json），供 CLI 发现与鉴权；
+    # 退出时在 finally 删除。写失败不阻断启动。
+    open_mode = (
+        "webview" if webview is not None else ("browser" if open_browser else "no-window")
+    )
+    instance_file = None
+    try:
+        instance_file = ui_runtime.write_instance_file(
+            server, host, port, open_mode=open_mode
+        )
+    except Exception:
+        instance_file = None
+
     if webview is not None:
         # b-655：pywebview 的 start() 占主线程（GUI 循环阻塞），服务放后台线程。
         # 以前这个分支根本没调 serve_forever，窗口里打开的是一个不处理请求的空服务。
@@ -792,6 +813,8 @@ def main(argv: list[str] | None = None) -> int:
             pass
         finally:
             update_stop.set()
+            if instance_file is not None:
+                ui_runtime.remove_instance_file(instance_file)
             server.shutdown()
             server.server_close()
         if consume_restart_request():
@@ -809,6 +832,8 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         update_stop.set()
+        if instance_file is not None:
+            ui_runtime.remove_instance_file(instance_file)
         server.server_close()
     if consume_restart_request():
         print("正在重启（重新加载插件）…")

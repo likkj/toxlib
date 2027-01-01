@@ -8,6 +8,8 @@
 #
 # 产物：<输出目录>/<app-name，默认 Toxlib.app>
 #   Contents/MacOS/toxlib         ← swiftc 编的 Mach-O（脚本壳会被 Launch Constraint 拒）
+#   Contents/MacOS/toxlib-py      ← b-1700 F1（P6）→ <install-dir>/.venv/bin/python 软链，
+#                                    薄壳最终 execv 它，进程身份归 Toxlib.app（Dock 显示 toxlib）
 #   Contents/Resources/installdir ← 运行时的源码目录，双击时据此找源码与 .venv
 #   Contents/Resources/AppIcon.icns（有 sips + iconutil 时；否则 AppIcon.png）
 #   Contents/Info.plist
@@ -133,6 +135,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>1</string>
 $ICON_PLIST
+    <!-- b-1707：新薄壳协议标记（updater.app_needs_launcher_upgrade 用它判新旧薄壳；
+         不用二进制字面量扫描——Swift 小字符串内联优化后产物里没有 toxlib-py 字面量）。 -->
+    <key>ToxlibLauncherProtocol</key><string>p6-execv</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <!-- b-664：主窗口 WKWebView 加载 http://127.0.0.1:<端口>。macOS 27.2 实测 loopback
@@ -148,6 +153,16 @@ PLIST
 
 printf '%s\n' "$INSTALL_DIR" > "$APP/Contents/Resources/installdir"
 
+# b-1700 F1（P6）：Contents/MacOS/toxlib-py → <install-dir>/.venv/bin/python 软链。
+# 薄壳最终 execv 该软链（CFBundleExecutable 仍是 toxlib）；缺 .venv 时只提示不失败，
+# 薄壳启动时还会尝试 /bin/ln -sf 自愈，失败才回退旧的 Process spawn。
+PYTHON_LINK_TARGET="$INSTALL_DIR/.venv/bin/python"
+if [ -x "$PYTHON_LINK_TARGET" ]; then
+    ln -sf "$PYTHON_LINK_TARGET" "$APP/Contents/MacOS/toxlib-py"
+else
+    echo "提示：$PYTHON_LINK_TARGET 不存在，未创建 Contents/MacOS/toxlib-py 软链（薄壳启动时会自愈）"
+fi
+
 # 本机自用：ad-hoc 签名（Sequoia 对完全未签名的 .app 更激进）。失败不算构建失败。
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || \
     echo "提示：ad-hoc 签名失败（可忽略；需要时手动 codesign --force --deep --sign - \"$APP\"）"
@@ -155,5 +170,6 @@ codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || \
 echo "built $APP"
 echo "  version=$VERSION"
 echo "  installdir=$INSTALL_DIR"
+echo "  python-link=$APP/Contents/MacOS/toxlib-py"
 echo "  icon=${ICON_FILE:-无}"
 echo "  首次打开若被 Gatekeeper 拦：右键 → 打开，或 xattr -dr com.apple.quarantine \"$APP\""

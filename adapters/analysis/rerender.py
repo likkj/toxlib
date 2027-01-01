@@ -13,12 +13,10 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 from typing import Any, Mapping
 
-from . import statistics
+from . import plot_stage, statistics
 from .annotations import build_annotations_for_figure
 from .graph_meta import (
     GraphSpecInvalid,
@@ -59,6 +57,89 @@ def _auto_graph_override_map(value: Any) -> dict[str, bool]:
     return {}
 
 
+# b-1711 C1 / b-1713 C1：自动图 warning 文案前缀 → auto_graphs 候选键集合的集中映射
+# （前缀锚定在文案开头）。两个来源一视同仁：
+# - rerender 自己产出「自动图 <key> 未生成：…」/「自动图 <key> 暂不支持受控重绘（沿用源图）」，
+#   前缀由 _AUTO_FIGURE_NAMES 拼出，不在此表；
+# - analysis_run（GUI/CLI 同源 run_analysis_composed）写入源 manifest.warnings 的文案：
+#   adapters/analysis/__init__.py:146/165/386（差异 CI 图）、
+#   adapters/analysis/backends.py:126/132（残差图，residual_plot 与 qq_plot 请求共用同一条
+#   文案 → 候选 ("residual_plot", "qq_plot")）、153（残差图带键名）、170（Q-Q 图）、
+#   763（回归残差图）。
+# 只做开头匹配，避免误伤「混合模型路径暂不返回残差数据…」等非自动图 warning。
+AUTO_WARNING_KEY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("回归残差图", ("regression_residuals",)),
+    ("差异 CI 图", ("difference_ci",)),
+    ("残差图未生成", ("residual_plot", "qq_plot")),
+    ("残差图", ("residual_plot",)),
+    ("Q-Q 图", ("qq_plot",)),
+    ("QQ 图", ("qq_plot",)),
+)
+
+
+def _auto_warning_keys(text: str) -> tuple[str, ...]:
+    """自动图类 warning → 候选 auto_graphs 键集合（空元组 = 非自动图）。
+
+    b-1713 C1：共享文案「残差图未生成：…」归属不确定，返回
+    ``("residual_plot", "qq_plot")``；带键名/单一来源文案仍是单键。
+    """
+    stripped = str(text).lstrip()
+    for key in _AUTO_FIGURE_NAMES:
+        if stripped.startswith(f"自动图 {key}"):
+            return (key,)
+    for prefix, keys in AUTO_WARNING_KEY_PATTERNS:
+        if stripped.startswith(prefix):
+            return keys
+    return ()
+
+
+def _auto_warning_key(text: str) -> str | None:
+    """兼容入口：返回候选集合的首个键，非自动图返回 None。"""
+    keys = _auto_warning_keys(text)
+    return keys[0] if keys else None
+
+
+def _warn_key(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _combined_warnings(
+    source_warnings: Any,
+    new_warnings: list[str],
+    new_params: Mapping[str, Any],
+    attempted_auto_keys: set[str],
+) -> list[str]:
+    """语义重建 warnings（b-1709 F2）：[保留的源 warning] + 本次 new_warnings。
+
+    - 自动图类源 warning（「自动图 <key> …」与 analysis_run 的「差异 CI 图 / 残差图 /
+      Q-Q 图 / 回归残差图 …」两种文案，见 ``AUTO_WARNING_KEY_PATTERNS``）：按候选键集合
+      判断（b-1713 C1，共享文案「残差图未生成：…」→ {residual_plot, qq_plot}）——至少一个
+      候选键在新 ``auto_graphs`` 中仍开启且本次未重算 → 保留（去重）；全部候选键关闭或
+      全部已在本次重算（无论成败，以 ``new_warnings`` 为准）→ 丢弃。
+    - 非自动图类源 warning：本次未复现（规范化文本不在 ``new_warnings``）才保留，
+      按规范化文本去重保序。
+    """
+    new_keys = {_warn_key(item) for item in new_warnings}
+    kept: list[str] = []
+    seen: set[str] = set()
+    for raw in source_warnings or []:
+        text = str(raw)
+        key = _warn_key(text)
+        if not key or key in seen or key in new_keys:
+            continue
+        auto_keys = _auto_warning_keys(text)
+        if auto_keys:
+            if not any(
+                auto_graph_enabled(new_params, candidate)
+                and candidate not in attempted_auto_keys
+                for candidate in auto_keys
+            ):
+                continue
+        seen.add(key)
+        kept.append(text)
+    return kept + list(new_warnings)
+
+
 def _merge_auto_graphs(base: Any, override: Any) -> dict[str, bool]:
     """源 ``params.auto_graphs`` 与本次覆盖逐键合并（未给键沿用源值）。"""
     merged: dict[str, bool] = {}
@@ -81,7 +162,6 @@ def _merge_auto_graphs(base: Any, override: Any) -> dict[str, bool]:
     return merged
 
 
-_PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugins" / "plot-toolkit"
 _ALLOWED_OVERRIDE_KEYS = {
     "graph_specs",
     "format_graph",
@@ -93,35 +173,8 @@ _ALLOWED_OVERRIDE_KEYS = {
     "p_style",
     "p_digits",
     "alpha",
+    "plot_engine",
 }
-
-
-def _flag(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, str):
-        return value.strip().lower() not in ("false", "0", "no", "off", "")
-    return bool(value)
-
-
-def _load_plugin_module(name: str):
-    module = sys.modules.get(name)
-    if module is not None:
-        return module
-    if not _PLUGIN_DIR.is_dir():
-        return None
-    if str(_PLUGIN_DIR) not in sys.path:
-        sys.path.insert(0, str(_PLUGIN_DIR))
-    path = _PLUGIN_DIR / f"{name}.py"
-    if not path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location(f"_toxlib_rerender_{name}", path)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _validate_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -302,31 +355,33 @@ def _method_annotations(method: str, result_data: Mapping[str, Any], params: Map
     return _legacy_annotations(method, result_data, names), []
 
 
-def _render_grouped_method(method, rows, params, result_data, figure_name="method"):
-    from core.design.figure_renderer import get_figure_renderer
-
+def _render_grouped_method(
+    method, rows, params, result_data, figure_name="method", engine=None
+):
     groups, unit = _groups_for_method(method, rows, params)
     if not groups:
         raise ValueError("没有可画的组")
     annotations, warnings = _method_annotations(method, result_data, params, list(groups))
     fmt, axes_spec = resolve_render_options(params, figure_name)
     title = params.get("title") or _method_description(method)
-    kwargs: dict[str, Any] = {
-        "annotations": annotations,
-        "alpha": params.get("alpha", 0.05),
-        "title": title,
-        "ylabel": unit or "值",
-    }
-    if fmt is not None:
-        kwargs["format"] = fmt
-    if axes_spec is not None:
-        kwargs["axes"] = axes_spec
-    return get_figure_renderer().grouped_bar(groups, **kwargs), warnings
+    svg = plot_stage.render_plot(
+        {
+            "plot": "grouped_bar",
+            "data": {"groups": groups},
+            "spec": {
+                "format": fmt,
+                "axes": axes_spec,
+                "annotations": annotations,
+                "meta": {"alpha": params.get("alpha", 0.05)},
+            },
+            "labels": {"title": title, "y": unit or "值"},
+        },
+        engine=engine,
+    )
+    return svg, warnings
 
 
-def _render_probit_figure(rows, params, result_data, figure_name="method"):
-    from core.design.figure_renderer import get_figure_renderer
-
+def _render_probit_figure(rows, params, result_data, figure_name="method", engine=None):
     lcx = result_data.get("lcx") or []
     doses = result_data.get("doses_used") or []
     if not lcx:
@@ -341,68 +396,38 @@ def _render_probit_figure(rows, params, result_data, figure_name="method"):
             if "死亡率过低，置信区间不可靠" in raw_warnings
             else "部分概率档的置信区间不可用"
         )
-    kwargs: dict[str, Any] = {
-        "level": level,
-        "title": params.get("title") or _method_description("probit"),
-        "gof": result_data.get("goodness_of_fit"),
-        "note": note,
-    }
     fmt, axes_spec = resolve_render_options(params, figure_name)
-    if fmt is not None:
-        kwargs["format"] = fmt
-    if axes_spec is not None:
-        kwargs["axes"] = axes_spec
-    return get_figure_renderer().dose_response(lcx, doses, **kwargs), []
+    svg = plot_stage.render_plot(
+        {
+            "plot": "dose_response",
+            "data": {
+                "lcx": lcx,
+                "doses": doses,
+                "gof": result_data.get("goodness_of_fit"),
+            },
+            "spec": {
+                "format": fmt,
+                "axes": axes_spec,
+                "meta": {"level": level},
+            },
+            "labels": {
+                "title": params.get("title") or _method_description("probit"),
+                "note": note,
+            },
+        },
+        engine=engine,
+    )
+    return svg, []
 
 
-def _render_boxplot_extra(rows, params, figure_name="boxplot"):
-    plot_backends = _load_plugin_module("plot_backends")
-    plot_figures = _load_plugin_module("plot_figures")
-    if plot_backends is None or plot_figures is None:
-        raise RuntimeError("plot-toolkit 插件模块不可用")
-    from core.design.analysis import AnalysisRequest
-
-    request = AnalysisRequest(method="boxplot", rows=rows, params=params)
-    series, groups, unit = plot_backends.select_box_groups(request)
-    overlay_points = _flag(params.get("overlay_points", params.get("points")), False)
-    show_outliers = _flag(params.get("show_outliers"), True)
-    fmt, axes_spec = resolve_render_options(params, figure_name)
-    kwargs: dict[str, Any] = {
-        "title": str(params.get("title") or "箱线图"),
-        "ylabel": str(params.get("ylabel") or unit or "值"),
-        "overlay_points": overlay_points,
-        "show_outliers": show_outliers,
-    }
-    if fmt is not None:
-        kwargs["format"] = fmt
-    if axes_spec is not None:
-        kwargs["axes"] = axes_spec
-    return plot_figures.render_boxplot(groups, **kwargs)
+def _render_boxplot_extra(rows, params, figure_name="boxplot", engine=None):
+    request = plot_stage.build_extra_plot_request("boxplot", rows, params)
+    return plot_stage.render_plot(request, engine=engine)
 
 
-def _render_line_chart_extra(rows, params, figure_name="line_chart"):
-    plot_backends = _load_plugin_module("plot_backends")
-    plot_figures = _load_plugin_module("plot_figures")
-    if plot_backends is None or plot_figures is None:
-        raise RuntimeError("plot-toolkit 插件模块不可用")
-    from core.design.analysis import AnalysisRequest
-
-    request = AnalysisRequest(method="line_chart", rows=rows, params=params)
-    series, x_axis, x_values, lines, unit = plot_backends.select_line_series(request)
-    error = plot_backends._pick_error(params)
-    overlay_points = _flag(params.get("overlay_points", params.get("points")), False)
-    fmt, axes_spec = resolve_render_options(params, figure_name)
-    kwargs: dict[str, Any] = {
-        "title": str(params.get("title") or "折线图"),
-        "ylabel": str(params.get("ylabel") or unit or "值"),
-        "error": error,
-        "overlay_points": overlay_points,
-    }
-    if fmt is not None:
-        kwargs["format"] = fmt
-    if axes_spec is not None:
-        kwargs["axes"] = axes_spec
-    return plot_figures.render_line_chart(lines, x_values, **kwargs)
+def _render_line_chart_extra(rows, params, figure_name="line_chart", engine=None):
+    request = plot_stage.build_extra_plot_request("line_chart", rows, params)
+    return plot_stage.render_plot(request, engine=engine)
 
 
 def _regression_residual_curves(rows, params, result_data):
@@ -447,42 +472,59 @@ def _regression_residual_curves(rows, params, result_data):
     return curves
 
 
-def _render_auto_figure(name, params, result_data, rows, figure_name=None):
-    from .figure import (
-        render_difference_ci,
-        render_qq_plot,
-        render_regression_residuals,
-        render_residual_plot,
-    )
-
+def _render_auto_figure(name, params, result_data, rows, figure_name=None, engine=None):
     key = figure_name or name
     fmt, axes_spec = resolve_render_options(params, key)
     if name == "difference_ci":
         mc = result_data.get("multiple_comparisons") or {}
         pairs = mc.get("pairs") or result_data.get("pairs") or []
-        return render_difference_ci(
-            pairs,
-            title="均值差 95% CI",
-            alpha=params.get("alpha", 0.05),
-            format=fmt,
-            axes=axes_spec,
-        )
+        request = {
+            "plot": "difference_ci",
+            "data": {"pairs": pairs},
+            "spec": {
+                "format": fmt,
+                "axes": axes_spec,
+                "meta": {
+                    "alpha": params.get("alpha", 0.05),
+                    "name": name,
+                },
+            },
+            "labels": {"title": "均值差 95% CI"},
+        }
+        return plot_stage.render_plot(request, engine=engine)
     if name in ("residual_plot", "qq_plot"):
         residuals = result_data.get("residuals")
         if not isinstance(residuals, Mapping):
             raise ValueError("结果里没有残差数据（如混合模型路径或残差未生成）")
-        if name == "residual_plot":
-            return render_residual_plot(residuals, title="残差图", format=fmt, axes=axes_spec)
-        return render_qq_plot(residuals, title="Q-Q 图", format=fmt, axes=axes_spec)
+        title = "残差图" if name == "residual_plot" else "Q-Q 图"
+        request = {
+            "plot": name,
+            "data": {"residuals": residuals},
+            "spec": {
+                "format": fmt,
+                "axes": axes_spec,
+                "meta": {"name": name},
+            },
+            "labels": {"title": title},
+        }
+        return plot_stage.render_plot(request, engine=engine)
     if name == "regression_residuals":
         curves = _regression_residual_curves(rows, params, result_data)
-        return render_regression_residuals(
-            curves, title="回归残差", format=fmt, axes=axes_spec
-        )
+        request = {
+            "plot": "regression_residuals",
+            "data": {"curves": curves},
+            "spec": {
+                "format": fmt,
+                "axes": axes_spec,
+                "meta": {"name": name},
+            },
+            "labels": {"title": "回归残差"},
+        }
+        return plot_stage.render_plot(request, engine=engine)
     raise ValueError(f"未知自动图：{name}")
 
 
-def _render_method_figure(method, rows, params, result_data, figure_name="method"):
+def _render_method_figure(method, rows, params, result_data, figure_name="method", engine=None):
     grouped_methods = {
         "describe",
         "t_test",
@@ -494,13 +536,17 @@ def _render_method_figure(method, rows, params, result_data, figure_name="method
         "anova",
     }
     if method in grouped_methods:
-        return _render_grouped_method(method, rows, params, result_data, figure_name)
+        return _render_grouped_method(
+            method, rows, params, result_data, figure_name, engine=engine
+        )
     if method == "probit":
-        return _render_probit_figure(rows, params, result_data, figure_name)
+        return _render_probit_figure(
+            rows, params, result_data, figure_name, engine=engine
+        )
     if method == "boxplot":
-        return _render_boxplot_extra(rows, params, figure_name), []
+        return _render_boxplot_extra(rows, params, figure_name, engine=engine), []
     if method == "line_chart":
-        return _render_line_chart_extra(rows, params, figure_name), []
+        return _render_line_chart_extra(rows, params, figure_name, engine=engine), []
     if method == "linear_regression":
         return None, []
     return None, [f"方法 {method} 的图不支持受控重绘（沿用原图）"]
@@ -542,12 +588,16 @@ def rerender_analysis(
             source_params.get("auto_graphs"), cleaned.get("auto_graphs")
         )
 
+    # 绘图引擎选择：本次覆盖的 plot_engine > 源 manifest.figure_engine > builtin。
+    engine = plot_stage.resolve_engine(params=new_params, manifest=manifest)
+
     target_id = str(new_analysis_id) if new_analysis_id else _allocate_analysis_id()
     validate_analysis_id(target_id)
     if target_id == source_id:
         raise AnalysisStorageError("新 analysis_id 不能与源分析相同（旧目录不可覆写）")
 
     new_warnings: list[str] = []
+    attempted_auto_keys: set[str] = set()
     rows: list[dict[str, Any]] = []
     try:
         rows, load_warnings = _rows_for_records(root_path, manifest)
@@ -561,7 +611,7 @@ def rerender_analysis(
     method_svg = None
     try:
         method_svg, method_warnings = _render_method_figure(
-            method, rows, new_params, result_data, "method"
+            method, rows, new_params, result_data, "method", engine=engine
         )
         new_warnings.extend(method_warnings or [])
     except Exception as exc:
@@ -584,7 +634,7 @@ def rerender_analysis(
                     renderer = (
                         _render_boxplot_extra if name == "boxplot" else _render_line_chart_extra
                     )
-                    produced[name] = renderer(rows, new_params, name)
+                    produced[name] = renderer(rows, new_params, name, engine=engine)
                 except Exception as exc:
                     new_warnings.append(f"图 {name}（{method}）暂不支持受控重绘（沿用源图）")
                     if source_figures.get(name):
@@ -593,9 +643,10 @@ def rerender_analysis(
                 if auto_override_map.get(name) is False:
                     # 本次覆盖显式关闭该自动图：不重绘、不出现在新结果。
                     continue
+                attempted_auto_keys.add(name)
                 try:
                     produced[name] = _render_auto_figure(
-                        name, new_params, result_data, rows, name
+                        name, new_params, result_data, rows, name, engine=engine
                     )
                 except Exception as exc:
                     new_warnings.append(f"自动图 {name} 暂不支持受控重绘（沿用源图）")
@@ -627,9 +678,10 @@ def rerender_analysis(
             # 只有本次覆盖显式开启该自动图键才为原本无图的分析新增图。
             if auto_override_map.get(name) is not True:
                 continue
+        attempted_auto_keys.add(name)
         try:
             auto_figures[name] = _render_auto_figure(
-                name, new_params, result_data, rows, name
+                name, new_params, result_data, rows, name, engine=engine
             )
         except Exception as exc:
             new_warnings.append(f"自动图 {name} 未生成：{exc}")
@@ -645,7 +697,21 @@ def rerender_analysis(
     if new_params.get("graph_specs"):
         graph_specs_out = validate_graph_specs(new_params.get("graph_specs"))
 
-    combined_warnings = [str(item) for item in (manifest.get("warnings") or [])] + new_warnings
+    combined_warnings = _combined_warnings(
+        manifest.get("warnings"), new_warnings, new_params, attempted_auto_keys
+    )
+    source_engine = manifest.get("engine")
+    engine_out = (
+        str(source_engine).strip()
+        if isinstance(source_engine, str) and source_engine.strip()
+        else None
+    )
+    source_figure_engine = manifest.get("figure_engine")
+    figure_engine_out = plot_stage.explicit_engine_name(new_params) or (
+        str(source_figure_engine).strip()
+        if isinstance(source_figure_engine, str) and source_figure_engine.strip()
+        else None
+    )
     manifest_out = write_analysis(
         root_path,
         target_id,
@@ -660,6 +726,8 @@ def rerender_analysis(
         warnings=combined_warnings,
         graph_specs=graph_specs_out,
         rerendered_from=source_id,
+        engine=engine_out,
+        figure_engine=figure_engine_out,
     )
     read_back = read_analysis(root_path, target_id)
     read_back["figure_names"] = (

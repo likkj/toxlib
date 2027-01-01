@@ -11,6 +11,24 @@
 
 **不内置指标语义**：后端只回答「这组数在这些参数下算出什么」，不判断「该用哪种
 检验」。每种分析单独注册、单独调用、单独返回结果，由用户选择。
+
+**多引擎约定（b-1581）**：注册表按 ``key`` 唯一。同一统计方法若有多个引擎实现
+（原生 Python / 外部工具等），**每个引擎用独立的 method key，key 自带引擎名**
+（沿用 ``spss_probit`` 先例；后续可选外部引擎也用各自前缀的独立 key），不做
+「同 key 多引擎切换」。引擎元数据可用 ``AnalysisResult.engine`` 或
+``data["engine"]``（如 ``data["engine"]="spss"``），宿主落盘到 manifest 的可选
+``engine`` 字段。
+
+**结果 data 规范化约定（b-1581）**：
+
+- ``data`` 是 JSON-safe 的映射，统计字段沿用各方法既有形状（不改旧 backend）；
+- 可选 ``data["plot_requests"]``：``plot_request`` 列表（形状见
+  ``core.design.plot_engine.PlotRequest``），由宿主绘图阶段按绘图引擎渲染；
+- 可选 ``data["plot_data"]``：绘图用的数值 / 原始点 / 曲线原始数据（供重绘或其它
+  引擎读取）；
+- 旧后端直接给 ``AnalysisResult.figure``（单图 SVG）或 ``data["figures"]``（多图
+  ``{名: SVG}``）的路径**保持 100% 兼容**，新后端可令 ``figure=None`` 只给
+  ``plot_requests``。
 """
 
 from __future__ import annotations
@@ -69,6 +87,10 @@ class AnalysisResult:
     ``data`` 是后端自定义的 JSON 形状；``figure`` 是可选的 **SVG 字符串**（前端
     ``innerHTML`` 直接展示，不引入前端图表库）。``warnings`` 给「算出来了但有
     前提没满足」这类提醒，不算失败。
+
+    ``engine`` 是可选的引擎标识（b-1581）；旧后端可留 None，或用
+    ``data["engine"]`` 给同样的元数据（``spss_probit`` 先例）。绘图请求走
+    ``data["plot_requests"]`` 时见 ``core.design.plot_engine``。
     """
 
     method: str
@@ -77,13 +99,14 @@ class AnalysisResult:
     figure: str | None = None
     warnings: Sequence[str] = ()
     schema_version: int = ANALYSIS_SCHEMA_VERSION
+    engine: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data", dict(self.data))
         object.__setattr__(self, "warnings", tuple(self.warnings))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "schema_version": self.schema_version,
             "method": self.method,
             "version": self.version,
@@ -91,6 +114,9 @@ class AnalysisResult:
             "figure": self.figure,
             "warnings": list(self.warnings),
         }
+        if self.engine is not None:
+            out["engine"] = self.engine
+        return out
 
 
 class AnalysisBackend(Protocol):

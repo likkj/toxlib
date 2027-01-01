@@ -3,6 +3,7 @@ import { term, msg, opt } from './app.js';
 import { getService } from './services.mjs';
 import { emit } from './events.mjs';
 import { emitUiEvent, registerUiStateProvider } from './ui_host.mjs';
+import { planRecordDraftDiscard } from './tab_close_guard.mjs';
 
 import {
   GRID_SHAPES,
@@ -112,14 +113,23 @@ import {
 } from './qpcr_entry.mjs';
 /* b-1109：LC50 录入迁入实验记录表单，复用 probit_entry.mjs 纯变换与结果标签页。 */
 import {
+  addControl,
   addWideRow,
   buildProbitParams,
   collectWideTable,
   defaultLc50RowCount,
   defaultWideTable,
   expandToLongRows,
+  lc50ExtrasOf,
   lc50ParamsOf,
+  normalizeControls,
+  normalizeEntryMode,
+  removeControl,
   removeWideRow,
+  shouldSuggestLc50Split,
+  splitAggregateWideTable,
+  switchEntryMode,
+  validateControls,
   validateProbitInput,
   wideTableFromRows,
 } from './probit_entry.mjs';
@@ -503,12 +513,13 @@ function eventForcesNewTab(event) {
 }
 
 /** 打开（或切到）一条记录的标签页：默认 chooseTab 行为（已开切过去、未开替换当前活动标签）；
- *  只有 Ctrl / Meta / 中键（opts.forceNew）才强制新开标签（b-1535 attempt-3）。 */
-function openRecordTab(host, recordId, options) {
+ *  只有 Ctrl / Meta / 中键（opts.forceNew）才强制新开标签（b-1535 attempt-3）。
+ *  b-1611：导出供 shell 工作台打开桥调用；opts.title 可覆盖默认标题。 */
+export function openRecordTab(host, recordId, options) {
   const opts = options || {};
   const item = (state.items || []).find((entry) => entry.record_id === recordId) || null;
   const key = `record:${recordId}`;
-  const title = (item && recordDisplayName(item)) || recordId;
+  const title = opts.title || (item && recordDisplayName(item)) || recordId;
   if (typeof host.activateView === 'function') {
     host.activateView('records', {
       forceNew: Boolean(opts.forceNew),
@@ -587,14 +598,21 @@ function snapshotFormState(host) {
 
 function closeRecordPage(host) {
   const tab = activeRecordTab(host);
-  if (tab && tab.view === 'records' && tab.key && typeof host.closeTab === 'function') {
-    /* 关闭记录标签：丢弃该标签草稿并先收起表单（closeTab 会切到相邻标签，
-       可能是非记录视图；表单 DOM 必须立即置 hidden）。 */
-    tabCache.delete(tab.key);
-    closeForm(host);
-    state.tabKey = '';
-    host.closeTab(tab.id);
-    return;
+  if (tab && tab.view === 'records' && tab.key) {
+    /* b-1671：「关闭标签」纳入 GUI 关闭确认（有草稿时弹窗；不保存关闭 / 保存后关闭由
+       shell 的 cleanup 回调调 discardRecordTabDraft 丢弃草稿并收起表单）。 */
+    if (typeof host.requestCloseTab === 'function') {
+      host.requestCloseTab(tab.id);
+      return;
+    }
+    if (typeof host.closeTab === 'function') {
+      /* 兼容没有 GUI 确认 gate 的宿主：保持旧行为（丢弃该标签草稿并先收起表单）。 */
+      tabCache.delete(tab.key);
+      closeForm(host);
+      state.tabKey = '';
+      host.closeTab(tab.id);
+      return;
+    }
   }
   closeForm(host);
 }
@@ -783,7 +801,14 @@ function applyExperimentGrid(host, expId, info) {
   if (state.lc50) {
     /* b-1109：换实验按新设计组重建宽表列；保留 series 名 / 对数底 / LC 水平偏好。 */
     state.lc50 = Object.assign({}, state.lc50, {
-      model: defaultWideTable(info.groups, { rowCount: defaultLc50RowCount(info.biological) }),
+      model: defaultWideTable(info.groups, {
+        rowCount: defaultLc50RowCount(info.biological),
+        entryMode: state.lc50.entryMode,
+      }),
+      controls: [],
+      splitSuggestion: false,
+      splitCount: null,
+      splitNote: '',
     });
   }
   if (state.antioxidant && !state.antioxidant.fromRecord) {
@@ -1098,7 +1123,12 @@ const LC50_ISSUE_TEXT = {
   probit_tested_required: 'shell.acute.probit_tested_required',
   probit_tested_positive: 'shell.acute.probit_tested_positive',
   probit_dead_exceeds: 'shell.acute.probit_dead_exceeds',
+  probit_survival_exceeds: 'shell.acute.probit_survival_exceeds',
   probit_need_three_doses: 'shell.acute.probit_need_three_doses',
+  lc50_control_label_required: 'records.lc50.control_label_required',
+  lc50_control_dose_invalid: 'records.lc50.control_dose_invalid',
+  lc50_control_cell_not_count: 'records.lc50.control_cell_not_count',
+  lc50_control_survival_exceeds: 'records.lc50.control_survival_exceeds',
 };
 
 function lc50IssueText(issue) {
@@ -1106,20 +1136,34 @@ function lc50IssueText(issue) {
   if (issue.code === 'probit_need_three_doses' && issue.count !== undefined) {
     return msg('acute.l363_0', { base: base, count: issue.count });
   }
+  if (issue.index !== undefined && issue.index !== null && issue.index !== '') {
+    return msg('records.lc50.issue_index', { base: base, index: issue.index });
+  }
   if (issue.dose !== undefined && issue.dose !== null && issue.dose !== '') {
     return msg('acute.l366_0', { base: base, dose: issue.dose });
   }
   return base;
 }
 
-/* b-1403（092250）：默认行数见 probit_entry.defaultLc50RowCount（replicates.biological 或 1）。 */
-function createLc50State(groups, biological) {
+/* b-1403（092250）：默认行数见 probit_entry.defaultLc50RowCount（replicates.biological 或 1）。
+ * b-1604 F04：entryMode（death / survival）+ controls（剂量 0 对照，不进 probit）+
+ * 旧聚合记录拆分提示状态。 */
+function createLc50State(groups, biological, entryMode = 'death') {
+  const mode = normalizeEntryMode(entryMode);
   return {
-    model: defaultWideTable(groups || [], { rowCount: defaultLc50RowCount(biological) }),
+    model: defaultWideTable(groups || [], {
+      rowCount: defaultLc50RowCount(biological),
+      entryMode: mode,
+    }),
+    entryMode: mode,
+    controls: [],
     ntestedSeries: term('acute.probit_ntested', '受试数'),
     ndeadSeries: term('acute.probit_ndead', '死亡数'),
     logBase: 10,
     level: 0.5,
+    splitSuggestion: false,
+    splitCount: null,
+    splitNote: '',
   };
 }
 
@@ -1129,7 +1173,7 @@ function lc50Field(labelText, control, hintText) {
   if (control.id) labelEl.htmlFor = control.id;
   wrap.appendChild(labelEl);
   wrap.appendChild(control);
-  if (hintText) wrap.appendChild(node('p', hintText, 'hint'));
+  if (hintText) wrap.appendChild(node('p', 'hint', hintText));
   return wrap;
 }
 
@@ -1139,7 +1183,7 @@ function renderLc50Table(host, container, titleText, kind) {
   container.appendChild(node('h4', null, titleText));
   const model = state.lc50.model;
   if (!model.columns.length) {
-    container.appendChild(node('p', msg('acute.l461_0'), 'hint'));
+    container.appendChild(node('p', 'hint', msg('acute.l461_0')));
     return;
   }
   const table = node('table', 'data-table probit-table');
@@ -1153,6 +1197,7 @@ function renderLc50Table(host, container, titleText, kind) {
   table.appendChild(thead);
   const tbody = node('tbody');
   model.rows.forEach((row, rowIndex) => {
+    if (!Array.isArray(row[kind])) row[kind] = model.columns.map(() => '');
     const tr = node('tr');
     tr.appendChild(node('th', null, String(rowIndex + 1)));
     model.columns.forEach((column, colIndex) => {
@@ -1177,12 +1222,95 @@ function renderLc50Table(host, container, titleText, kind) {
   container.appendChild(table);
 }
 
+function renderLc50Controls(host) {
+  const hostEl = host.$('records-lc50-controls-host');
+  if (!hostEl || !state.lc50) return;
+  hostEl.innerHTML = '';
+  const controls = state.lc50.controls || [];
+  if (!controls.length) {
+    hostEl.appendChild(node('p', 'hint', msg('records.lc50.controls_empty')));
+    return;
+  }
+  const table = node('table', 'data-table lc50-controls-table');
+  const thead = node('thead');
+  const head = node('tr');
+  head.appendChild(node('th', null, msg('records.lc50.control_label')));
+  head.appendChild(node('th', null, msg('records.lc50.control_unit')));
+  head.appendChild(node('th', null, msg('records.lc50.control_tested')));
+  head.appendChild(node('th', null, msg('records.lc50.control_survival')));
+  head.appendChild(node('th', null, msg('records.lc50.control_note')));
+  head.appendChild(node('th', null, ''));
+  thead.appendChild(head);
+  table.appendChild(thead);
+  const tbody = node('tbody');
+  controls.forEach((control, controlIndex) => {
+    const tr = node('tr');
+    [['label', 'records.lc50.control_label', 'text'],
+      ['unit', 'records.lc50.control_unit', 'text'],
+      ['ntested', 'records.lc50.control_tested', 'number'],
+      ['nsurvival', 'records.lc50.control_survival', 'number'],
+      ['note', 'records.lc50.control_note', 'text']].forEach(([field, code, type]) => {
+      const td = node('td');
+      const input = node('input');
+      input.type = type;
+      input.dataset.lc50Control = field;
+      if (type === 'number') {
+        input.min = '0';
+        input.step = '1';
+      }
+      input.value = control[field] == null ? '' : String(control[field]);
+      input.setAttribute('aria-label', msg(code));
+      input.addEventListener('input', () => {
+        control[field] = input.value;
+        updateLc50Preview(host);
+      });
+      td.appendChild(input);
+      tr.appendChild(td);
+    });
+    const actionCell = node('td');
+    const remove = node('button', null, msg('records.lc50.control_remove'));
+    remove.type = 'button';
+    remove.className = 'secondary mini-btn';
+    remove.addEventListener('click', () => {
+      state.lc50.controls = removeControl(state.lc50.controls, controlIndex);
+      renderLc50Panel(host);
+    });
+    actionCell.appendChild(remove);
+    tr.appendChild(actionCell);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  hostEl.appendChild(table);
+}
+
 function renderLc50Panel(host) {
   if (!state.lc50) return;
   const stateLc50 = state.lc50;
   const head = host.$('records-lc50-head');
   if (head) {
     head.innerHTML = '';
+    const entryMode = node('select');
+    entryMode.id = 'records-lc50-entry-mode';
+    [['death', 'records.lc50.mode_death'], ['survival', 'records.lc50.mode_survival']].forEach(
+      ([value, code]) => {
+        const option = node('option', null, msg(code));
+        option.value = value;
+        entryMode.appendChild(option);
+      },
+    );
+    entryMode.value = normalizeEntryMode(stateLc50.entryMode);
+    entryMode.addEventListener('change', () => {
+      const nextMode = normalizeEntryMode(entryMode.value);
+      if (nextMode === normalizeEntryMode(stateLc50.entryMode)) return;
+      stateLc50.entryMode = nextMode;
+      stateLc50.model = switchEntryMode(stateLc50.model, nextMode);
+      renderLc50Panel(host);
+    });
+    head.appendChild(lc50Field(
+      msg('records.lc50.entry_mode'),
+      entryMode,
+      msg('records.lc50.entry_mode_hint'),
+    ));
     const ntestedSeries = node('input');
     ntestedSeries.id = 'records-lc50-ntested-series';
     ntestedSeries.value = stateLc50.ntestedSeries;
@@ -1247,23 +1375,50 @@ function renderLc50Panel(host) {
     `${term('acute.probit_ntested', '受试数')}表`,
     'ntested',
   );
+  const survivalMode = normalizeEntryMode(stateLc50.entryMode) === 'survival';
   renderLc50Table(
     host,
     host.$('records-lc50-ndead-host'),
-    `${term('acute.probit_ndead', '死亡数')}表`,
-    'ndead',
+    survivalMode
+      ? msg('records.lc50.survival_table')
+      : `${term('acute.probit_ndead', '死亡数')}表`,
+    survivalMode ? 'nsurvival' : 'ndead',
   );
+  const splitHint = host.$('records-lc50-split-hint');
+  if (splitHint) {
+    splitHint.hidden = !stateLc50.splitSuggestion;
+    const splitText = host.$('records-lc50-split-text');
+    if (splitText && stateLc50.splitSuggestion) {
+      splitText.textContent = msg('records.lc50.split_hint', {
+        count: stateLc50.splitCount || 1,
+      });
+    }
+  }
+  const splitNote = host.$('records-lc50-split-note');
+  if (splitNote) {
+    splitNote.hidden = !stateLc50.splitNote;
+    splitNote.textContent = stateLc50.splitNote || '';
+  }
+  renderLc50Controls(host);
   updateLc50Preview(host);
 }
 
 function updateLc50Preview(host) {
   if (!state.lc50) return;
+  const mode = normalizeEntryMode(state.lc50.entryMode);
   const preview = host.$('records-lc50-preview');
   if (preview) {
-    const parts = collectWideTable(state.lc50.model)
-      .filter((cell) => cell.testedFilled > 0 || cell.deadFilled > 0)
+    const parts = collectWideTable(state.lc50.model, { entryMode: mode })
+      .filter((cell) => cell.testedFilled > 0 || cell.deadFilled > 0
+        || cell.survivalFilled > 0)
       .map((cell) => `${cell.dose}${cell.unit ? ` ${cell.unit}` : ''}：`
-        + msg('acute.l630_0', { ntested: cell.ntested, ndead: cell.ndead }));
+        + msg('acute.l630_0', { ntested: cell.ntested, ndead: cell.ndead })
+        + (mode === 'survival'
+          ? `（${msg('records.lc50.survival_preview', {
+            survival: cell.nsurvival,
+            ndead: cell.ndead,
+          })}）`
+          : ''));
     preview.textContent = parts.length
       ? msg('acute.l632_0', { join: parts.join('；') })
       : msg('acute.l633_0');
@@ -1273,7 +1428,8 @@ function updateLc50Preview(host) {
     const issues = validateProbitInput(state.lc50.model, {
       ntestedSeries: state.lc50.ntestedSeries,
       ndeadSeries: state.lc50.ndeadSeries,
-    });
+      entryMode: mode,
+    }).concat(validateControls(state.lc50.controls));
     message.textContent = issues.length ? issues.map(lc50IssueText).join('；') : '';
     message.className = 'muted' + (issues.length ? ' error' : '');
   }
@@ -1282,6 +1438,8 @@ function updateLc50Preview(host) {
 function setupLc50Panel(host) {
   const addRow = host.$('records-lc50-add-row');
   const delRow = host.$('records-lc50-del-row');
+  const addControlBtn = host.$('records-lc50-add-control');
+  const splitBtn = host.$('records-lc50-split');
   if (addRow) {
     addRow.addEventListener('click', () => {
       if (!state.lc50) return;
@@ -1293,6 +1451,26 @@ function setupLc50Panel(host) {
     delRow.addEventListener('click', () => {
       if (!state.lc50) return;
       state.lc50.model = removeWideRow(state.lc50.model);
+      renderLc50Panel(host);
+    });
+  }
+  if (addControlBtn) {
+    addControlBtn.addEventListener('click', () => {
+      if (!state.lc50) return;
+      state.lc50.controls = addControl(state.lc50.controls);
+      renderLc50Panel(host);
+    });
+  }
+  if (splitBtn) {
+    splitBtn.addEventListener('click', () => {
+      if (!state.lc50) return;
+      const count = Number(state.lc50.splitCount || 0);
+      const result = splitAggregateWideTable(state.lc50.model, count);
+      state.lc50.model = result.model;
+      state.lc50.splitSuggestion = false;
+      state.lc50.splitNote = result.skippedCells.length
+        ? msg('records.lc50.split_skipped', { count: result.skippedCells.length })
+        : msg('records.lc50.split_done', { count });
       renderLc50Panel(host);
     });
   }
@@ -2831,6 +3009,11 @@ async function openForm(host, detail, preferredKind, snapshot) {
       <p class="hint" id="records-lc50-hint"></p>
       <div class="row" id="records-lc50-head"></div>
       <p class="hint" id="records-lc50-rule"></p>
+      <div class="notice" id="records-lc50-split-hint" hidden>
+        <span id="records-lc50-split-text"></span>
+        <button type="button" id="records-lc50-split" class="secondary mini-btn"></button>
+      </div>
+      <p class="hint" id="records-lc50-split-note" hidden></p>
       <div id="records-lc50-ntested-host" class="record-lc50-table-host"></div>
       <div id="records-lc50-ndead-host" class="record-lc50-table-host"></div>
       <div class="row">
@@ -2839,6 +3022,14 @@ async function openForm(host, detail, preferredKind, snapshot) {
       </div>
       <p id="records-lc50-preview" class="hint"></p>
       <p id="records-lc50-message" class="muted"></p>
+      <div id="records-lc50-controls-wrap">
+        <h4 id="records-lc50-controls-title"></h4>
+        <p class="hint" id="records-lc50-controls-hint"></p>
+        <div id="records-lc50-controls-host"></div>
+        <div class="row">
+          <button type="button" id="records-lc50-add-control" class="secondary mini-btn"></button>
+        </div>
+      </div>
     </div>
     <details id="records-grid-advanced" class="record-grid-advanced">
       <summary id="records-grid-advanced-title"></summary>
@@ -2987,6 +3178,14 @@ async function openForm(host, detail, preferredKind, snapshot) {
   $('#records-lc50-rule').textContent = msg('acute.l597_0');
   $('#records-lc50-add-row').textContent = label(host, 'acute.l604_0');
   $('#records-lc50-del-row').textContent = label(host, 'acute.l610_0');
+  const lc50SplitBtn = $('#records-lc50-split');
+  if (lc50SplitBtn) lc50SplitBtn.textContent = msg('records.lc50.split_button');
+  const lc50ControlsTitle = $('#records-lc50-controls-title');
+  if (lc50ControlsTitle) lc50ControlsTitle.textContent = msg('records.lc50.controls_title');
+  const lc50ControlsHint = $('#records-lc50-controls-hint');
+  if (lc50ControlsHint) lc50ControlsHint.textContent = msg('records.lc50.controls_hint');
+  const lc50AddControl = $('#records-lc50-add-control');
+  if (lc50AddControl) lc50AddControl.textContent = msg('records.lc50.controls_add');
   /* b-667：macOS 上原生弹窗可能不可用；保留可编辑路径兜底。b-794：收进默认收起的「高级」。 */
   const importPathField = $('#records-qpcr-import-path');
   if (importPathField) {
@@ -3126,13 +3325,24 @@ async function openForm(host, detail, preferredKind, snapshot) {
   state.lc50 = createLc50State(designInfo.groups, designInfo.biological);
   if (editing && (editing.record.kind || '') === 'lc50') {
     const savedParams = lc50ParamsOf(editing.record.lc50);
+    const extras = lc50ExtrasOf(editing.record.lc50);
     const restored = wideTableFromRows(editing.rows || []);
+    let restoredModel = restored.model.columns.length ? restored.model : state.lc50.model;
+    if (extras.entryMode === 'survival' && restored.model.columns.length) {
+      restoredModel = switchEntryMode(restoredModel, 'survival');
+    }
     state.lc50 = {
-      model: restored.model.columns.length ? restored.model : state.lc50.model,
+      ...state.lc50,
+      model: restoredModel,
+      entryMode: extras.entryMode,
+      controls: extras.controls,
       ntestedSeries: restored.ntestedSeries || term('acute.probit_ntested', '受试数'),
       ndeadSeries: restored.ndeadSeries || term('acute.probit_ndead', '死亡数'),
       logBase: savedParams.logBase,
       level: savedParams.level,
+      splitSuggestion: shouldSuggestLc50Split(restoredModel, designInfo.biological),
+      splitCount: designInfo.biological || null,
+      splitNote: '',
     };
   }
   /* b-1550：抗氧化酶活性面板状态。编辑 antioxidant_enzyme 记录时从顶层 antioxidant 对象
@@ -5198,6 +5408,7 @@ function setFormStatus(host, textValue, isError) {
 
 const DRAFT_ERROR_MSG = {
   E_FORM_NOT_OPEN: 'records.msg.draft_form_closed',
+  E_FORM_DRAFT_EMPTY: 'records.msg.draft_empty',
   E_RECORD_CHANGED: 'records.msg.draft_record_changed',
   E_CONFLICT: 'records.msg.draft_conflict',
   E_PATCH_INVALID: 'records.msg.draft_invalid',
@@ -5221,16 +5432,19 @@ function draftFailureMessage(host, result) {
   return message(host, labelCode, vars);
 }
 
-function applyRecordsDraft(host, detail) {
+export function applyRecordsDraft(host, detail) {
   const payload = detail || {};
+  const current = arguments.length > 2 && arguments[2] ? arguments[2] : state;
   const kindSelect = host.$('records-form-kind');
   const kindOptions = kindSelect
     ? [...kindSelect.options].map((option) => option.value).filter(Boolean)
     : [];
-  const draft = state.formOpen ? buildRecordsUiState(state).draft : null;
+  const draft = current.formOpen
+    ? buildRecordsUiState(current).records.draft
+    : null;
   const checked = validateDraftApply(
     {
-      formOpen: state.formOpen,
+      formOpen: current.formOpen,
       draft,
       kindOptions,
       rnaSeries: RNA_METRICS.map((metric) => metric.series),
@@ -5274,7 +5488,7 @@ function applyRecordsDraft(host, detail) {
     ok: true,
     applied: true,
     ...base,
-    editing_id: state.editingId || null,
+    editing_id: current.editingId || null,
     changed: checked.changed,
   };
 }
@@ -5285,8 +5499,18 @@ function applyDraftPlan(host, plan) {
     if (kindSelect) kindSelect.value = plan.kind;
     syncKindPanels(host);
   }
+  /* b-1675（N2）：purpose 是 objective_text 富文本的派生纯文本；表单只有
+     #records-form-objective-text（无 records-form-purpose），两者都写到同一富文本。
+     四个富文本字段名用下划线，DOM id 用连字符，也在此映射。 */
+  const scalarTargets = {
+    purpose: 'records-form-objective-text',
+    objective_text: 'records-form-objective-text',
+    materials_text: 'records-form-materials-text',
+    results_text: 'records-form-results-text',
+    analysis_text: 'records-form-analysis-text',
+  };
   Object.keys(plan.scalars || {}).forEach((field) => {
-    const input = host.$(`records-form-${field}`);
+    const input = host.$(scalarTargets[field] || `records-form-${field}`);
     if (!input) return;
     let value = plan.scalars[field];
     if (field === 'date' && isIsoDate(value)) value = formatDateDisplay(value);
@@ -5347,17 +5571,24 @@ function applyDraftPlan(host, plan) {
   if (plan.lc50) {
     if (!state.lc50) state.lc50 = createLc50State([]);
     const next = { ...plan.lc50 };
+    const currentMode = normalizeEntryMode(state.lc50.entryMode);
+    const nextMode = plan.lc50.entryMode ? normalizeEntryMode(plan.lc50.entryMode) : currentMode;
+    const columns = ((state.lc50.model && state.lc50.model.columns) || []).slice();
     if (next.model) {
-      const columns = ((state.lc50.model && state.lc50.model.columns) || []).slice();
-      next.model = {
-        columns,
-        rows: next.model.rows.map((row) => ({
-          ntested: row.ntested.slice(),
-          ndead: row.ndead.slice(),
-        })),
-      };
-      next.model.columns = columns;
+      const outcomeKey = nextMode === 'survival' ? 'nsurvival' : 'ndead';
+      const rows = next.model.rows.map((row) => {
+        const out = { ntested: Array.isArray(row.ntested) ? row.ntested.slice() : columns.map(() => '') };
+        out[outcomeKey] = Array.isArray(row[outcomeKey])
+          ? row[outcomeKey].slice()
+          : columns.map(() => '');
+        return out;
+      });
+      next.model = { columns, rows };
+    } else if (plan.lc50.entryMode && nextMode !== currentMode) {
+      next.model = switchEntryMode(state.lc50.model, nextMode);
     }
+    if (next.entryMode !== undefined) next.entryMode = nextMode;
+    if (next.controls !== undefined) next.controls = normalizeControls(next.controls);
     state.lc50 = { ...state.lc50, ...next };
     renderLc50Panel(host);
   }
@@ -5412,7 +5643,12 @@ function resetFormAfterSave(host) {
     state.lc50 = Object.assign({}, state.lc50, {
       model: defaultWideTable((groupsInfo && groupsInfo.groups) || [], {
         rowCount: defaultLc50RowCount(groupsInfo && groupsInfo.biological),
+        entryMode: state.lc50.entryMode,
       }),
+      controls: [],
+      splitSuggestion: false,
+      splitCount: null,
+      splitNote: '',
     });
     renderLc50Panel(host);
   }
@@ -5463,12 +5699,16 @@ function openLc50Result(host, analysisId, recordId) {
 }
 
 async function saveForm(host) {
+  /* b-1671：返回 {ok, error} 供 GUI「保存并关闭」判定成功与否（校验/请求失败时已写表单状态）。 */
+  const fail = (textValue) => {
+    setFormStatus(host, textValue, true);
+    return { ok: false, error: String(textValue == null ? '' : textValue) };
+  };
   const app = host.app;
   const save = host.$('records-form-save');
   const editingId = state.editingId;
   if (!app.state.project) {
-    setFormStatus(host, message(host, 'records.msg.no_project'), true);
-    return;
+    return fail(message(host, 'records.msg.no_project'));
   }
   let rows = null;
   let tablesPayload = null;
@@ -5479,44 +5719,27 @@ async function saveForm(host) {
   if (isAntiox) {
     if (editingId) {
       if (state.antioxidant && state.antioxidant.recomputed) {
-        setFormStatus(host, message(host, 'records.msg.antioxidant_revise'), true);
-        return;
+        return fail(message(host, 'records.msg.antioxidant_revise'));
       }
       rows = state.editingRows || [];
     } else {
       const st = state.antioxidant;
       if (!st || !Array.isArray(st.items) || !st.items.length) {
-        setFormStatus(host, message(host, 'records.msg.antioxidant_no_items'), true);
-        return;
+        return fail(message(host, 'records.msg.antioxidant_no_items'));
       }
       const dupName = findDuplicateImportName(st.items);
       if (dupName) {
-        setFormStatus(
-          host,
-          message(host, 'records.msg.antioxidant_name_duplicate') + `（${dupName}）`,
-          true,
-        );
-        return;
+        return fail(message(host, 'records.msg.antioxidant_name_duplicate') + `（${dupName}）`);
       }
       const incompleteIndex = st.items.findIndex((item) => !item.file || !item.plate);
       if (incompleteIndex >= 0) {
-        setFormStatus(
-          host,
-          message(host, 'records.msg.antioxidant_item_incomplete')
-            + `（导入${incompleteIndex + 1}）`,
-          true,
-        );
-        return;
+        return fail(message(host, 'records.msg.antioxidant_item_incomplete')
+          + `（导入${incompleteIndex + 1}）`);
       }
       const notComputedIndex = st.items.findIndex((item) => !item.computed);
       if (notComputedIndex >= 0) {
-        setFormStatus(
-          host,
-          message(host, 'records.msg.antioxidant_not_computed')
-            + `（导入${notComputedIndex + 1}）`,
-          true,
-        );
-        return;
+        return fail(message(host, 'records.msg.antioxidant_not_computed')
+          + `（导入${notComputedIndex + 1}）`);
       }
       rows = [];
     }
@@ -5524,28 +5747,23 @@ async function saveForm(host) {
     /* b-638：qPCR 记录由计算结果生成（服务端把 qpcr_results 转长表）；
        不给 rows——两者同时给会被服务端拒绝。 */
     if (!state.qpcr || !state.qpcr.results) {
-      setFormStatus(host, message(host, 'records.msg.qpcr_empty'), true);
-      return;
+      return fail(message(host, 'records.msg.qpcr_empty'));
     }
     if (editingId && state.qpcr.recomputed) {
       /* revise 端点只收长表；重算后的新结果请新建一条记录。 */
-      setFormStatus(host, message(host, 'records.msg.qpcr_revise'), true);
-      return;
+      return fail(message(host, 'records.msg.qpcr_revise'));
     }
   } else if (kindValue === 'rna') {
     if (!state.rnaGrid) {
-      setFormStatus(host, message(host, 'records.msg.rna_empty'), true);
-      return;
+      return fail(message(host, 'records.msg.rna_empty'));
     }
     const issues = validateRnaGrid(state.rnaGrid);
     if (issues.length) {
-      setFormStatus(host, gridIssueMessage(host, issues[0]), true);
-      return;
+      return fail(gridIssueMessage(host, issues[0]));
     }
     rows = rnaGridToRows(state.rnaGrid);
     if (!rows.length) {
-      setFormStatus(host, message(host, 'records.msg.rna_empty'), true);
-      return;
+      return fail(message(host, 'records.msg.rna_empty'));
     }
   } else if (isLc50) {
     /* b-1109 / 092252：LC50 记录由两块宽表按 replicate 逐重复展开成 7 列长表
@@ -5553,28 +5771,27 @@ async function saveForm(host) {
        提交后跑 probit 分析。 */
     if (!state.lc50) state.lc50 = createLc50State([]);
     if (!state.lc50.model.columns.length) {
-      setFormStatus(host, msg('acute.l461_0'), true);
-      return;
+      return fail(msg('acute.l461_0'));
     }
     const issues = validateProbitInput(state.lc50.model, {
       ntestedSeries: state.lc50.ntestedSeries,
       ndeadSeries: state.lc50.ndeadSeries,
-    });
+      entryMode: state.lc50.entryMode,
+    }).concat(validateControls(state.lc50.controls));
     if (issues.length) {
-      setFormStatus(host, issues.map(lc50IssueText).join('；'), true);
-      return;
+      return fail(issues.map(lc50IssueText).join('；'));
     }
     rows = expandToLongRows(state.lc50.model, {
       ntestedSeries: state.lc50.ntestedSeries,
       ndeadSeries: state.lc50.ndeadSeries,
+      entryMode: state.lc50.entryMode,
     });
     if (!rows.length) {
-      setFormStatus(host, msg('acute.l597_0'), true);
-      return;
+      return fail(msg('acute.l597_0'));
     }
   } else if (state.formTables.length > 1) {
     /* b-844：多张表 → 每张各自校验、各自转长表；payload 只给 tables，不给 rows。 */
-    if (!flushTsv(host)) return;
+    if (!flushTsv(host)) return { ok: false, error: '' };
     const collected = [];
     for (let index = 0; index < state.formTables.length; index += 1) {
       const table = state.formTables[index];
@@ -5585,8 +5802,7 @@ async function saveForm(host) {
         syncGridControls(host);
         syncTsvText(host);
         renderGrid(host);
-        setFormStatus(host, gridIssueMessage(host, issues[0]), true);
-        return;
+        return fail(gridIssueMessage(host, issues[0]));
       }
       const tableRows = gridToRows(table.grid.value);
       if (!tableRows.length) {
@@ -5595,8 +5811,7 @@ async function saveForm(host) {
         syncGridControls(host);
         syncTsvText(host);
         renderGrid(host);
-        setFormStatus(host, message(host, 'records.msg.rows_empty'), true);
-        return;
+        return fail(message(host, 'records.msg.rows_empty'));
       }
       collected.push({ name: tableSeriesName(index), rows: tableRows });
     }
@@ -5605,33 +5820,28 @@ async function saveForm(host) {
     /* 用户改过「高级：批量粘贴」文本框 → 走旧 TSV 路径（既有行为不变）。 */
     const parsed = parseRows(host, host.$('records-form-rows').value);
     if (parsed.error) {
-      setFormStatus(host, parsed.error, true);
-      return;
+      return fail(parsed.error);
     }
     rows = parsed.rows;
   } else if (state.grid && state.grid.value) {
     const issues = validateGrid(state.grid.value);
     if (issues.length) {
-      setFormStatus(host, gridIssueMessage(host, issues[0]), true);
-      return;
+      return fail(gridIssueMessage(host, issues[0]));
     }
     rows = gridToRows(state.grid.value);
     if (!rows.length) {
-      setFormStatus(host, message(host, 'records.msg.rows_empty'), true);
-      return;
+      return fail(message(host, 'records.msg.rows_empty'));
     }
   } else {
     const parsed = parseRows(host, host.$('records-form-rows').value);
     if (parsed.error) {
-      setFormStatus(host, parsed.error, true);
-      return;
+      return fail(parsed.error);
     }
     rows = parsed.rows;
   }
   const experiment = host.$('records-form-experiment').value.trim();
   if (!experiment) {
-    setFormStatus(host, message(host, 'records.msg.experiment_required'), true);
-    return;
+    return fail(message(host, 'records.msg.experiment_required'));
   }
   const lc50Params = isLc50 ? buildProbitParams({
     ntestedSeries: state.lc50.ntestedSeries,
@@ -5659,10 +5869,9 @@ async function saveForm(host) {
      任一段不合法就报错并阻止保存。 */
   const dateParsed = validateDateField(host);
   if (dateParsed.error) {
-    setFormStatus(host, dateParsed.message, true);
     const dateField = host.$('records-form-date');
     if (dateField && typeof dateField.focus === 'function') dateField.focus();
-    return;
+    return fail(dateParsed.message);
   }
   const payload = {
     path: app.state.project,
@@ -5701,10 +5910,12 @@ async function saveForm(host) {
   /* b-1109 attempt-2：LC50 录入参数随 kind=lc50 记录落盘（顶层 lc50 对象）；
      其他 kind 不写该键。 */
   if (isLc50) {
-    payload.lc50 = {
-      log_base: lc50Params.log_base,
+    payload.lc50 = buildLc50RecordPayload({
+      logBase: lc50Params.log_base,
       level: lc50Params.level,
-    };
+      entryMode: state.lc50.entryMode,
+      controls: state.lc50.controls,
+    });
   }
   /* b-836：变量 / 公式随记录保存（空行丢弃；空数组表示清空）。 */
   const preprocess = preprocessSavePayload();
@@ -5801,6 +6012,7 @@ async function saveForm(host) {
     } else {
       app.showStatus(message(host, 'records.msg.saved'), false);
     }
+    return { ok: true, error: '' };
   } catch (err) {
     setFormStatus(
       host,
@@ -5809,6 +6021,7 @@ async function saveForm(host) {
       }),
       true,
     );
+    return { ok: false, error: err && err.message ? err.message : '' };
   } finally {
     if (save) save.disabled = false;
   }
@@ -7543,6 +7756,53 @@ export function hasRecordsDraft() {
   return Boolean(state.formOpen);
 }
 
+/**
+ * b-1657：只读查询某记录标签是否带内存草稿（供 CLI `ui close` 草稿保护判断）。
+ * 当前打开的表单（formReady）或切走时缓存的未保存快照（tabCache）都算草稿。
+ */
+export function recordTabHasDraft(tabKey) {
+  const key = String(tabKey || '');
+  if (!key) return false;
+  if (state.formOpen && state.formReady && state.tabKey === key) return true;
+  return tabCache.has(key);
+}
+
+/** b-1671：该记录标签当前是否是可保存的活动表单（GUI 关闭确认「保存并关闭」用）。
+ *  b-1674：key 为空的合法新建表单仅在显式 active（正被关闭的活动记录标签）时视为可保存。 */
+export function recordTabCanSave(tabKey, opts) {
+  const key = String(tabKey || '');
+  const active = Boolean(opts && opts.active);
+  if (!state.formOpen || !state.formReady) return false;
+  if (key) return state.tabKey === key;
+  return active && !state.tabKey;
+}
+
+/** b-1671：GUI「保存并关闭」的记录保存入口；仅活动表单可保存。
+ *  返回 {ok, error}（校验失败 / 请求失败的提示已由 saveForm 写到表单状态栏）。 */
+export async function saveRecordTab(host) {
+  if (!state.formOpen || !state.formReady) {
+    return { ok: false, error: 'E_FORM_NOT_OPEN' };
+  }
+  return saveForm(host);
+}
+
+/** b-1671：GUI「不保存关闭 / 保存后关闭」丢弃某记录标签的内存草稿（清快照 + 收起表单），
+ *  避免关闭记录标签后切走又把旧表单塞回 tabCache 产生幽灵草稿。
+ *  b-1674：空 key 不再代表活动表单——由 planRecordDraftDiscard 按 key 匹配已载入表单或显式
+ *  opts.active 判定；空 key 且非 active 时零副作用（不收起任何表单）。
+ *  只在 GUI 确认路径调用；CLI `ui close --force` 不接这条清理（保持 b-1657 口径）。 */
+export function discardRecordTabDraft(tabKey, opts) {
+  const step = planRecordDraftDiscard(tabKey, opts, {
+    formOpen: state.formOpen,
+    tabKey: state.tabKey,
+  });
+  step.deleteKeys.forEach((key) => tabCache.delete(key));
+  if (!step.closeForm) return;
+  const host = { $: (id) => (typeof document !== 'undefined' ? document.getElementById(id) : null) };
+  closeForm(host);
+  state.tabKey = '';
+}
+
 /** b-1185：只读跟随刷新——重拉当前筛选条件下的记录列表（保留已打开表单与草稿）。 */
 export function refreshRecordsList(host) {
   return loadList(host);
@@ -7605,6 +7865,20 @@ export function currentRecordPhotos(formOpen, formPhotos, detailRecord) {
   }).filter(Boolean);
 }
 
+/* b-1609 C2：kind=lc50 记录顶层 lc50 对象（保存 payload 与退回编辑共用）。
+   全空对照行由 normalizeControls 丢弃、不落键；部分填写缺 label 的行在保存前由
+   validateControls 拦下，与后端 normalize_lc50「label 非空」一致。 */
+export function buildLc50RecordPayload({ logBase, level, entryMode, controls } = {}) {
+  const payload = { log_base: logBase, level };
+  /* b-1604 F04：录入模式（缺省 death 不落键，旧记录不回溯）与剂量 0 对照（不进 probit）。 */
+  if (normalizeEntryMode(entryMode) === 'survival') {
+    payload.entry_mode = 'survival';
+  }
+  const rows = normalizeControls(controls);
+  if (rows.length) payload.controls = rows;
+  return payload;
+}
+
 registerUiStateProvider('records', () => buildRecordsUiState(state));
 
 /* b-1405（C3）：provider 实体抽成可导出纯函数，真实宿主 getUiState 与测试共用同一产出。 */
@@ -7657,6 +7931,8 @@ export function buildRecordsUiState(state) {
             level: state.lc50.level,
             ntestedSeries: state.lc50.ntestedSeries,
             ndeadSeries: state.lc50.ndeadSeries,
+            entryMode: normalizeEntryMode(state.lc50.entryMode),
+            controls: normalizeControls(state.lc50.controls),
             /* b-1403（093727）：两块宽表快照（列 = 剂量组，行 = 每档计数），只读。 */
             model: {
               columns: ((state.lc50.model && state.lc50.model.columns) || []).map((column) => ({
@@ -7667,6 +7943,7 @@ export function buildRecordsUiState(state) {
               rows: ((state.lc50.model && state.lc50.model.rows) || []).map((row) => ({
                 ntested: row && Array.isArray(row.ntested) ? row.ntested.slice() : [],
                 ndead: row && Array.isArray(row.ndead) ? row.ndead.slice() : [],
+                nsurvival: row && Array.isArray(row.nsurvival) ? row.nsurvival.slice() : [],
               })),
             },
           }
@@ -8027,18 +8304,91 @@ function validateFormulas(value, tableCount) {
   return { formulas: items };
 }
 
+const LC50_DRAFT_ROW_KEYS = Object.freeze(['ntested', 'ndead', 'nsurvival']);
+const LC50_DRAFT_CONTROL_KEYS = Object.freeze(['label', 'dose', 'unit', 'ntested', 'nsurvival', 'note']);
+
+function lc50DraftCell(text, path) {
+  if (text === '' || text === null || text === undefined) return { value: '' };
+  if (typeof text === 'number') {
+    if (!Number.isInteger(text) || text < 0) {
+      return { error: 'lc50 单元格必须为空串或非负整数' };
+    }
+    return { value: String(text) };
+  }
+  if (typeof text === 'string') {
+    if (text === '') return { value: '' };
+    if (!DIGITS_RE.test(text) || text.length > 12) {
+      return { error: 'lc50 单元格必须为空串或非负整数' };
+    }
+    return { value: text };
+  }
+  return { error: 'lc50 单元格必须为空串或非负整数' };
+}
+
+function validateLc50ControlsDraft(value) {
+  if (!Array.isArray(value)) return { error: 'lc50.controls 必须是数组' };
+  if (value.length > 200) return { error: 'lc50.controls 最多 200 行' };
+  const controls = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const item = value[index];
+    if (!isPlainObject(item)) return { error: `lc50.controls[${index}] 必须是对象` };
+    for (const key of Object.keys(item)) {
+      if (!LC50_DRAFT_CONTROL_KEYS.includes(key)) {
+        return { error: `lc50.controls[${index}] 含未知键 ${key}` };
+      }
+    }
+    const out = { label: '', dose: '0', unit: '', ntested: '', nsurvival: '', note: '' };
+    for (const field of ['label', 'unit', 'note']) {
+      if (!has(item, field)) continue;
+      const raw = item[field];
+      if (raw !== null && raw !== undefined && typeof raw !== 'string') {
+        return { error: `lc50.controls[${index}].${field} 必须是字符串或 null` };
+      }
+      if (typeof raw === 'string' && raw.length > 200) {
+        return { error: `lc50.controls[${index}].${field} 过长` };
+      }
+      /* b-1609 C2：与后端 _optional_text 一致去首尾空白（纯空白 label 视同空）。 */
+      out[field] = raw === null || raw === undefined ? '' : raw.trim();
+    }
+    if (has(item, 'dose')) {
+      const raw = item.dose;
+      if (raw !== null && raw !== undefined && raw !== '' && raw !== 0 && raw !== '0') {
+        return { error: `lc50.controls[${index}].dose 必须为 0（对照）` };
+      }
+    }
+    for (const field of ['ntested', 'nsurvival']) {
+      if (!has(item, field)) continue;
+      const checked = lc50DraftCell(item[field], `lc50.controls[${index}].${field}`);
+      if (checked.error) return { error: `lc50.controls[${index}].${field} ${checked.error}` };
+      out[field] = checked.value;
+    }
+    if (out.ntested !== '' && out.nsurvival !== '' && Number(out.nsurvival) > Number(out.ntested)) {
+      return { error: `lc50.controls[${index}] 存活数不能大于受试数` };
+    }
+    const hasAny = out.label !== '' || out.unit !== '' || out.ntested !== ''
+      || out.nsurvival !== '' || out.note !== '';
+    /* b-1609 C2：全空对照项直接丢弃（不进入 draft.apply 结果、不落盘）；部分填写缺 label 报错。 */
+    if (!hasAny) continue;
+    if (out.label === '') {
+      return { error: `lc50.controls[${index}].label 不能为空` };
+    }
+    controls.push(out);
+  }
+  return { controls };
+}
+
 function validateLc50(value, currentLc50) {
   if (!isPlainObject(value)) return { error: 'lc50 必须是对象' };
   const keys = Object.keys(value);
   if (!keys.length) return { error: 'lc50 不能为空对象' };
   for (const key of keys) {
-    if (!['logBase', 'level', 'ntestedSeries', 'ndeadSeries', 'model'].includes(key)) {
+    if (!['logBase', 'level', 'ntestedSeries', 'ndeadSeries', 'entryMode', 'controls', 'model']
+      .includes(key)) {
       return { error: `lc50 含未知键 ${key}` };
     }
   }
   const currentModel = (currentLc50 && currentLc50.model) || {};
   const columns = Array.isArray(currentModel.columns) ? currentModel.columns : [];
-  const currentRows = Array.isArray(currentModel.rows) ? currentModel.rows : [];
   const out = {};
   if (has(value, 'logBase')) {
     const raw = value.logBase;
@@ -8066,6 +8416,18 @@ function validateLc50(value, currentLc50) {
     }
     out[field] = raw;
   }
+  if (has(value, 'entryMode')) {
+    const raw = value.entryMode;
+    if (raw !== 'death' && raw !== 'survival') {
+      return { error: "lc50.entryMode 只能是 'death' 或 'survival'" };
+    }
+    out.entryMode = raw;
+  }
+  if (has(value, 'controls')) {
+    const checkedControls = validateLc50ControlsDraft(value.controls);
+    if (checkedControls.error) return { error: checkedControls.error };
+    out.controls = checkedControls.controls;
+  }
   if (has(value, 'model')) {
     const model = value.model;
     if (!isPlainObject(model)) return { error: 'lc50.model 必须是对象' };
@@ -8079,20 +8441,25 @@ function validateLc50(value, currentLc50) {
     }
     if (has(model, 'rows')) {
       if (!Array.isArray(model.rows)) return { error: 'lc50.model.rows 必须是数组' };
-      if (model.rows.length !== currentRows.length) {
-        return { error: `lc50.model.rows 行数须为 ${currentRows.length}（不能增删行）` };
+      // b-1604 F05：lc50.model.rows 是 LC50 草稿的权威；允许增删行（≥1 行），列数仍须等于 columns.length。
+      if (model.rows.length < 1) {
+        return { error: 'lc50.model.rows 至少 1 行（可增删；不能为空）' };
+      }
+      if (model.rows.length > 500) {
+        return { error: 'lc50.model.rows 最多 500 行' };
       }
       const rows = [];
       for (let rowIndex = 0; rowIndex < model.rows.length; rowIndex += 1) {
         const row = model.rows[rowIndex];
         if (!isPlainObject(row)) return { error: `lc50.model.rows[${rowIndex}] 必须是对象` };
         for (const key of Object.keys(row)) {
-          if (key !== 'ntested' && key !== 'ndead') {
+          if (!LC50_DRAFT_ROW_KEYS.includes(key)) {
             return { error: `lc50.model.rows[${rowIndex}] 含未知键 ${key}` };
           }
         }
         const outRow = {};
-        for (const kind of ['ntested', 'ndead']) {
+        for (const kind of LC50_DRAFT_ROW_KEYS) {
+          if (!has(row, kind)) continue;
           const cells = row[kind];
           if (!Array.isArray(cells)) {
             return { error: `lc50.model.rows[${rowIndex}].${kind} 必须是数组` };
@@ -8104,32 +8471,14 @@ function validateLc50(value, currentLc50) {
           }
           const line = [];
           for (let colIndex = 0; colIndex < cells.length; colIndex += 1) {
-            const cell = cells[colIndex];
-            if (cell === null || cell === undefined) {
-              line.push('');
-              continue;
-            }
-            if (typeof cell === 'number') {
-              if (!Number.isInteger(cell) || cell < 0) {
-                return { error: 'lc50 单元格必须为空串或非负整数' };
-              }
-              line.push(String(cell));
-              continue;
-            }
-            if (typeof cell === 'string') {
-              if (cell === '') {
-                line.push('');
-                continue;
-              }
-              if (!DIGITS_RE.test(cell) || cell.length > 12) {
-                return { error: 'lc50 单元格必须为空串或非负整数' };
-              }
-              line.push(cell);
-              continue;
-            }
-            return { error: 'lc50 单元格必须为空串或非负整数' };
+            const checkedCell = lc50DraftCell(cells[colIndex], `rows[${rowIndex}].${kind}[${colIndex}]`);
+            if (checkedCell.error) return { error: checkedCell.error };
+            line.push(checkedCell.value);
           }
           outRow[kind] = line;
+        }
+        if (!has(outRow, 'ntested')) {
+          outRow.ntested = columns.map(() => '');
         }
         rows.push(outRow);
       }
@@ -8149,8 +8498,11 @@ function validateLc50(value, currentLc50) {
 export function validateDraftApply(current, payload) {
   const ctx = current || {};
   const draft = ctx.draft;
-  if (!ctx.formOpen || !isPlainObject(draft)) {
+  if (!ctx.formOpen) {
     return fail('E_FORM_NOT_OPEN', '记录表单没有打开，无法写回草稿');
+  }
+  if (!isPlainObject(draft)) {
+    return fail('E_FORM_DRAFT_EMPTY', '记录表单已打开但草稿为空，无法写回草稿');
   }
   const request = isPlainObject(payload) ? payload : {};
   const expected = request.expected;

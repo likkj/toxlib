@@ -46,7 +46,7 @@ export const state = {
   selections: {}, // {plateId: Set<well>}，按板分区（b-375 high 风险）
   anchors: {}, // {plateId: well|null}
   groups: [],
-  segmentEdit: null, // b-944：Ctrl/Cmd+左键点选区内孔打开的「逐位统一编辑」计划 {participants, excluded, digits}
+  segmentEdit: null, // b-1617：右键选中孔菜单「属性」或 Ctrl/Cmd+E 打开的「逐位统一编辑」计划 {participants, excluded, digits}
   segmentCount: 0,
   segmentNotes: [],
   autoSegmentNames: [],
@@ -1691,7 +1691,7 @@ function openSegmentNotesDialog() {
   if (first) first.focus();
 }
 
-/* ---------------- 逐位统一编辑（b-944 / b-954）：Ctrl/Cmd+左键点选区内孔打开 ---------------- */
+/* ---------------- 逐位统一编辑（b-944 / b-954，b-1617 起入口为右键选中孔菜单「属性」或 Ctrl/Cmd+E） ---------------- */
 function groupAtWell(well) {
   return (state.groups || []).find((group) => (group.members || []).includes(well)) || null;
 }
@@ -1988,9 +1988,11 @@ export function handleBoardClipboardKey(event) {
   if (event.altKey || event.shiftKey || event.isComposing || event.repeat) return false;
   if (!(event.ctrlKey || event.metaKey)) return false;
   const key = String(event.key || '').toLowerCase();
-  if (key !== 'c' && key !== 'v') return false;
+  if (key !== 'c' && key !== 'v' && key !== 'x') return false;
   if (!boardClipboardReady(event.target)) return false;
-  return key === 'c' ? copyBoardSelection() : pasteBoardClipboard();
+  if (key === 'c') return copyBoardSelection();
+  if (key === 'v') return pasteBoardClipboard();
+  return cutBoardSelection();
 }
 
 /** b-902：板级撤销 / 重做快捷键（Ctrl+Z / Ctrl+Shift+Z，Mac 上 Cmd）。
@@ -2018,6 +2020,22 @@ export function handleBoardDeleteKey(event) {
   if (!boardClipboardReady(event.target)) return false;
   if (!currentSelection().size) return false;
   deleteSelectedWells();
+  return true;
+}
+
+/** b-1617：Ctrl/Cmd+E 打开「逐位统一编辑」，与右键菜单「属性」是同一入口、同一弹窗。
+ *  守卫同 Ctrl+C/V/Z/Delete：板视图激活 + 焦点在板上 + 无弹框；Shift 排除保留 Ctrl+Shift+E。
+ *  选区为空 / 没有带前缀位的组时由 openSegmentEditDialog 走既有状态栏提示。 */
+export function handleBoardInfoKey(event) {
+  if (event.altKey || event.shiftKey || event.isComposing || event.repeat) return false;
+  if (!(event.ctrlKey || event.metaKey)) return false;
+  if (String(event.key || '').toLowerCase() !== 'e') return false;
+  if (!boardClipboardReady(event.target)) return false;
+  if (!state.project || !state.exp || !state.plate) return false;
+  if ($('confirm-panel') && !$('confirm-panel').hidden) return false;
+  if ($('copy-alias-panel') && !$('copy-alias-panel').hidden) return false;
+  if ($('conflict-panel') && !$('conflict-panel').hidden) return false;
+  openSegmentEditDialog();
   return true;
 }
 
@@ -2059,7 +2077,7 @@ function pasteCountText(code, count) {
   return `${term(code)} ${count} ${term('shell.board.paste_count')}`;
 }
 
-function copyBoardSelection() {
+function copyBoardSelection(doneCode = 'shell.board.well_copy_done') {
   const wells = sortWells(Array.from(currentSelection()));
   if (!wells.length || !state.plate) {
     notify(term('shell.board.well_copy_empty'));
@@ -2097,7 +2115,16 @@ function copyBoardSelection() {
     plate: state.plate,
     cells,
   };
-  notify(pasteCountText('shell.board.well_copy_done', cells.length));
+  notify(pasteCountText(doneCode, cells.length));
+  return true;
+}
+
+/** b-1617：剪切 = 复制选区进板内快照 + 走既有删除确认；复制失败不弹删除确认。
+ *  确认写盘前由 unassignSelected 的 snapshot 选项记一次板级快照（Ctrl+Z 一步撤销）。 */
+function cutBoardSelection() {
+  if (!copyBoardSelection('shell.board.well_cut_done')) return false;
+  // b-1632：保留「剪切完成 N 孔」状态栏提示（unassignSelected 开头默认 clearErrors 会清空它）。
+  deleteSelectedWells({ snapshot: true, preserveStatus: true });
   return true;
 }
 
@@ -2611,9 +2638,15 @@ export function cancelConfirm() {
 }
 
 /** 移出 / 删除共用同一条路径（b-954）：``wellsOverride`` 不传时取当前选区；
- *  Delete/Backspace 与逐位编辑弹框的删除按钮把扩展后的孔集合交进来。 */
-function unassignSelected(wellsOverride) {
-  clearErrors();
+ *  Delete/Backspace 与逐位编辑弹框的删除按钮把扩展后的孔集合交进来。
+ *  b-1617：``options.snapshot`` 为真时写在第一笔之前记一次板级快照（剪切用，Ctrl+Z 一步撤销）。 */
+function unassignSelected(wellsOverride, options = {}) {
+  if (options.preserveStatus) {
+    showErrorSummary('');
+    fieldError('');
+  } else {
+    clearErrors();
+  }
   const wells = sortWells(wellsOverride || Array.from(currentSelection()));
   if (!wells.length) {
     fieldError(termHelp('shell.board.no_selected_wells'));
@@ -2632,6 +2665,10 @@ function unassignSelected(wellsOverride) {
   askConfirm(text, async () => {
     closeConfirm();
     try {
+      // b-1617：剪切确认后、写盘前记板级快照（与粘贴同栈）；Delete 不传 snapshot 仍不记。
+      if (options.snapshot) {
+        await recordPlateSnapshot();
+      }
       const body = await api(
         '/api/plate/unassign',
         postOptions({
@@ -2656,10 +2693,10 @@ function unassignSelected(wellsOverride) {
 
 /** b-954：批量删除选中孔——两层组被部分选中时先扩成整组，再走 ``unassignSelected``
  *  的同一条确认 / 写入 / 清选区 / 刷新路径。键盘 Delete/Backspace 与弹框按钮共用。 */
-function deleteSelectedWells() {
+function deleteSelectedWells(options = {}) {
   const wells = deleteTargetWells(state.groups || [], currentSelection());
   if (!wells.length) return;
-  unassignSelected(wells);
+  unassignSelected(wells, options);
 }
 
 function deleteGroup(group) {
@@ -2698,13 +2735,8 @@ function handleDrag(drag) {
   const end = drag.end;
   let selection = currentSelection();
   if (!drag.moved) {
-    // b-954：Ctrl/Cmd+左键落在当前选区内 → 打开逐位统一编辑且选区不变；
-    // 落在选区外 → 保持并入 / 切换；选区为空 → 只选中该孔（toggle 空集即单孔）。
-    if (drag.ctrl && !drag.shift && selection.size && selection.has(start)) {
-      openSegmentEditDialog();
-      state.focusWell = start;
-      return;
-    }
+    // b-1617：Ctrl/Cmd+左键只做选区切换（选区内取消选中、选区外并入）；
+    // 逐位统一编辑入口改为右键菜单「属性」或 Ctrl/Cmd+E。
     if (drag.ctrl && !drag.shift) {
       selection = toggleWell(selection, start);
       setAnchor(start);
@@ -2723,11 +2755,113 @@ function handleDrag(drag) {
   setSelection(selection);
 }
 
+/* ---------------- 板内右键菜单（b-1617） ----------------
+ * 右键选中孔弹出小菜单：复制 / 剪切 / 粘贴 / 属性。四项全部复用既有实现
+ * （copyBoardSelection / cutBoardSelection / pasteBoardClipboard / openSegmentEditDialog），
+ * 不另造剪贴板或弹窗；静态 DOM 为 index.html 的 #board-menu（复用 .context-menu 样式）。 */
+function boardMenuItems() {
+  const selection = currentSelection();
+  const hasPlate = Boolean(state.plate);
+  const hasSelection = selection.size > 0;
+  const hasGroup = Array.from(selection).some((well) => groupAtWell(well));
+  const clip = state.wellClipboard;
+  const hasClip = Boolean(clip && clip.cells && clip.cells.length);
+  return [
+    { key: 'copy', label: 'shell.board.menu.copy', enabled: hasPlate && hasGroup, run: () => copyBoardSelection() },
+    { key: 'cut', label: 'shell.board.menu.cut', enabled: hasPlate && hasGroup, run: () => cutBoardSelection() },
+    { key: 'paste', label: 'shell.board.menu.paste', enabled: hasClip, run: () => pasteBoardClipboard() },
+    { key: 'properties', label: 'shell.board.menu.properties', enabled: hasSelection, run: () => openSegmentEditDialog() },
+  ];
+}
+
+function renderBoardMenu() {
+  const menu = $('board-menu');
+  if (!menu) return;
+  menu.innerHTML = '';
+  menu.setAttribute('aria-label', term('shell.board.menu.label', '孔操作菜单'));
+  boardMenuItems().forEach((item) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('role', 'menuitem');
+    button.dataset.boardMenuAction = item.key;
+    button.textContent = term(item.label, item.key);
+    if (!item.enabled) {
+      button.disabled = true;
+      button.setAttribute('aria-disabled', 'true');
+      button.title = termHelp(item.label);
+    }
+    button.addEventListener('click', () => {
+      if (button.disabled) return;
+      closeBoardMenu();
+      item.run();
+    });
+    menu.appendChild(button);
+  });
+}
+
+function openBoardMenu(x, y) {
+  const menu = $('board-menu');
+  if (!menu) return;
+  renderBoardMenu();
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const viewportW = window.innerWidth || 0;
+  const viewportH = window.innerHeight || 0;
+  const left = viewportW > 0 ? Math.max(4, Math.min(x, viewportW - rect.width - 4)) : Math.max(0, x);
+  const top = viewportH > 0 ? Math.max(4, Math.min(y, viewportH - rect.height - 4)) : Math.max(0, y);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  const first = menu.querySelector('button:not(:disabled)') || menu.querySelector('button');
+  if (first) first.focus();
+}
+
+/** 关闭板内右键菜单；焦点原本在菜单里时还给 #board-svg（供后续快捷键使用）。 */
+export function closeBoardMenu(options) {
+  const menu = $('board-menu');
+  if (!menu || menu.hidden) return;
+  const opts = options || {};
+  const focusInside = menu.contains(document.activeElement);
+  menu.hidden = true;
+  if (opts.restoreFocus !== false && focusInside) {
+    const container = $('board-svg');
+    const svg = container && container.querySelector('svg');
+    if (svg) svg.focus();
+  }
+}
+
+function handleBoardMenuKeydown(event) {
+  const menu = $('board-menu');
+  if (!menu || menu.hidden) return;
+  if (event.key === 'Tab') {
+    closeBoardMenu({ restoreFocus: false });
+    return;
+  }
+  const items = Array.from(menu.querySelectorAll('button:not(:disabled)'));
+  if (!items.length) return;
+  const index = items.indexOf(document.activeElement);
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    items[(index + 1) % items.length].focus();
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    items[(index - 1 + items.length) % items.length].focus();
+  } else if (event.key === 'Home') {
+    event.preventDefault();
+    items[0].focus();
+  } else if (event.key === 'End') {
+    event.preventDefault();
+    items[items.length - 1].focus();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    closeBoardMenu();
+  }
+}
+
 function bindBoardEvents() {
   const container = $('board-svg');
 
   container.addEventListener('mousedown', (event) => {
-    // 只接管左键：右键只用来拦浏览器默认菜单（b-954），不参与选区。
+    // 只接管左键：右键由 contextmenu 弹板内菜单（b-1617），不参与拖选。
     if (event.button !== undefined && event.button !== 0) return;
     const rect = event.target.closest('[data-well]');
     if (!rect) return;
@@ -2785,9 +2919,34 @@ function bindBoardEvents() {
   });
 
   container.addEventListener('contextmenu', (event) => {
-    // b-954：右键只拦浏览器默认菜单，不再判断选区、不再打开任何弹框。
+    // b-1617：右键落在孔上弹板内菜单——选区内孔保持选区，选区外孔先选中该孔；
+    // 落在空白（板底 / 行列头 / 图例）只拦浏览器默认菜单并关菜单，不改选区。
     event.preventDefault();
+    const rect = event.target.closest ? event.target.closest('[data-well]') : null;
+    if (!rect) {
+      closeBoardMenu();
+      return;
+    }
+    const well = rect.dataset.well;
+    if (!currentSelection().has(well)) {
+      state.focusWell = well;
+      setSelection(mergeSelection(currentSelection(), [well], 'replace'));
+      setAnchor(well);
+    }
+    openBoardMenu(event.clientX, event.clientY);
   });
+
+  const boardMenu = $('board-menu');
+  if (boardMenu) boardMenu.addEventListener('keydown', handleBoardMenuKeydown);
+  document.addEventListener('click', (event) => {
+    const menu = $('board-menu');
+    if (!menu || menu.hidden) return;
+    const target = event.target;
+    if (target && target.closest && target.closest('#board-menu')) return;
+    closeBoardMenu({ restoreFocus: false });
+  });
+  window.addEventListener('blur', () => closeBoardMenu({ restoreFocus: false }));
+  container.addEventListener('scroll', () => closeBoardMenu(), { passive: true });
 
   container.addEventListener('focusin', () => {
     if (!state.focusWell) {
@@ -2800,10 +2959,12 @@ function bindBoardEvents() {
   // 板上时完全不触发；只有真的复制 / 粘贴了才 preventDefault，别处原生复制不受影响。
   // b-902：Ctrl+Z / Ctrl+Shift+Z 走板级撤销 / 重做，同一容器、同一就绪判定。
   // b-954：Delete / Backspace 批量删除选中孔，同一就绪判定。
+  // b-1617：Ctrl+X 剪切（复制后走删除确认并记快照）；Ctrl+E 打开逐位统一编辑（同菜单「属性」）。
   container.addEventListener('keydown', (event) => {
     if (handleBoardClipboardKey(event)) event.preventDefault();
     else if (handleBoardHistoryKey(event)) event.preventDefault();
     else if (handleBoardDeleteKey(event)) event.preventDefault();
+    else if (handleBoardInfoKey(event)) event.preventDefault();
   });
 }
 

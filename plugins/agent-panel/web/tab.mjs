@@ -45,6 +45,7 @@ import {
 } from './shared.mjs';
 
 import {
+  activateQueuedItem,
   appendNotice,
   appendUserMessage,
   applyNormalizedEvent,
@@ -54,6 +55,7 @@ import {
   collectQuestionDraft,
   createTurnState,
   findOmittedGap,
+  isHiddenQueueItem,
   prependHistoryEvents,
   questionAnswersFromForm,
   questionDraftComplete,
@@ -64,6 +66,7 @@ import {
   renderEventItems,
   resetTurnState,
   restoreOmittedHistory,
+  settlePendingInteractions,
   settlePendingQuestions,
   syncQuestionFormState,
 } from './events.mjs';
@@ -160,7 +163,12 @@ export function formatSessionSubtitle(record, state) {
   if (needsInput) return SESSION_ATTENTION_LABEL;
   const live = rec.live === true;
   let statusText = '';
-  if (live) statusText = rec.background === true ? '后台运行中' : '运行中';
+  const attention = rec.attention && typeof rec.attention === 'object' ? rec.attention : null;
+  if (rec.status === 'error' || (attention && (attention.kind === 'error' || attention.outcome === 'error'))) {
+    statusText = SESSION_INDICATOR_LABELS.error;
+  } else if (attention && attention.kind !== 'error' && attention.outcome !== 'error') {
+    statusText = SESSION_INDICATOR_LABELS.unread;
+  } else if (live) statusText = rec.background === true ? '后台运行中' : '运行中';
   else if (rec.status) statusText = sessionStatusLabel(rec.status);
   const parts = [];
   if (statusText) parts.push(statusText);
@@ -175,8 +183,57 @@ export function formatSessionSubtitle(record, state) {
   }
   return parts.join(' · ');
 }
-/* b-1435：attention 统一用词「待输入」；claudian 语义同 action-required（仅待输入档）。 */
-export const SESSION_ATTENTION_LABEL = '待输入';
+/* b-1435：attention 统一用词（claudian zh），语义同 action-required。 */
+export const SESSION_ATTENTION_LABEL = '需要你输入';
+/* E4 F01：claudian 四档会话状态（优先级 action-required > running > error > unread），
+ * 纯图标/色边呈现，文案用 claudian zh。 */
+export const SESSION_INDICATOR_KINDS = ['action-required', 'running', 'error', 'unread'];
+export const SESSION_INDICATOR_LABELS = {
+  'action-required': '需要你输入',
+  running: '处理中',
+  error: '因错误而停止，可供查看',
+  unread: '已完成，可供查看',
+};
+export const SESSION_INDICATOR_GLYPHS = {
+  'action-required': '!',
+  running: '◐',
+  error: '✕',
+  unread: '•',
+};
+export function pickSessionIndicatorKind(kinds) {
+  const list = Array.isArray(kinds) ? kinds : [kinds];
+  for (const kind of SESSION_INDICATOR_KINDS) {
+    if (list.includes(kind)) return kind;
+  }
+  return null;
+}
+export function sessionIndicatorKind(record, ctx = {}) {
+  const rec = record && typeof record === 'object' ? record : {};
+  const opts = ctx && typeof ctx === 'object' ? ctx : {};
+  const kinds = [];
+  if (opts.needsInput === true || rec.needsInput === true) kinds.push('action-required');
+  const status = String(opts.status != null ? opts.status : (rec.status || ''));
+  if (opts.running === true
+    || (rec.live === true && (status === 'running' || status === 'starting'))) {
+    kinds.push('running');
+  }
+  const attention = rec.attention && typeof rec.attention === 'object' ? rec.attention : null;
+  if (status === 'error' || (attention && (attention.kind === 'error' || attention.outcome === 'error'))) {
+    kinds.push('error');
+  }
+  if (attention && attention.kind !== 'error' && attention.outcome !== 'error') kinds.push('unread');
+  return pickSessionIndicatorKind(kinds);
+}
+export function groupIndicatorKind(records, ctx = {}) {
+  const kinds = [];
+  (Array.isArray(records) ? records : []).forEach((record) => {
+    const kind = sessionIndicatorKind(record, ctx);
+    if (kind) kinds.push(kind);
+  });
+  return pickSessionIndicatorKind(kinds);
+}
+/* E4 F01：新会话/新标签默认标题（claudian 空白标题固定 New Chat），新 tab 默认展开标题。 */
+export const NEW_CHAT_TITLE = 'New Chat';
 /* b-1365：队列条预览按码点截断（避免拆 surrogate） */
 export const QUEUE_PREVIEW_MAX = 40;
 const SESSION_ID_RE = /^sess-[a-f0-9]{8,32}$/;
@@ -227,6 +284,11 @@ export function configureTab({ api, getUiState, viewState } = {}) {
   ui.hydrateAttempted = false;
   ui.hydrating = false;
   ui.persistDeferred = false;
+  if (typeof bootRestoreTimer !== 'undefined' && bootRestoreTimer !== null) {
+    try { clearTimeout(bootRestoreTimer); } catch (_) { /* ignore */ }
+    bootRestoreTimer = null;
+  }
+  bootRestoreTicks = 0;
 }
 
 const ui = {
@@ -251,6 +313,7 @@ const ui = {
   startProvider: '',
   stopping: false,
   interrupting: false,
+  resumingSid: '',
   questionDrafts: {},
   sending: false,
   /* b-1380：附件草稿（仅元数据）/ Ask dock 收起态（仅内存） */
@@ -1191,7 +1254,7 @@ function decodePersistedTabs(raw) {
     const rawSid = item.sessionId == null ? '' : String(item.sessionId);
     if (rawSid && !SESSION_ID_RE.test(rawSid)) continue;
     const label = typeof item.label === 'string' ? normalizeTabLabel(item.label) : null;
-    const title = typeof item.title === 'string' && item.title.trim() ? item.title : '新会话';
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title : NEW_CHAT_TITLE;
     seen.add(key);
     const hasSid = Boolean(rawSid);
     tabs.push({
@@ -1289,6 +1352,12 @@ async function hydrateTabsOnce() {
       state.persistDeferred = false;
       schedulePersist();
     }
+  }
+  bootRestoreTicks = 0;
+  try {
+    await syncRestoredTabsLive();
+  } catch (_) {
+    /* ignore */
   }
 }
 
@@ -1434,7 +1503,7 @@ function createTabRecord(provider, title) {
   state.tabSeq += 1;
   return {
     key: `ap-tab-${state.tabSeq}`,
-    title: String(title || '新会话'),
+    title: String(title || NEW_CHAT_TITLE),
     label: null,
     provider: PROVIDERS.includes(provider) ? provider : 'claude',
     status: 'idle',
@@ -1446,11 +1515,12 @@ function createTabRecord(provider, title) {
 }
 
 function createDraftTabRecord(provider) {
-  const tab = createTabRecord(provider, '新会话');
+  const tab = createTabRecord(provider, NEW_CHAT_TITLE);
   tab.draft = true;
   tab.sessionId = '';
   tab.label = null;
-  tab.expandedTitle = false;
+  /* E4 F01：新标签默认展开标题（claudian showTabTitlesByDefault），旧持久化标签保持原 expandedTitle。 */
+  tab.expandedTitle = true;
   tab.snapshot = null;
   return tab;
 }
@@ -1573,6 +1643,63 @@ async function loadRestoredHistoryPage(sid) {
       paint();
     }
   }
+}
+
+/* E4 F07③：后端启动恢复线程把上次退出时 live 的会话异步恢复为 live；前端 hydrate /
+ * refreshState 后把 restored 非 live 标签同步为 live 并接上 SSE（短轮询最多 15s）。 */
+let bootRestoreTimer = null;
+let bootRestoreTicks = 0;
+
+export async function syncRestoredTabsLive() {
+  const state = uiState();
+  let changed = false;
+  for (const tab of state.tabs) {
+    if (!tab || tab.restored !== true || tab.live === true) continue;
+    const sid = tabSessionId(tab);
+    if (!sid) continue;
+    const live = await fetchSessionLive(sid);
+    if (!live) continue;
+    tab.live = true;
+    tab.status = 'inactive';
+    tab.restored = true;
+    forgetBackgroundSession(sid);
+    const record = findSessionRecord(sid);
+    if (record) {
+      record.live = true;
+      record.background = false;
+    }
+    changed = true;
+  }
+  if (changed) {
+    const active = state.tabs.find((item) => item.key === state.activeTabKey) || null;
+    if (active && active.restored === true && active.live === true
+      && tabSessionId(active) === String(state.sessionId || '')) {
+      if (!state.sse && (state.status === 'restored' || state.status === 'inactive')) {
+        state.status = 'inactive';
+        ensureActiveStream();
+      }
+    }
+    paint();
+  }
+  scheduleBootRestorePoll();
+  return changed;
+}
+
+function scheduleBootRestorePoll() {
+  const state = uiState();
+  if (bootRestoreTimer !== null) return;
+  const pending = state.tabs.some((tab) => tab && tab.restored === true && tab.live !== true && tabSessionId(tab));
+  if (!pending || bootRestoreTicks >= 15) return;
+  bootRestoreTimer = setTimeout(async () => {
+    bootRestoreTimer = null;
+    bootRestoreTicks += 1;
+    try {
+      await syncRestoredTabsLive();
+    } catch (_) {
+      /* ignore */
+    }
+  }, 1000);
+  if (bootRestoreTimer && typeof bootRestoreTimer.unref === 'function') bootRestoreTimer.unref();
 }
 
 /* b-1362：关闭/覆盖标签后旧会话转入后台（不 stop）；有 sessionId 的才登记，避免无跟踪孤儿。 */
@@ -1732,7 +1859,7 @@ function newConversationInCurrentTab() {
   tab.sessionId = '';
   tab.draft = true;
   tab.status = 'idle';
-  tab.title = '新会话';
+  tab.title = NEW_CHAT_TITLE;
   tab.label = null;
   tab.snapshot = null;
   tab.restored = false;
@@ -2065,6 +2192,30 @@ function paintTabUndo(root) {
   }
 }
 
+/* E4 F01：tab 状态（四档枚举 action-required > running > error > unread）。 */
+export function tabIndicatorKind(tab) {
+  if (!tab) return null;
+  const active = tab.key === ui.activeTabKey;
+  const kinds = [];
+  if (tabNeedsInput(tab)) kinds.push('action-required');
+  if (active) {
+    if (ui.starting || sessionRunning()) kinds.push('running');
+    if (ui.status === 'error') kinds.push('error');
+    return pickSessionIndicatorKind(kinds);
+  }
+  const sid = tabSessionId(tab);
+  const record = findSessionRecord(sid) || {};
+  if (tab.status === 'running' || tab.status === 'starting') kinds.push('running');
+  if (record.live === true && (record.status === 'running' || record.status === 'starting')) {
+    kinds.push('running');
+  }
+  if (record.status === 'error' || tab.status === 'error') kinds.push('error');
+  const attention = record.attention && typeof record.attention === 'object' ? record.attention : null;
+  if (attention && (attention.kind === 'error' || attention.outcome === 'error')) kinds.push('error');
+  if (attention && attention.kind !== 'error' && attention.outcome !== 'error') kinds.push('unread');
+  return pickSessionIndicatorKind(kinds);
+}
+
 function paintTabs(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const box = root.querySelector('[data-ap-tabs]');
@@ -2081,6 +2232,7 @@ function paintTabs(root) {
       tab.key, tab.title, tab.label || '', tab.status, tab.sessionId ? 1 : 0,
       tab.provider, tab.draft ? 1 : 0, tab.expandedTitle !== false ? 1 : 0, index,
       tabNeedsInput(tab) ? 1 : 0,
+      tabIndicatorKind(tab) || '',
     ]),
   ]);
   if (box.__apTabsSig === sig) return;
@@ -2090,17 +2242,20 @@ function paintTabs(root) {
     const active = tab.key === ui.activeTabKey;
     const running = tab.status === 'running' || tab.status === 'starting';
     const attention = tabNeedsInput(tab);
+    const indicatorKind = tabIndicatorKind(tab);
     const expanded = tab.expandedTitle !== false;
     const label = tab.label || null;
-    const title = tab.title || '新会话';
+    const title = tab.title || NEW_CHAT_TITLE;
+    const stateClasses = `${indicatorKind ? ` is-${indicatorKind}` : ''}${active ? ' is-active' : ''}`;
     const wrap = makeNode(
       doc,
       'div',
       `agent-panel-chat-tab${active ? ' on' : ''}${running ? ' running' : ''}${tab.draft ? ' draft' : ''}`
-        + `${attention ? ' attention' : ''}`,
+        + `${attention ? ' attention' : ''}${stateClasses}`,
     );
     wrap.dataset.apTabWrap = tab.key;
     wrap.dataset.apTabAttention = attention ? '1' : '0';
+    wrap.dataset.apTabState = indicatorKind || '';
     if (ui.renamingTabKey === tab.key) {
       const input = makeNode(doc, 'input', 'agent-panel-chat-tab-label-input');
       input.type = 'text';
@@ -2142,21 +2297,16 @@ function paintTabs(root) {
     const mainBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-btn');
     mainBtn.type = 'button';
     mainBtn.dataset.apTab = tab.key;
+    mainBtn.dataset.apTabState = indicatorKind || '';
     mainBtn.setAttribute('role', 'tab');
     mainBtn.setAttribute('aria-selected', active ? 'true' : 'false');
     mainBtn.setAttribute('draggable', 'true');
     mainBtn.setAttribute('data-title-expanded', expanded ? 'true' : 'false');
-    mainBtn.title = label ? `${label}（${title}）` : title;
-    mainBtn.setAttribute('aria-label', `标签 ${index + 1}：${label || title}`);
-    mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-dot'));
+    const stateLabel = indicatorKind ? `（${SESSION_INDICATOR_LABELS[indicatorKind]}）` : '';
+    mainBtn.title = `${label ? `${label}（${title}）` : title}${stateLabel}`;
+    mainBtn.setAttribute('aria-label', `标签 ${index + 1}：${label || title}${stateLabel}`);
     const badgeText = expanded ? (label || truncateExpandedTitle(title)) : String(index + 1);
     mainBtn.appendChild(makeNode(doc, 'span', 'agent-panel-chat-tab-title', badgeText));
-    if (attention) {
-      const attentionBadge = makeNode(doc, 'span', 'agent-panel-chat-tab-attention', SESSION_ATTENTION_LABEL);
-      attentionBadge.title = '会话正在等待你的输入';
-      attentionBadge.setAttribute('aria-label', SESSION_ATTENTION_LABEL);
-      mainBtn.appendChild(attentionBadge);
-    }
     const closeBtn = makeNode(doc, 'button', 'agent-panel-chat-tab-x', '×');
     closeBtn.type = 'button';
     closeBtn.dataset.apTabClose = tab.key;
@@ -3366,6 +3516,15 @@ async function revealDirectoryEntry(seq, key) {
       return;
     }
   }
+  /* b-1652：排队/取消/退回/失败的队列消息不在对话区，命中时给出提示而非「未找到目标消息节点」。 */
+  if (item && isHiddenQueueItem(item)) {
+    const message = '该消息未发送（排队中或已取消），不在对话中。';
+    state.directoryMessage = message;
+    state.historyStatus = message;
+    setNotice(message, true);
+    paint();
+    return;
+  }
   paint();
   const root = findTabRoot();
   const eventsBox = root ? root.querySelector('[data-ap-events]') : null;
@@ -3909,7 +4068,7 @@ function openSessionDeleteDialog(sid) {
     return;
   }
   if (record.live === true) {
-    setNotice('会话正在运行，请先停止会话', true);
+    setNotice('会话正在运行，暂时无法删除', true);
     paint();
     return;
   }
@@ -3990,18 +4149,36 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   const openTab = openState === 'open' ? openTabForSession(sid, { includeActive: false }) : null;
   const running = live;
   const needsInput = rowNeedsInput(record, sid, openState, openTab);
+  /* E4 F01：四档状态（action-required > running > error > unread），历史行纯 14px 图标 */
+  const attention = record.attention && typeof record.attention === 'object' ? record.attention : null;
+  const rowKinds = [];
+  if (needsInput) rowKinds.push('action-required');
+  if ((record.live === true && (record.status === 'running' || record.status === 'starting'))
+    || (openState === 'current' && sessionRunning() && !ui.starting)) {
+    rowKinds.push('running');
+  } else if (live && record.status === 'running') {
+    rowKinds.push('running');
+  }
+  if (record.status === 'error' || (attention && (attention.kind === 'error' || attention.outcome === 'error'))) {
+    rowKinds.push('error');
+  }
+  if (attention && attention.kind !== 'error' && attention.outcome !== 'error') rowKinds.push('unread');
+  const indicatorKind = pickSessionIndicatorKind(rowKinds);
   const row = makeNode(
     doc,
     'div',
     `agent-panel-session-row${openState === 'current' ? ' agent-panel-session-row-current' : ''}`
       + `${openState === 'open' ? ' agent-panel-session-row-open' : ''}`
-      + `${needsInput ? ' agent-panel-session-row-attention' : ''}`,
+      + `${needsInput ? ' agent-panel-session-row-attention' : ''}`
+      + `${indicatorKind ? ` agent-panel-session-row-indicator-${indicatorKind}` : ''}`,
   );
   row.dataset.apSessionId = sid;
   row.dataset.apSessionOpenState = openState;
   row.dataset.apSessionRunning = running ? '1' : '0';
+  row.dataset.apSessionIndicator = indicatorKind || '';
   row.setAttribute('data-ap-session-open-state', openState);
   row.setAttribute('data-ap-session-running', running ? '1' : '0');
+  row.setAttribute('data-ap-session-indicator', indicatorKind || '');
   if (record.status) {
     row.dataset.apSessionStatus = String(record.status);
     row.setAttribute('data-ap-session-status', String(record.status));
@@ -4018,6 +4195,20 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   const titleText = String(record.title || sid);
   main.setAttribute('aria-label', `打开会话 ${titleText}`);
   const titleRow = makeNode(doc, 'div', 'agent-panel-session-title-row');
+  if (indicatorKind) {
+    const indicator = makeNode(
+      doc,
+      'span',
+      `agent-panel-session-status-indicator agent-panel-session-status-indicator--${indicatorKind}`,
+      SESSION_INDICATOR_GLYPHS[indicatorKind],
+    );
+    indicator.dataset.apSessionIndicator = indicatorKind;
+    const indicatorLabel = SESSION_INDICATOR_LABELS[indicatorKind];
+    indicator.setAttribute('role', 'img');
+    indicator.setAttribute('aria-label', indicatorLabel);
+    indicator.title = indicatorLabel;
+    titleRow.appendChild(indicator);
+  }
   const titleEl = makeNode(doc, 'div', 'agent-panel-session-title');
   if (searchMode && record.titleMatched) {
     const searchTerms = (ui.sessionSearchMeta && Array.isArray(ui.sessionSearchMeta.terms))
@@ -4027,12 +4218,6 @@ function buildSessionRow(doc, rawRecord, searchMode) {
     titleEl.textContent = titleText;
   }
   titleRow.appendChild(titleEl);
-  if (needsInput) {
-    const badge = makeNode(doc, 'span', 'agent-panel-session-attention-badge', SESSION_ATTENTION_LABEL);
-    badge.title = '会话正在等待你的输入';
-    badge.setAttribute('aria-label', SESSION_ATTENTION_LABEL);
-    titleRow.appendChild(badge);
-  }
   main.appendChild(titleRow);
   main.appendChild(makeNode(doc, 'div', 'agent-panel-session-sub', formatSessionSubtitle(record, ui)));
   if (searchMode && Array.isArray(record.hits) && record.hits.length) {
@@ -4069,20 +4254,7 @@ function buildSessionRow(doc, rawRecord, searchMode) {
     if (ui.starting || ui.stopping || ui.sending) openTabBtn.disabled = true;
     actions.appendChild(openTabBtn);
   }
-  if (live) {
-    const stopBtn = makeNode(
-      doc,
-      'button',
-      'agent-panel-btn agent-panel-btn-small',
-      background ? '停止后台会话' : '停止',
-    );
-    stopBtn.type = 'button';
-    stopBtn.dataset.apSessionStop = sid;
-    stopBtn.title = background ? '停止后台会话' : '停止会话';
-    stopBtn.setAttribute('aria-label', `${background ? '停止后台会话' : '停止会话'} ${titleText}`);
-    if (ui.stopping) stopBtn.disabled = true;
-    actions.appendChild(stopBtn);
-  }
+  /* E4 F07：完全移除手动终止会话入口——历史行（含后台会话）不再提供停止/结束按钮。 */
   const renameBtn = makeNode(doc, 'button', 'agent-panel-btn agent-panel-btn-small', '重命名');
   renameBtn.type = 'button';
   renameBtn.dataset.apSessionRename = sid;
@@ -4128,8 +4300,8 @@ function buildSessionRow(doc, rawRecord, searchMode) {
   deleteBtn.dataset.apSessionDelete = sid;
   if (live) {
     deleteBtn.disabled = true;
-    deleteBtn.title = '会话正在运行，请先停止会话';
-    deleteBtn.setAttribute('aria-label', `无法删除 ${titleText}：会话正在运行，请先停止会话`);
+    deleteBtn.title = '会话正在运行，暂时无法删除';
+    deleteBtn.setAttribute('aria-label', `无法删除 ${titleText}：会话正在运行，暂时无法删除`);
   } else {
     deleteBtn.title = '删除会话';
     deleteBtn.setAttribute('aria-label', `删除会话 ${titleText}`);
@@ -4271,18 +4443,109 @@ function paintSessions(root) {
   });
 }
 
+async function bindLiveSessionTab(provider, record, sid, options = {}) {
+  const state = uiState();
+  const preferNewTab = Boolean(options && options.preferNewTab);
+  const activeTab = state.tabs.find((item) => item && item.key === state.activeTabKey) || null;
+  const reuseActiveTab = options && options.reuseActiveTab ? options.reuseActiveTab : null;
+  let tab = null;
+  let reusedActive = false;
+  if (reuseActiveTab) {
+    tab = reuseActiveTab;
+    reusedActive = true;
+  } else if (!preferNewTab && activeTab && (
+    activeTab.draft && !activeTab.sessionId && !activeTab.snapshot
+  )) {
+    tab = activeTab;
+    reusedActive = true;
+  } else {
+    const closedIndex = state.closedTabs.findIndex((entry) => entry && entry.sessionId === sid && entry.tab);
+    if (closedIndex >= 0) {
+      const entry = state.closedTabs.splice(closedIndex, 1)[0];
+      tab = { ...entry.tab };
+    } else {
+      if (state.tabs.length >= MAX_OPEN_TABS) {
+        setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
+        paint();
+        return false;
+      }
+      tab = createTabRecord(provider, String((record && record.title) || '恢复的会话'));
+    }
+    if (activeTab && activeTab !== tab) stashActiveTabSnapshot();
+  }
+  /* b-1371 F1：切换 live 历史会话前先关闭旧 SSE（含旧 sseTabKey/重连定时器），
+   * 否则单活动 SSE 语义下 ensureActiveStream 会因 ui.sse 非空跳过新 sessionId 的开流。 */
+  closeEventStream();
+  tab.provider = provider;
+  tab.title = tab.title || String((record && record.title) || '恢复的会话');
+  tab.sessionId = sid;
+  tab.draft = false;
+  tab.restored = true;
+  tab.live = true;
+  tab.status = 'inactive';
+  if (!reusedActive && !state.tabs.includes(tab)) state.tabs.push(tab);
+  state.activeTabKey = tab.key;
+  state.historyDrawerOpen = false;
+  state.modePopOpen = false;
+  state.modelPopOpen = false;
+  resetSlashMenuState();
+  state.provider = provider;
+  const selection = selectionFor(provider);
+  if (record && record.model) selection.model = String(record.model);
+  if (record && record.effort) selection.effort = String(record.effort);
+  if (record && record.permissionMode) selection.permissionMode = String(record.permissionMode);
+  state.touched[provider] = true;
+  if (tab.snapshot && typeof tab.snapshot === 'object') {
+    applyTabSnapshot(tab.snapshot);
+    state.sessionId = sid;
+    state.provider = provider;
+  } else {
+    clearActiveForTab();
+    state.sessionId = sid;
+    state.provider = provider;
+    state.session = null;
+    state.models = record && Array.isArray(record.models) ? record.models.slice() : [];
+    state.status = 'inactive';
+    resetTurnState(state.turn);
+    resetLinkedContextPaused();
+  }
+  if (!state.sessionId) state.sessionId = sid;
+  /* b-1445：applyTabSnapshot 推导后，按最终 sessionId 再校准在途 loading。 */
+  state.historyLoading = restoredHistoryInflight.has(String(state.sessionId || ''));
+  if (!state.status || state.status === 'stopped' || state.status === 'restored') state.status = 'inactive';
+  tab.restored = true;
+  tab.live = true;
+  tab.status = 'inactive';
+  state.starting = false;
+  state.stopping = false;
+  state.busy = false;
+  state.sending = false;
+  state.interrupting = false;
+  forgetBackgroundSession(sid);
+  if (record) {
+    record.live = true;
+    record.background = false;
+  }
+  paint();
+  autosizeComposer(findTabRoot());
+  ensureActiveStream();
+  schedulePersist();
+  return true;
+}
+
 async function resumeSession(sessionId, options = {}) {
   const state = uiState();
   const sid = String(sessionId || '');
   const preferNewTab = Boolean(options && options.preferNewTab);
-  if (!sid || state.starting || state.stopping || state.sending) return;
+  if (!sid || state.starting || state.stopping || state.sending) return false;
+  if (state.resumingSid) return false;
   const sessions = state.stateData && Array.isArray(state.stateData.sessions)
     ? state.stateData.sessions : [];
   const record = sessions.find((item) => item && item.id === sid);
   if (!record) {
     setNotice('未找到该会话记录。', true);
     paint();
-    return;
+    return false;
   }
   const activeTab = state.tabs.find((item) => item && item.key === state.activeTabKey) || null;
   /* b-1443：当前标签是 restored 非 live 引用时可走恢复分支生成 live 会话；仅真正 live 的当前会话早退。 */
@@ -4291,97 +4554,28 @@ async function resumeSession(sessionId, options = {}) {
   if (state.sessionId === sid && !currentRestoredNonLive) {
     setNotice('该会话已是当前会话。', false);
     paint();
-    return;
+    return true;
   }
   const existing = state.tabs.find((tab) => tab.key !== state.activeTabKey
     && tabSessionId(tab) === sid);
   if (existing) {
+    /* E4 F07②：已打开但非 live 的恢复标签在点击历史行时切过去并自动 resume。 */
+    if (existing.restored === true && existing.live !== true) {
+      switchSessionTab(existing.key);
+      return await resumeSession(sid, options);
+    }
     switchSessionTab(existing.key);
-    return;
+    return true;
   }
   const provider = PROVIDERS.includes(record.provider) ? record.provider : state.provider;
   const backgroundEntry = state.backgroundSessions && state.backgroundSessions[sid];
   const live = record.live === true || (Boolean(backgroundEntry) && await fetchSessionLive(sid));
   if (live) {
     /* b-1362：后台 live 会话重开——绑定同 sessionId 重开 SSE，不 POST session/start 也不停止当前会话。 */
-    let tab = null;
-    let reusedActive = false;
-    if (!preferNewTab && activeTab && (
-      (activeTab.draft && !activeTab.sessionId && !activeTab.snapshot) || currentRestoredNonLive
-    )) {
-      tab = activeTab;
-      reusedActive = true;
-    } else {
-      const closedIndex = state.closedTabs.findIndex((entry) => entry && entry.sessionId === sid && entry.tab);
-      if (closedIndex >= 0) {
-        const entry = state.closedTabs.splice(closedIndex, 1)[0];
-        tab = { ...entry.tab };
-      } else {
-        if (state.tabs.length >= MAX_OPEN_TABS) {
-          setNotice(`最多同时打开 ${MAX_OPEN_TABS} 个标签页，请先关闭一些标签。`, true);
-          paint();
-          return;
-        }
-        tab = createTabRecord(provider, String(record.title || '恢复的会话'));
-      }
-      if (activeTab) stashActiveTabSnapshot();
-    }
-    /* b-1371 F1：切换 live 历史会话前先关闭旧 SSE（含旧 sseTabKey/重连定时器），
-     * 否则单活动 SSE 语义下 ensureActiveStream 会因 ui.sse 非空跳过新 sessionId 的开流。 */
-    closeEventStream();
-    tab.provider = provider;
-    tab.title = tab.title || String(record.title || '恢复的会话');
-    tab.sessionId = sid;
-    tab.draft = false;
-    tab.restored = true;
-    tab.live = true;
-    tab.status = 'inactive';
-    if (!reusedActive && !state.tabs.includes(tab)) state.tabs.push(tab);
-    state.activeTabKey = tab.key;
-    state.historyDrawerOpen = false;
-    state.modePopOpen = false;
-    state.modelPopOpen = false;
-    resetSlashMenuState();
-    state.provider = provider;
-    const selection = selectionFor(provider);
-    if (record.model) selection.model = String(record.model);
-    if (record.effort) selection.effort = String(record.effort);
-    if (record.permissionMode) selection.permissionMode = String(record.permissionMode);
-    state.touched[provider] = true;
-    if (tab.snapshot && typeof tab.snapshot === 'object') {
-      applyTabSnapshot(tab.snapshot);
-      state.sessionId = sid;
-      state.provider = provider;
-    } else {
-      clearActiveForTab();
-      state.sessionId = sid;
-      state.provider = provider;
-      state.session = null;
-      state.models = Array.isArray(record.models) ? record.models.slice() : [];
-      state.status = 'inactive';
-      resetTurnState(state.turn);
-      resetLinkedContextPaused();
-    }
-    if (!state.sessionId) state.sessionId = sid;
-    /* b-1445：applyTabSnapshot 推导后，按最终 sessionId 再校准在途 loading。 */
-    state.historyLoading = restoredHistoryInflight.has(String(state.sessionId || ''));
-    if (!state.status || state.status === 'stopped' || state.status === 'restored') state.status = 'inactive';
-    tab.restored = true;
-    tab.live = true;
-    tab.status = 'inactive';
-    state.starting = false;
-    state.stopping = false;
-    state.busy = false;
-    state.sending = false;
-    state.interrupting = false;
-    forgetBackgroundSession(sid);
-    record.live = true;
-    record.background = false;
-    paint();
-    autosizeComposer(findTabRoot());
-    ensureActiveStream();
-    schedulePersist();
-    return;
+    return await bindLiveSessionTab(provider, record, sid, {
+      preferNewTab,
+      reuseActiveTab: currentRestoredNonLive ? activeTab : null,
+    });
   }
   const oldSid = state.sessionId;
   closeEventStream();
@@ -4438,17 +4632,22 @@ async function resumeSession(sessionId, options = {}) {
   state.activeTabKey = tab.key;
   state.historyDrawerOpen = false;
   paint();
-  await startSession({
-    // b-1290 F1：resumeSessionId 只用旧记录的 nativeSessionId（Claude --resume）；
-    // 旧面板会话 id 通过 resumeFromSessionId 交给后端继承历史，禁止把 sess-... 当 --resume。
-    resumeSessionId: nativeSessionId,
-    resumeFromSessionId: sid,
-    // b-1448：恢复时原地复用旧 sid（不再 fork 新会话/多一行历史）。
-    reuseFromSessionId: sid,
-    linkedContext: linked || undefined,
-    cwd: record.cwd || '',
-    provider,
-  });
+  state.resumingSid = sid;
+  try {
+    return await startSession({
+      // b-1290 F1：resumeSessionId 只用旧记录的 nativeSessionId（Claude --resume）；
+      // 旧面板会话 id 通过 resumeFromSessionId 交给后端继承历史，禁止把 sess-... 当 --resume。
+      resumeSessionId: nativeSessionId,
+      resumeFromSessionId: sid,
+      // b-1448：恢复时原地复用旧 sid（不再 fork 新会话/多一行历史）。
+      reuseFromSessionId: sid,
+      linkedContext: linked || undefined,
+      cwd: record.cwd || '',
+      provider,
+    });
+  } finally {
+    if (ui.resumingSid === sid) ui.resumingSid = '';
+  }
 }
 
 /* b-1435 F16：在新标签打开历史会话（强制新标签，不覆盖当前；当前 live 会话保活不停止）。 */
@@ -4472,13 +4671,14 @@ function formatAttachmentSize(size) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** b-1380：输入区底部发送/停止按钮互斥显隐与禁用态；b-1383：上传在途禁用发送。 */
+/** b-1380：输入区底部发送/停止按钮互斥显隐与禁用态；b-1383：上传在途禁用发送。
+ * E4 F07：停止按钮只在运行中显示（starting 阶段隐藏），点击只中断当前轮、不杀进程。 */
 function paintComposerActions(root) {
   if (!root || typeof root.querySelector !== 'function') return;
   const sendBtn = root.querySelector('[data-ap-action="send"]');
   const stopBtn = root.querySelector('[data-ap-action="stop"]');
   const input = root.querySelector('[data-ap-input]');
-  const showStop = Boolean(ui.starting) || sessionRunning();
+  const showStop = !ui.starting && sessionRunning();
   const text = input ? String(input.value || '') : '';
   if (sendBtn) {
     sendBtn.hidden = showStop;
@@ -4574,7 +4774,10 @@ const STICKY_USER_TOP_THRESHOLD = 30;
 /** b-1402：按视口顶部（scrollTop + 阈值）向前找最近一条 .agent-panel-msg-user 节点，映射回 ui.turn.items 的 user 条目；
  *  无 DOM 节点 / offsetTop（离线 stub、未布局）时回退最近一条 user 条目。 */
 function resolveStickyUserItem(items, root) {
-  const userItems = (Array.isArray(items) ? items : []).filter((item) => item && item.kind === 'user');
+  /* b-1652：排队中/已取消/已退回/发送失败的队列条目不在对话区，sticky 也不显示（回退上一条可见 user）。 */
+  const userItems = (Array.isArray(items) ? items : []).filter((item) => (
+    item && item.kind === 'user' && !isHiddenQueueItem(item)
+  ));
   if (!userItems.length) return null;
   const eventsBox = root && typeof root.querySelector === 'function' ? root.querySelector('[data-ap-events]') : null;
   const nodes = eventsBox && typeof eventsBox.querySelectorAll === 'function'
@@ -5277,6 +5480,9 @@ async function refreshState(fresh) {
       ui.loading = false;
       syncInactiveTabsNeedsInput();
       paint();
+      if (!ui.stateError && ui.tabs.some((tab) => tab && tab.restored === true && tab.live !== true && tabSessionId(tab))) {
+        syncRestoredTabsLive().catch(() => {});
+      }
     }
   }
 }
@@ -5296,32 +5502,7 @@ async function postSessionStop(sid) {
   }
 }
 
-/* b-1362：历史行停止后台会话（POST session/stop）；若正好是当前活跃会话则走 stopSession 清 UI 状态。 */
-async function stopBackgroundSession(sid) {
-  const sessionId = String(sid || '');
-  if (!sessionId) return;
-  const state = uiState();
-  if (state.sessionId === sessionId) {
-    await stopSession('后台停止');
-    return;
-  }
-  if (state.stopping) return;
-  state.stopping = true;
-  paint();
-  let error = '';
-  try {
-    error = await postSessionStop(sessionId);
-    if (!error) {
-      forgetBackgroundSession(sessionId);
-      markSessionStoppedInState(sessionId);
-    } else {
-      setNotice(`停止后台会话失败：${error}`, true);
-    }
-  } finally {
-    state.stopping = false;
-    paint();
-  }
-}
+/* E4 F07：手动终止会话入口全部移除——历史行停止按钮与对应点击处理已删除。 */
 
 /** 在途 session/start 的取消判定（切 provider / 显式停止 / 代次失效）。
  * b-1309：cwd 与当前项目解绑，切换项目不再取消或停止会话。
@@ -5397,7 +5578,7 @@ function adoptSessionData(data, options = {}) {
 }
 
 async function startSession(options = {}) {
-  if (ui.busy || ui.starting || ui.sessionId) return;
+  if (ui.busy || ui.starting || ui.sessionId) return false;
   const opts = options && typeof options === 'object' ? options : {};
   // b-1309：只有显式 cwd（如旧会话恢复 record.cwd）才传；否则省略让后端用软件安装根
   const cwdOverride = String(opts.cwd || '').trim();
@@ -5427,7 +5608,7 @@ async function startSession(options = {}) {
   } catch (error) {
     setNotice(`启动会话失败：${formatError(error)}`, true);
     paint();
-    return;
+    return false;
   }
   const gen = ++ui.startGen;
   ui.starting = true;
@@ -5463,7 +5644,7 @@ async function startSession(options = {}) {
           : `会话已取消启动（${cancelReason}）。`,
         Boolean(stopError),
       );
-      return;
+      return false;
     }
     adoptSessionData(data, { fallbackLinkedContext: linkedForStart, freshSession: !resuming });
     const boundTab = ui.tabs.find((item) => item.key === ui.activeTabKey);
@@ -5480,6 +5661,7 @@ async function startSession(options = {}) {
     );
     ui.lastProject = currentProject();
     if (ui.sessionId) ensureActiveStream();
+    return true;
   } catch (error) {
     const cancelReason = pendingStartCancelReason(gen, provider);
     if (cancelReason) {
@@ -5492,17 +5674,60 @@ async function startSession(options = {}) {
         clearQuestionDrafts();
       }
       setNotice(`会话已取消启动（${cancelReason}）。`, false);
-    } else {
-      ui.sessionId = '';
-      ui.session = null;
-      ui.status = '';
-      const info = errorInfo(error);
-      if (info.code === 'E_SESSION_LIMIT') {
-        setNotice(`启动会话失败：${formatError(error)}；草稿已保留，可先停止后台会话后重试`, true);
-      } else {
-        setNotice(`启动会话失败：${formatError(error)}`, true);
-      }
+      return false;
     }
+    const info = errorInfo(error);
+    const resumeSid = String(opts.reuseFromSessionId || opts.resumeFromSessionId || '');
+    if (resumeSid) {
+      /* E4 F07②：恢复失败（含并发启动后 E_SESSION_BUSY）——若后端已 live 则直接绑定 SSE；
+       * 否则保留 restored 非 live 标签引用以便重试（不清空 sid）。 */
+      const failedTab = ui.tabs.find((item) => item.key === ui.activeTabKey) || null;
+      if (info.code === 'E_SESSION_BUSY') {
+        const alreadyLive = await fetchSessionLive(resumeSid);
+        if (alreadyLive) {
+          const record = findSessionRecord(resumeSid) || {
+            id: resumeSid,
+            provider,
+            title: failedTab ? String(failedTab.title || '') : '',
+            status: 'idle',
+          };
+          ui.starting = false;
+          ui.busy = false;
+          const bound = await bindLiveSessionTab(provider, record, resumeSid, {
+            reuseActiveTab: failedTab || null,
+            preferNewTab: false,
+          });
+          setNotice('', false);
+          return bound;
+        }
+      }
+      ui.sessionId = resumeSid;
+      ui.session = null;
+      ui.models = [];
+      ui.status = 'restored';
+      if (failedTab) {
+        failedTab.sessionId = resumeSid;
+        failedTab.draft = false;
+        failedTab.restored = true;
+        failedTab.live = false;
+        failedTab.status = 'restored';
+      }
+      if (info.code === 'E_SESSION_LIMIT') {
+        setNotice('启动会话失败：' + formatError(error) + '；后台会话超过上限会自动终止，请稍候或关闭空闲标签后重试', true);
+      } else {
+        setNotice(`恢复会话失败：${formatError(error)}`, true);
+      }
+      return false;
+    }
+    ui.sessionId = '';
+    ui.session = null;
+    ui.status = '';
+    if (info.code === 'E_SESSION_LIMIT') {
+      setNotice(`启动会话失败：${formatError(error)}；草稿已保留，后台会话超过上限会自动终止，请稍候或关闭空闲标签后重试`, true);
+    } else {
+      setNotice(`启动会话失败：${formatError(error)}`, true);
+    }
+    return false;
   } finally {
     if (gen === ui.startGen) {
       ui.starting = false;
@@ -5656,10 +5881,24 @@ function deriveQueuedItems(turn) {
 function markQueueItem(state, queueId, patch) {
   const qid = String(queueId || '');
   if (!qid || !state.turn || !Array.isArray(state.turn.items)) return;
+  const matched = [];
   state.turn.items.forEach((item) => {
     if (!item || item.kind !== 'user' || String(item.queueId || '') !== qid) return;
     Object.assign(item, patch);
+    matched.push(item);
   });
+  return matched;
+}
+
+/* b-1652：队列条目被后端真正发送（queue_updated started/steered 或 steer HTTP 成功）后迁移到末尾。
+ * 幂等（activateQueuedItem 的 queueActivated），HTTP 先行 + SSE 迟到不会二次挪动。 */
+function activateQueueItem(state, queueId) {
+  const qid = String(queueId || '');
+  if (!qid || !state.turn || !Array.isArray(state.turn.items)) return;
+  const matched = state.turn.items.filter((item) => (
+    item && item.kind === 'user' && String(item.queueId || '') === qid
+  ));
+  matched.forEach((item) => activateQueuedItem(state.turn, item));
 }
 
 /* b-1371 F6：中断/停止响应的 queuedMessages 标记对应在途 send 回声已退回，
@@ -5904,6 +6143,7 @@ async function handleQueueAction(action, queueId) {
     if (isSteer) {
       if (data.steered === true) {
         markQueueItem(state, qid, { queued: false, steered: true });
+        activateQueueItem(state, qid);
         noticeText = '已立即引导该消息。';
       } else {
         noticeText = '立即引导未生效，消息仍在排队中。';
@@ -5973,6 +6213,16 @@ async function sendMessage(modeArg) {
     return;
   }
   if (state.sending) return;
+  /* E4 F07②：restored 非 live 标签直接发送前先自动 resume（原地复用旧 sid），成功后继续发送。 */
+  const activeResumeTab = state.tabs.find((item) => item && item.key === state.activeTabKey) || null;
+  if (state.sessionId && activeResumeTab && activeResumeTab.restored === true && activeResumeTab.live !== true) {
+    const targetSid = String(state.sessionId || '');
+    const resumed = await resumeSession(targetSid);
+    if (!resumed || String(state.sessionId || '') !== targetSid || state.status === 'restored') {
+      paint();
+      return;
+    }
+  }
   if (!state.sessionId) {
     if (state.starting || state.busy || state.stopping) return;
     if (!state.tabs.length) {
@@ -6069,6 +6319,7 @@ async function sendMessage(modeArg) {
           existing.steered = data.steered === true;
         }
         applyQueueSettled(state.turn, existing);
+        if (existing.queueId) activateQueuedItem(state.turn, existing);
       } else {
         appendUserMessage(state.turn, text, {
           provider: state.session && state.session.provider,
@@ -6114,11 +6365,8 @@ async function sendMessage(modeArg) {
 async function interruptSession(reason, options = {}) {
   const state = uiState();
   if (state.interrupting || state.stopping) return;
-  if (state.starting) {
-    state.startCancelReason = reason || '手动停止';
-    paint();
-    return;
-  }
+  /* E4 F07：starting 阶段没有停止入口；空闲不再退化为 stopSession 杀进程。 */
+  if (state.starting) return;
   const sid = state.sessionId;
   if (!sid) return;
   const restoreQueued = !(options && options.restoreQueued === false);
@@ -6137,6 +6385,8 @@ async function interruptSession(reason, options = {}) {
       state.status = 'idle';
       if (state.turn && state.turn.state === 'running') state.turn.state = 'idle';
       if (state.session && typeof state.session === 'object') state.session.status = 'idle';
+      /* E4：中断即结算未决 question/approval/plan 交互，避免 Ask dock / 审批卡残留。 */
+      settlePendingInteractions(state.turn, '已随中断取消');
     }
     const queuedMessages = Array.isArray(data.queuedMessages)
       ? data.queuedMessages.filter((entry) => entry && typeof entry === 'object')
@@ -6214,7 +6464,7 @@ async function stopSession(reason) {
         ui.models = [];
         ui.status = 'stopped';
         clearQuestionDrafts();
-        settlePendingQuestions(ui.turn, '已随会话停止');
+        settlePendingInteractions(ui.turn, '已随会话停止');
         applyNormalizedEvent(ui.turn, { type: 'session_state', state: 'stopped' });
         appendNotice(ui.turn, reason ? `会话已停止（${reason}）` : '会话已停止');
         clearSessionScopedState({ keepTurn: true });
@@ -6418,6 +6668,8 @@ function applyReplayEvent(state, event) {
             ? event.linkedContext : null;
           target.contextInjected = Boolean(event.contextInjected);
           if (Array.isArray(event.attachments)) target.attachments = normalizeAttachmentMeta(event.attachments);
+          applyQueueSettled(state.turn, target);
+          if (target.queueId) activateQueuedItem(state.turn, target);
           echo.resolved = true;
           removePendingEcho(echo);
           syncSessionLinkedContextFromEvent(event);
@@ -6635,6 +6887,7 @@ function handleStreamMessage(tabKey, sessionId, message) {
           if (Array.isArray(event.attachments)) target.attachments = normalizeAttachmentMeta(event.attachments);
           /* b-1371 F6：迟到的 user_message 回声不得把已 cleared/withdrawn 的 queueId 改回「排队中」。 */
           applyQueueSettled(state.turn, target);
+          if (target.queueId) activateQueuedItem(state.turn, target);
         } else {
           applyNormalizedEvent(state.turn, event);
         }
@@ -6652,6 +6905,17 @@ function handleStreamMessage(tabKey, sessionId, message) {
     }
   }
   syncSessionLinkedContextFromEvent(event);
+  /* b-1656：非 ephemeral 带 seq 事件按游标幂等——已由快照/补档/上次投递应用过的 seq 不重复应用
+   * （ephemeral 无 seq 且不受此限；回声分支在此之上先处理）。 */
+  if (
+    event.ephemeral !== true
+    && Number.isInteger(event.seq)
+    && state.turn
+    && Number.isInteger(state.turn.lastSeq)
+    && event.seq <= state.turn.lastSeq
+  ) {
+    return;
+  }
   applyNormalizedEvent(state.turn, event);
   if (event.type === 'question_resolved') {
     delete state.questionDrafts[String(event.interactionId || '')];
@@ -7162,9 +7426,13 @@ function handleComposerEscape(event) {
     return true;
   }
   if (ui.sessionId || ui.starting) {
-    if (sessionRunning() && !ui.starting) interruptSession('手动停止');
-    else stopSession('手动停止');
-    return true;
+    /* E4 F07：Esc 只在运行中中断当前轮；starting/空闲一律不发 session/stop。 */
+    if (ui.starting) return false;
+    if (sessionRunning()) {
+      interruptSession('手动停止');
+      return true;
+    }
+    return false;
   }
   return false;
 }
@@ -7274,12 +7542,6 @@ function bindTabControls(root, signal) {
     if (sessionOpen) {
       if (sessionOpen.disabled) return;
       resumeSession(String(sessionOpen.dataset.apSessionOpen || ''));
-      return;
-    }
-    const sessionStopBtn = target.closest('[data-ap-session-stop]');
-    if (sessionStopBtn) {
-      if (sessionStopBtn.disabled) return;
-      stopBackgroundSession(String(sessionStopBtn.dataset.apSessionStop || ''));
       return;
     }
     const searchClearBtn = target.closest('[data-ap-session-search-clear]');
@@ -7426,9 +7688,8 @@ function bindTabControls(root, signal) {
       const qid = String((actionBtn.dataset && actionBtn.dataset.apQueueId) || '');
       if (qid) handleQueueAction(action, qid);
     } else if (action === 'stop') {
-      if (ui.starting) stopSession('手动停止');
-      else if (sessionRunning()) interruptSession('手动停止');
-      else stopSession('手动停止');
+      /* E4 F07：停止按钮只中断当前轮（不 stopSession/不杀进程）；starting 阶段不显示按钮。 */
+      if (!ui.starting && sessionRunning()) interruptSession('手动停止');
     } else if (action === 'send') sendMessage();
     else if (action === 'attach-file') openAttachmentPicker(root);
     else if (action === 'toggle-ask-dock') {

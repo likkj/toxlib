@@ -125,6 +125,11 @@ def result_to_rows(result: Any) -> List[Dict[str, Any]]:
             note_parts.append(("稀释度", _num_text(well.get("dilution"))))
         if _text(well.get("well_type")):
             note_parts.append(("类型", _text(well.get("well_type"))))
+        # b-1655 F3：保留设计组身份与生物学重复序号（两层逐基因板按它们配对）。
+        if _text(well.get("design_group_key")):
+            note_parts.append(("设计组", _text(well.get("design_group_key"))))
+        if well.get("bio_index") is not None:
+            note_parts.append(("生物重复", _num_text(well.get("bio_index"))))
         join_status = _text(well.get("join_status"))
         if join_status and join_status != "matched":
             note_parts.append(("join", join_status))
@@ -284,6 +289,9 @@ def rows_to_result(rows: Optional[Iterable[Mapping[str, Any]]]) -> Dict[str, Any
                     "dilution": _to_float(note.get("稀释度")),
                     "repeat": _text(row.get("replicate")),
                     "well_type": None if note.get("类型") in (None, "—") else note.get("类型"),
+                    # b-1655 F3：从 note 还原设计组身份 / 生物学重复（旧记录缺键 → None）。
+                    "design_group_key": note.get("设计组"),
+                    "bio_index": _to_int(note.get("生物重复")),
                     "join_status": note.get("join") or "matched",
                     "included": not skipped,
                     "aggregation_included": not skipped,

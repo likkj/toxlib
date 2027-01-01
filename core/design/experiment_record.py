@@ -126,7 +126,11 @@ PHOTO_FIELDS = ("path", "sha256")
 
 #: LC50 / probit 录入参数（b-1109 attempt-2）：可选顶层对象，仅 kind=lc50 记录写入。
 #: 老记录 / 其他 kind 缺该键不受影响，读侧回落默认 10 / 0.5。
-LC50_FIELDS = ("log_base", "level")
+#: b-1604 F04：新增可选的 entry_mode（death / survival，仅录入口径，长表仍只存死亡数）
+#: 与 controls（BC / VC 等剂量 0 对照，可序列化、UI 可编辑，**不进 probit**）。
+LC50_FIELDS = ("log_base", "level", "entry_mode", "controls")
+LC50_ENTRY_MODES = ("death", "survival")
+LC50_CONTROL_FIELDS = ("label", "dose", "unit", "ntested", "nsurvival", "note")
 DEFAULT_LC50_LOG_BASE = 10
 DEFAULT_LC50_LEVEL = 0.5
 
@@ -453,6 +457,66 @@ def _normalize_lc50_number(number: float, raw: Any) -> int | float | str:
     return int(number) if float(number).is_integer() else number
 
 
+def _normalize_lc50_controls(value: Any) -> Optional[list[dict[str, Any]]]:
+    """b-1604 F04：lc50.controls = 剂量 0 对照（BC / VC 等）列表。
+
+    每项 ``{label, dose, unit, ntested, nsurvival, note}``：label 必填、dose 必须为 0、
+    ntested / nsurvival 若给出须为非负整数且存活 ≤ 受试。只存记录与展示，不进 probit。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("lc50.controls 必须是数组")
+    if len(value) > 200:
+        raise ValueError("lc50.controls 最多 200 行")
+    out: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        prefix = f"lc50.controls[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{prefix} 必须是对象")
+        unknown = sorted(set(item) - set(LC50_CONTROL_FIELDS))
+        if unknown:
+            raise ValueError(
+                f"{prefix} 含未知字段：{', '.join(unknown)}；可用：{', '.join(LC50_CONTROL_FIELDS)}"
+            )
+        label = _optional_text(item.get("label"))
+        if label is None:
+            raise ValueError(f"{prefix}.label 不能为空")
+        raw_dose = item.get("dose", 0)
+        if isinstance(raw_dose, bool):
+            raise ValueError(f"{prefix}.dose 必须为 0（对照）")
+        try:
+            dose = float(raw_dose if raw_dose not in (None, "") else 0)
+        except (TypeError, ValueError):
+            raise ValueError(f"{prefix}.dose 必须为 0（对照）") from None
+        if not math.isfinite(dose) or dose != 0:
+            raise ValueError(f"{prefix}.dose 必须为 0（对照）")
+        entry: dict[str, Any] = {"label": label, "dose": 0}
+        for key in ("unit", "note"):
+            text = _optional_text(item.get(key))
+            if text is not None:
+                entry[key] = text
+        counts: dict[str, int | float] = {}
+        for key in ("ntested", "nsurvival"):
+            raw = item.get(key)
+            if raw is None or raw == "":
+                continue
+            if isinstance(raw, bool):
+                raise ValueError(f"{prefix}.{key} 必须是非负整数：{raw!r}")
+            try:
+                number = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{prefix}.{key} 必须是非负整数：{raw!r}") from None
+            if not math.isfinite(number) or number < 0 or not float(number).is_integer():
+                raise ValueError(f"{prefix}.{key} 必须是非负整数：{raw!r}")
+            counts[key] = int(number) if number.is_integer() else number
+        if "ntested" in counts and "nsurvival" in counts and counts["nsurvival"] > counts["ntested"]:
+            raise ValueError(f"{prefix} 存活数不能大于受试数")
+        entry.update(counts)
+        out.append(entry)
+    return out
+
+
 def normalize_lc50(value: Any) -> Optional[dict[str, Any]]:
     """把 LC50 / probit 录入参数归一成 ``{log_base, level}``；``None`` 返回 ``None``。
 
@@ -503,7 +567,19 @@ def normalize_lc50(value: Any) -> Optional[dict[str, Any]]:
         raise ValueError(f"lc50.level 必须是 0 到 1 之间的数：{raw_level!r}") from None
     if not (math.isfinite(level) and 0 < level < 1):
         raise ValueError(f"lc50.level 必须是 0 到 1 之间的数：{raw_level!r}")
-    return {"log_base": log_base, "level": level}
+    normalized: dict[str, Any] = {"log_base": log_base, "level": level}
+    if "entry_mode" in value and value.get("entry_mode") not in (None, ""):
+        mode = str(value.get("entry_mode")).strip().lower()
+        if mode not in LC50_ENTRY_MODES:
+            raise ValueError(
+                f"lc50.entry_mode 只能是 {' / '.join(LC50_ENTRY_MODES)}：{value.get('entry_mode')!r}"
+            )
+        normalized["entry_mode"] = mode
+    if "controls" in value:
+        controls = _normalize_lc50_controls(value.get("controls"))
+        if controls is not None:
+            normalized["controls"] = controls
+    return normalized
 
 
 _ANTIOXIDANT_NUMBER_MAP = ("params", "controls")
@@ -1038,6 +1114,8 @@ __all__ = [
     "REF_FIELDS_KNOWN",
     "PHOTO_FIELDS",
     "LC50_FIELDS",
+    "LC50_ENTRY_MODES",
+    "LC50_CONTROL_FIELDS",
     "DEFAULT_LC50_LOG_BASE",
     "DEFAULT_LC50_LEVEL",
     "normalize_lc50",

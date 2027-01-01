@@ -51,6 +51,7 @@ from core.design.experiment_record import (
 )
 from core.design.rich_text import rich_text_plain
 from core.design.preprocess import (
+    compute_derived_rows,
     normalize_formulas,
     normalize_variables,
     validate_preprocess,
@@ -198,6 +199,8 @@ def write_experiment_record(
 
     ``variables`` / ``formulas``（b-836 F5）：记录级常量与派生公式，存进
     ``record.json`` 顶层；**不写进 data.csv**。空数组不落键，老记录形状不变。
+    b-1715 F4：有公式时写入前调 ``compute_derived_rows`` 求值校验（语法错误
+    ``FormulaError`` / 求值错误都拒绝，空单元格仅 warning 跳过），失败不建目录。
 
     ``tables``（b-844 F5 二期）：多张原始表。``[{name?/series?, rows: [...]}]``；
     表 1 落 ``data.csv``，表 N 落 ``data.<N>.csv``——**每张表仍是 7 列长表**，
@@ -238,6 +241,10 @@ def write_experiment_record(
     normalized_formulas = normalize_formulas(formulas)
     normalized_exclusions = normalize_exclusions(exclusions)
     validate_preprocess(table_map, normalized_variables, normalized_formulas)
+    if normalized_formulas:
+        # b-1715 F4：写入前按同一份求值语义校验（未知变量 / 除零 / 未知引用 →
+        # FormulaError；本表空格只记 warning 跳过，不拒绝）。放在建目录之前，失败零落盘。
+        compute_derived_rows(table_map, normalized_variables, normalized_formulas)
     data_bytes_by_index = {
         index: encode_long_table(spec["rows"])
         for index, spec in enumerate(table_specs, start=1)

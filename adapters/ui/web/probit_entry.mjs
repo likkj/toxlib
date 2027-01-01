@@ -23,6 +23,20 @@ const DEFAULT_DOSE_COLUMN = 'group';
 const DEFAULT_LOG_BASE = 10;
 const DEFAULT_LEVEL = 0.5;
 
+/* b-1604 F04：宽表录入模式。death = 直接填死亡数（旧行为）；survival = 填存活数，
+ * 换算 ndead = ntested − nsurvival。probit 输入端永远只吃死亡数，存活数只是录入口径。 */
+export const LC50_ENTRY_MODES = Object.freeze(['death', 'survival']);
+
+export function normalizeEntryMode(mode) {
+  return String(mode === null || mode === undefined ? '' : mode).trim().toLowerCase() === 'survival'
+    ? 'survival'
+    : 'death';
+}
+
+function outcomeKeyOf(mode) {
+  return normalizeEntryMode(mode) === 'survival' ? 'nsurvival' : 'ndead';
+}
+
 /** 把 design.groups 里「剂量为正数」的组映射成宽表列（剂量 / 单位 / 标签）。 */
 export function positiveDoseGroups(groups) {
   return (groups || [])
@@ -50,25 +64,30 @@ export function defaultLc50RowCount(biological) {
  */
 export function defaultWideTable(groups, options = {}) {
   const columns = positiveDoseGroups(groups);
+  const outcome = outcomeKeyOf(options.entryMode);
   const requested = Number(options.rowCount);
   const rowCount = Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : 1;
   const rows = Array.from({ length: rowCount }, () => ({
     ntested: columns.map(() => ''),
-    ndead: columns.map(() => ''),
+    [outcome]: columns.map(() => ''),
   }));
   return { columns, rows };
 }
 
-/** 追加一行（与现有列等宽）。返回新对象，不改入参。 */
+/** 追加一行（与现有列等宽、沿用现有行的结果列名）。返回新对象，不改入参。 */
 export function addWideRow(wide) {
   const model = wide || { columns: [], rows: [] };
   const width = (model.columns || []).length;
+  const rows = model.rows || [];
+  const template = rows[0] && typeof rows[0] === 'object' ? rows[0] : null;
+  const keys = template ? Object.keys(template) : ['ntested', outcomeKeyOf(model.entryMode)];
+  const blank = {};
+  keys.forEach((key) => {
+    blank[key] = Array.from({ length: width }, () => '');
+  });
   return {
     columns: (model.columns || []).slice(),
-    rows: [
-      ...(model.rows || []),
-      { ntested: Array.from({ length: width }, () => ''), ndead: Array.from({ length: width }, () => '') },
-    ],
+    rows: [...rows, blank],
   };
 }
 
@@ -78,6 +97,38 @@ export function removeWideRow(wide) {
   const rows = (model.rows || []).slice();
   if (rows.length > 1) rows.pop();
   return { columns: (model.columns || []).slice(), rows };
+}
+
+/**
+ * b-1604 F04：切换录入模式（death ↔ survival），已有计数按 ntested − 另一侧互换。
+ * 两侧数值缺一或结果非法时该格置空（不猜）；返回新 model，不改入参。
+ */
+export function switchEntryMode(wide, mode) {
+  const model = wide || { columns: [], rows: [] };
+  const columns = (model.columns || []).slice();
+  const target = normalizeEntryMode(mode);
+  const rows = (model.rows || []).map((row) => {
+    const hasSurvival = Boolean(row && Array.isArray(row.nsurvival));
+    const hasDead = Boolean(row && Array.isArray(row.ndead));
+    const declared = model.entryMode ? normalizeEntryMode(model.entryMode) : '';
+    const sourceMode = declared || (hasSurvival && !hasDead ? 'survival' : 'death');
+    const sourceKey = outcomeKeyOf(sourceMode);
+    const ntested = columns.map((_, colIndex) => cellText(row && row.ntested && row.ntested[colIndex]));
+    const outcome = columns.map((_, colIndex) => {
+      const text = cellText(row && row[sourceKey] && row[sourceKey][colIndex]);
+      if (text === '') return '';
+      if (sourceMode === target) return text;
+      const tested = countOf(ntested[colIndex]);
+      const value = countOf(text);
+      if (typeof tested !== 'number' || Number.isNaN(tested)) return '';
+      if (typeof value !== 'number' || Number.isNaN(value)) return '';
+      const converted = tested - value;
+      return converted >= 0 ? String(converted) : '';
+    });
+    if (target === 'survival') return { ntested, nsurvival: outcome };
+    return { ntested, ndead: outcome };
+  });
+  return { columns, rows };
 }
 
 function cellText(raw) {
@@ -92,26 +143,44 @@ function countOf(raw) {
   return Number.isFinite(value) ? value : NaN;
 }
 
-/** 每个剂量列按列求和：受试数合计 / 死亡数合计，并记录各列填了几格。 */
-export function collectWideTable(wide) {
+/** 每个剂量列按列求和：受试数合计 / 死亡数合计，并记录各列填了几格。
+ *  b-1604 F04：``options.entryMode='survival'`` 时填的是存活数，ndead 按
+ *  ntested − nsurvival 换算（只对两侧都填的格累加）；顺带给出 nsurvival / survivalFilled。 */
+export function collectWideTable(wide, options = {}) {
   const model = wide || { columns: [], rows: [] };
   const columns = model.columns || [];
   const rows = model.rows || [];
+  const mode = normalizeEntryMode(options.entryMode || model.entryMode);
   return columns.map((column, colIndex) => {
     let ntested = 0;
     let ndead = 0;
+    let nsurvival = 0;
     let testedFilled = 0;
     let deadFilled = 0;
+    let survivalFilled = 0;
     rows.forEach((row) => {
       const tested = countOf(row && row.ntested && row.ntested[colIndex]);
-      const dead = countOf(row && row.ndead && row.ndead[colIndex]);
-      if (typeof tested === 'number' && !Number.isNaN(tested)) {
+      const testedOk = typeof tested === 'number' && !Number.isNaN(tested);
+      if (testedOk) {
         ntested += tested;
         testedFilled += 1;
       }
-      if (typeof dead === 'number' && !Number.isNaN(dead)) {
-        ndead += dead;
-        deadFilled += 1;
+      if (mode === 'survival') {
+        const survival = countOf(row && row.nsurvival && row.nsurvival[colIndex]);
+        if (typeof survival === 'number' && !Number.isNaN(survival)) {
+          nsurvival += survival;
+          survivalFilled += 1;
+          if (testedOk) {
+            ndead += tested - survival;
+            deadFilled += 1;
+          }
+        }
+      } else {
+        const dead = countOf(row && row.ndead && row.ndead[colIndex]);
+        if (typeof dead === 'number' && !Number.isNaN(dead)) {
+          ndead += dead;
+          deadFilled += 1;
+        }
       }
     });
     return {
@@ -120,8 +189,10 @@ export function collectWideTable(wide) {
       label: column.label || '',
       ntested,
       ndead,
+      nsurvival,
       testedFilled,
       deadFilled,
+      survivalFilled,
     };
   });
 }
@@ -158,6 +229,7 @@ export function expandToLongRows(wide, options = {}) {
   const ndeadSeries = options.ndeadSeries || term(DEFAULT_NDEAD_SERIES);
   const doseColumn = options.doseColumn || DEFAULT_DOSE_COLUMN;
   const model = wide || { columns: [], rows: [] };
+  const mode = normalizeEntryMode(options.entryMode || model.entryMode);
   const columns = model.columns || [];
   const rows = model.rows || [];
   const out = [];
@@ -167,8 +239,24 @@ export function expandToLongRows(wide, options = {}) {
     const groupLabel = (column && column.label) || '';
     rows.forEach((row, rowIndex) => {
       const testedText = cellText(row && row.ntested && row.ntested[colIndex]);
-      const deadText = cellText(row && row.ndead && row.ndead[colIndex]);
-      if (testedText === '' && deadText === '') return;
+      let deadText = '';
+      if (mode === 'survival') {
+        const survivalText = cellText(row && row.nsurvival && row.nsurvival[colIndex]);
+        if (testedText !== '' && survivalText !== '') {
+          const tested = countOf(testedText);
+          const survival = countOf(survivalText);
+          if (
+            typeof tested === 'number' && !Number.isNaN(tested)
+            && typeof survival === 'number' && !Number.isNaN(survival)
+          ) {
+            deadText = String(tested - survival);
+          }
+        }
+        if (testedText === '' && survivalText === '') return;
+      } else {
+        deadText = cellText(row && row.ndead && row.ndead[colIndex]);
+        if (testedText === '' && deadText === '') return;
+      }
       const replicate = String(rowIndex + 1);
       out.push(makeLongRow({
         doseColumn,
@@ -284,6 +372,8 @@ function isCount(value) {
 export function validateProbitInput(wide, options = {}) {
   const ntestedSeries = (options.ntestedSeries || term(DEFAULT_NTESTED_SERIES)).trim();
   const ndeadSeries = (options.ndeadSeries || term(DEFAULT_NDEAD_SERIES)).trim();
+  const mode = normalizeEntryMode(options.entryMode || (wide && wide.entryMode));
+  const outcomeKey = outcomeKeyOf(mode);
   const issues = [];
   if (!ntestedSeries || !ndeadSeries) {
     issues.push({ code: 'probit_series_required' });
@@ -308,10 +398,10 @@ export function validateProbitInput(wide, options = {}) {
     }
   });
 
-  // 每格必须是非负整数（受试数 / 死亡数都是计数）。
+  // 每格必须是非负整数（受试数 / 死亡数 / 存活数都是计数）。
   rows.forEach((row, rowIndex) => {
     columns.forEach((column, colIndex) => {
-      ['ntested', 'ndead'].forEach((kind) => {
+      ['ntested', outcomeKey].forEach((kind) => {
         const raw = cellText(row && row[kind] && row[kind][colIndex]);
         if (raw === '') return;
         if (!isCount(countOf(raw))) {
@@ -322,23 +412,34 @@ export function validateProbitInput(wide, options = {}) {
           });
         }
       });
+      if (mode === 'survival') {
+        const tested = countOf(row && row.ntested && row.ntested[colIndex]);
+        const survival = countOf(row && row.nsurvival && row.nsurvival[colIndex]);
+        if (isCount(tested) && isCount(survival) && survival > tested) {
+          issues.push({
+            code: 'probit_survival_exceeds',
+            dose: column && column.dose,
+            row: rowIndex + 1,
+          });
+        }
+      }
     });
   });
 
-  const aggregates = collectWideTable(model);
+  const aggregates = collectWideTable(model, { entryMode: mode });
   let active = 0;
   aggregates.forEach((cell) => {
-    if (cell.testedFilled === 0 && cell.deadFilled === 0) return;
+    if (cell.testedFilled === 0 && cell.deadFilled === 0 && cell.survivalFilled === 0) return;
     active += 1;
     if (cell.testedFilled === 0) {
-      // 有死亡数却没受试数 → 这档没法算比例。
+      // 有死亡数（或存活数）却没受试数 → 这档没法算比例。
       issues.push({ code: 'probit_tested_required', dose: cell.dose });
       return;
     }
     if (cell.ntested <= 0) {
       issues.push({ code: 'probit_tested_positive', dose: cell.dose });
     }
-    if (cell.ndead > cell.ntested) {
+    if (mode === 'death' && cell.ndead > cell.ntested) {
       issues.push({ code: 'probit_dead_exceeds', dose: cell.dose });
     }
   });
@@ -346,6 +447,150 @@ export function validateProbitInput(wide, options = {}) {
     issues.push({ code: 'probit_need_three_doses', count: active });
   }
   return issues;
+}
+
+/* ── b-1604 F04：BC / VC 等剂量 0 对照（存记录顶层 lc50.controls，不进 probit）── */
+
+export const LC50_CONTROL_FIELDS = Object.freeze(['label', 'dose', 'unit', 'ntested', 'nsurvival', 'note']);
+
+export function emptyControl() {
+  return { label: '', dose: '0', unit: '', ntested: '', nsurvival: '', note: '' };
+}
+
+function normalizeControlRow(item) {
+  const src = item && typeof item === 'object' ? item : {};
+  return {
+    label: cellText(src.label),
+    dose: cellText(src.dose) === '' ? '0' : cellText(src.dose),
+    unit: cellText(src.unit),
+    ntested: cellText(src.ntested),
+    nsurvival: cellText(src.nsurvival),
+    note: cellText(src.note),
+  };
+}
+
+/** b-1609 C2：对照行是否全空（仅 dose 默认 0 不算填写）。全空行保存 / draft.apply 前丢弃，
+ *  与后端 normalize_lc50「label 非空」口径一致（后端只收有内容的行）。 */
+export function isBlankControl(item) {
+  const row = normalizeControlRow(item);
+  return row.label === '' && row.unit === '' && row.ntested === ''
+    && row.nsurvival === '' && row.note === '' && (row.dose === '' || row.dose === '0');
+}
+
+export function normalizeControls(list) {
+  return (Array.isArray(list) ? list : [])
+    .map(normalizeControlRow)
+    .filter((row) => !isBlankControl(row));
+}
+
+export function addControl(controls) {
+  return [...normalizeControls(controls), emptyControl()];
+}
+
+export function removeControl(controls, index) {
+  const next = normalizeControls(controls);
+  if (index >= 0 && index < next.length) next.splice(index, 1);
+  return next;
+}
+
+/** 对照行校验：标签必填、剂量必须为 0、受试数/存活数为非负整数且存活 ≤ 受试。 */
+export function validateControls(controls) {
+  /* 不先过滤全空行：报错行号与 UI 表格行号对应；全空行在校验时跳过、保存时丢弃。 */
+  const list = (Array.isArray(controls) ? controls : []).map(normalizeControlRow);
+  const issues = [];
+  list.forEach((row, rowIndex) => {
+    if (isBlankControl(row)) return;
+    if (row.label === '') {
+      issues.push({ code: 'lc50_control_label_required', index: rowIndex + 1 });
+    }
+    const doseText = row.dose === '' ? '0' : row.dose;
+    if (Number(doseText) !== 0) {
+      issues.push({ code: 'lc50_control_dose_invalid', index: rowIndex + 1 });
+    }
+    const tested = row.ntested === '' ? null : countOf(row.ntested);
+    const survival = row.nsurvival === '' ? null : countOf(row.nsurvival);
+    if (tested !== null && !isCount(tested)) {
+      issues.push({ code: 'lc50_control_cell_not_count', index: rowIndex + 1 });
+    }
+    if (survival !== null && !isCount(survival)) {
+      issues.push({ code: 'lc50_control_cell_not_count', index: rowIndex + 1 });
+    }
+    if (isCount(tested) && isCount(survival) && survival > tested) {
+      issues.push({ code: 'lc50_control_survival_exceeds', index: rowIndex + 1 });
+    }
+  });
+  return issues;
+}
+
+/** 记录顶层 lc50 对象里的 F04 扩展字段（entry_mode / controls）；缺省回落 death / []。 */
+export function lc50ExtrasOf(saved) {
+  const src = saved && typeof saved === 'object' ? saved : {};
+  return {
+    entryMode: normalizeEntryMode(src.entry_mode),
+    controls: normalizeControls(src.controls),
+  };
+}
+
+/* ── b-1604 F04：旧 1 行聚合记录 → 按重复拆分的提示与纯变换 ───────────────── */
+
+/** 设计有 biological > 1 且记录只有 1 行宽表（旧聚合记录）→ 建议拆分。 */
+export function shouldSuggestLc50Split(wide, biological) {
+  const model = wide || { rows: [] };
+  const rows = Array.isArray(model.rows) ? model.rows : [];
+  const count = Number(biological);
+  return rows.length === 1 && Number.isFinite(count) && Math.floor(count) > 1;
+}
+
+function cloneWideRow(row) {
+  const out = {};
+  Object.keys(row || {}).forEach((key) => {
+    out[key] = Array.isArray(row[key]) ? row[key].slice() : [];
+  });
+  return out;
+}
+
+/**
+ * 把 1 行聚合宽表按重复数拆成 n 行（不静默写回原记录：只改表单草稿，用户保存才落盘）。
+ * 每格能整除就均分，否则置空并记入 skippedCells（由用户手工补）；其它形状原样返回。
+ */
+export function splitAggregateWideTable(wide, count) {
+  const model = wide || { columns: [], rows: [] };
+  const columns = (model.columns || []).slice();
+  const rows = Array.isArray(model.rows) ? model.rows : [];
+  const parts = Number(count);
+  if (!Number.isFinite(parts) || Math.floor(parts) < 2 || rows.length !== 1) {
+    return {
+      model: { columns, rows: rows.map((row) => cloneWideRow(row)) },
+      skippedCells: [],
+    };
+  }
+  const splits = Math.floor(parts);
+  const source = rows[0] || {};
+  const keys = Object.keys(source);
+  const outRows = Array.from({ length: splits }, () => {
+    const row = {};
+    keys.forEach((key) => {
+      row[key] = columns.map(() => '');
+    });
+    return row;
+  });
+  const skippedCells = [];
+  keys.forEach((key) => {
+    columns.forEach((_, colIndex) => {
+      const text = cellText(source[key] && source[key][colIndex]);
+      if (text === '') return;
+      const value = countOf(text);
+      if (!isCount(value) || value % splits !== 0) {
+        skippedCells.push({ key, column: colIndex + 1 });
+        return;
+      }
+      const part = String(value / splits);
+      outRows.forEach((row) => {
+        row[key][colIndex] = part;
+      });
+    });
+  });
+  return { model: { columns, rows: outRows }, skippedCells };
 }
 
 function normalizeLogBase(raw) {

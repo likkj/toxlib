@@ -118,7 +118,7 @@ CLAUDE_MD_TEMPLATE = """# toxlib Agent 主目录（软件安装根）
   也可读 `~/.toxlib/installer.json` 的 `install_dir` 再拼 `.venv` 下的入口。
 - **没有默认项目**：`TOXLIB_PROJECT` 未设置。项目命令一律显式 `--project <项目根>`；
   不要从本目录或 cwd 猜项目。不知道项目在哪就 `toxlib project list --json` 或问用户。
-- 机器读一律加 `--json`；写命令先 `--dry-run`（详见 skill 的硬规则）。
+- 机器读一律加 `--json`；写命令默认直接执行（正式命令自身会在写入前校验，失败零落盘；详见 skill 的硬规则 #4）。
 
 ## toxlib agent（安装与依赖）
 

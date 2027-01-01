@@ -2,8 +2,9 @@
   "schema_version": 1,
   "kind": "toxlib-sample-manifest",
   "study_id": "SAMPLE-PROJECT",
+  "sample_revision": 2,
   "title": "示例项目：5 个实验目的各一条实验",
-  "note": "每条示例实验自包含：板、记录、分析、试剂与化合物都在本目录内，不引用示例项目之外的对象。后续「从整条示例实验开始」按此清单复制并重映射 id（library/reagents 与 library/compounds 随实验携带）。5 条示例统一 5 组设计（空白对照 / 溶剂对照（DMSO）/ Low / Medium / High）；qPCR 另含 RNA 测量记录；library/environments 含两条 DEP 环境暴露基准（Gao 2019）。",
+  "note": "每条示例实验自包含：板、记录、分析、试剂与化合物都在本目录内，不引用示例项目之外的对象。后续「从整条示例实验开始」按此清单复制并重映射 id（library/reagents 与 library/compounds 随实验携带）。5 条示例统一 5 组设计（空白对照 / 溶剂对照（DMSO）/ Low / Medium / High）；各示例板每组带合法组别前缀 alias（同板段数一致、板内唯一，b-1639）；qPCR 另含 RNA 测量记录；library/environments 含两条 DEP 环境暴露基准（Gao 2019）。",
   "experiments": [
     {
       "exp_id": "SAMPLE-ACUTE-01",

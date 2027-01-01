@@ -41,7 +41,10 @@ export function formatConversationDirectoryTitle(text) {
  * 返回 [{seq, title, loaded, key}]，按 seq 升序；无 seq 的本地待确认条目排在末尾。
  */
 export function buildConversationDirectory(items, remoteEntries) {
-  const loadedItems = (Array.isArray(items) ? items : []).filter((item) => item && item.kind === 'user');
+  /* b-1652：排队中/已取消/已退回/发送失败的队列条目未真正发送，不进对话目录。 */
+  const loadedItems = (Array.isArray(items) ? items : []).filter((item) => (
+    item && item.kind === 'user' && !isHiddenQueueItem(item)
+  ));
   const remote = (Array.isArray(remoteEntries) ? remoteEntries : [])
     .filter((entry) => entry && Number.isInteger(entry.seq) && typeof entry.title === 'string' && entry.title)
     .slice()
@@ -141,6 +144,51 @@ export function queueUpdatedItemPatch(state, reason) {
     const patch = { queued: false, queueCancelled: true };
     if (String(reason || '') === 'interrupt_restore') patch.queueRestored = true;
     return patch;
+  }
+  return null;
+}
+
+/**
+ * b-1652：排队生命周期中的 user 条目是否应隐藏于对话渲染（只留在队列条 / 输入框 / notice）。
+ * 有 queueId 且仍排队（queued）或被取消（queueCancelled）/ 退回（queueRestored）/ 发送失败（queueFailed）
+ * → 从未真正发送；started（queued:false, steered:false）与 steered（queued:false, steered:true）不隐藏。
+ */
+export function isHiddenQueueItem(item) {
+  if (!item || item.kind !== 'user' || !item.queueId) return false;
+  return item.queued === true
+    || item.queueCancelled === true
+    || item.queueFailed === true
+    || item.queueRestored === true;
+}
+
+/**
+ * b-1652：排队条目被后端真正发送（started / steered）后，迁移到 turn.items 末尾（发送时刻），
+ * 使对话顺序为「旧回合输出 → 激活的 user 消息 → 新回合输出」。幂等（queueActivated），
+ * 隐藏条目（仍在排队/已取消等）不迁移，避免打乱队列条顺序。
+ */
+export function activateQueuedItem(turn, item) {
+  if (!turn || !Array.isArray(turn.items) || !item || typeof item !== 'object') return item;
+  if (item.kind !== 'user' || !item.queueId || isHiddenQueueItem(item)) return item;
+  if (item.queueActivated === true) return item;
+  item.queueActivated = true;
+  const idx = turn.items.indexOf(item);
+  if (idx !== -1 && idx !== turn.items.length - 1) {
+    turn.items.splice(idx, 1);
+    turn.items.push(item);
+  }
+  return item;
+}
+
+/**
+ * b-1660：流式合并目标 = 跳过尾部隐藏队列项后的最后一个可见条目。
+ * 隐藏的 queued user 项只是队列条占位，不得打断旧回合 assistant/thinking 的增量合并与 final 替换。
+ */
+function lastVisibleTurnItem(turn) {
+  if (!turn || !Array.isArray(turn.items)) return null;
+  for (let i = turn.items.length - 1; i >= 0; i -= 1) {
+    const item = turn.items[i];
+    if (isHiddenQueueItem(item)) continue;
+    return item;
   }
   return null;
 }
@@ -285,6 +333,8 @@ export function appendUserMessage(turn, text, meta) {
   applyQueueSettled(turn, item);
   turn.items.push(item);
   truncateItems(turn);
+  /* b-1652：终态补丁（started/steered）先于本地 append 到达时，条目本就在末尾，直接标已激活。 */
+  if (item.queueId && !isHiddenQueueItem(item)) item.queueActivated = true;
 }
 
 /** 归一化事件 → 视图描述（纯映射，离线测试用；渲染器按同一口径出 DOM）。 */
@@ -531,6 +581,7 @@ export function applyNormalizedEvent(turn, event) {
       attachments: normalizeAttachmentMeta(ev.attachments),
     };
     applyQueueSettled(turn, item);
+    if (item.queueId && !isHiddenQueueItem(item)) item.queueActivated = true;
     pushTurnItem(turn, item);
     return { kind: 'user_message', item };
   }
@@ -542,28 +593,46 @@ export function applyNormalizedEvent(turn, event) {
     if (ev.queueId) ids.add(String(ev.queueId));
     const patch = queueUpdatedItemPatch(state, ev.reason);
     if (patch) ids.forEach((id) => recordQueueSettled(turn, id, patch));
-    let updated = null;
+    /* b-1652：started/steered 表示后端真正发送，条目从入队位置迁移到末尾（发送时刻）。 */
+    const activation = Boolean(
+      patch && patch.queued === false && !patch.queueCancelled
+      && (state === 'started' || state === 'steered'),
+    );
+    const matched = [];
     turn.items.forEach((item) => {
       if (!item || item.kind !== 'user' || !item.queueId || !ids.has(String(item.queueId))) return;
-      updated = item;
       if (patch) Object.assign(item, patch);
+      matched.push(item);
     });
+    const updated = matched.length ? matched[matched.length - 1] : null;
+    if (activation) matched.forEach((item) => activateQueuedItem(turn, item));
     return { kind: 'queue_updated', item: updated };
   }
   if (type === 'text_delta') {
     const text = String(ev.text == null ? '' : ev.text);
     const isFinal = ev.final === true;
+    const isEphemeral = ev.ephemeral === true;
     if (!text && !isFinal) return { kind: 'assistant_text', item: null };
-    const last = turn.items[turn.items.length - 1];
+    const last = lastVisibleTurnItem(turn);
     if (isFinal && last && last.kind === 'assistant') {
       last.text = text;
+      last.streamed = false;
       return { kind: 'assistant_text', item: last };
     }
     if (!isFinal && last && last.kind === 'assistant') {
+      /* b-1656：ephemeral 流式累加的 assistant item 收到非 ephemeral 完整重述时按 final 替换，
+       * 不再 +=（否则流式增量 + 后端无 final 完整重述会渲染成 T+T）；普通 plain delta 仍追加。 */
+      if (!isEphemeral && last.streamed === true && text && text.startsWith(last.text)) {
+        last.text = text;
+        last.streamed = false;
+        return { kind: 'assistant_text', item: last };
+      }
       last.text += text;
+      if (isEphemeral) last.streamed = true;
       return { kind: 'assistant_text', item: last };
     }
     const item = { key: nextKey(turn), kind: 'assistant', text };
+    if (isEphemeral) item.streamed = true;
     pushTurnItem(turn, item);
     return { kind: 'assistant_text', item };
   }
@@ -572,7 +641,7 @@ export function applyNormalizedEvent(turn, event) {
     const isFinal = ev.final === true;
     const now = Date.now();
     if (!text && !isFinal) return { kind: 'thinking', item: null };
-    const last = turn.items[turn.items.length - 1];
+    const last = lastVisibleTurnItem(turn);
     if (last && last.kind === 'thinking') {
       if (isFinal) {
         last.text = text;
@@ -834,15 +903,19 @@ export function applyNormalizedEvent(turn, event) {
       if (type === 'question_resolved') {
         const reason = String(ev.reason || '');
         const rawDecision = String(ev.decision || '');
-        if (reason === 'stopped') item.resolvedDecision = '已随会话停止';
+        if (reason === 'interrupted') item.resolvedDecision = '已随中断取消';
+        else if (reason === 'stopped') item.resolvedDecision = '已随会话停止';
         else if (rawDecision === 'deny') item.resolvedDecision = '已拒绝';
         else if (rawDecision === 'cancel') item.resolvedDecision = '已取消';
         else if (rawDecision === 'answered' || rawDecision === 'allow') {
           item.resolvedDecision = '已回答';
         } else if (!item.resolvedDecision) item.resolvedDecision = '已回答';
         delete item.draft;
-      } else if (!item.resolvedDecision) {
-        item.resolvedDecision = '已处理';
+      } else {
+        const reason = String(ev.reason || '');
+        if (reason === 'interrupted') item.resolvedDecision = '已随中断取消';
+        else if (reason === 'stopped') item.resolvedDecision = '已随会话停止';
+        else if (!item.resolvedDecision) item.resolvedDecision = '已处理';
       }
     }
     return { kind: 'interaction_resolved', item };
@@ -1567,6 +1640,22 @@ export function settlePendingQuestions(turn, label = '已随会话停止') {
   return count;
 }
 
+/** E4 F07：中断/停止时结算待处理 question/approval/plan 交互（避免 Ask dock / 审批卡残留）。 */
+export function settlePendingInteractions(turn, label = '已随会话停止') {
+  if (!turn || !Array.isArray(turn.items)) return 0;
+  let count = 0;
+  turn.items.forEach((item) => {
+    if (!item || (item.kind !== 'question' && item.kind !== 'approval' && item.kind !== 'plan')) return;
+    if (item.state !== 'pending' && item.state !== 'resolving') return;
+    item.state = 'resolved';
+    if (!item.resolvedDecision) item.resolvedDecision = String(label || '已随会话停止');
+    if (item.kind === 'question') delete item.draft;
+    if (turn.pending && item.interactionId) delete turn.pending[item.interactionId];
+    count += 1;
+  });
+  return count;
+}
+
 export function questionAnswersFromForm(form, questions, provider) {
   return buildQuestionAnswers(questions, collectQuestionValues(form, questions), provider);
 }
@@ -2258,6 +2347,84 @@ function renderCompactFailedNode(doc, item) {
   return node;
 }
 
+/* E4 F07：被中断回合的输出折叠纯函数。
+ * 边界：user / notice / omitted；遇到 kind='turn' 且 interrupted 时，把它之前自上个
+ * 边界以来的可折叠输出（assistant/thinking/tool/approval/question/plan/compact/
+ * compact_failed/error）收进同一个 interrupted-fold；连续 interrupted 标记合并；
+ * 没有可折叠输出时保留单行 turn 项（渲染为「已中断」）。旧历史无 interrupted 标记不折叠。 */
+const INTERRUPT_FOLD_OUTPUT_KINDS = new Set([
+  'assistant', 'thinking', 'tool', 'approval', 'question', 'plan',
+  'compact', 'compact_failed', 'error',
+]);
+
+export function computeInterruptedRenderItems(items) {
+  const list = Array.isArray(items) ? items.filter((item) => item && item.kind) : [];
+  const out = [];
+  let pending = [];
+  let fold = null;
+  let lastSingleMarker = false;
+  const closeFold = () => {
+    if (!fold) return;
+    fold.count = fold.items.length;
+    out.push(fold);
+    fold = null;
+  };
+  const flushPending = () => {
+    if (!pending.length) return;
+    out.push(...pending);
+    pending = [];
+  };
+  list.forEach((item) => {
+    const interrupted = item.kind === 'turn'
+      && (item.interrupted === true || item.status === 'interrupted');
+    if (interrupted) {
+      if (pending.length || fold) {
+        if (!fold) {
+          fold = {
+            kind: 'interrupted-fold',
+            key: `fold:${item.key}`,
+            turnKey: item.key,
+            items: [],
+            count: 0,
+          };
+        }
+        if (pending.length) {
+          fold.items.push(...pending);
+          pending = [];
+        }
+        lastSingleMarker = false;
+      } else if (!lastSingleMarker) {
+        out.push(item);
+        lastSingleMarker = true;
+      }
+      return;
+    }
+    if (item.kind === 'user' || item.kind === 'notice' || item.kind === 'omitted') {
+      flushPending();
+      closeFold();
+      out.push(item);
+      lastSingleMarker = false;
+      return;
+    }
+    if (INTERRUPT_FOLD_OUTPUT_KINDS.has(item.kind)) {
+      if (fold) {
+        fold.items.push(item);
+      } else {
+        pending.push(item);
+      }
+      lastSingleMarker = false;
+      return;
+    }
+    flushPending();
+    closeFold();
+    out.push(item);
+    lastSingleMarker = false;
+  });
+  flushPending();
+  closeFold();
+  return out;
+}
+
 function renderItemNode(doc, item, drafts, draftStore, options) {
   if (!item || !item.kind) return null;
   const useAskDock = Boolean(options && options.useAskDock);
@@ -2295,13 +2462,25 @@ function renderItemNode(doc, item, drafts, draftStore, options) {
     node = renderCompactNode(doc, item);
   } else if (item.kind === 'compact_failed') {
     node = renderCompactFailedNode(doc, item);
+  } else if (item.kind === 'interrupted-fold') {
+    /* E4 F07：被中断回合折叠卡——默认收起，header 仅『已中断』，无输入提示/占位/额外按钮。 */
+    const fold = makeEl(doc, 'details', 'agent-panel-turn-fold');
+    fold.dataset.apTurnFold = String(item.turnKey || item.key || '');
+    fold.appendChild(makeEl(doc, 'summary', 'agent-panel-turn-fold-head', '已中断'));
+    const body = makeEl(doc, 'div', 'agent-panel-turn-fold-body');
+    (Array.isArray(item.items) ? item.items : []).forEach((child) => {
+      const childNode = renderItemNode(doc, child, drafts, draftStore, { useAskDock: false });
+      if (childNode) body.appendChild(childNode);
+    });
+    fold.appendChild(body);
+    node = fold;
   } else if (item.kind === 'turn') {
     const interrupted = item.interrupted === true || item.status === 'interrupted';
     const cls = interrupted
       ? 'agent-panel-turn agent-panel-turn-interrupted'
       : (item.isError ? 'agent-panel-turn agent-panel-turn-error' : 'agent-panel-turn');
     const label = interrupted
-      ? '回合已中断'
+      ? '已中断'
       : (item.isError
         ? `回合结束（出错${item.status ? `：${item.status}` : ''}）`
         : '回合完成');
@@ -2376,6 +2555,11 @@ function itemSignature(item) {
       return JSON.stringify([
         'turn', item.isError ? 1 : 0, item.status || '', item.result || '',
         item.interrupted ? 1 : 0,
+      ]);
+    case 'interrupted-fold':
+      return JSON.stringify([
+        'interrupted-fold', item.turnKey || item.key || '',
+        (Array.isArray(item.items) ? item.items : []).map((child) => itemSignature(child)),
       ]);
     case 'error':
       return JSON.stringify(['error', item.code || '', item.message || '']);
@@ -2529,11 +2713,19 @@ function clearChildrenKeepingSticky(node) {
 /** 渲染/增量更新回合条目：文本 delta 原地更新、保留 <details> 展开与滚动位置。 */
 export function renderEventItems(container, turn, doc, drafts) {
   if (!container || typeof doc === 'undefined' || !doc.createElement) return;
-  const rawItems = (Array.isArray(turn && turn.items) ? turn.items : []).filter((item) => item && item.kind);
-  const items = renderItemsWithOmissions(turn, rawItems);
+  /* b-1652：排队中/已取消/已退回/发送失败的队列条目只在队列条/输入框，不进对话渲染（仍保留在 turn.items）。 */
+  const rawItems = (Array.isArray(turn && turn.items) ? turn.items : []).filter((item) => (
+    item && item.kind && !isHiddenQueueItem(item)
+  ));
+  const items = computeInterruptedRenderItems(renderItemsWithOmissions(turn, rawItems));
   const draftStore = drafts && typeof drafts === 'object' ? drafts : null;
   if (draftStore) {
+    const flat = [];
     items.forEach((item) => {
+      if (item.kind === 'interrupted-fold') flat.push(...(Array.isArray(item.items) ? item.items : []));
+      else flat.push(item);
+    });
+    flat.forEach((item) => {
       if (item.kind === 'question' && item.state === 'resolved'
         && item.interactionId && draftStore[item.interactionId] !== undefined) {
         delete draftStore[item.interactionId];

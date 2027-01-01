@@ -1,7 +1,7 @@
 """toxlib CLI 主体（11 §1–§8）。
 
-22 组命令：``project / experiment / trash / compound / reagent / solution / plate /
-run / rules / assay / plugin / settings / external / analysis / exposure / acute /
+24 组命令：``project / experiment / trash / compound / reagent / solution / asset / plate /
+run / rules / assay / plugin / theme / settings / external / analysis / exposure / acute /
 record / qpcr / update / feedback / ui / agent``；统一 ``{ok,data,error,warnings}`` 信封（``--json`` 时
 stdout 只输出这一个 JSON），退出码 0/1/2/3。计算、板投影、序列化一律调用
 ``core/`` 与 ``adapters/storage/``。
@@ -14,11 +14,15 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import csv
 import json
 import math
 import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.request
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -174,9 +178,11 @@ from core.design.adapters.long_table import decode_long_table
 from core.design.experiment_record import (
     RECORD_KINDS,
     normalize_antioxidant,
+    normalize_exclusions,
     normalize_lc50,
     normalize_meta,
 )
+from core.design.preprocess import FormulaError, normalize_table_map
 from core.design.external_call import (
     STATUS_OK as EXTERNAL_OK,
     ExternalCallRequest,
@@ -271,6 +277,8 @@ EXIT_FOR = {
     "E_UPDATE_NOT_INSTALLED": 2,
     # b-672：GUI 正在运行时不许就地替换运行目录（会新旧模块混装）。
     "E_UPDATE_APP_RUNNING": 2,
+    # b-1611：ui open 无可用界面时拉起桌面 GUI 失败（环境问题）。
+    "E_LAUNCH_FAILED": 2,
 }
 
 
@@ -365,6 +373,10 @@ def _translate(exc: BaseException) -> CliError:
         return CliError(exc.code, exc.message)
     if isinstance(exc, PluginError):
         return CliError("E_PLUGIN", str(exc))
+    from core.calculators.plate.place import RepeatConflictError
+
+    if isinstance(exc, RepeatConflictError):
+        return CliError("E_USAGE", str(exc))
     if isinstance(exc, ValueError):
         return CliError("E_CALC_INVALID", str(exc))
     return CliError("E_IO", f"未预期错误：{type(exc).__name__}: {exc}", exit_code=2)
@@ -1426,7 +1438,8 @@ def cmd_reagent_add(args: argparse.Namespace) -> tuple[Any, list]:
     expires_on = _reagent_date(getattr(args, "expires_on", None), "--expires-on")
     entity_id = str(getattr(args, "entity_id", "") or "").strip() or None
 
-    with _project_session(args, write=True) as (root, store):
+    dry_run = bool(getattr(args, "dry_run", False))
+    with _project_session(args, write=not dry_run) as (root, store):
         repository = _reagent_repository(root)
         if repository.layer_of(reagent_id) is not None:
             raise CliError(
@@ -1456,10 +1469,23 @@ def cmd_reagent_add(args: argparse.Namespace) -> tuple[Any, list]:
             expires_on=expires_on,
             entity_id=entity_id,
         )
-        repository.save(reagent)
         # study.reagents 统一存 id；旧数据里的显示名称仍按原样保留（GUI 容错）。
         project = store.load()
         refs = list(project.study.reagents or [])
+        if dry_run:
+            would_write = [f"library/reagents/{reagent_id}.json"]
+            if reagent_id not in refs:
+                would_write.append("study.toxproj")
+            return {
+                "id": reagent_id,
+                "path": f"library/reagents/{reagent_id}.json",
+                "dry_run": True,
+                "written": False,
+                "would_write": would_write,
+                "source": "project",
+                "reagent": {**reagent.to_dict(), "source": "project"},
+            }, []
+        repository.save(reagent)
         if reagent_id not in refs:
             refs.append(reagent_id)
             project.study.reagents = refs
@@ -1550,59 +1576,196 @@ def cmd_reagent_show(args: argparse.Namespace) -> tuple[Any, list]:
     return data, []
 
 
-def cmd_reagent_plan(args: argparse.Namespace) -> tuple[Any, list]:
-    warnings: list = []
-    treatnum = getattr(args, "treatnum", None)
-    bio = getattr(args, "bio", None)
-    units = getattr(args, "units", None)
-    if treatnum is None and units is not None:
-        warnings.append(
-            _warn(
-                "W_DEPRECATED_UNITS",
-                "--units 已弃用，请改用 --treatnum（处理数）+ --bio（生物学重复数）",
+def _plan_for_experiment(
+    args: argparse.Namespace, exp_id: str, warnings: list
+) -> tuple[dict[str, Any], Experiment]:
+    """``reagent plan --exp``：复用 GUI / server 同源的试剂计划计算（b-1676 N6）。
+
+    口径对齐 ``server.reagent_plan`` / ``server.reagent_export``：
+    - 目的注册项声明 ``qpcr-prep``（如 qPCR）→ 忽略计数参数，按设计出 qpcr-prep；
+    - 非 qPCR 且给了任一计数参数（--assay/--treatnum/--units/--bio/--tche/
+      --[no-]standard-curve）→ ``_plan_from_payload``（带实验设计组），与 GUI 显式输入同源；
+    - 非 qPCR 且未给计数参数 → 按实验设计算（``_design_reagent_plan``）。
+    """
+    from adapters.ui.server import (
+        ApiError,
+        _design_group_infos,
+        _design_reagent_plan,
+        _plan_from_payload,
+        _reagent_plan_kind,
+        _rna_measurements_for,
+    )
+
+    with _project_session(args, write=False) as (root, store):
+        project = store.load()
+        experiment, _entry, _path = _find_experiment(root, project, exp_id)
+    try:
+        plan_kind = _reagent_plan_kind(experiment.purpose)
+        primer_volume_ul = getattr(args, "primer_volume_ul", None)
+        if primer_volume_ul is not None and plan_kind != "qpcr-prep":
+            raise CliError(
+                "E_USAGE",
+                f"--primer-volume-ul 只适用于 qPCR 目的的实验（{exp_id} 不是 qPCR）",
+                hint="去掉 --primer-volume-ul；它只影响 qPCR 配液段的引物工作液体积",
             )
-        )
-        if bio:
-            # b-406：不再静默整除；不能整除时直接报错，避免少算一个实验单元。
-            if units % bio != 0:
+        if plan_kind == "qpcr-prep":
+            plan = _design_reagent_plan(
+                experiment,
+                primer_volume_ul=primer_volume_ul,
+                rna_measurements=_rna_measurements_for(root, str(exp_id)),
+            )
+            if plan is None:
                 raise CliError(
                     "E_USAGE",
-                    f"--units {units} 不能被 --bio {bio} 整除，拒绝静默取整",
-                    hint=f"改用 --treatnum {units // bio} --bio {bio}，或把 --units 改成 {bio} 的倍数",
+                    f"实验 {exp_id} 是 qPCR 目的，但还没有可计算的配液段",
+                    hint="先 experiment design set 保存设计（处理数 / 生物学重复 / 技术重复）",
                 )
-            treatnum = units // bio
-        else:
-            treatnum = units
-            bio = 1
-    if treatnum is None:
-        raise CliError("E_USAGE", "缺少 --treatnum（处理数）")
-    if bio is None:
-        bio = 3
-    # b-406：--assay 可重复，每个值一个指标（与 GUI 的多指标计划同源）。
-    raw_assays = getattr(args, "assay", None) or []
-    if isinstance(raw_assays, str):
-        raw_assays = [raw_assays]
-    assays = tuple(dict.fromkeys(raw_assays))
-    include_standard_curve = getattr(args, "include_standard_curve", True)
-    try:
-        result = compute_count(
-            CountInput(
-                assay=assays,
-                treatnum=treatnum,
-                bio_repeats=bio,
-                tche=args.tche,
-                include_standard_curve=bool(include_standard_curve),
-            )
+            warnings.extend(plan.get("warnings") or [])
+            return plan, experiment
+        explicit = (
+            getattr(args, "treatnum", None) is not None
+            or getattr(args, "units", None) is not None
+            or getattr(args, "bio", None) is not None
+            or getattr(args, "assay", None) is not None
+            or getattr(args, "tche", None) is not None
+            or getattr(args, "include_standard_curve", None) is not None
         )
-    except ValueError as exc:
-        raise CliError("E_CALC_INVALID", str(exc)) from None
+        if explicit:
+            units = getattr(args, "units", None)
+            if getattr(args, "treatnum", None) is None and units is not None:
+                warnings.append(
+                    _warn(
+                        "W_DEPRECATED_UNITS",
+                        "--units 已弃用，请改用 --treatnum（处理数）+ --bio（生物学重复数）",
+                    )
+                )
+            include_standard_curve = getattr(args, "include_standard_curve", None)
+            tche = getattr(args, "tche", None)
+            payload: dict[str, Any] = {
+                "assays": list(getattr(args, "assay", None) or ["BCA"]),
+                "include_standard_curve": (
+                    True if include_standard_curve is None else bool(include_standard_curve)
+                ),
+                "repeats": 3 if tche is None else tche,
+            }
+            if getattr(args, "treatnum", None) is not None:
+                payload["treatnum"] = args.treatnum
+            if units is not None:
+                payload["units"] = units
+            if getattr(args, "bio", None) is not None:
+                payload["bio"] = args.bio
+            plan = _plan_from_payload(
+                payload,
+                design_groups=_design_group_infos(experiment.design),
+            )
+            return plan, experiment
+        plan = _design_reagent_plan(experiment)
+        if plan is None:
+            raise CliError(
+                "E_USAGE",
+                f"实验 {exp_id} 还没有可计算的试剂计划",
+                hint=(
+                    "先 experiment design set 保存设计（处理数 / 生物学重复 / 技术重复 / 指标），"
+                    "或给出 --assay/--treatnum 等计数参数"
+                ),
+            )
+        return plan, experiment
+    except ApiError as exc:
+        raise CliError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
 
-    data = build_plan_payload(result, assay_order=assays)
+
+def cmd_reagent_plan(args: argparse.Namespace) -> tuple[Any, list]:
+    warnings: list = []
+    exp_id = getattr(args, "exp", None)
+    experiment: Optional[Experiment] = None
+    primer_volume_ul = getattr(args, "primer_volume_ul", None)
+    if primer_volume_ul is not None:
+        if not math.isfinite(primer_volume_ul) or primer_volume_ul <= 0:
+            raise CliError(
+                "E_USAGE",
+                f"--primer-volume-ul 必须是 > 0 的有限数，收到 {primer_volume_ul!r}",
+                hint="例：--primer-volume-ul 120（单位 µL）",
+            )
+        if not exp_id:
+            raise CliError(
+                "E_USAGE",
+                "--primer-volume-ul 只能与 --exp（qPCR 目的实验）一起使用",
+                hint="例：--exp SAMPLE-QPCR-01 --primer-volume-ul 120",
+            )
+    if exp_id:
+        data, experiment = _plan_for_experiment(args, exp_id, warnings)
+    else:
+        treatnum = getattr(args, "treatnum", None)
+        bio = getattr(args, "bio", None)
+        units = getattr(args, "units", None)
+        if treatnum is None and units is not None:
+            warnings.append(
+                _warn(
+                    "W_DEPRECATED_UNITS",
+                    "--units 已弃用，请改用 --treatnum（处理数）+ --bio（生物学重复数）",
+                )
+            )
+            if bio:
+                # b-406：不再静默整除；不能整除时直接报错，避免少算一个实验单元。
+                if units % bio != 0:
+                    raise CliError(
+                        "E_USAGE",
+                        f"--units {units} 不能被 --bio {bio} 整除，拒绝静默取整",
+                        hint=f"改用 --treatnum {units // bio} --bio {bio}，或把 --units 改成 {bio} 的倍数",
+                    )
+                treatnum = units // bio
+            else:
+                treatnum = units
+                bio = 1
+        if treatnum is None:
+            raise CliError("E_USAGE", "缺少 --treatnum（处理数）")
+        if bio is None:
+            bio = 3
+        # b-406：--assay 可重复，每个值一个指标（与 GUI 的多指标计划同源）。
+        raw_assays = getattr(args, "assay", None) or []
+        if isinstance(raw_assays, str):
+            raw_assays = [raw_assays]
+        assays = tuple(dict.fromkeys(raw_assays)) or ("BCA",)
+        include_standard_curve = getattr(args, "include_standard_curve", None)
+        if include_standard_curve is None:
+            include_standard_curve = True
+        tche = getattr(args, "tche", None)
+        if tche is None:
+            tche = 3
+        try:
+            result = compute_count(
+                CountInput(
+                    assay=assays,
+                    treatnum=treatnum,
+                    bio_repeats=bio,
+                    tche=tche,
+                    include_standard_curve=bool(include_standard_curve),
+                )
+            )
+        except ValueError as exc:
+            raise CliError("E_CALC_INVALID", str(exc)) from None
+
+        data = build_plan_payload(result, assay_order=assays)
+
     fmt = getattr(args, "format", None)
     out = getattr(args, "out", None)
     if fmt in ("md", "html"):
-        # 与 GUI 导出同源：渲染实现都在 core.presentation.reagent_export。
-        rendered = render_plan_md(data) if fmt == "md" else render_plan_html(data)
+        if data.get("kind") == "qpcr-prep":
+            # qPCR 配液段走 server 的独立渲染（与 GUI /api/reagent/export 同源）。
+            from adapters.ui.server import _render_qpcr_prep_html, _render_qpcr_prep_md
+
+            if fmt == "md":
+                rendered = _render_qpcr_prep_md(data)
+            else:
+                generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+                title = f"试剂方案：{'/'.join(data.get('assay') or [])}"
+                subtitle = f"实验 {experiment.exp_id}" if experiment is not None else ""
+                if experiment is not None and experiment.title:
+                    subtitle += f" · {experiment.title}"
+                rendered = _render_qpcr_prep_html(data, title, subtitle, generated_at)
+        else:
+            # 与 GUI 导出同源：渲染实现都在 core.presentation.reagent_export。
+            rendered = render_plan_md(data) if fmt == "md" else render_plan_html(data)
         blob = rendered.encode("utf-8")
         if out in (None, "-"):
             if _json_mode(args):
@@ -2200,14 +2363,214 @@ def cmd_run_list(args: argparse.Namespace) -> tuple[Any, list]:
         return items, warnings
 
 
+#: run 计划产物的 kind（--plan 只取这两类）。
+_RUN_PLAN_KINDS = ("reagent-plan", "qpcr-prep")
+_RUN_PLAN_NAMES = {
+    "reagent-plan.json": "reagent-plan",
+    "qpcr-prep.json": "qpcr-prep",
+    "acute-design.json": "acute-design",
+}
+
+
+def _run_output_kind(name: str, entry_kind: Optional[str]) -> str:
+    """manifest 产物 kind 优先；缺省 / 泛型 ``output`` 时按产物名推断。"""
+    if entry_kind and entry_kind != "output":
+        return str(entry_kind)
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base in _RUN_PLAN_NAMES:
+        return _RUN_PLAN_NAMES[base]
+    suffix = Path(base).suffix.lower()
+    return {
+        ".json": "json",
+        ".svg": "svg",
+        ".csv": "csv",
+        ".md": "markdown",
+        ".txt": "text",
+        ".xlsx": "xlsx",
+        ".png": "png",
+    }.get(suffix, "output")
+
+
+def _run_output_entries(bundle: Any) -> list[dict[str, Any]]:
+    """run 产物清单（可读元数据；name 为 basename，path 为 run 内相对路径）。"""
+    entries: list[dict[str, Any]] = []
+    for entry in bundle.manifest.outputs:
+        blob = bundle.outputs.get(entry.path)
+        is_text = False
+        if blob is not None:
+            try:
+                blob.decode("utf-8")
+                is_text = True
+            except UnicodeDecodeError:
+                is_text = False
+        entries.append(
+            {
+                "name": entry.path.replace("\\", "/").rsplit("/", 1)[-1],
+                "path": entry.path,
+                "size": len(blob) if blob is not None else None,
+                "sha256": entry.sha256,
+                "kind": _run_output_kind(entry.path, getattr(entry, "kind", None)),
+                "available": blob is not None,
+                "text": is_text,
+            }
+        )
+    return entries
+
+
+def _validate_run_output_name(name: Any) -> str:
+    """``--output NAME`` 只收单段 basename（拒绝路径分隔符 / ``..`` / 空）。"""
+    text = "" if name is None else str(name)
+    if (
+        not text
+        or "/" in text
+        or "\\" in text
+        or ".." in text
+        or text in (".", "..")
+        or text != text.strip()
+    ):
+        raise CliError(
+            "E_USAGE",
+            f"非法产物名：{text!r}",
+            hint="只给 run outputs 里的文件名（basename），不能带路径分隔符或 ..",
+        )
+    return text
+
+
 def cmd_run_show(args: argparse.Namespace) -> tuple[Any, list]:
+    from adapters.storage.dir_manifest.runlog import validate_run_id
+
+    try:
+        validate_run_id(args.run_id)
+    except StorageError:
+        raise CliError(
+            "E_USAGE",
+            f"run_id 格式不合法：{args.run_id!r}",
+            hint="run_id 形如 2026-12-01T10-00-00Z-EXP-abc123",
+        ) from None
+    manifest_only = bool(getattr(args, "manifest", False))
+    outputs_only = bool(getattr(args, "outputs", False))
+    want_output = getattr(args, "output", None)
+    want_plan = bool(getattr(args, "plan", False))
+    out_file = getattr(args, "out", None)
+    if manifest_only and outputs_only:
+        raise CliError(
+            "E_USAGE", "--manifest 与 --outputs 不能同时给出", hint="二选一"
+        )
+    if want_plan and (manifest_only or outputs_only or want_output is not None):
+        raise CliError(
+            "E_USAGE", "--plan 不能与 --manifest / --outputs / --output 同时使用"
+        )
+    if want_output is not None and (manifest_only or outputs_only):
+        raise CliError(
+            "E_USAGE", "--output 不能与 --manifest / --outputs 同时使用"
+        )
+    if out_file and want_output is None:
+        raise CliError("E_USAGE", "--out 只能与 --output NAME 一起使用")
+    if want_plan and out_file:
+        raise CliError("E_USAGE", "--out 只能与 --output NAME 一起使用")
     with _project_session(args, write=False) as (_root, store):
         bundle = store.read_run(args.run_id)
         if bundle is None:
             raise CliError("E_RUN_NOT_FOUND", f"run 不存在：{args.run_id}")
+        if manifest_only:
+            return bundle.manifest.to_dict(), []
+        if outputs_only:
+            return _run_output_entries(bundle), []
+        if want_plan:
+            plans: list[dict[str, Any]] = []
+            for item in _run_output_entries(bundle):
+                if item["kind"] not in _RUN_PLAN_KINDS:
+                    continue
+                blob = bundle.outputs.get(item["path"])
+                if blob is None:
+                    continue
+                try:
+                    content = blob.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise CliError(
+                        "E_USAGE", f"计划产物 {item['name']!r} 不是 UTF-8 文本"
+                    ) from None
+                plans.append(
+                    {"name": item["name"], "kind": item["kind"], "content": content}
+                )
+            if not plans:
+                raise CliError(
+                    "E_NOT_FOUND",
+                    f"run {args.run_id} 没有计划产物（kind ∈ {list(_RUN_PLAN_KINDS)}）",
+                    hint="该 run 发布时没有显式计划输入，实验也没有可算设计",
+                )
+            return plans, []
+        if want_output is not None:
+            name = _validate_run_output_name(want_output)
+            matches = [
+                item for item in _run_output_entries(bundle) if item["name"] == name
+            ]
+            if not matches:
+                available = sorted(
+                    item["name"] for item in _run_output_entries(bundle)
+                )
+                raise CliError(
+                    "E_NOT_FOUND",
+                    f"run {args.run_id} 没有产物 {name!r}",
+                    hint=f"可用产物：{', '.join(available) or '（无）'}（先 run show --outputs 查看清单）",
+                )
+            item = matches[0]
+            blob = bundle.outputs.get(item["path"])
+            if blob is None:
+                raise CliError(
+                    "E_NOT_FOUND",
+                    f"产物文件缺失或已损坏：{item['path']}",
+                )
+            if out_file:
+                target = Path(out_file).expanduser()
+                if target.exists() and not getattr(args, "force", False):
+                    raise CliError(
+                        "E_OUTPUT_EXISTS",
+                        f"目标文件已存在：{out_file}",
+                        hint="加 --force 覆盖",
+                    )
+                target.write_bytes(blob)
+                return (
+                    {
+                        "name": name,
+                        "out": str(target),
+                        "size": len(blob),
+                        "sha256": item["sha256"],
+                    },
+                    [],
+                )
+            try:
+                content = blob.decode("utf-8")
+            except UnicodeDecodeError:
+                raise CliError(
+                    "E_USAGE",
+                    f"产物 {name!r} 不是 UTF-8 文本，请用 --out FILE 导出原始字节",
+                    hint=(
+                        f"toxlib run show {args.run_id} --project P "
+                        f"--output {name} --out FILE --json"
+                    ),
+                ) from None
+            result = {
+                "name": name,
+                "content": content,
+                "size": len(blob),
+                "sha256": item["sha256"],
+            }
+            if not _json_mode(args):
+                print(content, end="" if content.endswith("\n") else "\n")
+                args._printed = True
+            return result, []
         data = bundle.manifest.to_dict()
         data["outputs_available"] = sorted(bundle.outputs)
         return data, []
+
+
+def _fs_name_key(name: str | None) -> str:
+    """b-1684 C1：文件系统等价文件名键（Windows / 默认大小写不敏感 APFS：忽略大小写、剥离尾随点与空格）。
+
+    仅用于同名冲突比较，不改写实际落盘路径与 manifest 中记录的用户给定输出名。
+    """
+    return str(name or "").casefold().rstrip(" .")
 
 
 def cmd_run_record(args: argparse.Namespace) -> tuple[Any, list]:
@@ -2244,11 +2607,62 @@ def cmd_run_record(args: argparse.Namespace) -> tuple[Any, list]:
         outputs: dict[str, bytes] = {}
         output_kinds: dict[str, str] = {}
         out_name = getattr(args, "output", None)
-        if out_name:
-            rel = Path(str(out_name).replace("\\", "/")).name
-            outputs[rel] = raw
+        out_rel = Path(str(out_name).replace("\\", "/")).name if out_name else None
+        if out_rel:
+            outputs[out_rel] = raw
+            # b-1680 C2：--output 是 payload 原文副本，显式标 payload，不被 plan 的 output_kind 带错。
+            output_kinds[out_rel] = "payload"
+        # b-1680 C1：payload.calc_version 先按 publish_run 同口径校验（与 F14 / records.md 一致）；
+        # 有 plan 时下面会用 plan_calc_version 覆盖，不能让它绕过对象形状校验。
+        payload_calc_version = payload.get("calc_version")
+        if payload_calc_version is not None and (
+            not isinstance(payload_calc_version, dict)
+            or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in payload_calc_version.items()
+            )
+        ):
+            raise CliError(
+                "E_SCHEMA_INVALID",
+                f"calc_version 必须是对象（如 {{\"core\":\"1.8.2\"}}），收到 {type(payload_calc_version).__name__}",
+                hint='{"core":"1.8.2"}',
+            )
+        # b-1676 N7：与 server.run_record 共用 plan → 产物计算（reagent-plan / qpcr-prep）。
+        from adapters.ui.server import _run_record_plan
+
+        plan, plan_outputs, plan_output_kinds, plan_calc_version, plan_output_kind = (
+            _shared_write(lambda p: _run_record_plan(root, experiment, p), payload)
+        )
+        # b-1682 C1 + b-1684 C1：--output 是 payload 原文副本，与计划产物同名（按文件系统等价归一：
+        # 大小写不敏感 + 剥离尾随点/空格）会静默覆盖副本，且 count 计划下 manifest 把计划内容标成
+        # payload（kind 与内容矛盾）→ 直接报 E_USAGE，不写 run，提示换名。
+        plan_keys = {_fs_name_key(rel) for rel in (*plan_outputs, *plan_output_kinds)}
+        if out_rel and _fs_name_key(out_rel) in plan_keys:
+            raise CliError(
+                "E_USAGE",
+                f"--output 文件名 {out_rel} 与计划产物同名，会覆盖 payload 原文",
+                hint=f"换一个输出名；不得为 {' / '.join(sorted({*plan_outputs, *plan_output_kinds}))}",
+            )
+        outputs.update(plan_outputs)
+        output_kinds.update(plan_output_kinds)
+        # b-1682 C1：计划产物 kind 以真实 kind 为准（防御性写回，不依赖 _run_record_plan 是否显式给出）。
+        for rel in plan_outputs:
+            output_kinds[rel] = plan_output_kinds.get(rel, plan_output_kind)
+        if plan is not None:
+            output_kind = plan_output_kind
+            calc_version = plan_calc_version
+        else:
+            output_kind = "payload"
+            calc_version = payload_calc_version
         if (experiment.purpose or experiment.type) == "acute_toxicity":
             artifact = get_run_artifact("acute-design")
+            # b-1682 C1 + b-1684 C1 同类：--output 与急性设计产物同名（等价归一）同样覆盖 payload 原文 → E_USAGE。
+            if out_rel and _fs_name_key(out_rel) == _fs_name_key(artifact.filename):
+                raise CliError(
+                    "E_USAGE",
+                    f"--output 文件名 {out_rel} 与自动生成的产物同名，会覆盖 payload 原文",
+                    hint=f"换一个输出名；不得为 {artifact.filename}",
+                )
             outputs[artifact.filename] = artifact.encode(
                 build_acute_design(
                     experiment,
@@ -2279,11 +2693,11 @@ def cmd_run_record(args: argparse.Namespace) -> tuple[Any, list]:
             entry,
             input_paths=input_paths,
             outputs=outputs,
-            output_kind="payload",
+            output_kind=output_kind,
             output_kinds=output_kinds,
             status=status,
             command=payload.get("command"),
-            calc_version=payload.get("calc_version"),
+            calc_version=calc_version,
             error=payload.get("error"),
         )
         data["inputs"] = [item.to_dict() for item in inputs]
@@ -2659,6 +3073,503 @@ def cmd_ui_screenshot(args: argparse.Namespace) -> tuple[Any, list]:
     )
 
 
+_UI_OPEN_MAX_TEXT = 200
+_UI_OPEN_DEFAULT_WAIT_MS = 3000
+_UI_OPEN_MAX_WAIT_MS = 15000
+_UI_OPEN_LAUNCH_MIN_WAIT_MS = 10000
+_UI_OPEN_HTTP_TIMEOUT_MARGIN_S = 5.0
+_UI_OPEN_DEFAULT_LAUNCH_TIMEOUT_MS = 20000
+_UI_OPEN_MAX_LAUNCH_TIMEOUT_MS = 120000
+
+
+def _ui_open_effective_wait_ms(wait_ms: int, *, launched: bool) -> int:
+    """生效等待预算（= 服务端 waitMs）：--launch 自动拉起时至少 10000ms，上限 15000。"""
+    value = max(0, int(wait_ms))
+    if launched:
+        value = max(value, _UI_OPEN_LAUNCH_MIN_WAIT_MS)
+    return min(_UI_OPEN_MAX_WAIT_MS, value)
+
+
+def _ui_open_text(value: Any, flag: str, *, max_len: int = _UI_OPEN_MAX_TEXT) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if max_len and len(text) > max_len:
+        raise CliError("E_USAGE", f"{flag} 超过 {max_len} 字符")
+    return text
+
+
+def _ui_open_validate(args: argparse.Namespace) -> dict[str, Any]:
+    """``toxlib ui open`` 本地参数校验（不连界面、不写盘）；返回归一后的选项。"""
+    from adapters.ui import workbench_views
+
+    raw_view = getattr(args, "view", "") or ""
+    view = str(raw_view).strip()
+    if not view or not workbench_views.is_openable_view(view):
+        raise CliError(
+            "E_VIEW_UNKNOWN",
+            f"未知视图：{raw_view!r}",
+            hint="可用视图：" + ", ".join(workbench_views.OPENABLE_VIEW_LIST),
+        )
+    category = workbench_views.view_category(view) or "global"
+    record_id = _ui_open_text(getattr(args, "record_id", None), "--record")
+    analysis_id = _ui_open_text(getattr(args, "analysis_id", None), "--analysis-id")
+    run_id = _ui_open_text(getattr(args, "run_id", None), "--run")
+    exp_id = _ui_open_text(getattr(args, "exp_id", None), "--exp")
+    plate_id = _ui_open_text(getattr(args, "plate_id", None), "--plate")
+    key = _ui_open_text(getattr(args, "key", None), "--key")
+    title = _ui_open_text(getattr(args, "title", None), "--title")
+    window = _ui_open_text(getattr(args, "window_id", None), "--window", max_len=128)
+    if record_id and category != "records":
+        raise CliError("E_USAGE", "--record 只能与 view=records 一起使用")
+    if analysis_id and category != "analysis-result":
+        raise CliError("E_USAGE", "--analysis-id 只能与 view=analysis-result 一起使用")
+    if run_id and category != "run":
+        raise CliError("E_USAGE", "--run 只能与 view=run 一起使用")
+    if category == "run" and not run_id:
+        raise CliError("E_USAGE", "view=run 需要指定 --run ID")
+    if category == "analysis-result" and not analysis_id:
+        raise CliError("E_USAGE", "view=analysis-result 需要指定 --analysis-id ID")
+    typed = [
+        name
+        for name, value in (
+            ("--record", record_id),
+            ("--analysis-id", analysis_id),
+            ("--run", run_id),
+        )
+        if value
+    ]
+    if len(typed) > 1:
+        raise CliError("E_USAGE", f"{' / '.join(typed)} 不能同时使用")
+    if typed and key:
+        raise CliError(
+            "E_USAGE", f"{typed[0]} 不能与 --key 同时使用（对象参数已决定标签 key）"
+        )
+    if category == "board":
+        if not exp_id or not plate_id:
+            raise CliError(
+                "E_USAGE",
+                "view=board 需要同时指定 --exp 与 --plate",
+                hint="例：toxlib ui open board --exp exp-a --plate plate-1 --project P",
+            )
+        if key:
+            raise CliError("E_USAGE", "--key 不适用于 view=board（板标签按 exp/plate 定位）")
+    elif category == "exp":
+        if plate_id:
+            raise CliError("E_USAGE", "--plate 只能与 view=board 一起使用")
+    else:
+        if exp_id or plate_id:
+            raise CliError(
+                "E_USAGE",
+                f"--exp / --plate 不适用于 view={view}（只用于 board 与实验级视图）",
+            )
+    derived_key = key
+    if record_id:
+        derived_key = f"record:{record_id}"
+    elif run_id:
+        derived_key = run_id
+    common = _ui_common_opts(args)
+    return {
+        "view": view,
+        "category": category,
+        "key": derived_key,
+        "title": title,
+        "record_id": record_id,
+        "analysis_id": analysis_id,
+        "run_id": run_id,
+        "exp_id": exp_id,
+        "plate_id": plate_id,
+        "new": bool(getattr(args, "force_new", False)),
+        "window": window,
+        **common,
+    }
+
+
+def _ui_common_opts(args: argparse.Namespace) -> dict[str, Any]:
+    """``ui open`` / ``ui close`` 共用的连接选项校验（等待预算 / 实例过滤 / 拉起 / 项目根）。"""
+    wait_ms = getattr(args, "wait_ms", None)
+    if wait_ms is None:
+        wait_ms = _UI_OPEN_DEFAULT_WAIT_MS
+    if wait_ms < 0 or wait_ms > _UI_OPEN_MAX_WAIT_MS:
+        raise CliError("E_USAGE", f"--wait-ms 必须在 0–{_UI_OPEN_MAX_WAIT_MS} 之间")
+    launch_timeout_ms = getattr(args, "launch_timeout_ms", None)
+    if launch_timeout_ms is None:
+        launch_timeout_ms = _UI_OPEN_DEFAULT_LAUNCH_TIMEOUT_MS
+    if launch_timeout_ms < 0 or launch_timeout_ms > _UI_OPEN_MAX_LAUNCH_TIMEOUT_MS:
+        raise CliError(
+            "E_USAGE",
+            f"--launch-timeout-ms 必须在 0–{_UI_OPEN_MAX_LAUNCH_TIMEOUT_MS} 之间",
+        )
+    port = getattr(args, "port", None)
+    if port is not None and not (1 <= int(port) <= 65535):
+        raise CliError("E_USAGE", "--port 必须在 1–65535 之间")
+    pid = getattr(args, "pid", None)
+    if pid is not None and int(pid) <= 0:
+        raise CliError("E_USAGE", "--pid 必须是正整数")
+    project_arg = getattr(args, "project", None)
+    root = _resolve_root(project_arg) if project_arg else None
+    return {
+        "port": int(port) if port is not None else None,
+        "pid": int(pid) if pid is not None else None,
+        "wait_ms": int(wait_ms),
+        "launch_timeout_ms": int(launch_timeout_ms),
+        "launch": bool(getattr(args, "launch", True)),
+        "project_root": root,
+    }
+
+
+def _discover_ui_instances(opts: dict[str, Any]) -> list[dict[str, Any]]:
+    from adapters.ui import ui_runtime
+
+    return ui_runtime.discover_instances(port=opts.get("port"), pid=opts.get("pid"))
+
+
+def _desktop_webview_available() -> bool:
+    from adapters.ui import ui_runtime
+
+    return ui_runtime.desktop_webview_available()
+
+
+def _spawn_gui_process(root: Optional[Path]) -> Any:
+    """拉起桌面 GUI 进程（不传 --open-browser / 不打开浏览器）；测试可 monkeypatch。"""
+    from adapters.ui import ui_runtime
+
+    return ui_runtime.spawn_desktop_gui(root)
+
+
+def _launch_desktop_gui(root: Optional[Path], timeout_ms: int) -> list[dict[str, Any]]:
+    """无运行中界面时拉起桌面 GUI 并轮询实例文件直到就绪；失败 E_LAUNCH_FAILED(退 2)。"""
+    if not _desktop_webview_available():
+        raise CliError(
+            "E_LAUNCH_FAILED",
+            "未安装 pywebview，无法拉起桌面窗口（不回退浏览器）",
+            hint="安装 pywebview 后重试，或手动打开 toxlib 界面后重试",
+            exit_code=2,
+        )
+    try:
+        _spawn_gui_process(root)
+    except Exception as exc:  # noqa: BLE001 - Popen 失败统一翻 E_LAUNCH_FAILED
+        raise CliError(
+            "E_LAUNCH_FAILED",
+            f"拉起 toxlib 桌面界面失败：{exc}",
+            hint="检查 toxlib 安装是否完整，或手动打开界面后重试",
+            details={"error": str(exc)},
+            exit_code=2,
+        ) from None
+    deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+    from adapters.ui import ui_runtime as _ui_runtime
+
+    target = _ui_runtime.normalize_project_path(root) if root is not None else ""
+    while True:
+        instances = _discover_ui_instances({"port": None, "pid": None})
+        if instances:
+            if not target:
+                return instances
+            # 刚拉起的进程先起服务、后由前端打开 ?project=；等界面当前项目就绪再派发。
+            if any(
+                _ui_runtime.normalize_project_path(item.get("project")) == target
+                for item in instances
+            ):
+                return instances
+        if time.monotonic() >= deadline:
+            raise CliError(
+                "E_LAUNCH_FAILED",
+                f"已尝试拉起桌面界面，但 {int(timeout_ms)}ms 内未等到界面就绪",
+                hint="手动打开 toxlib 界面后重试，或增大 --launch-timeout-ms",
+                exit_code=2,
+            )
+        time.sleep(0.25)
+
+
+def _ui_public_instance(instance: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "port": instance.get("port"),
+        "pid": instance.get("pid"),
+        "url": instance.get("url"),
+        "project": instance.get("project"),
+    }
+
+
+def _post_ui_open(
+    instance: dict[str, Any], payload: dict[str, Any], *, timeout_s: float
+) -> dict[str, Any]:
+    from adapters.ui import ui_runtime
+
+    url = f"http://{instance['host']}:{int(instance['port'])}/api/ui/open-tab"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            ui_runtime.TOKEN_HEADER: str(instance["token"]),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as resp:
+            envelope = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            envelope = json.loads(exc.read().decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            envelope = None
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        error = envelope.get("error") if isinstance(envelope, dict) else None
+        if isinstance(error, dict) and error.get("code"):
+            raise CliError(
+                str(error["code"]),
+                str(error.get("message") or "界面拒绝了打开请求"),
+                hint=str(error.get("hint") or error.get("action") or ""),
+                details=error.get("details") if isinstance(error.get("details"), dict) else {},
+            ) from None
+        raise CliError("E_OPEN_FAILED", f"界面返回 HTTP {exc.code}") from None
+    except urllib.error.URLError as exc:
+        raise CliError(
+            "E_NO_WINDOW",
+            f"无法连接 toxlib 界面（{instance.get('url')}）：{exc.reason}",
+            hint="界面可能已退出；重新运行（默认会自动拉起界面）后重试",
+        ) from None
+    except (TimeoutError, OSError) as exc:
+        raise CliError(
+            "E_NO_WINDOW",
+            f"无法连接 toxlib 界面（{instance.get('url')}）：{exc}",
+            hint="界面可能已退出；重新运行（默认会自动拉起界面）后重试",
+        ) from None
+    if not isinstance(envelope, dict):
+        raise CliError("E_OPEN_FAILED", "界面返回了无法解析的响应")
+    if not envelope.get("ok"):
+        error = envelope.get("error") if isinstance(envelope.get("error"), dict) else {}
+        code = str(error.get("code") or "E_OPEN_FAILED")
+        raise CliError(
+            code,
+            str(error.get("message") or "界面未能打开目标视图"),
+            hint=str(error.get("hint") or error.get("action") or ""),
+            details=error.get("details") if isinstance(error.get("details"), dict) else {},
+        )
+    data = envelope.get("data") if isinstance(envelope.get("data"), dict) else {}
+    ack = data.get("ack") if isinstance(data.get("ack"), dict) else {}
+    result: dict[str, Any] = {
+        "action": ack.get("action"),
+        "tab": ack.get("tab"),
+        "window_id": data.get("window_id"),
+        "delivered": data.get("delivered", 0),
+        "switched_project": bool(ack.get("switched_project")),
+        "project": ack.get("project"),
+        "elapsed_ms": data.get("elapsed_ms"),
+        "command_id": data.get("command_id"),
+        "instance": _ui_public_instance(instance),
+    }
+    if payload.get("action") in (None, "open-tab"):
+        result["view"] = payload.get("view")
+        result["key"] = payload.get("key")
+    else:
+        closed = ack.get("closed") if isinstance(ack.get("closed"), list) else []
+        reopened = ack.get("reopened") if isinstance(ack.get("reopened"), dict) else None
+        result["closed"] = closed
+        result["closed_ids"] = [
+            item.get("id") for item in closed if isinstance(item, dict) and item.get("id")
+        ]
+        result["reopened"] = reopened
+        result["reopened_id"] = reopened.get("id") if isinstance(reopened, dict) else None
+        result["mode"] = payload.get("mode")
+        result["force"] = bool(payload.get("force", False))
+    return result
+
+
+def _ui_dispatch_to_instance(
+    args: argparse.Namespace,
+    opts: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    extra_preview: Optional[dict[str, Any]] = None,
+) -> tuple[Any, list]:
+    """``ui open`` / ``ui close`` 共用：发现实例 → 可选拉起 → dry-run 预览 / POST 等 ack。"""
+    from adapters.ui import ui_runtime
+
+    root = opts["project_root"]
+    instances = _discover_ui_instances(opts)
+    launched_by_us = False
+    if not instances:
+        if getattr(args, "dry_run", False):
+            preview = dict(payload)
+            if opts["launch"]:
+                # 真实调度会拉起界面并把 waitMs 抬到至少 10000；dry-run 预览同一生效值。
+                preview["waitMs"] = _ui_open_effective_wait_ms(payload["waitMs"], launched=True)
+            result = {
+                "dry_run": True,
+                "written": False,
+                "would_dispatch": preview,
+                "instance": None,
+                "launched": False,
+            }
+            if extra_preview:
+                result.update(extra_preview)
+            return result, []
+        if not opts["launch"]:
+            raise CliError(
+                "E_NO_WINDOW",
+                "没有发现运行中的 toxlib 界面",
+                hint="先打开 toxlib 界面，或去掉 --no-launch 允许自动拉起桌面界面",
+            )
+        launched_by_us = True
+        instances = _launch_desktop_gui(root, opts["launch_timeout_ms"])
+    instance = ui_runtime.select_instance(instances, root)
+    if instance is None:
+        raise CliError("E_NO_WINDOW", "没有发现运行中的 toxlib 界面")
+    if launched_by_us:
+        # 刚拉起的界面还要加载前端并连 SSE：把等待预算抬到至少 10s（上限仍 15000）。
+        payload["waitMs"] = _ui_open_effective_wait_ms(payload["waitMs"], launched=True)
+    if getattr(args, "dry_run", False):
+        result = {
+            "dry_run": True,
+            "written": False,
+            "would_dispatch": payload,
+            "instance": _ui_public_instance(instance),
+            "launched": launched_by_us,
+        }
+        if extra_preview:
+            result.update(extra_preview)
+        return result, []
+    # 客户端 HTTP 超时按生效的 payload["waitMs"]（含 --launch 抬高）计算，晚于服务端超时。
+    timeout_s = int(payload["waitMs"]) / 1000.0 + _UI_OPEN_HTTP_TIMEOUT_MARGIN_S
+    data = _post_ui_open(instance, payload, timeout_s=timeout_s)
+    return data, []
+
+
+def cmd_ui_open(args: argparse.Namespace) -> tuple[Any, list]:
+    """在工作台打开 / 切换到指定视图标签（b-1611，方案 B：HTTP 端点 + SSE）。"""
+    opts = _ui_open_validate(args)
+    root = opts["project_root"]
+    payload: dict[str, Any] = {
+        "view": opts["view"],
+        "key": opts["key"],
+        "title": opts["title"],
+        "exp": opts["exp_id"],
+        "plate": opts["plate_id"],
+        "recordId": opts["record_id"],
+        "runId": opts["run_id"],
+        "analysisId": opts["analysis_id"],
+        "new": opts["new"],
+        "project": str(root) if root is not None else None,
+        "switchProject": False,
+        "window": opts["window"],
+        "waitMs": opts["wait_ms"],
+    }
+    return _ui_dispatch_to_instance(args, opts, payload)
+
+
+_UI_CLOSE_MODES_BY_FLAG = {
+    "--tab": "tab",
+    "--current": "current",
+    "--view": "view",
+    "--others": "others",
+    "--right": "right",
+}
+
+
+def _ui_close_validate(args: argparse.Namespace) -> dict[str, Any]:
+    """``toxlib ui close`` 本地参数校验（不连界面、不写盘）；返回归一后的选项。"""
+    from adapters.ui import workbench_views
+
+    tab_id = _ui_open_text(getattr(args, "tab_id", None), "--tab")
+    view_raw = getattr(args, "view", None)
+    view_text = str(view_raw).strip() if view_raw is not None else ""
+    key = _ui_open_text(getattr(args, "key", None), "--key")
+    current = bool(getattr(args, "current", False))
+    others = bool(getattr(args, "others", False))
+    right = bool(getattr(args, "right", False))
+    reopen = bool(getattr(args, "reopen", False))
+    force = bool(getattr(args, "force", False))
+    if key and view_raw is None:
+        raise CliError("E_USAGE", "--key 只能与 --view 一起使用")
+    chosen: list[str] = []
+    if tab_id:
+        chosen.append("--tab")
+    if current:
+        chosen.append("--current")
+    if view_raw is not None:
+        chosen.append("--view")
+    if others:
+        chosen.append("--others")
+    if right:
+        chosen.append("--right")
+    if reopen:
+        chosen.append("--reopen")
+    if not chosen:
+        raise CliError(
+            "E_USAGE",
+            "ui close 需要指定一个关闭 / 重开选择器："
+            "--tab / --current / --view / --others / --right / --reopen",
+            hint="例：toxlib ui close --current --json；toxlib ui close --reopen --json",
+        )
+    if len(chosen) > 1:
+        raise CliError("E_USAGE", f"{' / '.join(chosen)} 不能同时使用（只能选一个）")
+    selector = chosen[0]
+    if reopen and force:
+        raise CliError("E_USAGE", "--force 不适用于 --reopen（只用于关闭草稿保护）")
+    view: Optional[str] = None
+    if selector == "--view":
+        view = view_text
+        if not view or not workbench_views.is_openable_view(view):
+            raise CliError(
+                "E_VIEW_UNKNOWN",
+                f"未知视图：{view_raw!r}",
+                hint="可用视图：" + ", ".join(workbench_views.OPENABLE_VIEW_LIST),
+            )
+    window = _ui_open_text(getattr(args, "window_id", None), "--window", max_len=128)
+    common = _ui_common_opts(args)
+    return {
+        "selector": selector,
+        "mode": _UI_CLOSE_MODES_BY_FLAG.get(selector),
+        "tab_id": tab_id,
+        "view": view,
+        "key": key,
+        "reopen": reopen,
+        "force": force,
+        "window": window,
+        **common,
+    }
+
+
+def cmd_ui_close(args: argparse.Namespace) -> tuple[Any, list]:
+    """关闭工作台标签或重新打开最近关闭的标签（b-1657，复用 /api/ui/open-tab 指令通路）。"""
+    opts = _ui_close_validate(args)
+    root = opts["project_root"]
+    payload: dict[str, Any] = {
+        "project": str(root) if root is not None else None,
+        "switchProject": False,
+        "window": opts["window"],
+        "waitMs": opts["wait_ms"],
+    }
+    extra_preview: Optional[dict[str, Any]] = None
+    if opts["reopen"]:
+        payload["action"] = "reopen-tab"
+    else:
+        payload["action"] = "close-tab"
+        payload["mode"] = opts["mode"]
+        payload["force"] = opts["force"]
+        if opts["mode"] == "tab":
+            payload["tabId"] = opts["tab_id"]
+        elif opts["mode"] == "view":
+            payload["view"] = opts["view"]
+            payload["key"] = opts["key"]
+        # dry-run 预览：是否会触发草稿保护（--force 绕过）；不 POST 无法读取实时草稿。
+        extra_preview = {
+            "mode": opts["mode"],
+            "force": opts["force"],
+            "draft_guard": "bypass" if opts["force"] else "enforce",
+        }
+    return _ui_dispatch_to_instance(args, opts, payload, extra_preview=extra_preview)
+
+
 def _agent_action(action_id: str, payload: dict[str, Any], what: str) -> tuple[Any, list]:
     """``agent`` 组薄包装：经 agent-panel 插件动作（不起 HTTP、不直接 import 插件内部）。"""
     _require_loaded_plugin("agent-panel", what)
@@ -2998,6 +3909,76 @@ def cmd_solution_publish(args: argparse.Namespace) -> tuple[Any, list]:
     return _shared_write(solution_publish, payload)
 
 
+#: 溶液产物 id：只允许 ``baselines/`` 下的 ``sol-*`` 目录名（防路径穿越）。
+_SOLUTION_RECORD_ID_RE = re.compile(r"^sol-[A-Za-z0-9][A-Za-z0-9-]*$")
+
+
+def _solution_record_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    """配制产物 → 列表 / 详情共用的字段集（与 server.solution_records 同口径）。"""
+    return {
+        "record_id": payload.get("record_id"),
+        "created_at": payload.get("created_at"),
+        "calc_version": payload.get("calc_version"),
+        "mode": payload.get("mode"),
+        "input": payload.get("input") or {},
+        "result": payload.get("result") or {},
+        "reagent_prefill": payload.get("reagent_prefill") or {},
+    }
+
+
+def cmd_solution_list(args: argparse.Namespace) -> tuple[Any, list]:
+    """列出已发布的配制产物（``server.solution_records`` 同源；时间倒序前先按目录序）。"""
+    from adapters.ui.server import solution_records
+
+    root = _resolve_root(getattr(args, "project", None))
+    listed, warnings = _shared_write(solution_records, str(root))
+    all_records = list((listed or {}).get("records") or [])
+    records = all_records
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        if limit < 0:
+            raise CliError("E_USAGE", f"--limit 必须 >= 0，收到 {limit}")
+        records = all_records[:limit]
+    return {"records": records, "total": len(all_records)}, warnings
+
+
+def cmd_solution_show(args: argparse.Namespace) -> tuple[Any, list]:
+    """读回一条配制产物（含输入 / 结果 / reagent_prefill）；id 严格校验防穿越。"""
+    from adapters.ui.server import _read_solution_record
+
+    root = _resolve_root(getattr(args, "project", None))
+    record_id = str(getattr(args, "record_id", "") or "")
+    if (
+        not record_id
+        or record_id.startswith(".")
+        or "/" in record_id
+        or "\\" in record_id
+        or ".." in record_id
+        or not _SOLUTION_RECORD_ID_RE.match(record_id)
+    ):
+        raise CliError(
+            "E_USAGE",
+            f"非法溶液产物 id：{record_id!r}",
+            hint="只接受 baselines/ 下的 sol-* 目录名（形如 sol-<UTC时间戳>-<6位hex>）；先 solution list 查看",
+        )
+    if not (root / "baselines" / record_id).is_dir():
+        raise CliError(
+            "E_NOT_FOUND",
+            f"溶液产物不存在：{record_id}",
+            hint="先 toxlib solution list --project P --json 查看已发布的产物",
+        )
+    found = _read_solution_record(root, record_id)
+    if found is None:
+        raise CliError(
+            "E_NOT_FOUND",
+            f"溶液产物损坏或不是配制产物（kind=solution_prep）：{record_id}",
+        )
+    summary = _solution_record_summary(found["payload"])
+    summary["path"] = f"baselines/{record_id}"
+    summary["manifest"] = found["manifest"]
+    return summary, []
+
+
 def cmd_compound_archive(args: argparse.Namespace) -> tuple[Any, list]:
     """归档 / 取消归档实体（软删除，只改 archived 标志）。"""
     _reject_dry_run(args, "compound archive")
@@ -3051,6 +4032,43 @@ def cmd_analysis_table(args: argparse.Namespace) -> tuple[Any, list]:
             "series": getattr(args, "series", None),
         },
     )
+
+
+def cmd_analysis_rerender(args: argparse.Namespace) -> tuple[Any, list]:
+    """受控重绘（F11）：薄封装 ``server.analysis_rerender``，不重算统计、写新 analysis_id。"""
+    _reject_dry_run(args, "analysis rerender")
+    from adapters.ui.server import analysis_rerender
+
+    root = _resolve_root(getattr(args, "project", None))
+    payload: dict[str, Any] = {
+        "path": str(root),
+        "analysis_id": args.analysis_id,
+    }
+    if getattr(args, "analysis_id_new", None):
+        payload["analysis_id_new"] = args.analysis_id_new
+    params = _parse_analysis_params(getattr(args, "param", None) or [])
+    if params:
+        payload["params"] = params
+    for key in (
+        "graph_specs",
+        "format_graph",
+        "format_axes",
+        "format_pairwise",
+        "format_cld",
+        "auto_graphs",
+    ):
+        raw = getattr(args, key, None)
+        if raw is None:
+            continue
+        # 兼容 @file 写法；其余同 _read_json_arg（文件路径或内联 JSON）。
+        text = raw[1:] if isinstance(raw, str) and raw.startswith("@") else raw
+        flag = "--" + key.replace("_", "-")
+        payload[key] = _read_json_arg(text, f"{flag} ")
+    for key in ("p_style", "cld_sort", "p_digits", "alpha"):
+        value = getattr(args, key, None)
+        if value is not None:
+            payload[key] = value
+    return _shared_write(analysis_rerender, payload)
 
 
 def cmd_analysis_methods(args: argparse.Namespace) -> tuple[Any, list]:
@@ -3329,10 +4347,32 @@ def cmd_feedback_submit(args: argparse.Namespace) -> tuple[Any, list]:
     return _shared_write(feedback_submit, payload)
 
 
+def _feedback_summary_item(item: dict, limit: int = 80) -> dict:
+    text = " ".join(str(item.get("description") or "").split())
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return {**item, "description": text}
+
+
 def cmd_feedback_list(args: argparse.Namespace) -> tuple[Any, list]:
     from adapters.ui.server import feedback_list
 
     data, warnings = _api_call(feedback_list, {})
+    items = list(data.get("items") or [])
+    total = len(items)
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        if limit < 1:
+            raise CliError("E_USAGE", "--limit 必须是正整数")
+        items = items[:limit]
+    if getattr(args, "summary", False):
+        items = [_feedback_summary_item(item) for item in items]
+    out = dict(data)
+    out["items"] = items
+    out["count"] = len(items)
+    if limit is not None:
+        out["total"] = total
+    data = out
     if not _json_mode(args):
         items = data.get("items") or []
         if not items:
@@ -3532,9 +4572,10 @@ def cmd_acute_check(args: argparse.Namespace) -> tuple[Any, list]:
         findings = check_design(
             design, not_applicable=_acute_not_applicable_rules()
         )
+        purpose = experiment.purpose or experiment.type
         data = {
             "exp_id": experiment.exp_id,
-            "purpose": experiment.purpose or experiment.type,
+            "purpose": purpose,
             "phase": getattr(design, "effective_phase", None)
             if design is not None
             else "definitive",
@@ -3543,7 +4584,15 @@ def cmd_acute_check(args: argparse.Namespace) -> tuple[Any, list]:
             "summary": summarize_acute(findings),
             "overrides": collect_overrides(design),
         }
-        return data, []
+        warnings: list = []
+        if purpose != "acute_toxicity":
+            warnings.append(
+                _warn(
+                    "W_ACUTE_NOT_ACUTE",
+                    f"实验 {experiment.exp_id} 的目的不是急性毒性（当前：{purpose or '未设置'}），急性毒性判据仅作参考",
+                )
+            )
+        return data, warnings
 
 
 # --------------------------------------------------------------------------- #
@@ -3954,9 +5003,15 @@ def build_parser() -> argparse.ArgumentParser:
     rplan = rsub.add_parser("plan")
     _add_common(rplan)
     rplan.add_argument(
+        "--exp",
+        default=None,
+        metavar="EXP_ID",
+        help="按该实验的目的 / 设计计算计划（qPCR 走 qpcr-prep；非 qPCR 未给计数参数时按设计算）",
+    )
+    rplan.add_argument(
         "--assay",
         action="append",
-        default=["BCA"],
+        default=None,
         type=_assay_arg,
         metavar="{" + ",".join(countable_assay_keys()) + "}",
         help="检测指标，可重复（如 --assay BCA --assay MDA；默认 BCA）",
@@ -3966,12 +5021,12 @@ def build_parser() -> argparse.ArgumentParser:
     rplan.add_argument(
         "--units", type=int, default=None, help="已弃用；等价于 --treatnum（可配 --bio）"
     )
-    rplan.add_argument("--tche", type=int, default=3)
+    rplan.add_argument("--tche", type=int, default=None, help="技术重复数（默认 3）")
     rplan.add_argument(
         "--include-standard-curve",
         dest="include_standard_curve",
         action="store_true",
-        default=True,
+        default=None,
         help="做标准曲线（默认）",
     )
     rplan.add_argument(
@@ -3979,6 +5034,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="include_standard_curve",
         action="store_false",
         help="不做标准曲线：标准孔归零，只保留必要的空白孔",
+    )
+    rplan.add_argument(
+        "--primer-volume-ul",
+        dest="primer_volume_ul",
+        type=float,
+        default=None,
+        metavar="UL",
+        help="qPCR 引物工作液体积（µL，>0）；仅 --exp 的 qPCR 目的实验生效，"
+             "覆盖按总孔数自动算的终体积（写入 primer_dilution.final_volume_ul）",
     )
 
     rsolve = rsub.add_parser("solve", help="母液配制：由目标浓度与体积算溶质与溶剂用量")
@@ -4136,6 +5200,82 @@ def build_parser() -> argparse.ArgumentParser:
     solpublish.add_argument(
         "--cosolvent-pct", dest="cosolvent_pct", type=float, default=None, metavar="PCT"
     )
+    sollist = solsub.add_parser("list", help="列出已发布的溶液配制产物（baselines/sol-*）")
+    _add_common(sollist)
+    sollist.add_argument(
+        "--limit", type=int, default=None, metavar="N", help="最多返回 N 条（按目录序）"
+    )
+    solshow = solsub.add_parser("show", help="读回一条溶液配制产物（含 reagent_prefill）")
+    _add_common(solshow)
+    solshow.add_argument("record_id", metavar="RECORD_ID", help="产物 id（baselines/sol-* 目录名）")
+
+    asset = groups.add_parser(
+        "asset", help="项目素材库（上传登记 / 归类 / 别名 / 移出；asset_folders.json + study.assets）"
+    )
+    _add_common(asset)
+    assetsub = asset.add_subparsers(dest="verb", required=True)
+    aslist = assetsub.add_parser("list", help="列出素材库（三类素材 / 归类 / 别名 / 已移出）")
+    _add_common(aslist)
+    asadd = assetsub.add_parser(
+        "add", help="上传 / 登记素材到素材库（落 assets/library/<类别>/，登记 study.assets）"
+    )
+    _add_common(asadd)
+    asadd.add_argument(
+        "--file", default=None, metavar="PATH",
+        help="源文件绝对路径（与 --data-base64 二选一）",
+    )
+    asadd.add_argument(
+        "--data-base64", dest="data_base64", default=None, metavar="B64",
+        help="上传内容 base64（与 --file 二选一；需同时给 --filename）",
+    )
+    asadd.add_argument(
+        "--filename", default=None, metavar="NAME", help="原始文件名（--data-base64 时必填）",
+    )
+    asadd.add_argument(
+        "--folder", default=None, metavar="FOLDER_ID",
+        help="上传后直接归入的归类 id（类别须与扩展名派生类别一致）",
+    )
+    asfolder = assetsub.add_parser("folder", help="素材归类文件夹（create / rename / delete / assign / reorder）")
+    _add_common(asfolder)
+    asfolder_sub = asfolder.add_subparsers(dest="sub", required=True)
+    asfcreate = asfolder_sub.add_parser("create", help="新建归类（类别 image / excel / other）")
+    _add_common(asfcreate)
+    asfcreate.add_argument("--category", required=True, choices=("image", "excel", "other"))
+    asfcreate.add_argument("--name", required=True, metavar="NAME")
+    asfrename = asfolder_sub.add_parser("rename", help="重命名归类")
+    _add_common(asfrename)
+    asfrename.add_argument("--id", required=True, dest="folder_id", metavar="FOLDER_ID")
+    asfrename.add_argument("--name", required=True, metavar="NAME")
+    asfdelete = asfolder_sub.add_parser("delete", help="删除归类（其内素材回未分类；不删素材）")
+    _add_common(asfdelete)
+    asfdelete.add_argument("--id", required=True, dest="folder_id", metavar="FOLDER_ID")
+    asfassign = asfolder_sub.add_parser("assign", help="把素材归入归类（或 --clear 移出归类）")
+    _add_common(asfassign)
+    asfassign.add_argument(
+        "--asset", required=True, metavar="PATH",
+        help="素材路径（项目内相对路径，如 assets/library/excel/x.xlsx；见 asset list）",
+    )
+    asfassign_group = asfassign.add_mutually_exclusive_group(required=True)
+    asfassign_group.add_argument("--folder", default=None, metavar="FOLDER_ID")
+    asfassign_group.add_argument(
+        "--clear", action="store_true", help="移出归类（回未分类）",
+    )
+    asfreorder = asfolder_sub.add_parser("reorder", help="重排同一类别全部归类顺序（ids 须为一个排列）")
+    _add_common(asfreorder)
+    asfreorder.add_argument("--category", required=True, choices=("image", "excel", "other"))
+    asfreorder.add_argument(
+        "--ids", action="append", required=True, metavar="ID[,ID...]",
+        help="该类别全部归类 id 的新顺序（逗号分隔，可重复）",
+    )
+    asalias = assetsub.add_parser("alias", help="设置素材显示别名（空串清除；不改盘上文件名）")
+    _add_common(asalias)
+    asalias.add_argument("--asset", required=True, metavar="PATH", help="素材路径（见 asset list）")
+    asalias.add_argument("--alias", required=True, metavar="TEXT", help="显示别名；空串清除")
+    asremove = assetsub.add_parser(
+        "remove", help="移出素材库视图（不删盘上文件、不注销 study.assets；重新 asset add 可恢复）"
+    )
+    _add_common(asremove)
+    asremove.add_argument("--asset", required=True, metavar="PATH", help="素材路径（见 asset list）")
 
     plate = groups.add_parser("plate", help="板（独立对象，按板 id 操作）")
     _add_common(plate)
@@ -4293,8 +5433,13 @@ def build_parser() -> argparse.ArgumentParser:
     rshow = runsub.add_parser("show")
     _add_common(rshow)
     rshow.add_argument("run_id", metavar="RUN_ID")
-    rshow.add_argument("--manifest", action="store_true")
-    rshow.add_argument("--outputs", action="store_true")
+    rshow.add_argument("--manifest", action="store_true", help="只返回 manifest（不含 outputs_available）")
+    rshow.add_argument("--outputs", action="store_true", help="只返回产物清单（name / size / sha256 / kind 等）")
+    rshow.add_argument(
+        "--output", default=None, metavar="NAME",
+        help="查看 / 导出单个产物（run outputs 里的文件名 basename）；配 --out FILE 复制原始字节",
+    )
+    rshow.add_argument("--plan", action="store_true", help="返回本次 run 的计划产物（reagent-plan / qpcr-prep）")
     rrecord = runsub.add_parser("record", help="由 payload JSON 发布一条 run")
     _add_common(rrecord)
     rrecord.add_argument("--exp", required=True)
@@ -4378,7 +5523,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(tuninstall)
     tuninstall.add_argument("theme_id", metavar="ID")
 
-    ui = groups.add_parser("ui", help="界面状态读取与截图（经 ui-inspector 插件；显式命令）")
+    ui = groups.add_parser("ui", help="界面状态读取、截图与工作台标签打开 / 关闭（显式命令）")
     _add_common(ui)
     uisub = ui.add_subparsers(dest="verb", required=True)
     uistate = uisub.add_parser("state", help="读取当前 / 多窗口 UI 状态 JSON")
@@ -4407,6 +5552,144 @@ def build_parser() -> argparse.ArgumentParser:
     ushot.add_argument(
         "--url", default=None, metavar="URL",
         help="--method render 打开的页面 URL（省略用本机服务地址）",
+    )
+    uopen = uisub.add_parser(
+        "open",
+        help="在运行中的 toxlib 工作台打开 / 切换到指定视图标签（HTTP 端点 + SSE；"
+        "无界面时默认自动拉起桌面 GUI，--no-launch 跳过）",
+    )
+    _add_common(uopen)
+    uopen.add_argument(
+        "view", metavar="VIEW",
+        help="目标视图（25 个内置视图之一，如 records / analysis-result / board / run / design / overview / settings）",
+    )
+    uopen.add_argument(
+        "--record", dest="record_id", default=None, metavar="ID",
+        help="仅 view=records：打开指定记录标签（key=record:<ID>）",
+    )
+    uopen.add_argument(
+        "--analysis-id", dest="analysis_id", default=None, metavar="ID",
+        help="仅 view=analysis-result：打开指定分析结果标签",
+    )
+    uopen.add_argument(
+        "--run", dest="run_id", default=None, metavar="ID",
+        help="仅 view=run：打开指定运行详情标签（key=run id）",
+    )
+    uopen.add_argument(
+        "--exp", dest="exp_id", default=None, metavar="ID",
+        help="view=board 必填（配 --plate）；实验级视图可选（省略用界面当前实验）",
+    )
+    uopen.add_argument(
+        "--plate", dest="plate_id", default=None, metavar="ID",
+        help="仅 view=board：板 id（与 --exp 同时必填）",
+    )
+    uopen.add_argument(
+        "--key", default=None, metavar="KEY",
+        help="通用标签 key 覆盖（≤200 字符；与 --record / --analysis-id / --run 互斥）",
+    )
+    uopen.add_argument(
+        "--title", default=None, metavar="TITLE",
+        help="标签标题覆盖（≤200 字符）",
+    )
+    uopen.add_argument(
+        "--new", dest="force_new", action="store_true",
+        help="即使同视图 + 同 key 标签已开也强制新开一个标签（默认已开则切换）",
+    )
+    uopen.add_argument(
+        "--window", dest="window_id", default=None, metavar="ID",
+        help="指定目标窗口 id（SSE 连接的 window_id）；不存在报 E_WINDOW_NOT_FOUND",
+    )
+    uopen.add_argument(
+        "--port", type=int, default=None, metavar="N",
+        help="只考虑监听该端口的界面实例（缺省扫描全部运行中实例）",
+    )
+    uopen.add_argument(
+        "--pid", type=int, default=None, metavar="N",
+        help="只考虑该 PID 的界面实例",
+    )
+    uopen.add_argument(
+        "--wait-ms", dest="wait_ms", type=int, default=None, metavar="N",
+        help="等待界面连接 / 确认的总预算毫秒数（默认 3000，范围 0–15000；自动拉起界面时至少抬高到 10000）",
+    )
+    uopen.add_argument(
+        "--launch", dest="launch", action="store_true", default=True,
+        help="无运行中界面时自动拉起桌面 GUI（默认行为；不打开浏览器）",
+    )
+    uopen.add_argument(
+        "--no-launch", dest="launch", action="store_false",
+        help="无运行中界面时不自动拉起，直接返回 E_NO_WINDOW",
+    )
+    uopen.add_argument(
+        "--launch-timeout-ms", dest="launch_timeout_ms", type=int, default=None, metavar="N",
+        help="拉起桌面界面后等待其就绪的毫秒数（默认 20000）",
+    )
+    uclose = uisub.add_parser(
+        "close",
+        help="关闭运行中工作台的标签，或重新打开最近关闭的标签（--tab / --current / "
+        "--view+--key / --others / --right / --reopen；未保存草稿默认拒绝，--force 强制关闭）",
+        description=(
+            "关闭运行中工作台的标签，或重新打开最近关闭的标签（与 GUI 标签关闭 / 重开同口径）。"
+            "关闭选择器 --tab / --current / --view / --others / --right 与 --reopen 互斥。"
+            "目标标签含未保存草稿（记录表单草稿 / 项目页未保存修改等）时默认整单拒绝 E_UNSAVED_DRAFT，"
+            "显式加全局 --force 才按 GUI 不保存关闭。"
+        ),
+    )
+    _add_common(uclose)
+    uclose.add_argument(
+        "--tab", dest="tab_id", default=None, metavar="ID",
+        help="关闭指定标签 id（来自 toxlib ui state 的 tabs[].id）",
+    )
+    uclose.add_argument(
+        "--current", action="store_true",
+        help="关闭当前活动标签",
+    )
+    uclose.add_argument(
+        "--view", default=None, metavar="VIEW",
+        help="按视图关闭标签（配 --key；不带 --key 表示 key 为空的那个标签）",
+    )
+    uclose.add_argument(
+        "--key", default=None, metavar="KEY",
+        help="仅与 --view 一起使用：目标标签 key（≤200 字符）",
+    )
+    uclose.add_argument(
+        "--others", action="store_true",
+        help="关闭除当前活动标签外的其它标签（欢迎页保留，同 GUI）",
+    )
+    uclose.add_argument(
+        "--right", action="store_true",
+        help="关闭当前活动标签右侧的所有标签（同 GUI）",
+    )
+    uclose.add_argument(
+        "--reopen", action="store_true",
+        help="重新打开最近关闭的标签（同 GUI「重新打开关闭的标签页」；与关闭选择器互斥）",
+    )
+    uclose.add_argument(
+        "--window", dest="window_id", default=None, metavar="ID",
+        help="指定目标窗口 id（SSE 连接的 window_id）；不存在报 E_WINDOW_NOT_FOUND",
+    )
+    uclose.add_argument(
+        "--port", type=int, default=None, metavar="N",
+        help="只考虑监听该端口的界面实例（缺省扫描全部运行中实例）",
+    )
+    uclose.add_argument(
+        "--pid", type=int, default=None, metavar="N",
+        help="只考虑该 PID 的界面实例",
+    )
+    uclose.add_argument(
+        "--wait-ms", dest="wait_ms", type=int, default=None, metavar="N",
+        help="等待界面连接 / 确认的总预算毫秒数（默认 3000，范围 0–15000；自动拉起界面时至少抬高到 10000）",
+    )
+    uclose.add_argument(
+        "--launch", dest="launch", action="store_true", default=True,
+        help="无运行中界面时自动拉起桌面 GUI（默认行为；不打开浏览器）",
+    )
+    uclose.add_argument(
+        "--no-launch", dest="launch", action="store_false",
+        help="无运行中界面时不自动拉起，直接返回 E_NO_WINDOW",
+    )
+    uclose.add_argument(
+        "--launch-timeout-ms", dest="launch_timeout_ms", type=int, default=None, metavar="N",
+        help="拉起桌面界面后等待其就绪的毫秒数（默认 20000）",
     )
 
     agent = groups.add_parser(
@@ -4564,7 +5847,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     arun.add_argument(
         "--group-by", dest="group_by", default=None,
-        help="分组列，逗号分隔（默认 group；慢性跨时点用 group,sample）",
+        help="分组列，逗号分隔（默认 group；缺省时若所选 series 的行内 sample 有 ≥2 个"
+             "不同非空值会自动按 group,sample 分组；需要仅按 group 请显式 --group-by group；"
+             "慢性跨时点用 group,sample）",
+    )
+    arun.add_argument(
+        "--groups", action="append", default=None, metavar="G1,G2",
+        help="只保留这些组（逗号分隔，可重复；在派生/拆分之后、分析后端之前过滤；如 t_test 选两组）",
     )
     arun.add_argument(
         "--test", default=None,
@@ -4627,6 +5916,48 @@ def build_parser() -> argparse.ArgumentParser:
     atable.add_argument("--exp", dest="exp_id", default=None, help="校验记录归属的实验 exp_id（可选）")
     atable.add_argument("--shape", choices=("wide", "xy", "grouped"), default=None)
     atable.add_argument("--series", default=None, help="指标名（可选）")
+    arerender = ansub.add_parser(
+        "rerender",
+        help="受控重绘（不重算统计、不覆写旧目录；写新 analysis_id，图参数 / 自动图同 GUI 结果页）",
+    )
+    _add_common(arerender)
+    arerender.add_argument(
+        "--analysis-id", dest="analysis_id", required=True, metavar="ANALYSIS_ID",
+        help="已落盘分析 id（源分析，只读不改）",
+    )
+    arerender.add_argument(
+        "--analysis-id-new", dest="analysis_id_new", default=None, metavar="NEW_ID",
+        help="新分析 id（可选；缺省自动生成，不能与源相同）",
+    )
+    arerender.add_argument(
+        "--param", action="append", default=[], metavar="K=V",
+        help="图规格 / 格式参数，可重复（与 analysis run --param 同规则：值能按 JSON 解析就按 JSON；"
+             "汇入 payload.params，白名单外键如 test 报 E_SCHEMA_INVALID）",
+    )
+    for _flag, _dest, _meta in (
+        ("--graph-specs", "graph_specs", "JSON|FILE"),
+        ("--format-graph", "format_graph", "JSON|FILE"),
+        ("--format-axes", "format_axes", "JSON|FILE"),
+        ("--format-pairwise", "format_pairwise", "JSON|FILE"),
+        ("--format-cld", "format_cld", "JSON|FILE"),
+        ("--auto-graphs", "auto_graphs", "JSON|FILE"),
+    ):
+        arerender.add_argument(
+            _flag, dest=_dest, default=None, metavar=_meta,
+            help="图规格 / 格式覆盖（内联 JSON、文件路径或 @FILE）",
+        )
+    arerender.add_argument(
+        "--p-style", dest="p_style", choices=("gp", "apa", "nejm"), default=None,
+        help="p 值显示样式（默认沿用源分析）",
+    )
+    arerender.add_argument(
+        "--cld-sort", dest="cld_sort", choices=("legacy", "semantic"), default=None,
+        help="CLD 字母排序口径（默认沿用源分析）",
+    )
+    arerender.add_argument(
+        "--p-digits", dest="p_digits", type=int, default=None, help="p 值小数位（默认沿用源分析）"
+    )
+    arerender.add_argument("--alpha", type=float, default=None, help="显著性水平（默认沿用源分析）")
     aexport = ansub.add_parser(
         "export",
         help="导出分析数据表或已落盘图（经 analysis-toolkit 插件导出动作，格式由插件校验）",
@@ -4670,6 +6001,14 @@ def build_parser() -> argparse.ArgumentParser:
     fbsubmit.add_argument("--view", default=None, help="当前界面视图（写入 context.view 的快捷写法）")
     fblist = fbsub.add_parser("list", help="列出本机反馈（时间倒序）")
     _add_common(fblist)
+    fblist.add_argument(
+        "--limit", type=int, default=None, metavar="N",
+        help="只返回最近 N 条（不传保持全量）",
+    )
+    fblist.add_argument(
+        "--summary", action="store_true",
+        help="description 折叠成单行短摘要（不传返回全文）",
+    )
     fbresolve = fbsub.add_parser("resolve", help="把反馈标为已解决（--unresolve 取消标记）")
     _add_common(fbresolve)
     fbresolve.add_argument("ids", nargs="+", metavar="ID", help="反馈 id（可多个）")
@@ -4719,6 +6058,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     blist.add_argument("--include-archived", dest="include_archived", action="store_true")
     blist.add_argument("--shared", default=None, metavar="PATH")
+    blist.add_argument(
+        "--layer", choices=("project", "shared"), default=None,
+        help="只看某一层：project（项目内）/ shared（共享库）",
+    )
 
     bref = exsub.add_parser(
         "baseline-ref", help="把一条环境基准引用到 Study 或某个 Experiment（存 id + 快照）"
@@ -4845,6 +6188,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RECORD_ID",
         help="关联的其他实验记录 id（b-769，结果录入 → 所属记录），可重复",
     )
+    _add_record_structured_arguments(recadd)
     _add_record_lc50_arguments(recadd)
     _add_record_antioxidant_arguments(recadd)
     reclist = recsub.add_parser("list", help="列实验记录（可按 exp / kind / 日期 / 关键词过滤）")
@@ -4942,6 +6286,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RECORD_ID",
         help="关联的其他实验记录 id（b-769），可重复；给出时整体替换，省略沿用旧版本",
     )
+    _add_record_structured_arguments(recrevise)
     _add_record_lc50_arguments(recrevise)
     _add_record_antioxidant_arguments(recrevise)
 
@@ -4998,6 +6343,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="只导入原始 OD 行（旧行为，kind=general）",
     )
     # --dry-run（来自 _add_common）= 只解析预览 / 计算预览，不写盘、不写记录。
+
+    recgroup = recsub.add_parser(
+        "group", help="记录归类文件夹（record_groups.json；与 GUI 同一实现）"
+    )
+    _add_common(recgroup)
+    recgroup_sub = recgroup.add_subparsers(dest="sub", required=True)
+    recglist = recgroup_sub.add_parser("list", help="列出归类与记录归属（groups + assignments）")
+    _add_common(recglist)
+    recgcreate = recgroup_sub.add_parser("create", help="新建归类（按实验作用域）")
+    _add_common(recgcreate)
+    recgcreate.add_argument("--exp", required=True, dest="exp_id", metavar="EXP_ID", help="所属实验")
+    recgcreate.add_argument("--name", required=True, metavar="NAME", help="归类名称（≤100 字）")
+    recgrename = recgroup_sub.add_parser("rename", help="重命名归类")
+    _add_common(recgrename)
+    recgrename.add_argument("--id", required=True, dest="group_id", metavar="GROUP_ID")
+    recgrename.add_argument("--name", required=True, metavar="NAME", help="新名称（≤100 字）")
+    recgdelete = recgroup_sub.add_parser("delete", help="删除归类（其内记录回未分类）")
+    _add_common(recgdelete)
+    recgdelete.add_argument("--id", required=True, dest="group_id", metavar="GROUP_ID")
+    recgassign = recgroup_sub.add_parser(
+        "assign", help="把记录归入归类（须同实验；或 --clear 移出归类）"
+    )
+    _add_common(recgassign)
+    recgassign.add_argument("--record", required=True, dest="record_id", metavar="RECORD_ID", help="实验记录 id")
+    recgassign_group = recgassign.add_mutually_exclusive_group(required=True)
+    recgassign_group.add_argument("--group", dest="group_id", default=None, metavar="GROUP_ID")
+    recgassign_group.add_argument("--clear", action="store_true", help="移出归类（回未分类）")
+    recgreorder = recgroup_sub.add_parser(
+        "reorder", help="重排同一实验全部归类顺序（ids 须为一个排列）"
+    )
+    _add_common(recgreorder)
+    recgreorder.add_argument("--exp", required=True, dest="exp_id", metavar="EXP_ID", help="所属实验")
+    recgreorder.add_argument(
+        "--ids", action="append", required=True, metavar="ID[,ID...]",
+        help="该实验全部归类 id 的新顺序（逗号分隔，可重复）",
+    )
 
     qpcr = groups.add_parser("qpcr", help="qPCR 结果解析、join、聚合与投影")
     _add_common(qpcr)
@@ -5059,13 +6440,26 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(qrna)
     qrna_sub = qrna.add_subparsers(dest="sub", required=True)
 
-    qrna_add = qrna_sub.add_parser("add", help="录入一次 RNA 测量（可附照片）")
+    qrna_add = qrna_sub.add_parser("add", help="录入 RNA 测量（单条或 --batch 同批一条记录多行）")
     _add_common(qrna_add)
     qrna_add.add_argument("--exp", required=True, dest="exp_id")
-    qrna_add.add_argument("--sample", required=True, dest="sample_id")
-    qrna_add.add_argument("--conc", required=True, type=float, metavar="NG_PER_UL")
+    qrna_add.add_argument("--sample", default=None, dest="sample_id", help="样本 / 组标识（单条模式；与 --group 二选一）")
+    qrna_add.add_argument("--conc", default=None, type=float, metavar="NG_PER_UL", help="浓度（单条模式必填）")
     qrna_add.add_argument("--a260-280", dest="a260_280", type=float, default=None)
     qrna_add.add_argument("--a260-230", dest="a260_230", type=float, default=None)
+    # b-1604 F18②：原始吸光度 / 组 / 重复 / 孔位 / blank 与批量入口。
+    qrna_add.add_argument("--a230", dest="a230", type=float, default=None, help="A230 原始吸光度")
+    qrna_add.add_argument("--a260", dest="a260", type=float, default=None, help="A260 原始吸光度")
+    qrna_add.add_argument("--a280", dest="a280", type=float, default=None, help="A280 原始吸光度")
+    qrna_add.add_argument("--group", dest="rna_group", default=None, help="组名（缺省用 --sample）")
+    qrna_add.add_argument("--replicate", dest="replicate", default=None, help="批内重复号（缺省 1）")
+    qrna_add.add_argument("--well", dest="well", default=None, help="孔位（如 A1）")
+    qrna_add.add_argument("--blank", dest="blank", action="store_true", help="标记为 blank 对照行（note 写 空白=是）")
+    qrna_add.add_argument("--instrument", dest="instrument", default=None, help="仪器名（写进 note）")
+    qrna_add.add_argument(
+        "--batch", dest="batch", default=None, metavar="FILE",
+        help="批量录入：CSV（表头含 group/conc/a230/a260/a280/well/replicate/blank 等）或 JSON 行数组；同批合为一条 kind=rna 记录多行",
+    )
     qrna_add.add_argument("--date", dest="measured_date", default=None, metavar="YYYY-MM-DD")
     qrna_add.add_argument("--source", choices=RNA_SOURCES, default="手打")
     qrna_add.add_argument("--photo", default=None, metavar="PATH", help="测量照片，复制进 assets/rna/")
@@ -5229,11 +6623,14 @@ def cmd_exposure_baseline_list(args: argparse.Namespace) -> tuple[Any, list]:
     site = str(getattr(args, "site", None) or "").strip().casefold()
     after = str(getattr(args, "sampled_after", None) or "").strip()
     before = str(getattr(args, "sampled_before", None) or "").strip()
+    layer = getattr(args, "layer", None)
     items: list[dict[str, Any]] = []
     for baseline in repository.list(
         include_archived=bool(getattr(args, "include_archived", False))
     ):
         payload = baseline_payload(baseline)
+        if layer is not None and repository.layer_of(str(payload.get("id") or "")) != layer:
+            continue
         if query:
             haystack = " ".join(
                 [
@@ -5362,7 +6759,8 @@ def cmd_exposure_convert(args: argparse.Namespace) -> tuple[Any, list]:
                     )
                 )
 
-    with _project_session(args, write=True) as (root, _store):
+    dry_run = bool(getattr(args, "dry_run", False))
+    with _project_session(args, write=not dry_run) as (root, _store):
         repository = get_baseline_repository(
             root, shared_root=_shared_library_root(explicit_shared)
         )
@@ -5459,7 +6857,13 @@ def cmd_exposure_convert(args: argparse.Namespace) -> tuple[Any, list]:
             level_doi=level_doi,
             level_doi_check=level_doi_check,
         )
-        if not getattr(args, "no_record", False):
+        no_record = bool(getattr(args, "no_record", False))
+        if dry_run:
+            payload["dry_run"] = True
+            payload["written"] = False
+            payload["would_write"] = [] if no_record else ["baselines/"]
+            return payload, warnings
+        if not no_record:
             record_id = get_record_channel(
                 root, key="exposure_baselines"
             ).write(payload)
@@ -5517,6 +6921,115 @@ def _read_long_table(path: Optional[str]) -> list[dict]:
         return decode_long_table(blob)
     except (UnicodeDecodeError, ValueError) as exc:
         raise CliError("E_SCHEMA_INVALID", f"长表解析失败：{exc}") from None
+
+
+def _add_record_structured_arguments(parser: argparse.ArgumentParser) -> None:
+    """record add / revise 的结构化记录字段旗标（b-1692 F6）。
+
+    形状与 server ``experiment_record_add`` / ``experiment_record_revise`` 一致：
+    - ``--variables``：常量数组 ``[{"name","value","unit"}]``；
+    - ``--formulas``：公式数组 ``[{"name","expression","unit","table"}]``；
+    - ``--tables``：多表数组 ``[{"name"?, "rows": [...]}]``（表 1 落 ``data.csv``，表 N 落
+      ``data.<N>.csv``；整体替换全部表）；
+    - ``--exclusions``：数据禁用标记数组 ``[{"table","group","series"?,"replicate"?,
+      "ordinal"?,"reason"?,"disabled_at"?}]``。
+    值都接受内联 JSON 或指向 JSON 文件的路径。
+    """
+    parser.add_argument(
+        "--variables",
+        default=None,
+        metavar="JSON|FILE",
+        help='变量数组 [{"name","value","unit"}]（内联 JSON 或 JSON 文件）；revise 省略沿用旧值、给出整体替换',
+    )
+    parser.add_argument(
+        "--formulas",
+        default=None,
+        metavar="JSON|FILE",
+        help='公式数组 [{"name","expression","unit","table"}]（内联 JSON 或 JSON 文件）；revise 省略沿用旧值、给出整体替换',
+    )
+    parser.add_argument(
+        "--tables",
+        default=None,
+        metavar="JSON|FILE",
+        help='多表数组 [{"name"?,"rows":[...]}]（内联 JSON 或 JSON 文件）；revise 省略沿用旧表、给出整体替换全部表（与 --data 互斥）',
+    )
+    parser.add_argument(
+        "--exclusions",
+        default=None,
+        metavar="JSON|FILE",
+        help='数据禁用标记数组 [{"table","group","series"?,"replicate"?,"ordinal"?,"reason"?}]（内联 JSON 或 JSON 文件）；revise 省略沿用旧值、给出整体替换',
+    )
+
+
+def _record_structured_args(args: argparse.Namespace) -> dict[str, Any]:
+    """读 ``--variables/--formulas/--tables/--exclusions``：只返回显式给出的键。
+
+    坏 JSON 走 ``_read_json_arg`` 的 ``E_SCHEMA_INVALID``（与 ``--lc50`` / ``record preprocess``
+    同口径）；空串 / JSON ``null`` 报 ``E_USAGE``（形状非法，不能当作「未给」静默吞掉）。
+    """
+    parsed: dict[str, Any] = {}
+    for flag in ("variables", "formulas", "tables", "exclusions"):
+        raw = getattr(args, flag, None)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            raise CliError(
+                "E_USAGE",
+                f"--{flag} 不能为空",
+                hint="给内联 JSON 或指向 JSON 文件的路径",
+            )
+        value = _read_json_arg(raw, f"--{flag} ")
+        if value is None or not isinstance(value, (list, dict)):
+            raise CliError(
+                "E_USAGE",
+                f"--{flag} 需要 JSON 数组或对象：{raw!r}",
+                hint="形状见 records.md / 服务端 experiment_record_add",
+            )
+        parsed[flag] = value
+    return parsed
+
+
+def _validate_record_structured(
+    *,
+    variables: Any = None,
+    formulas: Any = None,
+    exclusions: Any = None,
+    tables: Any = None,
+    rows: Any = None,
+) -> None:
+    """用存储层同一套 normalize / validate 预检（b-1692 F6；dry-run 与写前同源）。
+
+    错误码与服务端 ``experiment_record_add/revise`` 实测口径一致：公式语法 / 求值 /
+    引用错误 → ``E_FORMULA``；其余形状 / 取值非法 → ``E_USAGE``。
+    b-1715 F4：有公式时还跑 ``compute_derived_rows`` 求值校验（未知变量 / 除零 /
+    未知引用 → ``E_FORMULA``；本表空格只记 warning，不拒绝），与服务端写入层同源。
+    """
+    from core.design.preprocess import (
+        compute_derived_rows,
+        normalize_formulas,
+        normalize_variables,
+        validate_preprocess,
+    )
+
+    try:
+        table_map = normalize_table_map(tables if tables is not None else (rows or []))
+        normalized_variables = normalize_variables(variables)
+        normalized_formulas = normalize_formulas(formulas)
+        normalize_exclusions(exclusions)
+        validate_preprocess(table_map, normalized_variables, normalized_formulas)
+        if normalized_formulas:
+            compute_derived_rows(table_map, normalized_variables, normalized_formulas)
+    except FormulaError as exc:
+        raise CliError("E_FORMULA", str(exc), hint="检查变量与公式") from None
+    except ValueError as exc:
+        raise CliError("E_USAGE", str(exc)) from None
+
+
+def _record_table_row_count(tables: Any, rows: Optional[list[dict[str, Any]]]) -> int:
+    """给 ``--tables`` 时的总行数（与 server 返回口径一致）；否则按 ``rows`` 计。"""
+    if tables is not None:
+        return sum(len(item) for item in normalize_table_map(tables).values())
+    return len(rows or [])
 
 
 def _add_record_lc50_arguments(parser: argparse.ArgumentParser) -> None:
@@ -5673,8 +7186,19 @@ def _record_photos(
 
 
 def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
-    """写一条实验记录：过程信息 + 长表（``records/<record_id>/``）。"""
+    """写一条实验记录：过程信息 + 长表（``records/<record_id>/``）。
+
+    b-1692 F6：``--variables / --formulas / --tables / --exclusions`` 给出时原样交给
+    记录通道（与 server ``experiment_record_add`` 同一写入路径与校验）；未给不落键。
+    """
     rows = _read_long_table(getattr(args, "data", None))
+    structured = _record_structured_args(args)
+    if "tables" in structured and getattr(args, "data", None) is not None:
+        raise CliError(
+            "E_USAGE",
+            "--tables 与 --data 不能同时给出：--tables 已是完整的多表输入",
+            hint="二选一：--tables 写多表，--data 写单张长表",
+        )
     meta = {
         "experiment": getattr(args, "experiment", None),
         "kind": args.kind,
@@ -5700,6 +7224,15 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
     # b-1550：抗氧化酶活性对象（仅 kind=antioxidant_enzyme 且给 --antioxidant 时落盘）。
     meta["antioxidant"] = _record_antioxidant_arg(args, meta["kind"])
     dry_run = bool(getattr(args, "dry_run", False))
+    # b-1692 F6：dry-run 也校验（公式 / 变量 / 表 / 剔除标记）但不落盘。
+    _validate_record_structured(
+        variables=structured.get("variables"),
+        formulas=structured.get("formulas"),
+        exclusions=structured.get("exclusions"),
+        tables=structured.get("tables"),
+        rows=rows,
+    )
+    row_count = _record_table_row_count(structured.get("tables"), rows)
     with _project_session(args, write=True) as (root, store):
         project = store.load()
         photos, photos_added = _record_photos(
@@ -5713,7 +7246,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
                     "experiment": meta["experiment"],
                     "kind": meta["kind"],
                     "date": meta["date"],
-                    "rows": len(rows),
+                    "rows": row_count,
                     "photos": photos,
                     "written": False,
                     "would_write": ["records/"],
@@ -5724,7 +7257,11 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
             )
         channel = get_record_channel(root, key=RECORD_CHANNEL_KEY_EXPERIMENTS)
         try:
-            record_id = channel.write({"meta": meta, "rows": rows})
+            record_id = channel.write(
+                {"meta": meta, "rows": rows, **structured}
+            )
+        except FormulaError as exc:
+            raise CliError("E_FORMULA", str(exc), hint="检查变量与公式") from None
         except ValueError as exc:
             raise CliError("E_USAGE", str(exc)) from None
         if photos_added:
@@ -5737,7 +7274,7 @@ def cmd_record_add(args: argparse.Namespace) -> tuple[Any, list]:
             "kind": meta["kind"],
             "date": meta["date"],
             "date_end": meta.get("date_end"),
-            "rows": len(rows),
+            "rows": row_count,
             "photos": photos,
             "written": True,
             **({"lc50": meta["lc50"]} if meta.get("lc50") is not None else {}),
@@ -5790,6 +7327,8 @@ def cmd_record_list(args: argparse.Namespace) -> tuple[Any, list]:
             for item in items
             if needle in json.dumps(item, ensure_ascii=False)
         ]
+    # b-1690 F7：record list 输出与 GUI GET /api/records 逐字段一致（test_record_cli 锁），
+    # 不在这里附带归类字段；批量归类映射用 `record group list`，单条用 `record show --json`。
     return items, []
 
 
@@ -5803,12 +7342,19 @@ def cmd_record_show(args: argparse.Namespace) -> tuple[Any, list]:
         raise CliError("E_NOT_FOUND", f"实验记录不存在：{args.record_id}")
     rows = record.get("rows") or []
     preview = int(getattr(args, "preview", 10) or 0)
+    group_names, assignments = _record_group_map(root)
+    group_id = assignments.get(str(args.record_id), "")
     return (
         {
             "record": record.get("payload") or {},
             "rows": rows,
             "row_count": len(rows),
             "preview": rows[: max(preview, 0)],
+            # b-1690 F7：归类信息（未归类的记录为空串）。
+            "group_id": group_id,
+            "group": group_names.get(group_id, ""),
+            # b-1709 F3：修订元数据（来自 manifest；首版为 null，与 list --history 同源）。
+            "supersedes": (record.get("manifest") or {}).get("supersedes"),
             # b-844：每条表一段（表号 / 表名 / 指标名 / 行），多表记录不会只剩表 1。
             "tables": [
                 {
@@ -5842,7 +7388,7 @@ def cmd_record_export(args: argparse.Namespace) -> tuple[Any, list]:
     out = Path(args.out).expanduser()
     if out.exists() and not getattr(args, "force", False):
         raise CliError(
-            "E_USAGE", f"目标文件已存在：{out}", hint="加 --force 覆盖"
+            "E_OUTPUT_EXISTS", f"目标文件已存在：{out}", hint="加 --force 覆盖"
         )
     tables = record.get("tables") or []
     sheets = write_record_xlsx(
@@ -5862,14 +7408,208 @@ def cmd_record_export(args: argparse.Namespace) -> tuple[Any, list]:
     )
 
 
+# --------------------------------------------------------------------------- #
+# record group（记录归类文件夹，b-1690 F7）：薄封装 server.record_groups_get / post
+# --------------------------------------------------------------------------- #
+def _record_group_map(root: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """归类 id → 名称 与 record_id → group_id（读侧与 GUI 同一份 record_groups.json）。"""
+    from adapters.ui.server import record_groups_get
+
+    data, _warnings = _shared_write(record_groups_get, str(root))
+    data = data or {}
+    names = {
+        str(group.get("id") or ""): str(group.get("name") or "")
+        for group in (data.get("groups") or [])
+        if group.get("id")
+    }
+    assignments = {
+        str(rid): str(gid)
+        for rid, gid in (data.get("assignments") or {}).items()
+        if rid and gid
+    }
+    return names, assignments
+
+
+def _split_id_list(values: Any) -> list[str]:
+    """``--ids A,B``（可重复）→ 去掉空项的 id 列表。"""
+    out: list[str] = []
+    for raw in values or []:
+        for token in str(raw).split(","):
+            token = token.strip()
+            if token:
+                out.append(token)
+    return out
+
+
+def cmd_record_group_list(args: argparse.Namespace) -> tuple[Any, list]:
+    """列出归类文件夹与记录归属（与 ``GET /api/record-groups`` 同源）。"""
+    from adapters.ui.server import record_groups_get
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(record_groups_get, str(root))
+
+
+def _record_group_write(
+    args: argparse.Namespace, action: str, extra: dict[str, Any]
+) -> tuple[Any, list]:
+    _reject_dry_run(args, f"record group {action}")
+    from adapters.ui.server import record_groups_post
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        record_groups_post, {"path": str(root), "action": action, **extra}
+    )
+
+
+def cmd_record_group_create(args: argparse.Namespace) -> tuple[Any, list]:
+    return _record_group_write(
+        args, "create", {"experiment": args.exp_id, "name": args.name}
+    )
+
+
+def cmd_record_group_rename(args: argparse.Namespace) -> tuple[Any, list]:
+    return _record_group_write(
+        args, "rename", {"group_id": args.group_id, "name": args.name}
+    )
+
+
+def cmd_record_group_delete(args: argparse.Namespace) -> tuple[Any, list]:
+    return _record_group_write(args, "delete", {"group_id": args.group_id})
+
+
+def cmd_record_group_assign(args: argparse.Namespace) -> tuple[Any, list]:
+    group_id = "" if getattr(args, "clear", False) else args.group_id
+    return _record_group_write(
+        args, "assign", {"record_id": args.record_id, "group_id": group_id}
+    )
+
+
+def cmd_record_group_reorder(args: argparse.Namespace) -> tuple[Any, list]:
+    return _record_group_write(
+        args,
+        "reorder",
+        {"experiment": args.exp_id, "ids": _split_id_list(args.ids)},
+    )
+
+
+# --------------------------------------------------------------------------- #
+# asset（项目素材库，b-1690 F8）：薄封装 server.assets_library_get / upload / folders_post
+# --------------------------------------------------------------------------- #
+def cmd_asset_list(args: argparse.Namespace) -> tuple[Any, list]:
+    """素材库结构化列表（与 ``GET /api/assets/library`` 同源）。"""
+    from adapters.ui.server import assets_library_get
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(assets_library_get, str(root))
+
+
+def cmd_asset_add(args: argparse.Namespace) -> tuple[Any, list]:
+    """上传 / 登记素材（与 ``POST /api/assets/library`` 同源；大小上限与类别校验在服务端）。"""
+    _reject_dry_run(args, "asset add")
+    from adapters.ui.server import assets_library_upload
+
+    root = _resolve_root(getattr(args, "project", None))
+    file_value = getattr(args, "file", None)
+    data_base64 = getattr(args, "data_base64", None)
+    if file_value and data_base64 is not None:
+        raise CliError("E_USAGE", "--file 与 --data-base64 只能给一个", hint="二选一")
+    payload: dict[str, Any] = {"path": str(root)}
+    if data_base64 is not None:
+        payload["data_base64"] = data_base64
+        payload["filename"] = getattr(args, "filename", None) or ""
+    elif file_value:
+        payload["file"] = file_value
+    else:
+        raise CliError(
+            "E_USAGE",
+            "asset add 需要 --file PATH 或 --data-base64 B64 --filename NAME",
+            hint="--file 给源文件绝对路径",
+        )
+    if getattr(args, "folder", None):
+        payload["folder_id"] = args.folder
+    return _shared_write(assets_library_upload, payload)
+
+
+def _asset_folders_write(
+    args: argparse.Namespace, action: str, extra: dict[str, Any], command: str = ""
+) -> tuple[Any, list]:
+    _reject_dry_run(args, command or f"asset {action}")
+    from adapters.ui.server import assets_folders_post
+
+    root = _resolve_root(getattr(args, "project", None))
+    return _shared_write(
+        assets_folders_post, {"path": str(root), "action": action, **extra}
+    )
+
+
+def cmd_asset_folder_create(args: argparse.Namespace) -> tuple[Any, list]:
+    return _asset_folders_write(
+        args, "create", {"category": args.category, "name": args.name},
+        command="asset folder create",
+    )
+
+
+def cmd_asset_folder_rename(args: argparse.Namespace) -> tuple[Any, list]:
+    return _asset_folders_write(
+        args, "rename", {"folder_id": args.folder_id, "name": args.name},
+        command="asset folder rename",
+    )
+
+
+def cmd_asset_folder_delete(args: argparse.Namespace) -> tuple[Any, list]:
+    return _asset_folders_write(
+        args, "delete", {"folder_id": args.folder_id},
+        command="asset folder delete",
+    )
+
+
+def cmd_asset_folder_assign(args: argparse.Namespace) -> tuple[Any, list]:
+    folder_id = "" if getattr(args, "clear", False) else args.folder
+    return _asset_folders_write(
+        args, "assign", {"asset_path": args.asset, "folder_id": folder_id},
+        command="asset folder assign",
+    )
+
+
+def cmd_asset_folder_reorder(args: argparse.Namespace) -> tuple[Any, list]:
+    return _asset_folders_write(
+        args,
+        "reorder",
+        {"category": args.category, "ids": _split_id_list(args.ids)},
+        command="asset folder reorder",
+    )
+
+
+def cmd_asset_alias(args: argparse.Namespace) -> tuple[Any, list]:
+    return _asset_folders_write(
+        args, "alias", {"asset_path": args.asset, "alias": args.alias}
+    )
+
+
+def cmd_asset_remove(args: argparse.Namespace) -> tuple[Any, list]:
+    return _asset_folders_write(args, "remove", {"asset_path": args.asset})
+
+
 def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
     """修订一条实验记录：只增不改，写新版本并记 ``supersedes``。
 
     未显式给出的过程信息与长表**沿用旧版本**（``record add`` 的语义是全新写一条，
     修订则是「在旧版本基础上改几处」）。
+
+    b-1692 F6：``--variables / --formulas / --tables / --exclusions`` 省略沿用旧版本该字段，
+    给出则**整体替换**（给空数组 `[]` 表示清空）。``--tables`` 整体替换全部表（含多表）；
+    与 ``--data`` 互斥（``--data`` 仍只能写单张表，多表记录给 ``--data`` 仍拒绝）；
+    给了 ``--tables`` 时不再受「多表记录 --data 拒绝」限制。
     """
     rows_supplied = getattr(args, "data", None) is not None
     new_rows = _read_long_table(getattr(args, "data", None)) if rows_supplied else None
+    structured = _record_structured_args(args)
+    if "tables" in structured and rows_supplied:
+        raise CliError(
+            "E_USAGE",
+            "--tables 与 --data 不能同时给出：--tables 已是完整的多表输入",
+            hint="二选一：--tables 整体替换全部表，--data 只替换单张表（多表记录会被拒绝）",
+        )
     refs_supplied = any(
         getattr(args, field, None) is not None
         for field in ("plate", "reagent", "entity", "sample", "record_ref")
@@ -5951,21 +7691,61 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
             meta["photos"] = photos
         else:
             meta["photos"] = prior.get("photos") or []
-        # 未给 --data 时**不传 rows**：让通道沿用旧版本的全部表（多表记录不会塌成表 1）。
+        # 未给 --data / --tables 时**不传 rows**：让通道沿用旧版本的全部表（多表记录不会塌成表 1）。
         # 给了 --data 又是多表记录则明确报错——CLI 的长表入口只能写一张表，
-        # 静默接受会丢掉表 2+。
+        # 静默接受会丢掉表 2+；要改多表用 --tables 整体替换。
         prior_tables = old.get("tables") or []
         if rows_supplied and len(prior_tables) > 1:
             raise CliError(
                 "E_USAGE",
                 f"该记录有 {len(prior_tables)} 张表，--data 只能替换表 1，会丢掉其余表；"
-                "请在界面里编辑多表记录，或不给 --data 沿用旧表",
+                "请用 --tables 整体替换全部表，不写表沿用旧表",
             )
         rows = new_rows if rows_supplied else None
+        # b-1692 F6：按「给出整体替换、省略沿用旧值」算出有效字段并做与服务端同源的校验。
+        effective_variables = (
+            structured["variables"]
+            if "variables" in structured
+            else (prior.get("variables") or [])
+        )
+        effective_formulas = (
+            structured["formulas"]
+            if "formulas" in structured
+            else (prior.get("formulas") or [])
+        )
+        effective_exclusions = (
+            structured["exclusions"]
+            if "exclusions" in structured
+            else (prior.get("exclusions") or [])
+        )
+        if "tables" in structured:
+            effective_tables: Any = structured["tables"]
+            effective_rows: Any = None
+        elif rows is not None:
+            effective_tables, effective_rows = None, rows
+        elif len(prior_tables) > 1:
+            effective_tables = [
+                {"name": item.get("name"), "rows": item.get("rows") or []}
+                for item in prior_tables
+            ]
+            effective_rows = None
+        else:
+            effective_tables, effective_rows = None, old.get("rows") or []
+        _validate_record_structured(
+            variables=effective_variables,
+            formulas=effective_formulas,
+            exclusions=effective_exclusions,
+            tables=effective_tables,
+            rows=effective_rows,
+        )
         row_count = (
             len(rows)
             if rows is not None
-            else sum(len(item.get("rows") or []) for item in prior_tables)
+            else (
+                _record_table_row_count(structured["tables"], None)
+                if "tables" in structured
+                else sum(len(item.get("rows") or []) for item in prior_tables)
+            )
         )
         if dry_run:
             return (
@@ -5983,11 +7763,17 @@ def cmd_record_revise(args: argparse.Namespace) -> tuple[Any, list]:
                 },
                 [],
             )
+        revise_payload: dict[str, Any] = {"meta": meta}
+        if rows is not None:
+            revise_payload["rows"] = rows
+        # 省略的键不传：通道 revise 沿用旧版本该字段；给了（含空数组）整体替换。
+        for key in ("tables", "variables", "formulas", "exclusions"):
+            if key in structured:
+                revise_payload[key] = structured[key]
         try:
-            record_id = channel.revise(
-                args.record_id,
-                {"meta": meta, **({"rows": rows} if rows is not None else {})},
-            )
+            record_id = channel.revise(args.record_id, revise_payload)
+        except FormulaError as exc:
+            raise CliError("E_FORMULA", str(exc), hint="检查变量与公式") from None
         except ValueError as exc:
             raise CliError("E_USAGE", str(exc)) from None
         if photos_added:
@@ -6340,6 +8126,41 @@ def _qpcr_check_calibrator(args: argparse.Namespace, design: Any) -> None:
     )
 
 
+def _qpcr_plate_refs(
+    root: Path, store: Any, exp_id: str, design: Any, warnings: list
+) -> list[str]:
+    """b-1598 F18①：从 ``--design`` 板对象解析板 id，验证属于实验与项目后写入 refs.plates。"""
+    if isinstance(design, str):
+        return []
+    plate_id = str(getattr(design, "id", "") or "").strip()
+    if not plate_id:
+        return []
+    project = store.load()
+    known_ids = {
+        str(getattr(plate, "id", "") or "") for plate in store.list_plates()
+    }
+    exp_plate_ids: list[str] = []
+    entry = next(
+        (item for item in project.study.experiments if item.exp_id == exp_id), None
+    )
+    if entry is not None and plate_id in known_ids:
+        try:
+            experiment, _entry, _path = _find_experiment(root, project, exp_id)
+            exp_plate_ids = [str(item) for item in (experiment.plate_ids or [])]
+        except CliError:
+            exp_plate_ids = []
+    if plate_id in known_ids and plate_id in exp_plate_ids:
+        return [plate_id]
+    warnings.append(
+        _warn(
+            "W_PLATE_NOT_LINKED",
+            f"设计里的板 {plate_id} 不属于实验 {exp_id} 或不在项目板库中，refs.plates 保持为空",
+            {"plate": plate_id, "exp_id": exp_id},
+        )
+    )
+    return []
+
+
 def cmd_qpcr_parse(args: argparse.Namespace) -> tuple[Any, list]:
     path = _qpcr_input_file(args.xls, "--xls")
     result = parse_quantstudio_xls(str(path))
@@ -6426,15 +8247,67 @@ def cmd_qpcr_run(args: argparse.Namespace) -> tuple[Any, list]:
     result = aggregate_qpcr(joined, spec)
     payload = result.to_dict()
     warnings = _qpcr_envelope_warnings(result.qc.get("warnings", []))
+    dry_run = bool(getattr(args, "dry_run", False))
+    save_record = bool(getattr(args, "save_record", False))
+    exp_id = getattr(args, "exp_id", None)
+    if save_record and not exp_id:
+        raise CliError(
+            "E_USAGE", "--save-record 需要 --exp <exp_id>",
+            hint="结果型产物归实验记录层，必须绑定一个实验",
+        )
+
+    # b-1655 F1：先校验目标与实验，再落盘 —— --out 冲突检查前置到任何写之前，
+    # 失败时不留孤儿 record / raw 副本。
+    out = getattr(args, "out", None)
+    directory = Path(out).expanduser() if out else None
+    results_path = directory / QPCR_RESULTS_FILE if directory is not None else None
+    out_targets = (
+        [
+            results_path,
+            directory / "A_扩增曲线.csv",
+            directory / "B_96孔状态矩阵.csv",
+            directory / "C_标准曲线.csv",
+        ]
+        if directory is not None
+        else []
+    )
+    if out_targets:
+        _qpcr_check_targets(out_targets, bool(getattr(args, "force", False)))
+    # b-1655 F1/F8：--save-record 时用只读会话校验项目 / 实验存在（零写入）。
+    if save_record:
+        with _project_session(args, write=False) as (root, store):
+            project = store.load()
+            _find_experiment(root, project, str(exp_id))
+
+    copy_raw = bool(getattr(args, "copy_raw", True))
+    raw_rel = f"assets/raw/{exp_id}/{path.name}" if (copy_raw and exp_id) else None
+
+    if dry_run:
+        # b-1655 F8：只校验 / 计算 —— 不复制 raw、不写 record、不写 outputs、不建任务。
+        would_write: list[str] = [str(item) for item in out_targets]
+        if save_record:
+            would_write.append("records/")
+        if raw_rel is not None:
+            would_write.append(raw_rel)
+        if not copy_raw:
+            raw_info = {"copied": False, "reason": "--no-copy-raw"}
+        elif not exp_id:
+            raw_info = {
+                "copied": False,
+                "reason": "缺少 --exp，无法确定 assets/raw/<实验id>/；加 --exp 或 --no-copy-raw",
+            }
+        else:
+            raw_info = {"copied": False, "reason": "--dry-run", "would_write": [raw_rel]}
+        envelope = dict(payload)
+        envelope["raw"] = raw_info
+        envelope["dry_run"] = True
+        envelope["written"] = False
+        envelope["would_write"] = would_write
+        return envelope, warnings
+
     raw_info = _qpcr_copy_raw(args, path)
 
-    if getattr(args, "save_record", False):
-        exp_id = getattr(args, "exp_id", None)
-        if not exp_id:
-            raise CliError(
-                "E_USAGE", "--save-record 需要 --exp <exp_id>",
-                hint="结果型产物归实验记录层，必须绑定一个实验",
-            )
+    if save_record:
         rows = qpcr_result_to_rows(result)
         refs: dict[str, list[str]] = {
             "plates": [],
@@ -6455,7 +8328,8 @@ def cmd_qpcr_run(args: argparse.Namespace) -> tuple[Any, list]:
             "notes": qpcr_result_summary_text(result),
             "refs": refs,
         }
-        with _project_session(args, write=True) as (root, _store):
+        with _project_session(args, write=True) as (root, store):
+            refs["plates"] = _qpcr_plate_refs(root, store, exp_id, design, warnings)
             channel = get_record_channel(
                 root, key=RECORD_CHANNEL_KEY_EXPERIMENTS
             )
@@ -6469,23 +8343,11 @@ def cmd_qpcr_run(args: argparse.Namespace) -> tuple[Any, list]:
             "rows": len(rows),
         }
 
-    out = getattr(args, "out", None)
-    if not out:
+    if directory is None:
         envelope = dict(payload)
         envelope["raw"] = raw_info
         return envelope, warnings
 
-    directory = Path(out).expanduser()
-    results_path = directory / QPCR_RESULTS_FILE
-    _qpcr_check_targets(
-        [
-            results_path,
-            directory / "A_扩增曲线.csv",
-            directory / "B_96孔状态矩阵.csv",
-            directory / "C_标准曲线.csv",
-        ],
-        bool(getattr(args, "force", False)),
-    )
     written = write_projections(str(directory), result, read_amplification(str(path)))
     results_path.write_text(
         json.dumps(json_safe(payload), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -6574,63 +8436,339 @@ def _rna_measurements_from_records(root: Path, exp_id: str) -> list[dict[str, An
     return out
 
 
+_RNA_BATCH_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "group": ("group", "组", "分组"),
+    "replicate": ("replicate", "rep", "重复"),
+    "well": ("well", "孔位"),
+    "blank": ("blank", "空白"),
+    "conc": ("conc", "concentration", "concentration_ng_ul", "浓度"),
+    "a230": ("a230",),
+    "a260": ("a260",),
+    "a280": ("a280",),
+    "a260_280": ("a260_280", "a260/280", "a260-280", "260/280"),
+    "a260_230": ("a260_230", "a260/230", "a260-230", "260/230"),
+    "instrument": ("instrument", "仪器"),
+    "notes": ("notes", "note", "备注"),
+}
+
+
+def _rna_optional_float(raw: Any, what: str, row_no: int) -> Optional[float]:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if text == "":
+        return None
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        raise CliError(
+            "E_USAGE", f"RNA 批量第 {row_no} 行 {what} 不是数字：{raw!r}"
+        ) from None
+
+
+def _rna_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("1", "true", "yes", "y", "是", "真", "blank")
+
+
+def _rna_values_dict(
+    *,
+    conc: Optional[float],
+    a260_280: Optional[float],
+    a260_230: Optional[float],
+    a230: Optional[float],
+    a260: Optional[float],
+    a280: Optional[float],
+) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for key, value in (
+        ("A230", a230),
+        ("A260", a260),
+        ("A280", a280),
+        ("A260/280", a260_280),
+        ("A260/230", a260_230),
+        ("浓度", conc),
+    ):
+        if value is not None:
+            values[key] = float(value)
+    return values
+
+
+def _rna_batch_row_from_mapping(raw: dict[str, Any], row_no: int) -> dict[str, Any]:
+    lookup = {
+        str(key).strip().lstrip("\ufeff").lower(): value
+        for key, value in (raw or {}).items()
+    }
+
+    def pick(name: str) -> Any:
+        for alias in _RNA_BATCH_HEADER_ALIASES[name]:
+            key = alias.lower()
+            if key in lookup:
+                return lookup[key]
+        return None
+
+    def text_of(name: str) -> str:
+        value = pick(name)
+        return "" if value is None else str(value).strip()
+
+    conc = _rna_optional_float(pick("conc"), "浓度", row_no)
+    a230 = _rna_optional_float(pick("a230"), "A230", row_no)
+    a260 = _rna_optional_float(pick("a260"), "A260", row_no)
+    a280 = _rna_optional_float(pick("a280"), "A280", row_no)
+    a260_280 = _rna_optional_float(pick("a260_280"), "A260/280", row_no)
+    a260_230 = _rna_optional_float(pick("a260_230"), "A260/230", row_no)
+    entry: dict[str, Any] = {
+        "group": text_of("group"),
+        "instrument": text_of("instrument"),
+        "well": text_of("well"),
+        "blank": _rna_bool(pick("blank")),
+        "values": _rna_values_dict(
+            conc=conc, a260_280=a260_280, a260_230=a260_230,
+            a230=a230, a260=a260, a280=a280,
+        ),
+    }
+    replicate = text_of("replicate")
+    if replicate:
+        entry["replicate"] = replicate
+    notes = text_of("notes")
+    if notes:
+        entry["notes"] = notes
+    return entry
+
+
+def _load_rna_batch(path_text: str) -> list[dict[str, Any]]:
+    """b-1604 F18②：读 ``--batch`` 文件（CSV / JSON）→ rna_batch_to_rows 的行形状。
+
+    表头 / 键大小写不敏感，支持常用别名（group/组、conc/浓度、a230/A230 等）；
+    每条记录的空行跳过。文件不存在按 ``E_IO``，格式错按 ``E_SCHEMA_INVALID`` / ``E_USAGE``。
+    """
+    path = _qpcr_input_file(path_text, "--batch")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise CliError("E_IO", f"读取批量文件失败：{exc}", exit_code=2) from None
+    stripped = text.lstrip()
+    is_json = path.suffix.lower() == ".json" or stripped[:1] in ("[", "{")
+    if is_json:
+        try:
+            payload = json.loads(text)
+        except ValueError as exc:
+            raise CliError("E_SCHEMA_INVALID", f"--batch JSON 不合法：{exc}") from None
+        if isinstance(payload, dict):
+            rows = payload.get("rows")
+        else:
+            rows = payload
+        if not isinstance(rows, list):
+            raise CliError("E_SCHEMA_INVALID", "--batch JSON 需要行数组或 {\"rows\": [...]}")
+        out: list[dict[str, Any]] = []
+        for index, item in enumerate(rows, start=1):
+            if not isinstance(item, dict):
+                raise CliError("E_SCHEMA_INVALID", f"--batch 第 {len(out) + 1} 项必须是对象")
+            out.append(_rna_batch_row_from_mapping(item, index))
+        return out
+    reader = csv.reader(text.splitlines())
+    lines = [line for line in reader if any(str(cell).strip() for cell in line)]
+    if not lines:
+        return []
+    header = [str(cell).strip() for cell in lines[0]]
+    out = []
+    for offset, line in enumerate(lines[1:], start=2):
+        mapping = {
+            header[index]: (line[index] if index < len(line) else "")
+            for index in range(len(header))
+            if header[index]
+        }
+        out.append(_rna_batch_row_from_mapping(mapping, offset))
+    return out
+
+
 def cmd_qpcr_rna_add(args: argparse.Namespace) -> tuple[Any, list]:
     measured_date = getattr(args, "measured_date", None) or date.today().isoformat()
-    with _project_session(args, write=True) as (root, store):
-        project = store.load()
-        experiment, _entry, _path = _find_experiment(root, project, args.exp_id)
+    source = getattr(args, "source", "手打") or "手打"
+    dry_run = bool(getattr(args, "dry_run", False))
+    batch_path = getattr(args, "batch", None)
+    sample_id = getattr(args, "sample_id", None)
+    conc = getattr(args, "conc", None)
+    group = getattr(args, "rna_group", None)
+    a230 = getattr(args, "a230", None)
+    a260 = getattr(args, "a260", None)
+    a280 = getattr(args, "a280", None)
+    a260_280 = getattr(args, "a260_280", None)
+    a260_230 = getattr(args, "a260_230", None)
+    replicate = getattr(args, "replicate", None)
+    well = getattr(args, "well", None)
+    blank = bool(getattr(args, "blank", False))
+    instrument = getattr(args, "instrument", None)
+    has_new_single = any(
+        value not in (None, False, "")
+        for value in (group, replicate, well, blank, a230, a260, a280, instrument)
+    )
+    if batch_path and (
+        sample_id or conc is not None or group or replicate or well or blank
+        or a230 is not None or a260 is not None or a280 is not None
+    ):
+        raise CliError(
+            "E_USAGE",
+            "--batch 与单条参数（--sample/--conc/--group/--replicate/--well/--blank/--a230/--a260/--a280）不能同时给出",
+            hint="把各样本的值写进 --batch 文件",
+        )
+
+    batch_rows: Optional[list[dict[str, Any]]] = None
+    legacy_record: Optional[RnaMeasurement] = None
+    record_dict: Optional[dict[str, Any]] = None
+    if batch_path:
+        batch_rows = _load_rna_batch(batch_path)
+        if not batch_rows:
+            raise CliError("E_USAGE", f"批量文件没有数据行：{batch_path}")
+    elif has_new_single:
+        if conc is None:
+            raise CliError("E_USAGE", "RNA 单条录入需要 --conc <ng/µL>", hint="--conc 120.5")
+        if not (group or sample_id):
+            raise CliError(
+                "E_USAGE", "RNA 单条录入需要 --group 或 --sample", hint="--group <组名> / --sample <样本>"
+            )
         try:
-            record = RnaMeasurement(
-                sample_id=args.sample_id,
-                concentration_ng_ul=args.conc,
+            conc_value = float(conc)
+        except (TypeError, ValueError):
+            raise CliError("E_CALC_INVALID", f"RNA 浓度不是数字：{conc!r}") from None
+        if not math.isfinite(conc_value) or conc_value <= 0:
+            raise CliError("E_CALC_INVALID", "RNA 浓度必须为正数")
+        for name, value in (("a260_280", a260_280), ("a260_230", a260_230)):
+            if value is not None and (not math.isfinite(float(value)) or float(value) <= 0):
+                raise CliError("E_CALC_INVALID", f"{name} 必须为正数")
+        resolved_group = group or sample_id
+        row: dict[str, Any] = {
+            "group": resolved_group,
+            "instrument": instrument or "",
+            "well": well or "",
+            "blank": blank,
+            "values": _rna_values_dict(
+                conc=conc_value, a260_280=a260_280, a260_230=a260_230,
+                a230=a230, a260=a260, a280=a280,
+            ),
+        }
+        if replicate not in (None, ""):
+            row["replicate"] = str(replicate)
+        batch_rows = [row]
+        record_dict = {
+            "sample_id": sample_id or resolved_group,
+            "concentration_ng_ul": conc_value,
+            "measured_date": measured_date,
+            "source": source,
+            "group": resolved_group,
+            "replicate": str(replicate) if replicate not in (None, "") else "1",
+            "notes": getattr(args, "notes", None),
+            "created_at": _now_iso(),
+        }
+        for key, value in (
+            ("a260_280", a260_280), ("a260_230", a260_230),
+            ("a230", a230), ("a260", a260), ("a280", a280),
+        ):
+            if value is not None:
+                record_dict[key] = value
+        if well not in (None, ""):
+            record_dict["well"] = well
+        if blank:
+            record_dict["blank"] = True
+        if instrument not in (None, ""):
+            record_dict["instrument"] = instrument
+    else:
+        if not sample_id:
+            raise CliError(
+                "E_USAGE", "qpcr rna add 需要 --sample <样本>（或 --batch FILE）",
+                hint="--sample S1 --conc 120.5，或 --batch rows.csv",
+            )
+        if conc is None:
+            raise CliError("E_USAGE", "qpcr rna add 需要 --conc <ng/µL>")
+        try:
+            legacy_record = RnaMeasurement(
+                sample_id=sample_id,
+                concentration_ng_ul=conc,
                 measured_date=measured_date,
-                source=args.source,
-                a260_280=getattr(args, "a260_280", None),
-                a260_230=getattr(args, "a260_230", None),
+                source=source,
+                a260_280=a260_280,
+                a260_230=a260_230,
                 notes=getattr(args, "notes", None),
                 created_at=_now_iso(),
             )
         except ValueError as exc:
             raise CliError("E_CALC_INVALID", str(exc)) from None
 
+    with _project_session(args, write=True) as (root, store):
+        project = store.load()
+        experiment, _entry, _path = _find_experiment(root, project, args.exp_id)
         photo = None
         asset_added = False
-        dry_run = bool(getattr(args, "dry_run", False))
         if getattr(args, "photo", None):
+            photo_sample = (
+                sample_id or group
+                or (batch_rows[0].get("group") if batch_rows else None)
+                or "rna"
+            )
             photo, asset_added = _rna_photo_ref(
                 root,
                 project,
                 args.photo,
-                args.sample_id,
+                str(photo_sample),
                 measured_date,
                 write=not dry_run,
             )
-            record = RnaMeasurement.from_dict({**record.to_dict(), "photo": photo})
-
-        rows = rna_measurement_to_rows(record.to_dict())
+            if legacy_record is not None:
+                legacy_record = RnaMeasurement.from_dict(
+                    {**legacy_record.to_dict(), "photo": photo}
+                )
+        if legacy_record is not None:
+            rows = rna_measurement_to_rows(legacy_record.to_dict())
+        else:
+            rows = rna_batch_to_rows(
+                {"source": source, "rows": batch_rows or []}, keep_blank=True
+            )
+            if not rows:
+                raise CliError(
+                    "E_USAGE", "没有可写入的 RNA 行：所有行的指标都为空",
+                    hint="至少填 --conc 或批量文件里的浓度 / 吸光度列",
+                )
         meta = normalize_meta(
             experiment=experiment.exp_id,
             kind="rna",
             date=measured_date,
             operator=None,
             purpose=None,
-            summary="RNA 测量",
+            summary="RNA 测量" if legacy_record is not None else f"RNA 测量（{len(rows)} 条指标行）",
             notes=getattr(args, "notes", None),
             method=None,
-            instrument=None,
+            instrument=instrument,
             photos=[photo] if photo else None,
             refs=None,
         )
         channel = get_record_channel(root, key=RECORD_CHANNEL_KEY_EXPERIMENTS)
+        if legacy_record is not None:
+            warnings = rna_qc_warnings(legacy_record.a260_280, legacy_record.a260_230)
+        else:
+            warnings = []
+            for item in batch_rows or []:
+                values = item.get("values") or {}
+                warnings.extend(
+                    rna_qc_warnings(values.get("A260/280"), values.get("A260/230"))
+                )
         if dry_run:
-            return {
+            payload: dict[str, Any] = {
                 "exp_id": experiment.exp_id,
-                "record": record.to_dict(),
                 "photo": photo,
                 "count": 0,
                 "written": False,
                 "would_write": ["records/ (kind=rna)"],
-            }, rna_qc_warnings(record.a260_280, record.a260_230)
+            }
+            if legacy_record is not None:
+                payload["record"] = legacy_record.to_dict()
+            else:
+                payload["rows"] = len(rows)
+                if len(batch_rows or []) == 1 and record_dict is not None:
+                    payload["record"] = record_dict
+            return payload, warnings
         record_id = channel.write({"meta": meta, "rows": rows})
         if asset_added:
             store.save(project)
@@ -6639,14 +8777,36 @@ def cmd_qpcr_rna_add(args: argparse.Namespace) -> tuple[Any, list]:
             for item in channel.list()
             if item.get("kind") == "rna" and item.get("experiment") == experiment.exp_id
         )
+        if legacy_record is not None:
+            return {
+                "exp_id": experiment.exp_id,
+                "record_id": record_id,
+                "record": legacy_record.to_dict(),
+                "photo": photo,
+                "count": count,
+                "written": True,
+            }, warnings
+        if len(batch_rows or []) == 1 and record_dict is not None:
+            if photo is not None:
+                record_dict["photo"] = dict(photo)
+            return {
+                "exp_id": experiment.exp_id,
+                "record_id": record_id,
+                "record": record_dict,
+                "rows": len(rows),
+                "photo": photo,
+                "count": count,
+                "written": True,
+            }, warnings
         return {
             "exp_id": experiment.exp_id,
             "record_id": record_id,
-            "record": record.to_dict(),
+            "rows": len(rows),
+            "batch_rows": len(batch_rows or []),
             "photo": photo,
             "count": count,
             "written": True,
-        }, rna_qc_warnings(record.a260_280, record.a260_230)
+        }, warnings
 
 
 def cmd_qpcr_rna_list(args: argparse.Namespace) -> tuple[Any, list]:
@@ -6782,7 +8942,13 @@ def cmd_external_run(args: argparse.Namespace) -> tuple[Any, list]:
 
 
 def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
-    """b-1185：外层包任务状态（跨进程进度），覆盖计算 + 落盘全程。"""
+    """b-1185：外层包任务状态（跨进程进度），覆盖计算 + 落盘全程。
+
+    b-1598 F11：``--dry-run`` 只完成校验与计算、返回 ``dry_run/written/would_write``，
+    不建任务、不写 analysis/<id>/、不写 task-status。
+    """
+    if getattr(args, "dry_run", False):
+        return _cmd_analysis_run_body(args)
     root = _resolve_root(getattr(args, "project", None))
     method = str(getattr(args, "method", None) or "analysis").strip() or "analysis"
     tracker = TaskTracker(
@@ -6809,6 +8975,109 @@ def cmd_analysis_run(args: argparse.Namespace) -> tuple[Any, list]:
         return data, warnings
     finally:
         set_current_tracker(None)
+
+
+def _parse_groups_arg(raw_values: Any) -> list[str]:
+    """b-1604 F17③：``--groups`` 支持逗号分隔与重复出现；去空去重保序。"""
+    groups: list[str] = []
+    for chunk in raw_values or []:
+        for part in str(chunk).replace("，", ",").split(","):
+            name = part.strip()
+            if name and name not in groups:
+                groups.append(name)
+    return groups
+
+
+def _analysis_group_label(row: dict[str, Any], columns: tuple[str, ...]) -> str:
+    """与 adapters.analysis.rows._group_label 同口径的分组标签（默认即 group 原值）。"""
+    if tuple(columns) == ("group",):
+        raw = row.get("group")
+        return "" if raw is None else str(raw)
+    parts: list[str] = []
+    for column in columns:
+        raw = row.get(column)
+        text = "" if raw is None else str(raw).strip()
+        if text:
+            parts.append(text)
+    return " · ".join(parts)
+
+
+def _analysis_group_columns(rows: list[dict[str, Any]], params: dict[str, Any]) -> tuple[str, ...]:
+    """预判后端 group_by 会用的分组列（显式 --group-by 优先；缺省同 rows.group_by_columns）。"""
+    raw = params.get("group_by")
+    if raw:
+        if isinstance(raw, str):
+            columns = [item for item in re.split(r"[,，、;；\s]+", raw) if item]
+        elif isinstance(raw, (list, tuple)):
+            columns = [str(item).strip() for item in raw if str(item).strip()]
+        else:
+            columns = []
+        if columns:
+            return tuple(columns)
+    series = params.get("series")
+    if not series:
+        names: list[str] = []
+        for row in rows:
+            name = row.get("series")
+            if name is not None and str(name) not in names:
+                names.append(str(name))
+        if len(names) == 1:
+            series = names[0]
+    samples = {
+        str(row.get("sample")).strip()
+        for row in rows
+        if str(row.get("series") or "") == str(series or "")
+        and str(row.get("sample") or "").strip()
+    }
+    if len(samples) >= 2:
+        return ("group", "sample")
+    return ("group",)
+
+
+def _filter_analysis_stats_groups(
+    stats: dict[str, Any], selected_groups: list[str], params: dict[str, Any]
+) -> dict[str, Any]:
+    """b-1604 F17③：在派生 / 拆分之后、分析后端之前按组过滤已规范化的 stats 行。
+
+    未知组报 ``E_ENTITY_NOT_FOUND``（hint 列可用组）；过滤后不满足方法要求（如 t_test
+    只剩/仍非两组）由后端给出既有结构化错误（``E_SCHEMA_INVALID``）。
+    """
+    from core.design.experiment_record import describe_rows
+
+    rows = list(stats.get("rows") or [])
+    columns = _analysis_group_columns(rows, params)
+    labels = [_analysis_group_label(row, columns) for row in rows]
+    available: list[str] = []
+    for label in labels:
+        if label and label not in available:
+            available.append(label)
+    unknown = [name for name in selected_groups if name not in available]
+    if unknown:
+        raise CliError(
+            "E_ENTITY_NOT_FOUND",
+            f"未知组：{', '.join(unknown)}",
+            hint=(
+                "可用组：" + ("、".join(available) if available else "（无）")
+                + "；--groups 按 group 列（或 --group-by 组合标签）匹配"
+            ),
+        )
+    wanted = set(selected_groups)
+    filtered = [row for row, label in zip(rows, labels) if label in wanted]
+    if not filtered:
+        raise CliError(
+            "E_SCHEMA_INVALID", f"--groups 过滤后没有数据：{', '.join(selected_groups)}"
+        )
+    ordered_groups: list[str] = []
+    for row, label in zip(rows, labels):
+        if label in wanted and label not in ordered_groups:
+            ordered_groups.append(label)
+    description = describe_rows(filtered)
+    description["groups"] = ordered_groups
+    description["sources"] = {
+        "measured": sum(1 for row in filtered if row.get("source") == "measured"),
+        "derived": sum(1 for row in filtered if row.get("source") == "derived"),
+    }
+    return {"rows": filtered, "description": description}
 
 
 def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
@@ -6854,6 +9123,18 @@ def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
         params["figure"] = False
     # b-987：--param K=V 可重复，与 UI 的 params 等价；插件专属参数原样转交。
     extra_params = _parse_analysis_params(getattr(args, "param", None) or [])
+    # b-1604 F17③：--groups 组过滤（逗号分隔 / 可重复）；写入 params 供 manifest 记录。
+    groups_raw = getattr(args, "groups", None)
+    selected_groups = _parse_groups_arg(groups_raw)
+    if groups_raw is not None and not selected_groups:
+        raise CliError("E_USAGE", "--groups 不能为空", hint="--groups G1,G2")
+    if selected_groups:
+        if "groups" in extra_params and extra_params.get("groups") != selected_groups:
+            raise CliError(
+                "E_USAGE", "--groups 与 --param groups=... 不能同时给出不同值"
+            )
+        extra_params.pop("groups", None)
+        params["groups"] = selected_groups
     if extra_params:
         try:
             from adapters.analysis import ensure_builtin_analyses
@@ -6877,7 +9158,11 @@ def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
     wanted_exp = getattr(args, "exp", None)
     # b-825：与服务端 /api/analysis/run 共用同一份长表构造（含按组编号归并显示名）；
     # 不允许 CLI 自己再写一份归并逻辑。
-    from adapters.ui.server import ApiError, _analysis_record_rows_split
+    from adapters.ui.server import (
+        ApiError,
+        _analysis_record_raw_files,
+        _analysis_record_rows_split,
+    )
 
     analysis_warnings: list[str] = []
     update_current_tracker(root, step="load_records", current=1, total=4)
@@ -6890,18 +9175,32 @@ def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
     except ApiError as exc:
         raise CliError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
 
+    # b-1655 F2：与 GUI analysis_run 同口径，qpcr_figures 从记录 refs.raw 安全解析
+    # 原始 .xls 注入本次运行参数（run_params）；manifest.params 仍用用户原始 params。
+    run_params = dict(params)
+    if method == "qpcr_figures":
+        try:
+            run_params["raw_files"] = [
+                str(item)
+                for item in _analysis_record_raw_files(str(root), record_ids, wanted_exp)
+            ]
+        except ApiError as exc:
+            raise CliError(exc.code, exc.message, hint=exc.hint, details=exc.details) from None
+
     update_current_tracker(root, step="prepare_stats", current=2, total=4)
     try:
         stats = build_stats_input(measured_rows, derived_rows=derived_rows)
     except ValueError as exc:
         raise CliError("E_SCHEMA_INVALID", str(exc)) from None
+    if selected_groups:
+        stats = _filter_analysis_stats_groups(stats, selected_groups, params)
 
     update_current_tracker(root, step="analyze", current=3, total=4)
     try:
         # b-1112：与 GUI / API 共用同一组合逻辑 —— ANOVA + mc_question=all/control
         # 时同一批 rows 再跑 multiple_comparison，合并进 result_data。
         result, manifest_params = run_analysis_composed(
-            AnalysisRequest(method=method, rows=stats["rows"], params=params)
+            AnalysisRequest(method=method, rows=stats["rows"], params=run_params)
         )
     except UnknownAnalysis as exc:
         raise CliError("E_ANALYSIS_UNKNOWN", str(exc)) from None
@@ -6920,7 +9219,9 @@ def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
     result_data = dict(result.data)
     figures_out = None
     figure_out = result.figure
-    if params.get("auto_graphs"):
+    # b-1655 F2：qpcr_figures 与 GUI 同口径 —— 后端把三张 SVG 放在 data["figures"]，
+    # 从 stats 里摘出并落 figures/<名>.svg（与 auto_graphs 同形状）。
+    if params.get("auto_graphs") or method == "qpcr_figures":
         raw_figures = result_data.pop("figures", None)
         if isinstance(raw_figures, dict) and raw_figures:
             merged = dict(raw_figures)
@@ -6937,8 +9238,34 @@ def _cmd_analysis_run_body(args: argparse.Namespace) -> tuple[Any, list]:
         except GraphSpecInvalid as exc:
             raise CliError("E_SCHEMA_INVALID", str(exc)) from None
     update_current_tracker(root, step="write", current=4, total=4)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run:
+        return (
+            {
+                "analysis_id": analysis_id,
+                "method": result.method,
+                "method_version": result.version,
+                "dry_run": True,
+                "written": False,
+                "would_write": [f"analysis/{analysis_id}/"],
+                "description": stats["description"],
+                "result": result_data,
+                "figure": None
+                if getattr(args, "no_figure", False) or figures_out
+                else f"analysis/{analysis_id}/figure.svg",
+                "figure_names": list(figures_out) if figures_out else [],
+                "warnings": list(result.warnings) + analysis_warnings,
+            },
+            [],
+        )
     try:
         with _project_session(args, write=True) as (root, _store):
+            # b-1655 F2：运行期注入的 raw_files 不进 manifest.params（对齐 GUI）。
+            manifest_params = {
+                key: value
+                for key, value in dict(manifest_params).items()
+                if key != "raw_files"
+            }
             manifest = write_analysis(
                 root,
                 analysis_id,
@@ -7160,6 +9487,24 @@ def cmd_update(args: argparse.Namespace) -> tuple[Any, list]:
     return result, warnings
 
 
+_RECORD_GROUP_HANDLERS = {
+    "list": cmd_record_group_list,
+    "create": cmd_record_group_create,
+    "rename": cmd_record_group_rename,
+    "delete": cmd_record_group_delete,
+    "assign": cmd_record_group_assign,
+    "reorder": cmd_record_group_reorder,
+}
+
+_ASSET_FOLDER_HANDLERS = {
+    "create": cmd_asset_folder_create,
+    "rename": cmd_asset_folder_rename,
+    "delete": cmd_asset_folder_delete,
+    "assign": cmd_asset_folder_assign,
+    "reorder": cmd_asset_folder_reorder,
+}
+
+
 _HANDLERS = {
     ("project", "init"): cmd_project_init,
     ("project", "list"): cmd_project_list,
@@ -7191,6 +9536,12 @@ _HANDLERS = {
     ("reagent", "dilute"): cmd_reagent_dilute,
     ("reagent", "update"): cmd_reagent_update,
     ("solution", "publish"): cmd_solution_publish,
+    ("solution", "list"): cmd_solution_list,
+    ("solution", "show"): cmd_solution_show,
+    ("asset", "list"): cmd_asset_list,
+    ("asset", "add"): cmd_asset_add,
+    ("asset", "alias"): cmd_asset_alias,
+    ("asset", "remove"): cmd_asset_remove,
     ("plate", "list"): cmd_plate_list,
     ("plate", "create"): cmd_plate_create,
     ("plate", "show"): cmd_plate_show,
@@ -7227,6 +9578,8 @@ _HANDLERS = {
     ("theme", "uninstall"): cmd_theme_uninstall,
     ("ui", "state"): cmd_ui_state,
     ("ui", "screenshot"): cmd_ui_screenshot,
+    ("ui", "open"): cmd_ui_open,
+    ("ui", "close"): cmd_ui_close,
     ("agent", "probe"): cmd_agent_probe,
     ("agent", "updates"): cmd_agent_updates,
     ("agent", "plan"): cmd_agent_plan,
@@ -7242,6 +9595,7 @@ _HANDLERS = {
     ("analysis", "list"): cmd_analysis_list,
     ("analysis", "show"): cmd_analysis_show,
     ("analysis", "table"): cmd_analysis_table,
+    ("analysis", "rerender"): cmd_analysis_rerender,
     ("analysis", "methods"): cmd_analysis_methods,
     ("analysis", "export"): cmd_analysis_export,
     ("analysis", "crosscheck-probit"): cmd_analysis_crosscheck_probit,
@@ -7289,6 +9643,14 @@ def dispatch(args: argparse.Namespace) -> tuple[Any, list]:
         return cmd_experiment_design_undo(args)
     if args.group == "qpcr" and args.verb in ("rna", "prep"):
         handler = _QPCR_NESTED.get((args.verb, getattr(args, "sub", None)))
+        if handler is not None:
+            return handler(args)
+    if args.group == "record" and args.verb == "group":
+        handler = _RECORD_GROUP_HANDLERS.get(getattr(args, "sub", None))
+        if handler is not None:
+            return handler(args)
+    if args.group == "asset" and args.verb == "folder":
+        handler = _ASSET_FOLDER_HANDLERS.get(getattr(args, "sub", None))
         if handler is not None:
             return handler(args)
     handler = _HANDLERS.get((args.group, args.verb))

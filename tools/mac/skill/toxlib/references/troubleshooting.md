@@ -33,7 +33,7 @@ stdout 只有一个对象：
 |:--|:--|
 | `E_PROJECT_NOT_FOUND` | 没给 `--project` 或路径不对（必须有 `study.toxproj`）。显式给路径；不要从 cwd 猜 |
 | `E_USAGE` | 未知动词 / 缺必填 / 互斥旗标。`toxlib <组> <动词> --help` |
-| `E_SCHEMA_INVALID` | JSON 不合法或字段不合法；看 `details.issues`，先 `--dry-run` |
+| `E_SCHEMA_INVALID` | JSON 不合法或字段不合法；看 `details.issues`，可用 `--dry-run` 试校验 |
 | `E_PROJECT_LOCKED` | **有别的进程在写**。看 `details.holder`；不要重试轰炸；改用只读命令或等人关 GUI。`--dry-run` 也会撞锁 |
 | `E_IO` | 权限 / 磁盘满 / rename 失败；退 2 |
 | `E_OUTPUT_EXISTS` | `--out` 目标已存在；确认后加 `--force` |
@@ -51,7 +51,9 @@ stdout 只有一个对象：
 ## 锁（E_PROJECT_LOCKED）
 
 - **写命令**（含 `record add/revise`、`design set`、`plate assign` 等）先取写锁。
-- **`--dry-run` 也取写锁**：它要读-校验-报告，锁被占照样退 2。
+- **`--dry-run` 也取写锁**：它要读-校验-报告，锁被占照样退 2；例外是 `analysis run` /
+  `reagent add` / `exposure convert` 的 dry-run 走只读会话不取写锁。完整支持矩阵见
+  `references/dry-run.md`。
 - 锁信息在 `error.details.holder`（哪个进程 / 主机 / 时间）。先确认是不是自己之前的
   GUI 或后台进程；对方释放后重跑即可。**不要写重试循环**。
 - 只读命令（`list` / `show` / `info` / `export`）不取写锁，可用来继续调查。

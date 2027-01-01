@@ -18,7 +18,7 @@
   --tox-color-fg: #1f2328;
   --tox-color-fg-strong: #1f2328;
   --tox-color-muted: #5c6570;
-  --tox-color-faint: #6a737d;
+  --tox-color-faint: #646c76;
   --tox-color-placeholder: #6a737d;
   --tox-color-icon: #4a5560;
   --tox-color-link: #2f6fb0;
@@ -41,12 +41,13 @@
   --tox-color-hover: #eaeef2;
   --tox-color-selected: #dbe9f7;
   --tox-color-disabled-bg: #eef1f4;
-  --tox-color-disabled-fg: #8c959f;
+  --tox-color-disabled-fg: #888b8f;
   --tox-color-overlay: rgba(0, 0, 0, 0.35);
   --tox-color-border-translucent: rgba(0, 0, 0, 0.2);
   --tox-color-on-accent: #ffffff;
   --tox-color-on-accent-muted: #e8f0fa;
-  --tox-color-on-accent-danger: #ffd8d4;
+  --tox-color-on-accent-danger: #ffebe8;
+  --tox-color-on-danger: #ffffff;
   --tox-focus-ring-width: 3px;
   /* L5 语义 */
   --tox-color-danger: #b3261e;
@@ -68,6 +69,13 @@
   --tox-color-highlight-ring: rgba(249, 115, 22, 0.35);
   --tox-color-plate-hover: #333333;
   --tox-color-plate-selected: #111111;
+  /* b-1617：板图主题化别名（值指向语义 token，CSS 变量计算时随主题明暗自动解析） */
+  --tox-color-plate-surface: var(--tox-color-surface);
+  --tox-color-plate-empty: var(--tox-color-surface-muted);
+  --tox-color-plate-empty-line: var(--tox-color-line);
+  --tox-color-plate-well-stroke: var(--tox-color-surface);
+  --tox-color-plate-text: var(--tox-color-fg);
+  --tox-color-plate-muted: var(--tox-color-muted);
   --tox-color-checker: #eceff1;
   /* L6 阴影 */
   --tox-shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.2);
@@ -207,7 +215,7 @@ body {
 .titlebar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .titlebar-center { display: flex; align-items: center; justify-content: center; min-width: 0; }
 .titlebar-right { display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
-.brand { font-weight: var(--tox-font-weight-bold); font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); color: var(--accent); flex: 0 0 auto; }
+.brand { font-weight: var(--tox-font-weight-bold); font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); color: var(--tox-color-link); flex: 0 0 auto; }
 .title-project { font-size: calc(var(--tox-font-size-sm) * var(--tox-ui-font-scale)); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 auto; min-width: 0; }
 .menubar { display: flex; gap: 2px; flex: 0 0 auto; flex-wrap: nowrap; }
 .menu { position: relative; flex: 0 0 auto; }
@@ -293,7 +301,7 @@ body {
   border-radius: var(--tox-radius-control);
 }
 .layout-btn:hover { background: var(--tox-color-hover); color: var(--fg); }
-.layout-btn[aria-pressed="true"] { color: var(--accent); background: var(--tox-color-accent-soft); }
+.layout-btn[aria-pressed="true"] { color: var(--tox-color-link); background: var(--tox-color-accent-soft); }
 .layout-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .command-palette {
   display: none;
@@ -392,7 +400,7 @@ body {
   position: relative;
 }
 .activity-btn:hover { background: var(--tox-color-hover); color: var(--fg); }
-.activity-btn.active { color: var(--accent); border-left: 2px solid var(--accent); }
+.activity-btn.active { color: var(--tox-color-link); border-left: 2px solid var(--accent); }
 /* b-670：设置页签的「有新版本」角标，沿用 .badge 配色，右上角定位。 */
 .activity-btn > .badge {
   position: absolute;
@@ -733,7 +741,7 @@ body.right-panel-resizing { user-select: none; cursor: col-resize; }
 
 /* —— 欢迎 —— */
 .welcome { max-width: 720px; margin: 40px auto; padding: 0 16px; }
-.welcome-title { font-size: calc(var(--tox-font-size-2xl) * var(--tox-ui-font-scale)); margin: 0 0 6px; color: var(--accent); }
+.welcome-title { font-size: calc(var(--tox-font-size-2xl) * var(--tox-ui-font-scale)); margin: 0 0 6px; color: var(--tox-color-link); }
 .welcome-lead { color: var(--muted); font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); margin: 0; }
 .welcome-actions { display: flex; gap: 8px; margin: 18px 0 24px; }
 .recent-list { list-style: none; padding: 0; margin: 8px 0; }
@@ -1052,15 +1060,15 @@ button {
   min-height: 24px;
   min-width: 24px;
 }
-button:hover { background: var(--accent-strong); }
-button.secondary { background: var(--tox-color-surface); color: var(--accent); }
+button:hover { background: var(--tox-color-accent-hover); }
+button.secondary { background: var(--tox-color-surface); color: var(--tox-color-link); }
 button.secondary:hover { background: var(--tox-color-accent-soft); }
 button.icon-btn { min-width: 32px; min-height: 32px; padding: 4px 8px; }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 button.link-btn {
   background: transparent;
   border: none;
-  color: var(--accent);
+  color: var(--tox-color-link);
   padding: 0 4px;
   min-height: auto;
   text-decoration: underline;
@@ -1157,12 +1165,22 @@ button.link-btn:hover { background: transparent; color: var(--accent-strong); }
 }
 .board-svg svg { display: block; }
 
+/* b-1617：板图配色跟随主题（CSS-only 覆盖 render_svg.py 的硬编码表现属性；
+   SVG 表现属性优先级低于作者 CSS）。底 / 行列头 / 图例作用于所有 .plate-svg（绘板 +
+   记录页设计 / 结果板）；孔 fill/stroke 只作用于绘板 #board-svg，用 :where() 保持零特异度，
+   不压过 .well:hover / .selected / .focused / .preview，也不覆盖记录页 well_fills 状态色。 */
+.plate-svg .grid-bg { fill: var(--tox-color-plate-surface); }
+.plate-svg .legend text { fill: var(--tox-color-plate-text); }
+.plate-svg .legend rect { stroke: var(--tox-color-plate-well-stroke); }
+:where(#board-svg .plate-svg .well[data-group=""]) { fill: var(--tox-color-plate-empty); stroke: var(--tox-color-plate-empty-line); }
+:where(#board-svg .plate-svg .well:not([data-group=""])) { stroke: var(--tox-color-plate-well-stroke); }
+
 .plate-svg .well { cursor: pointer; shape-rendering: crispEdges; }
 .plate-svg .well:hover { stroke: var(--tox-color-plate-hover); stroke-width: 2; }
 .plate-svg .well.selected { stroke: var(--tox-color-plate-selected); stroke-width: 3; }
 .plate-svg .well.preview { stroke: var(--tox-color-focus); stroke-width: 2; stroke-dasharray: 4 3; }
 .plate-svg .row-head,
-.plate-svg .col-head { cursor: pointer; user-select: none; }
+.plate-svg .col-head { cursor: pointer; user-select: none; fill: var(--tox-color-plate-muted); }
 .plate-svg .row-head:hover,
 .plate-svg .col-head:hover { fill: var(--accent-strong); }
 
@@ -1528,6 +1546,8 @@ h3 { font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); marg
 .problem-group[data-severity="error"] .problem-code { color: var(--tox-color-danger); }
 .problem-hint { flex: 1 1 220px; min-width: 0; color: var(--muted); font-size: calc(var(--tox-font-size-xs) * var(--tox-ui-font-scale)); }
 .problem-group[data-severity="error"] .problem-hint { color: var(--tox-color-danger); }
+/* b-1654：错误组内「修复 / 报告」动作文字随 danger 前景色，不再沿用 muted（在 danger-soft 底上不足 4.5:1）。 */
+.problem-group[data-severity="error"] .problem-action { color: var(--tox-color-danger); }
 .problem-settings,
 .problem-report { flex: 0 0 auto; }
 
@@ -2035,9 +2055,9 @@ h3 { font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); marg
 .solution-import-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; max-height: 320px; overflow: auto; }
 .solution-import-item {
   text-align: left; padding: 6px 10px; border: 1px solid var(--line);
-  border-radius: var(--tox-radius-box); background: var(--tox-color-surface); cursor: pointer; font-size: calc(var(--tox-font-size-sm) * var(--tox-ui-font-scale));
+  border-radius: var(--tox-radius-box); background: var(--tox-color-surface); color: var(--tox-color-fg); cursor: pointer; font-size: calc(var(--tox-font-size-sm) * var(--tox-ui-font-scale));
 }
-.solution-import-item:hover { border-color: var(--accent); background: var(--tox-color-hover); }
+.solution-import-item:hover { border-color: var(--accent); background: var(--tox-color-hover); color: var(--tox-color-fg); }
 .record-grid-shapes { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .record-grid-shape {
   display: inline-flex; align-items: center; gap: 4px;
@@ -2298,11 +2318,12 @@ h3 { font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); marg
   border: 1px solid var(--tox-color-line-strong);
   border-radius: var(--tox-radius-control);
   background: var(--tox-color-surface);
+  color: var(--tox-color-fg);
   cursor: pointer;
   text-align: left;
   font-size: calc(var(--tox-font-size-md) * var(--tox-ui-font-scale));
 }
-.tour-catalog-item:hover { border-color: var(--tox-color-highlight); background: var(--tox-color-highlight-soft); }
+.tour-catalog-item:hover { border-color: var(--tox-color-highlight); background: var(--tox-color-highlight-soft); color: var(--tox-color-fg); }
 .tour-catalog-name { font-weight: var(--tox-font-weight-medium); }
 .tour-catalog-meta { color: var(--tox-color-faint); font-size: calc(var(--tox-font-size-xs) * var(--tox-ui-font-scale)); white-space: nowrap; }
 .tour-catalog-search-field { margin: 8px 0 4px; }
@@ -2748,7 +2769,7 @@ h3 { font-size: calc(var(--tox-font-size-base) * var(--tox-ui-font-scale)); marg
 .dialog-close.tox-icon,
 .about-star-dismiss.tox-icon,
 .text-selection-btn .tox-icon { color: currentColor; }
-.activity-btn.active .tox-icon { color: var(--tox-color-accent); }
+.activity-btn.active .tox-icon { color: var(--tox-color-link); }
 .tab-header-icon { display: inline-flex; align-items: center; }
 #panel-toggle .tox-icon { transition: transform var(--tox-transition); }
 #panel-toggle[aria-expanded="true"] .tox-icon { transform: rotate(180deg); }
@@ -2857,7 +2878,7 @@ button.danger,
 button.btn-danger {
   background: var(--danger);
   border-color: var(--danger);
-  color: var(--tox-color-on-accent);
+  color: var(--tox-color-on-danger);
 }
 button.danger:hover:not(:disabled),
 button.btn-danger:hover:not(:disabled) {
@@ -3359,7 +3380,7 @@ body.settings-resizing { user-select: none; cursor: col-resize; }
   border-radius: var(--tox-radius-pill);
   color: var(--muted);
 }
-.theme-item-current { color: var(--accent); border-color: var(--accent); }
+.theme-item-current { color: var(--tox-color-link); border-color: var(--accent); }
 .theme-item-meta { font-size: calc(var(--tox-font-size-xs) * var(--tox-ui-font-scale)); color: var(--muted); overflow-wrap: anywhere; }
 .theme-item-error { font-size: calc(var(--tox-font-size-xs) * var(--tox-ui-font-scale)); color: var(--danger); overflow-wrap: anywhere; }
 .theme-item-actions { display: flex; gap: var(--tox-space-2); flex-shrink: 1; flex-wrap: wrap; min-width: 0; max-width: 100%; }
@@ -3432,7 +3453,7 @@ body.settings-resizing { user-select: none; cursor: col-resize; }
 .rich-glyph-italic { font-style: italic; font-family: Georgia, serif; }
 .rich-glyph-underline { text-decoration: underline; }
 .rich-glyph-strike { text-decoration: line-through; }
-.rich-glyph-color { color: var(--accent); }
+.rich-glyph-color { color: var(--tox-color-link); }
 .rich-glyph-hilite { background: var(--tox-color-accent-soft); color: var(--fg); }
 .rich-color-btn { position: relative; gap: 2px; }
 .rich-color-btn input[type="color"] {
@@ -3496,7 +3517,7 @@ body.settings-resizing { user-select: none; cursor: col-resize; }
 .rich-content th { background: var(--tox-color-surface-muted, transparent); font-weight: 600; }
 .rich-content img { max-width: 100%; height: auto; }
 .rich-content hr { border: none; border-top: 1px solid var(--line); margin: 0.6em 0; }
-.rich-content a { color: var(--accent); text-decoration: underline; }
+.rich-content a { color: var(--tox-color-link); text-decoration: underline; }
 .rich-url-panel {
   display: flex;
   gap: 6px;

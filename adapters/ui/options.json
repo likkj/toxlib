@@ -68,7 +68,7 @@
   },
   "analysis.test.multiple_comparison": {
     "tukey": "Tukey HSD",
-    "dunn": "Dunn（Holm 校正）",
+    "dunn": "Dunn（Bonferroni 校正）",
     "games_howell": "Games-Howell",
     "dunnett": "Dunnett（vs 对照）",
     "bonferroni": "Bonferroni",
@@ -401,5 +401,36 @@
     "numbers": "数字",
     "legacy": "旧排序",
     "semantic": "语义排序"
+  },
+  "analysis.test.correlation": {
+    "pearson": "Pearson 相关",
+    "spearman": "Spearman 秩相关"
+  },
+  "analysis.test.contingency": {
+    "chi_square": "卡方检验",
+    "fisher": "Fisher 精确检验"
+  },
+  "analysis.test.identify_outliers": {
+    "rout": "ROUT",
+    "grubbs": "Grubbs",
+    "grubbs_multiple": "迭代 Grubbs"
+  },
+  "analysis.opt.report_results_as": {
+    "percentage": "百分比（%）",
+    "decimal": "小数（0–1）"
+  },
+  "analysis.opt.roc_ci_method": {
+    "wilson_brown": "Wilson/Brown",
+    "delong": "DeLong",
+    "hanley_mcneil": "Hanley–McNeil"
+  },
+  "analysis.opt.diff_order": {
+    "a_minus_b": "A − B",
+    "b_minus_a": "B − A"
+  },
+  "analysis.opt.sd_type": {
+    "equal_sd": "等 SD（λ=1）",
+    "ratio": "按 SD 比值",
+    "from_replicates": "由重复值估计"
   }
 }

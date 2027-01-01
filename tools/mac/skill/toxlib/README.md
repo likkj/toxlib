@@ -154,16 +154,17 @@ skill 装不装、装给谁，都不影响 CLI 本身。
 | `references/project.md` | 项目建/查/改、**多项目列表**、**示例重置**、**项目包导出导入**、**回收站**、目录形状 |
 | `references/experiment.md` | 实验生命周期、**五目的**、**设计写回**与约束、**撤销重做**、**慢性时点**、两层试剂引用、**删除/恢复** |
 | `references/plate.md` | 板建/铺孔/注释/改名/卸挂、**移出/生成组/批量别名/同步设计/撤销**、7 列 CSV 与侧车 |
-| `references/records.md` | record（长表、**时点/备注**、照片、xlsx、修订、**预处理**、仪器读数导入）与不可变 run |
+| `references/records.md` | record（长表、**时点/备注**、照片、xlsx、修订、**预处理**、**记录归类**、仪器读数导入）与不可变 run |
 | `references/analysis.md` | 分析方法与参数、**方法清单**、**数据表**、**分组**、R+drc 剂量效应、probit 互校、external run |
 | `references/qpcr.md` | 解析 / join / ΔΔCt / 三份 CSV / RNA / 引物 / Master Mix |
 | `references/exposure-acute.md` | 环境暴露基准与换算、急性 TG 202 判据 |
-| `references/library.md` | 化合物 / 试剂（含**编辑**）/ **溶液发布** / 检测项 / 规则条文 |
+| `references/library.md` | 化合物 / 试剂（含**编辑**）/ **溶液发布** / **素材库（上传、归类、别名、移出）** / 检测项 / 规则条文 |
 | `references/plugin.md` | 安装/启停/**卸载**/**重启**/**注册表**/action、pending_restart、host_api_version |
 | `references/settings.md` | 可写节、路径 copy 迁移、校验范围、**更新与重建应用** |
 | `references/agent.md` | Agent 面板安装与依赖（`agent` 组 9 动词、四 provider 含 Hermes、`plan` 落盘 `confirmToken`、需人确认边界、错误码、GUI-only 能力） |
 | `references/parity.md` | **UI 操作 ↔ CLI 对等矩阵**（6 列 6 状态；parity / partial / missing-cli / missing-skill / defer / exempt） |
 | `references/troubleshooting.md` | 信封与退出码、锁、R/drc、中文方框、更新与回滚 |
+| `references/dry-run.md` | `--dry-run` 支持矩阵：预览 / 明确拒绝 / 只读 / 未实现（按当前代码实测口径） |
 
 ## 维护
 

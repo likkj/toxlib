@@ -344,6 +344,393 @@ def triplets_from_long_rows(
     return triplets
 
 
+def _blank(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _series_names_in_order(rows) -> list[str]:
+    seen: list[str] = []
+    for index, row in enumerate(rows):
+        name = str(_require(row, "series", index)).strip()
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def _name_list(value, what: str) -> list[str] | None:
+    """把 params 里的列名声明解析成去重保序列表；空值/空列表返回 None。"""
+    if value is None or value == "" or value == [] or value == ():
+        return None
+    if isinstance(value, str):
+        items = [item.strip() for item in re.split(r"[,，、;；\s]+", value) if item.strip()]
+    elif isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value if str(item).strip()]
+    else:
+        raise AnalysisRequestInvalid(f"{what} 必须是列名或列名数组")
+    if not items:
+        return None
+    deduped: list[str] = []
+    for item in items:
+        if item not in deduped:
+            deduped.append(item)
+    return deduped
+
+
+def select_series_wide(
+    request, *, variables=None
+) -> tuple[list[str], "OrderedDict[str, list[float | None]]", str | None]:
+    """多序列宽表选择器（b-1595）：选若干 ``series`` 作变量，按各自行序对齐成列。
+
+    长表每一行是一个 (series, value)；选中的变量按**各自行序**（变量内部第 1 行对第 1 行、
+    第 2 行对第 2 行……）对齐。缺失位置填 ``None``，由分析函数按 ``exclude_incomplete`` /
+    成对口径处理。``params.variables``（或参数）是变量名列表（也接受逗号分隔字符串）；
+    缺省取 rows 里出现的全部 series，顺序按首次出现。至少两个变量。
+    """
+    params = request.params or {}
+    raw = variables if variables is not None else params.get("variables")
+    seen = _series_names_in_order(request.rows or [])
+    wanted = _name_list(raw, "params.variables")
+    if wanted is None:
+        wanted = seen
+    missing = [name for name in wanted if name not in seen]
+    if missing:
+        raise AnalysisRequestInvalid(
+            "params.variables 含 rows 里没有的变量：" + "、".join(missing)
+            + ("；可用：" + "、".join(seen) if seen else "")
+        )
+    if len(wanted) < 2:
+        raise AnalysisRequestInvalid("多序列宽表至少需要两个变量（series 至少两个不同值）")
+
+    columns: "OrderedDict[str, list[float | None]]" = OrderedDict()
+    unit: str | None = None
+    for name in wanted:
+        values: list[float | None] = []
+        for index, row in enumerate(request.rows or []):
+            if str(_require(row, "series", index)).strip() != name:
+                continue
+            raw_value = _require(row, "value", index)
+            if _blank(raw_value):
+                values.append(None)
+                continue
+            try:
+                values.append(float(raw_value))
+            except (TypeError, ValueError):
+                raise AnalysisRequestInvalid(
+                    f"rows[{index}].value 不是数字：{raw_value!r}"
+                ) from None
+            if unit is None and row.get("unit"):
+                unit = str(row["unit"])
+        if not values:
+            raise AnalysisRequestInvalid(f"变量 {name!r} 没有任何数据")
+        columns[name] = values
+    return wanted, columns, unit
+
+
+def _paired_entries(request, series_name: str) -> list[tuple[str, float]]:
+    entries: list[tuple[str, float]] = []
+    for index, row in enumerate(request.rows or []):
+        if str(_require(row, "series", index)).strip() != series_name:
+            continue
+        raw_value = _require(row, "value", index)
+        if _blank(raw_value):
+            continue
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            raise AnalysisRequestInvalid(
+                f"rows[{index}].value 不是数字：{raw_value!r}"
+            ) from None
+        raw_rep = row.get("replicate")
+        rep = "" if raw_rep is None else str(raw_rep).strip()
+        entries.append((rep, value))
+    return entries
+
+
+def select_paired_series(
+    request, *, a_series: str | None = None, b_series: str | None = None
+) -> tuple[str, str, list[tuple[float, float]], str | None]:
+    """成对双序列选择器（b-1595，Bland-Altman 等）：返回 ``(a_name, b_name, pairs, unit)``。
+
+    - ``params.method_a_series`` / ``params.method_b_series`` 指定两条序列；缺省取 rows 里
+      前两个 series（按首次出现顺序）。
+    - 对齐：两条序列的 ``replicate`` 都非空且各自不重复时按 replicate 配对；否则按各自
+      行序（跳过空 value 后）一一配对。配对数不一致或缺一侧直接报错（不按 0 补）。
+    """
+    params = request.params or {}
+    seen = _series_names_in_order(request.rows or [])
+    name_a = a_series if not _blank(a_series) else params.get("method_a_series")
+    name_b = b_series if not _blank(b_series) else params.get("method_b_series")
+    name_a = str(name_a).strip() if not _blank(name_a) else ""
+    name_b = str(name_b).strip() if not _blank(name_b) else ""
+    if not name_a:
+        if len(seen) < 2:
+            raise AnalysisRequestInvalid("成对双序列至少需要两个 series（或指定 params.method_a_series）")
+        name_a = seen[0]
+    if not name_b:
+        candidates = [name for name in seen if name != name_a]
+        if not candidates:
+            raise AnalysisRequestInvalid("成对双序列还需要第二条序列（params.method_b_series）")
+        name_b = candidates[0]
+    if name_a == name_b:
+        raise AnalysisRequestInvalid("成对双序列的两条序列不能相同")
+    for label, name in (("method_a_series", name_a), ("method_b_series", name_b)):
+        if name not in seen:
+            raise AnalysisRequestInvalid(
+                f"params.{label} {name!r} 不在 rows 的 series 里；可用：" + "、".join(seen)
+            )
+
+    entries_a = _paired_entries(request, name_a)
+    entries_b = _paired_entries(request, name_b)
+    if not entries_a or not entries_b:
+        raise AnalysisRequestInvalid("成对双序列的某一条没有有效数值")
+
+    reps_a = [rep for rep, _ in entries_a]
+    reps_b = [rep for rep, _ in entries_b]
+    by_rep = (
+        all(reps_a)
+        and all(reps_b)
+        and len(set(reps_a)) == len(reps_a)
+        and len(set(reps_b)) == len(reps_b)
+    )
+    pairs: list[tuple[float, float]] = []
+    if by_rep:
+        map_a = dict(entries_a)
+        map_b = dict(entries_b)
+        keys_a = [rep for rep, _ in entries_a]
+        keys_b = [rep for rep, _ in entries_b]
+        missing_b = [rep for rep in keys_a if rep not in map_b]
+        missing_a = [rep for rep in keys_b if rep not in map_a]
+        if missing_b or missing_a:
+            raise AnalysisRequestInvalid(
+                "成对双序列的 replicate 不成对（缺："
+                + "、".join((missing_b + missing_a)[:5]) + "）"
+            )
+        pairs = [(map_a[rep], map_b[rep]) for rep in keys_a]
+    else:
+        if len(entries_a) != len(entries_b):
+            raise AnalysisRequestInvalid(
+                f"成对双序列行数不一致：{name_a}={len(entries_a)}，{name_b}={len(entries_b)}"
+            )
+        pairs = [(va, vb) for (_, va), (_, vb) in zip(entries_a, entries_b)]
+    if not pairs:
+        raise AnalysisRequestInvalid("成对双序列没有可配对的数值")
+    unit = None
+    for row in request.rows or []:
+        if row.get("unit"):
+            unit = str(row["unit"])
+            break
+    return name_a, name_b, pairs, unit
+
+
+def select_contingency_table(
+    request, *, columns=None
+) -> tuple[list[str], list[str], list[list[float]]]:
+    """列联计数表选择器（b-1595）：``group`` 作行标签、``series`` 作列标签、``value`` 作计数。
+
+    ``params.columns``（或参数）可选列标签子集/顺序；缺省取 rows 里**全部** series（按首次
+    出现顺序）。必须为 ≥2 行 × ≥2 列的完整表；缺失单元格按 0 计（列联表允许零格），重复
+    单元格报错。计数必须是非负整数。
+    """
+    params = request.params or {}
+    raw = columns if columns is not None else params.get("columns")
+    wanted = _name_list(raw, "params.columns")
+    rows_matrix: "OrderedDict[str, dict[str, float]]" = OrderedDict()
+    row_labels: list[str] = []
+    col_labels: list[str] = []
+    for index, row in enumerate(request.rows or []):
+        row_label = str(_require(row, "group", index)).strip()
+        col_label = str(_require(row, "series", index)).strip()
+        if not row_label:
+            raise AnalysisRequestInvalid(f"rows[{index}].group 为空，无法作列联表行标签")
+        if not col_label:
+            raise AnalysisRequestInvalid(f"rows[{index}].series 为空，无法作列联表列标签")
+        raw_value = _require(row, "value", index)
+        count = _count(raw_value, "value", index)
+        if row_label not in rows_matrix:
+            rows_matrix[row_label] = {}
+            row_labels.append(row_label)
+        if col_label not in col_labels:
+            col_labels.append(col_label)
+        if col_label in rows_matrix[row_label]:
+            raise AnalysisRequestInvalid(
+                f"列联表单元格（行 {row_label!r}，列 {col_label!r}）重复出现"
+            )
+        rows_matrix[row_label][col_label] = count
+    if wanted is not None:
+        missing = [name for name in wanted if name not in col_labels]
+        if missing:
+            raise AnalysisRequestInvalid(
+                "params.columns 含 rows 里没有的列：" + "、".join(missing)
+                + "；可用：" + "、".join(col_labels)
+            )
+        col_labels = wanted
+    if len(row_labels) < 2 or len(col_labels) < 2:
+        raise AnalysisRequestInvalid(
+            f"列联表至少需要 2 行 × 2 列（当前 {len(row_labels)} 行 × {len(col_labels)} 列）"
+        )
+    grid = [[rows_matrix[row_label].get(col, 0.0) for col in col_labels] for row_label in row_labels]
+    row_totals = [sum(grid[i]) for i in range(len(row_labels))]
+    col_totals = [sum(grid[i][j] for i in range(len(row_labels))) for j in range(len(col_labels))]
+    if any(total <= 0 for total in row_totals):
+        raise AnalysisRequestInvalid("列联表存在行合计为 0 的行，无法检验")
+    if any(total <= 0 for total in col_totals):
+        raise AnalysisRequestInvalid("列联表存在列合计为 0 的列，无法检验")
+    return row_labels, col_labels, grid
+
+
+def select_time_event(request) -> list[dict[str, Any]]:
+    """Time-Event 双序列选择器（b-1595，生存分析前置）。
+
+    ``params.time_series``（默认 ``"Time"``）给时间、``params.event_series``（默认
+    ``"Event"``）给事件指示；``group`` 是组别、``replicate``（或 ``sample``）是受试者标识。
+    每个受试者两条序列必须成对出现；时间必须 > 0；事件值必须是 ``event_code``（默认 1）
+    或 ``censor_code``（默认 0）。返回按首次出现顺序的
+    ``[{group, subject, time, event(bool), event_value}]``。
+    """
+    params = request.params or {}
+    time_name = str(params.get("time_series") or "Time").strip()
+    event_name = str(params.get("event_series") or "Event").strip()
+    if time_name == event_name:
+        raise AnalysisRequestInvalid("time_series 与 event_series 不能相同")
+    try:
+        event_code = float(params.get("event_code", 1))
+        censor_code = float(params.get("censor_code", 0))
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid("event_code / censor_code 必须是数字") from None
+    seen = _series_names_in_order(request.rows or [])
+    for label, name in (("time_series", time_name), ("event_series", event_name)):
+        if name not in seen:
+            raise AnalysisRequestInvalid(
+                f"params.{label} {name!r} 不在 rows 的 series 里；可用：" + "、".join(seen)
+            )
+
+    records: "OrderedDict[tuple[str, str], dict[str, Any]]" = OrderedDict()
+    counters: dict[tuple[str, str], int] = {}
+    for index, row in enumerate(request.rows or []):
+        series = str(_require(row, "series", index)).strip()
+        if series not in (time_name, event_name):
+            continue
+        group = str(_require(row, "group", index)).strip() or "未分组"
+        raw_key = row.get("replicate")
+        if _blank(raw_key):
+            raw_key = row.get("sample")
+        key_text = "" if _blank(raw_key) else str(raw_key).strip()
+        if not key_text:
+            counter_key = (group, series)
+            counters[counter_key] = counters.get(counter_key, 0) + 1
+            key_text = str(counters[counter_key])
+        key = (group, key_text)
+        entry = records.get(key)
+        if entry is None:
+            entry = {
+                "group": group,
+                "subject": key_text,
+                "time": None,
+                "event_value": None,
+            }
+            records[key] = entry
+        raw_value = _require(row, "value", index)
+        if _blank(raw_value):
+            continue
+        try:
+            number = float(raw_value)
+        except (TypeError, ValueError):
+            raise AnalysisRequestInvalid(
+                f"rows[{index}].value 不是数字：{raw_value!r}"
+            ) from None
+        if series == time_name:
+            if entry["time"] is not None:
+                raise AnalysisRequestInvalid(
+                    f"受试者 {group}/{key_text} 的 {time_name} 出现多次"
+                )
+            if number <= 0:
+                raise AnalysisRequestInvalid(
+                    f"rows[{index}] 的 {time_name} 必须 > 0，收到 {raw_value!r}"
+                )
+            entry["time"] = number
+        else:
+            if entry["event_value"] is not None:
+                raise AnalysisRequestInvalid(
+                    f"受试者 {group}/{key_text} 的 {event_name} 出现多次"
+                )
+            if number == event_code:
+                entry["event_value"] = 1.0
+            elif number == censor_code:
+                entry["event_value"] = 0.0
+            else:
+                raise AnalysisRequestInvalid(
+                    f"rows[{index}] 的 {event_name}={raw_value!r} 既不是 event_code={event_code:g}"
+                    f" 也不是 censor_code={censor_code:g}"
+                )
+    if not records:
+        raise AnalysisRequestInvalid("没有找到 Time / Event 数据行")
+    result: list[dict[str, Any]] = []
+    for (group, subject), entry in records.items():
+        if entry["time"] is None or entry["event_value"] is None:
+            missing = time_name if entry["time"] is None else event_name
+            raise AnalysisRequestInvalid(
+                f"受试者 {group}/{subject} 缺 {missing}（Time 与 Event 必须成对出现）"
+            )
+        result.append(
+            {
+                "group": group,
+                "subject": subject,
+                "time": float(entry["time"]),
+                "event": bool(entry["event_value"]),
+                "event_value": float(entry["event_value"]),
+            }
+        )
+    if not any(item["event"] for item in result):
+        raise AnalysisRequestInvalid("所有受试者都是删失（没有事件）")
+    return result
+
+
+def select_factor_long(
+    request, *, factors=None
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """因子长表选择器（b-1595，三因素 ANOVA / 多元方法前置）。
+
+    ``params.factors``（默认 ``["group", "series", "sample"]``）指定哪些长表列作因子；
+    每行返回 ``{factors: {列: 水平}, value: 数值, replicate: 重复键}``。因子列必须非空。
+    """
+    params = request.params or {}
+    raw = factors if factors is not None else params.get("factors")
+    if raw is None or raw == "" or raw == [] or raw == ():
+        factor_columns = ["group", "series", "sample"]
+    else:
+        parsed = _name_list(raw, "params.factors")
+        factor_columns = parsed or ["group", "series", "sample"]
+    unknown = [name for name in factor_columns if name not in GROUPABLE_COLUMNS]
+    if unknown:
+        raise AnalysisRequestInvalid(
+            "params.factors 含未知列：" + "、".join(unknown)
+            + "；可用：" + "、".join(GROUPABLE_COLUMNS)
+        )
+    records: list[dict[str, Any]] = []
+    for index, row in enumerate(request.rows or []):
+        levels: dict[str, str] = {}
+        for column in factor_columns:
+            raw_level = _require(row, column, index) if column == "group" else row.get(column)
+            level = "" if raw_level is None else str(raw_level).strip()
+            if not level:
+                raise AnalysisRequestInvalid(
+                    f"rows[{index}] 的因子列 {column!r} 为空（因子水平不能缺失）"
+                )
+            levels[column] = level
+        raw_value = _require(row, "value", index)
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            raise AnalysisRequestInvalid(
+                f"rows[{index}].value 不是数字：{raw_value!r}"
+            ) from None
+        replicate = str(row.get("replicate") or "1").strip() or "1"
+        records.append({"factors": levels, "value": value, "replicate": replicate})
+    if not records:
+        raise AnalysisRequestInvalid("rows 为空，没有因子长表数据")
+    return factor_columns, records
+
+
 __all__ = [
     "DEFAULT_GROUP_BY",
     "GROUPABLE_COLUMNS",
@@ -353,5 +740,10 @@ __all__ = [
     "select_groups",
     "select_dose_rows",
     "select_regression_rows",
+    "select_series_wide",
+    "select_paired_series",
+    "select_contingency_table",
+    "select_time_event",
+    "select_factor_long",
     "triplets_from_long_rows",
 ]

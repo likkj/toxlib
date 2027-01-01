@@ -569,6 +569,11 @@
                 <thead>
                   <tr>
                     <th>组</th>
+                    <th>孔位</th>
+                    <th>重复</th>
+                    <th>A230</th>
+                    <th>A260</th>
+                    <th>A280</th>
                     <th>浓度</th>
                     <th>测量日期</th>
                     <th>来源</th>
@@ -1388,6 +1393,7 @@
 
 <div id="tree-menu" class="context-menu" role="menu" hidden="hidden"></div>
 <div id="tab-more-menu" class="context-menu" role="menu" hidden="hidden"></div>
+<div id="board-menu" class="context-menu" role="menu" hidden="hidden"></div>
 
 <!-- 打开文件夹 -->
 <dialog id="open-dialog" class="dialog">
@@ -1612,6 +1618,19 @@
   <div id="delete-experiment-body"></div>
   <div class="row">
     <button type="button" id="delete-experiment-ok">移入回收站</button>
+  </div>
+</dialog>
+
+<!-- b-1671：关闭标签前的草稿确认（× / Ctrl+W / 其他选项菜单 / 记录表单「关闭标签」）。
+     按钮文案与正文由 shell.js 从 labels.json / messages.json 取，不在此写死。 -->
+<dialog id="tab-close-confirm-dialog" class="dialog tab-close-confirm-dialog" aria-labelledby="tab-close-confirm-title" data-skip-dirty="1">
+  <h2 id="tab-close-confirm-title"></h2>
+  <p id="tab-close-confirm-body"></p>
+  <p id="tab-close-confirm-reason" class="hint" hidden="hidden"></p>
+  <div class="row">
+    <button type="button" id="tab-close-confirm-save"></button>
+    <button type="button" id="tab-close-confirm-discard" class="danger"></button>
+    <button type="button" id="tab-close-confirm-cancel" class="secondary"></button>
   </div>
 </dialog>
 

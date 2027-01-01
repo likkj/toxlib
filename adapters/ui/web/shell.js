@@ -13,9 +13,20 @@ import * as exposureView from './exposure.js';
 import * as acuteView from './acute.js';
 import * as qpcrView from './qpcr.js';
 import * as rnaView from './rna.js';
-import { renderRecordsView, hasRecordsDraft, refreshRecordsList } from './records.js';
+import {
+  renderRecordsView,
+  hasRecordsDraft,
+  recordTabHasDraft,
+  recordTabCanSave,
+  discardRecordTabDraft,
+  saveRecordTab,
+  refreshRecordsList,
+  openRecordTab,
+} from './records.js';
+import { planTabClose, createTabCloseGuard, dirtyCloseTargets } from './tab_close_guard.mjs';
 import {
   emitUiEvent,
+  getUiState,
   installUiHostObservers,
   registerUiStateProvider,
   registerViewRefresher,
@@ -26,7 +37,12 @@ import {
   refreshAnalysisHistory,
   refreshAnalysisRecords,
   renderAnalysisResult,
+  openAnalysisResultById as openAnalysisResultByIdImpl,
 } from './analysis.js';
+import {
+  createWorkbenchOpenBridge,
+  readWorkbenchToken,
+} from './workbench_open.mjs';
 import { fillUnitOptions, mountUnitField } from './unit_field.js';
 import {
   buildForest,
@@ -369,7 +385,8 @@ function renderTabs() {
       renderIconHolder(close, 'x', { size: 14 });
       close.addEventListener('click', (event) => {
         event.stopPropagation();
-        closeTab(tab.id);
+        /* b-1671：GUI 关闭入口先过草稿确认（底层 closeTab 保持立即关闭给 CLI 桥）。 */
+        requestCloseTab(tab.id);
       });
       button.appendChild(close);
     }
@@ -566,9 +583,60 @@ async function reopenClosedTab() {
   });
   if (!entry) {
     renderTabHeader();
-    return;
+    return null;
   }
   await restoreTabEntry(entry);
+  return entry;
+}
+
+/**
+ * b-1657：标签关闭前的只读草稿检查（供 CLI `ui close` 草稿保护；不改 GUI 关闭行为）。
+ * 口径：记录标签有内存草稿（打开中的记录表单 / tabCache 快照）；项目页有未保存修改
+ * （GUI 切项目会弹确认的那一项）；分析页有编辑中的输入或打开的对话框；设计页有
+ * 未落盘 / 保存中的修改；板编辑器有输入焦点 / 粘贴 / 批量编辑等待落盘状态。
+ */
+function tabDraftState(tab) {
+  try {
+    if (!tab || typeof tab !== 'object') return { dirty: false, reason: '', kind: '' };
+    if (tab.view === 'records') {
+      if (tab.key) {
+        if (recordTabHasDraft(tab.key)) {
+          return { dirty: true, reason: '记录表单有未保存草稿（关闭会丢弃内存草稿）', kind: 'records' };
+        }
+      } else if (tab.id === shell.activeTabId && hasRecordsDraft()) {
+        /* b-1674：key 为空的活动记录表单（新建未保存标签的合法情形）同样有草稿。 */
+        return { dirty: true, reason: '记录表单有未保存草稿（关闭会丢弃内存草稿）', kind: 'records' };
+      }
+    }
+    if (tab.view === 'project') {
+      const draft = projectDraftNow();
+      if (draft && draft.dirty) return { dirty: true, reason: '项目页有未保存修改', kind: 'project' };
+    }
+    if (tab.view === 'design' && designIsEditing()) {
+      return { dirty: true, reason: '设计页有未保存或保存中的修改', kind: 'design' };
+    }
+    if (tab.view === 'analysis' && hasAnalysisDraft()) {
+      return {
+        dirty: true,
+        reason: '分析页有正在编辑的输入或打开的对话框',
+        kind: 'analysis',
+      };
+    }
+    if (tab.view === 'board' && boardHasUnsavedInput()) {
+      return { dirty: true, reason: '板编辑器有正在编辑的输入或待落盘操作', kind: 'board' };
+    }
+  } catch (_) {
+    /* 只读探测失败视为无草稿，避免关闭链路被状态读取异常拖垮 */
+  }
+  return { dirty: false, reason: '', kind: '' };
+}
+
+function boardHasUnsavedInput() {
+  return Boolean(
+    app.state.drag || app.state.pendingAssign || app.state.pendingPaste
+      || app.state.pendingCopyAlias || app.state.segmentEdit
+      || focusInsideInput('#view-board'),
+  );
 }
 
 function closeOtherTabs() {
@@ -586,6 +654,271 @@ function closeRightTabs() {
     .slice(at + 1)
     .map((tab) => tab.id)
     .forEach((id) => closeTab(id));
+}
+
+/* ---------------- b-1671：GUI 关闭标签的草稿确认 ----------------
+ * 底层 closeTab / closeOtherTabs / closeRightTabs 保持同步立即关闭（CLI `ui close`
+ * 桥接仍直接调用它们，不弹窗）；所有 GUI 人工入口走这里的 requestClose*：
+ * 无脏标签直接底层关闭；有脏标签弹原生 <dialog> 确认（单标签可保存给
+ * 保存并关闭 / 不保存关闭 / 取消，不可保存与批量只给 不保存关闭 / 取消）。 */
+
+function tabCloseTargetsFor(mode, id) {
+  if (mode === 'single') {
+    const tab = shell.tabs.find((item) => item.id === id);
+    return tab ? [tab] : [];
+  }
+  if (mode === 'others') {
+    const activeId = shell.activeTabId;
+    return shell.tabs.filter((tab) => tab.id !== activeId && tab.view !== 'welcome');
+  }
+  if (mode === 'right') {
+    const at = shell.tabs.findIndex((tab) => tab.id === shell.activeTabId);
+    return at < 0 ? [] : shell.tabs.slice(at + 1);
+  }
+  return [];
+}
+
+/** 该标签能否在确认弹窗里「保存并关闭」：活动 records 表单 / project / design。 */
+function canSaveTabForClose(tab) {
+  if (!tab || typeof tab !== 'object') return '';
+  if (tab.view === 'records') {
+    if (tab.id !== shell.activeTabId) return '';
+    return recordTabCanSave(tab.key || '', { active: true }) ? 'records' : '';
+  }
+  if (tab.view === 'project') return typeof document !== 'undefined' && $('project-form') ? 'project' : '';
+  if (tab.view === 'design') return typeof document !== 'undefined' && $('design-content') ? 'design' : '';
+  return '';
+}
+
+function closeTabsLowLevel(ids) {
+  (ids || []).forEach((id) => closeTab(id));
+}
+
+/** 「不保存关闭 / 保存后关闭」的 GUI 草稿清理（不动 CLI --force 路径）。
+ *  b-1674：只清本次真正被关闭且在 plan.dirty 里的标签；干净目标（如 records 概览 key=null）
+ *  不做任何清理。records 按 tab 身份显式传 active，避免空 key 被当作活动表单。 */
+function cleanupClosedTabs(plan) {
+  const dirtyTabs = dirtyCloseTargets(plan);
+  let hasDesign = false;
+  let hasProject = false;
+  dirtyTabs.forEach((tab) => {
+    if (!tab || typeof tab !== 'object') return;
+    if (tab.view === 'records') {
+      discardRecordTabDraft(tab.key || '', { active: tab.id === shell.activeTabId });
+    }
+    if (tab.view === 'design') hasDesign = true;
+    if (tab.view === 'project') hasProject = true;
+  });
+  if (hasDesign) discardDesignPendingSave();
+  if (hasProject) discardProjectDraft();
+  /* board 的 pendingAssign/Paste/CopyAlias/segmentEdit 是等待用户决定的中间态，
+     不能替用户丢弃或替其做决定；弹窗对 board 只给「不保存关闭 / 取消」并说明原因。 */
+}
+
+/** b-1671：丢弃项目表单的未保存修改（按服务端值重建表单，不写盘）。 */
+function discardProjectDraft() {
+  shell.projectData = null;
+  shell.projectComposing = false;
+  try {
+    const pending = renderProject({ force: true });
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+  } catch (_) {
+    /* 重建失败不阻断关闭 */
+  }
+}
+
+const tabCloseGuard = createTabCloseGuard({
+  save: (kind, plan) => saveTabForClose(kind, plan),
+  cleanup: (plan) => cleanupClosedTabs(plan),
+  close: (plan) => closeTabsLowLevel(plan.targets.map((tab) => tab.id)),
+});
+
+async function saveTabForClose(kind, plan) {
+  if (kind === 'records') {
+    const result = await saveRecordTab(viewHost());
+    return Boolean(result && result.ok);
+  }
+  if (kind === 'project') return Boolean(await saveProject());
+  if (kind === 'design') return Boolean(await flushDesignSave());
+  return false;
+}
+
+function tabCloseDialogEl() {
+  if (typeof document === 'undefined') return null;
+  return $('tab-close-confirm-dialog');
+}
+
+function closeTabCloseConfirmDialog() {
+  const dialog = tabCloseDialogEl();
+  if (!dialog || !dialog.open) return;
+  try {
+    dialog.close();
+  } catch (_) {
+    dialog.removeAttribute('open');
+  }
+}
+
+function setTabCloseConfirmBusy(busy) {
+  const dialog = tabCloseDialogEl();
+  if (!dialog) return;
+  ['tab-close-confirm-save', 'tab-close-confirm-discard', 'tab-close-confirm-cancel'].forEach((id) => {
+    const button = $(id);
+    if (button) button.disabled = Boolean(busy);
+  });
+  const closeBtn = dialog.querySelector('.dialog-close');
+  if (closeBtn) closeBtn.disabled = Boolean(busy);
+  const saveButton = $('tab-close-confirm-save');
+  if (saveButton) {
+    saveButton.textContent = busy
+      ? app.msg('shell.tab_close.saving')
+      : app.term('shell.tab_close.save');
+  }
+}
+
+function renderTabCloseConfirm(plan) {
+  const counts = plan.counts || { total: 0, dirty: 0 };
+  const title = $('tab-close-confirm-title');
+  const body = $('tab-close-confirm-body');
+  const reason = $('tab-close-confirm-reason');
+  const saveButton = $('tab-close-confirm-save');
+  const discardButton = $('tab-close-confirm-discard');
+  const cancelButton = $('tab-close-confirm-cancel');
+  if (title) title.textContent = app.msg('shell.tab_close.title');
+  if (reason) {
+    reason.hidden = true;
+    reason.textContent = '';
+  }
+  if (body) {
+    if (plan.single && plan.savable) {
+      body.textContent = app.msg('shell.tab_close.single_body', {
+        title: plan.dirtyTitles[0] || '',
+      });
+    } else if (plan.single) {
+      body.textContent = app.msg('shell.tab_close.single_unsavable_body', {
+        title: plan.dirtyTitles[0] || '',
+      });
+      if (reason) {
+        reason.textContent = plan.reasonKey ? app.msg(plan.reasonKey) : '';
+        reason.hidden = !reason.textContent;
+      }
+    } else {
+      body.textContent = app.msg('shell.tab_close.batch_body', {
+        total: counts.total,
+        dirty: counts.dirty,
+        titles: plan.dirtyTitles.join(app.term('shell.tab_close.list_sep') || '、'),
+      });
+    }
+  }
+  if (saveButton) {
+    saveButton.hidden = !plan.savable;
+    saveButton.disabled = false;
+    saveButton.textContent = app.term('shell.tab_close.save');
+  }
+  if (discardButton) {
+    discardButton.disabled = false;
+    discardButton.textContent = plan.single
+      ? app.term('shell.tab_close.discard')
+      : app.msg('shell.tab_close.discard_n', { count: counts.dirty });
+  }
+  if (cancelButton) {
+    cancelButton.disabled = false;
+    cancelButton.textContent = app.term('shell.dialog.cancel');
+  }
+}
+
+function openTabCloseConfirm(plan) {
+  if (!tabCloseGuard.request(plan)) return false;
+  const dialog = tabCloseDialogEl();
+  if (!dialog) {
+    /* 没有弹窗骨架的极端环境（DOM 桩）：直接按不保存关闭，避免卡住关闭动作。 */
+    tabCloseGuard.discard();
+    return true;
+  }
+  renderTabCloseConfirm(plan);
+  if (typeof dialog.showModal === 'function') {
+    try {
+      dialog.showModal();
+    } catch (_) {
+      dialog.setAttribute('open', '');
+    }
+  } else {
+    dialog.setAttribute('open', '');
+  }
+  const cancelButton = $('tab-close-confirm-cancel');
+  if (cancelButton) cancelButton.focus();
+  return true;
+}
+
+function requestCloseTabs(mode, id) {
+  /* 弹窗打开 / 保存中：忽略再次触发（含 Ctrl+W 走 global 作用域），不叠第二个弹窗。 */
+  if (tabCloseGuard.isOpen()) return false;
+  const targets = tabCloseTargetsFor(mode, id);
+  if (!targets.length) return false;
+  const plan = planTabClose(targets, {
+    getDraft: (tab) => tabDraftState(tab),
+    canSave: (tab) => canSaveTabForClose(tab),
+  });
+  if (plan.action !== 'confirm') {
+    closeTabsLowLevel(targets.map((tab) => tab.id));
+    return true;
+  }
+  return openTabCloseConfirm(plan);
+}
+
+function requestCloseTab(id) {
+  return requestCloseTabs('single', id);
+}
+
+function requestCloseActiveTab() {
+  if (!shell.activeTabId) return false;
+  return requestCloseTabs('single', shell.activeTabId);
+}
+
+function requestCloseOtherTabs() {
+  return requestCloseTabs('others');
+}
+
+function requestCloseRightTabs() {
+  return requestCloseTabs('right');
+}
+
+function bindTabCloseConfirm() {
+  const dialog = tabCloseDialogEl();
+  if (!dialog) return;
+  const saveButton = $('tab-close-confirm-save');
+  const discardButton = $('tab-close-confirm-discard');
+  const cancelButton = $('tab-close-confirm-cancel');
+  if (saveButton) {
+    saveButton.addEventListener('click', async () => {
+      if (tabCloseGuard.phase !== 'asking') return;
+      setTabCloseConfirmBusy(true);
+      await tabCloseGuard.saveAndClose();
+      /* 无论成功（已 cleanup + close）还是失败（保留标签、沿用各页错误提示）都关弹窗。 */
+      closeTabCloseConfirmDialog();
+      setTabCloseConfirmBusy(false);
+    });
+  }
+  if (discardButton) {
+    discardButton.addEventListener('click', () => {
+      if (tabCloseGuard.phase !== 'asking') return;
+      tabCloseGuard.discard();
+      closeTabCloseConfirmDialog();
+    });
+  }
+  if (cancelButton) {
+    cancelButton.addEventListener('click', () => {
+      if (!tabCloseGuard.cancel()) return;
+      closeTabCloseConfirmDialog();
+    });
+  }
+  /* Esc / 右上角 X / 遮罩外关闭都走原生 close：当「取消」处理（零副作用）。保存中不取消。 */
+  dialog.addEventListener('close', () => {
+    if (tabCloseGuard.phase === 'asking') tabCloseGuard.cancel();
+    setTabCloseConfirmBusy(false);
+  });
+  dialog.addEventListener('cancel', (event) => {
+    if (tabCloseGuard.isSaving()) event.preventDefault();
+  });
 }
 
 /**
@@ -867,8 +1200,114 @@ function viewHost() {
     /* b-1535：记录页保存后更新标签身份 / 关闭记录标签 / 刷新树。 */
     refreshTabs: renderTabs,
     closeTab: (id) => closeTab(id),
+    /* b-1671：记录表单「关闭标签」走 GUI 关闭确认（有草稿弹窗，无草稿直接关）。 */
+    requestCloseTab: (id) => requestCloseTab(id),
+    /* b-1657：CLI `ui close` 复用宿主既有标签关闭 / 重开与只读草稿检查。 */
+    closeOtherTabs: () => closeOtherTabs(),
+    closeRightTabs: () => closeRightTabs(),
+    reopenClosedTab: () => reopenClosedTab(),
+    getTabDraft: (tab) => tabDraftState(tab),
     refreshTree,
   };
+}
+
+/* ---------------- b-1611：CLI → 工作台打开标签（方案 B：SSE + ack） -------------- */
+
+/** 按 run id 打开运行详情标签（先 GET /api/run 取摘要生成标题；不存在抛 E_RUN_NOT_FOUND）。 */
+async function openRunTabById(runId, options) {
+  const opts = options || {};
+  const project = app.state.project;
+  if (!project) {
+    const err = new Error('未打开项目');
+    err.code = 'E_PROJECT_MISMATCH';
+    throw err;
+  }
+  const body = await app.api(app.withQuery('/api/run', { path: project, run_id: runId }));
+  const data = (body && body.data) || {};
+  const run = data.run || data;
+  const title = opts.title || `${shortTime(run.created_at)} · ${
+    run.summary || app.runStatusLabel(run.status)
+  }`;
+  activateView('run', {
+    key: run.run_id || runId,
+    title,
+    forceNew: Boolean(opts.forceNew),
+  });
+}
+
+/** 按记录 id 打开记录标签（先 /api/record 校验存在；不存在抛 E_NOT_FOUND）。 */
+async function openRecordTabById(recordId, options) {
+  const opts = options || {};
+  const project = app.state.project;
+  if (!project) {
+    const err = new Error('未打开项目');
+    err.code = 'E_PROJECT_MISMATCH';
+    throw err;
+  }
+  const body = await app.api(app.withQuery('/api/record', { path: project, record_id: recordId }));
+  const record = (body && body.data && body.data.record) || {};
+  const summary = record.summary || record.kind || recordId;
+  openRecordTab(viewHost(), recordId, {
+    forceNew: Boolean(opts.forceNew),
+    title: opts.title || summary,
+  });
+}
+
+/** 检查板是否存在（在当前实验板列表里；懒加载失败返回 null 交给 openBoard 自身报错）。 */
+async function workbenchHasPlate(expId, plateId) {
+  try {
+    const body = await app.api(app.withQuery('/api/plates', { path: app.state.project, exp: expId }));
+    const data = (body && body.data) || {};
+    const plates = Array.isArray(data.plates) ? data.plates : (Array.isArray(data) ? data : null);
+    if (!plates) return null;
+    return plates.some((item) => item && (item.id === plateId || item.plate_id === plateId));
+  } catch (_) {
+    return null;
+  }
+}
+
+function startWorkbenchOpenBridge() {
+  if (typeof document === 'undefined') return null;
+  const token = readWorkbenchToken(document);
+  if (!token) return null;
+  const postAck = (ack) => fetch('/api/ui/open-tab/ack', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Tox-Token': token },
+    body: JSON.stringify(ack),
+  }).then((resp) => resp.json()).catch(() => null);
+  const bridge = createWorkbenchOpenBridge({
+    hasView: (view) => hasView(view),
+    getProject: () => app.state.project || '',
+    getState: () => app.state,
+    getTabs: () => shell.tabs,
+    getActiveTab: () => shell.tabs.find((tab) => tab.id === shell.activeTabId) || null,
+    activateView,
+    activateExperiment: app.activateExperiment,
+    openBoard,
+    openRecordTab: openRecordTabById,
+    openRunTabById,
+    openAnalysisResultById: (analysisId, options) => openAnalysisResultByIdImpl(viewHost(), analysisId, options),
+    hasPlate: workbenchHasPlate,
+    /* b-1657：关闭 / 重开标签与草稿保护（复用宿主既有 closeTab / closeOtherTabs /
+     * closeRightTabs / reopenClosedTab；getTabDraft 只读）。 */
+    closeTab: (id) => closeTab(id),
+    closeOtherTabs: () => closeOtherTabs(),
+    closeRightTabs: () => closeRightTabs(),
+    reopenClosedTab: () => reopenClosedTab(),
+    canReopen: () => canReopenClosedTab(shell.tabHistory),
+    getTabDraft: (tab) => tabDraftState(tab),
+    getToken: () => token,
+    getWindowId: () => {
+      try {
+        return getUiState().window.id || '';
+      } catch (_) {
+        return '';
+      }
+    },
+    postAck,
+  });
+  bridge.start();
+  return bridge;
 }
 
 /** 插件视图的窄宿主上下文（b-1088）：不暴露 viewHost() 的宿主内部对象。 */
@@ -2772,7 +3211,8 @@ function collectProjectPayload() {
 }
 
 async function saveProject() {
-  if (!app.state.project) return;
+  /* b-1671：返回是否保存成功（GUI 关闭确认「保存并关闭」据此决定是否关闭标签）。 */
+  if (!app.state.project) return false;
   try {
     await app.api('/api/project/update', app.postOptions(collectProjectPayload()));
     shell.projectData = null;
@@ -2780,9 +3220,11 @@ async function saveProject() {
     await renderProject({ force: true });
     showProjectStatus(app.msg('shell.l1637_0'), false);
     app.notify(app.msg('shell.l1638_0'));
+    return true;
   } catch (err) {
     showProjectStatus(err && err.message ? err.message : app.msg('shell.l1640_0'), true);
     app.handleError(err);
+    return false;
   }
 }
 
@@ -5399,6 +5841,8 @@ const DESIGN_AUTOSAVE_MS = 500;
 let designAutosaveTimer = null;
 let designSaveInFlight = false;
 let designSaveQueued = false;
+/* b-1671：在途保存 promise（可 await；供「保存并关闭」flushDesignSave 等待）。 */
+let designSavePromise = null;
 
 function scheduleDesignAutosave() {
   if (!app.state.project || !app.state.exp) return;
@@ -5423,13 +5867,14 @@ async function refreshDesignAcuteRules() {
   await loadDesignAcuteRules(rulesHost);
 }
 
-/** 校验通过才落盘；失败保留用户输入并标红，不重渲染。 */
+/** 校验通过才落盘；失败保留用户输入并标红，不重渲染。
+ *  b-1671：返回是否落盘成功（boolean），并记在途 promise 供 flushDesignSave 等待。 */
 async function autoSaveDesign() {
   const expId = app.state.exp;
-  if (!app.state.project || !expId) return;
+  if (!app.state.project || !expId) return false;
   if (designSaveInFlight) {
     designSaveQueued = true;
-    return;
+    return designSavePromise ? await designSavePromise : false;
   }
   const { values, rows, problems, invalid } = collectDesignProblems();
   if (problems.length) {
@@ -5438,49 +5883,86 @@ async function autoSaveDesign() {
       `${term('shell.design.save_failed', '保存失败')}（校验未通过）：${problems.join('；')}`,
       true,
     );
-    return;
+    return false;
   }
   markDesignInvalid([]);
   designSaveInFlight = true;
   showDesignStatus(term('shell.design.autosaving', '保存中…'), false);
-  try {
-    await app.api(
-      '/api/experiment/design',
-      app.postOptions(designWritePayload(values, rows)),
-    );
-    emit('design.changed', { project: app.state.project, exp_id: expId });
-    markSaved();
-    showDesignStatus(
-      `${term('shell.design.autosaved', '已保存')} ${new Date().toLocaleTimeString()}`,
-      false,
-    );
-    if (app.state.onContextChanged) app.state.onContextChanged();
-    refreshDesignAcuteRules();
-  } catch (err) {
-    const body = err && err.body ? err.body : null;
-    const error = body && body.error ? body.error : null;
-    const details = error && error.details;
-    const issues = details && details.issues;
-    const message = issues && issues.length
-      ? issues.map((issue) => `${issue.path}：${issue.message}`).join('；')
-      : (error && error.message) || (err && err.message) || app.msg('shell.l3980_0');
-    showDesignStatus(
-      `${term('shell.design.save_failed', '保存失败')}（校验未通过）：${message}`,
-      true,
-    );
-    app.pushProblem({
-      code: error ? error.code : '',
-      message,
-      action: error ? error.action : app.msg('shell.l3988_0'),
-      severity: 'error',
-    });
-  } finally {
-    designSaveInFlight = false;
-    if (designSaveQueued) {
-      designSaveQueued = false;
-      scheduleDesignAutosave();
+  let ok = false;
+  const run = (async () => {
+    try {
+      await app.api(
+        '/api/experiment/design',
+        app.postOptions(designWritePayload(values, rows)),
+      );
+      emit('design.changed', { project: app.state.project, exp_id: expId });
+      markSaved();
+      showDesignStatus(
+        `${term('shell.design.autosaved', '已保存')} ${new Date().toLocaleTimeString()}`,
+        false,
+      );
+      if (app.state.onContextChanged) app.state.onContextChanged();
+      refreshDesignAcuteRules();
+      ok = true;
+    } catch (err) {
+      const body = err && err.body ? err.body : null;
+      const error = body && body.error ? body.error : null;
+      const details = error && error.details;
+      const issues = details && details.issues;
+      const message = issues && issues.length
+        ? issues.map((issue) => `${issue.path}：${issue.message}`).join('；')
+        : (error && error.message) || (err && err.message) || app.msg('shell.l3980_0');
+      showDesignStatus(
+        `${term('shell.design.save_failed', '保存失败')}（校验未通过）：${message}`,
+        true,
+      );
+      app.pushProblem({
+        code: error ? error.code : '',
+        message,
+        action: error ? error.action : app.msg('shell.l3988_0'),
+        severity: 'error',
+      });
+    } finally {
+      designSaveInFlight = false;
+      designSavePromise = null;
+      if (designSaveQueued) {
+        designSaveQueued = false;
+        scheduleDesignAutosave();
+      }
     }
+  })();
+  designSavePromise = run;
+  await run;
+  return ok;
+}
+
+/** b-1671：可 await 的设计保存（GUI 关闭确认「保存并关闭」用）。不调用带 askConfirm 的
+ *  saveDesign（#confirm-panel 在 modal backdrop 之下不可见）。取消防抖定时器 → 等待在途
+ *  保存 → 按当前编辑态立即落盘一次；校验失败 / 请求失败返回 false（错误提示沿用自动保存）。 */
+async function flushDesignSave() {
+  clearTimeout(designAutosaveTimer);
+  designAutosaveTimer = null;
+  designSaveQueued = false;
+  if (designSaveInFlight && designSavePromise) {
+    let inflightOk = false;
+    try {
+      inflightOk = await designSavePromise;
+    } catch (_) {
+      inflightOk = false;
+    }
+    if (!inflightOk) return false;
   }
+  clearTimeout(designAutosaveTimer);
+  designAutosaveTimer = null;
+  designSaveQueued = false;
+  return autoSaveDesign();
+}
+
+/** b-1671：「不保存关闭 / 保存后关闭」取消尚未触发的设计自动保存（在途请求无法撤销）。 */
+function discardDesignPendingSave() {
+  clearTimeout(designAutosaveTimer);
+  designAutosaveTimer = null;
+  designSaveQueued = false;
 }
 
 /** 输入框内的 Ctrl+Z 不拦截（保留原生撤销）；只在设计面板聚焦时接管。 */
@@ -6529,9 +7011,9 @@ function tabHeaderContext() {
   ctx.actions = Object.freeze({
     back: () => goBackTab(),
     forward: () => goForwardTab(),
-    closeActive: () => closeActiveTab(),
-    closeOthers: () => closeOtherTabs(),
-    closeRight: () => closeRightTabs(),
+    closeActive: () => requestCloseActiveTab(),
+    closeOthers: () => requestCloseOtherTabs(),
+    closeRight: () => requestCloseRightTabs(),
     reopenClosed: () => reopenClosedTab(),
   });
   return Object.freeze(ctx);
@@ -7060,7 +7542,7 @@ const NON_VIEW_ACTIONS = {
     openCommandPalette();
   },
   'palette-open': () => openCommandPalette(),
-  'tab-close': () => closeActiveTab(),
+  'tab-close': () => requestCloseActiveTab(),
   /* b-1203：标签页头部 / 「其他选项」菜单动作（只走按钮与菜单，不新增 commands.json 条目）。 */
   'tab-back': () => goBackTab(),
   'tab-forward': () => goForwardTab(),
@@ -7068,8 +7550,8 @@ const NON_VIEW_ACTIONS = {
   'tab-refresh-view': () => performViewRefresh(shell.activeView, { force: true }),
   'tab-copy-project-path': () => copyProjectPath(),
   'tab-reveal-project': () => app.revealInFileManager(''),
-  'tab-close-others': () => closeOtherTabs(),
-  'tab-close-right': () => closeRightTabs(),
+  'tab-close-others': () => requestCloseOtherTabs(),
+  'tab-close-right': () => requestCloseRightTabs(),
   'tab-reopen-closed': () => reopenClosedTab(),
   /* b-1057：Ctrl+T 新开一个欢迎标签页（复用 welcome 视图，不新增视图/教程）。 */
   'open-tab': () => activateView('welcome', { forceNew: true }),
@@ -7087,6 +7569,8 @@ const NON_VIEW_ACTIONS = {
     closeMenus();
     closeContextMenu();
     closeTabMoreMenu();
+    /* b-1617：板内右键菜单也是浮层，Esc 一起收（焦点在菜单里时回焦板图）。 */
+    app.closeBoardMenu();
     /* b-817：确认面板也是浮层——Esc 等同点「取消」（保留未保存内容）。
        键盘事件在 document 捕获阶段已被命令分发接管，这里跟着全局 Esc 一起收。 */
     if ($('confirm-panel') && !$('confirm-panel').hidden) app.cancelConfirm();
@@ -7101,6 +7585,8 @@ const NON_VIEW_ACTIONS = {
   },
   'dialog-close': () => {
     // b-860：Esc 与右上角 X 走同一入口——只关最上层，脏值弹窗先给内联确认。
+    // b-1671：标签关闭确认弹窗正在保存时，Esc 忽略（等保存结果，不中途关掉）。
+    if (tabCloseGuard.isSaving()) return undefined;
     app.requestDialogClose();
   },
   'board-command': (event, command) => app.handleBoardCommand(command.id),
@@ -7770,7 +8256,7 @@ function paletteHandleKey(event) {
 
 /* ---------------- 事件绑定 ---------------- */
 function closeActiveTab() {
-  if (shell.activeTabId) closeTab(shell.activeTabId);
+  if (shell.activeTabId) requestCloseTab(shell.activeTabId);
 }
 
 /**
@@ -8183,6 +8669,8 @@ function finishTreeDrag(event) {
 }
 
 function bindShellEvents() {
+  /* b-1671：标签关闭确认弹窗的三按钮 + 关闭（Esc/X）= 取消。 */
+  bindTabCloseConfirm();
   /* b-1057：左树行长按拖动到主编辑区 → 新标签打开（委托 + 一次性 click 抑制）。 */
   initGlobalAssetDrop();
   const treeBox = $('tree');
@@ -9476,6 +9964,8 @@ async function boot() {
   maybeAutoShowAgentOnboarding();
   /* b-670：设置页签角标（启动检查在服务端延迟几秒跑，这里补拉一次状态）。 */
   settingsPanel.loadUpdateBadge();
+  /* b-1611：连接宿主 /api/ui/events，接收 CLI `toxlib ui open` 的 open-tab 指令。 */
+  startWorkbenchOpenBridge();
   window.__toxready = true;
 }
 

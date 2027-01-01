@@ -1369,6 +1369,8 @@ export function rnaGridFromRows(rows, groups) {
       target.group = text(row.group);
       target.instrument = note[term('record_grid.l1347_0')] || '';
       target.well = note[term('record_grid.l1348_0')] || '';
+      /* b-1604 F18②：CLI 写入的 blank 行 note 带「空白=是」，读回标记为 blank 行。 */
+      target.blank = note['空白'] === '是';
       model.source = note[term('record_grid.l1349_0')] || model.source;
       seen.add(index);
     }

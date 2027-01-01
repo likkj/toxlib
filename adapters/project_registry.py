@@ -45,6 +45,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _trash_destination(trash_root: Path) -> Path:
+    """``<trash_root>/sample-<utc>``；同一秒已有同名目录时加 -2/-3 后缀，避免覆盖。"""
+    base = f"sample-{utc_stamp()}"
+    destination = trash_root / base
+    suffix = 2
+    while destination.exists():
+        destination = trash_root / f"{base}-{suffix}"
+        suffix += 1
+    return destination
+
+
 # --------------------------------------------------------------------------- #
 # 注册表
 # --------------------------------------------------------------------------- #
@@ -158,9 +169,49 @@ def copy_sample_tree(source: Path, target: Path, *, dry_run: bool = False) -> No
         raise
 
 
+def _installed_sample_revision(root: Path) -> Any:
+    manifest = _read_json_file(root / "sample_manifest.json", {})
+    if not isinstance(manifest, dict):
+        return None
+    return manifest.get("sample_revision")
+
+
+def _sample_plates_missing_alias(root: Path) -> bool:
+    """已安装示例的板是否还有组缺 alias（旧版示例数据，b-1639）。"""
+    plates_dir = root / "plates"
+    if not plates_dir.is_dir():
+        return False
+    for path in sorted(plates_dir.glob("*.json")):
+        doc = _read_json_file(path, {})
+        groups = doc.get("groups") if isinstance(doc, dict) else None
+        if not isinstance(groups, list) or not groups:
+            continue
+        for group in groups:
+            alias = group.get("alias") if isinstance(group, dict) else None
+            if not isinstance(alias, str) or not alias.strip():
+                return True
+    return False
+
+
+def _installed_sample_outdated(target: Path, source: Path) -> bool:
+    """b-1639：已安装示例是否旧版（缺 sample_revision / 版本与随包不一致 / 板组缺 alias）。
+
+    随包示例没有 sample_revision（旧包）时一律视为「无可比版本」→ 不替换，保持旧行为。
+    """
+    bundled_revision = _installed_sample_revision(source)
+    if bundled_revision is None:
+        return False
+    if _installed_sample_revision(target) != bundled_revision:
+        return True
+    return _sample_plates_missing_alias(target)
+
+
 def ensure_sample_project() -> dict:
     """首启把随包示例复制到可写目录并注册；已存在则只补注册（可重复调用）。
 
+    b-1639：已安装示例为旧版（缺 sample_revision / 版本不同 / 板组缺 alias）时，
+    先把旧示例整体移进 ``<state_home>/trash/sample-<utc>``（不静默删除），再复制
+    随包新示例并注册；新版示例后续启动不再反复替换。
     目标目录已存在但没有 ``study.toxproj`` 时抛 ``FileExistsError``（与旧
     ``ApiError(E_PROJECT_EXISTS)`` 对应，由 UI 层翻译）。
     """
@@ -169,11 +220,28 @@ def ensure_sample_project() -> dict:
         return {"available": False, "reason": "sample_source_missing", "path": str(source)}
     target = sample_project_path()
     created = False
+    replaced = False
+    trashed: str | None = None
     if not (target / PROJECT_FILE).is_file():
         copy_sample_tree(source, target)
         created = True
+    elif _installed_sample_outdated(target, source):
+        trash_root = ui_home() / "trash"
+        destination = _trash_destination(trash_root)
+        trash_root.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(target), str(destination))
+        trashed = str(destination)
+        copy_sample_tree(source, target)
+        created = True
+        replaced = True
     register_project(target, sample=True)
-    return {"available": True, "created": created, "path": str(target)}
+    return {
+        "available": True,
+        "created": created,
+        "replaced": replaced,
+        "trashed": trashed,
+        "path": str(target),
+    }
 
 
 def reset_sample(*, dry_run: bool = False) -> dict:
@@ -186,7 +254,7 @@ def reset_sample(*, dry_run: bool = False) -> dict:
         raise FileNotFoundError("随包示例项目缺失")
     target = sample_project_path()
     trash_root = ui_home() / "trash"
-    destination = trash_root / f"sample-{utc_stamp()}"
+    destination = _trash_destination(trash_root)
     trashed = None
     if target.exists():
         trashed = str(destination)

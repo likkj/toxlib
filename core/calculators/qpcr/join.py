@@ -67,6 +67,12 @@ class DesignWell:
     well_type: Optional[str] = None
     note: Optional[str] = None
     design_group_id: Optional[str] = None
+    #: 设计组身份（配对键）：``design_group_id``，缺省用去基因后缀的组名（b-1598 F10）。
+    design_group_key: Optional[str] = None
+    #: 设计组显示名（去基因后缀的组名，用于校准组告警 / qc）。
+    design_group_name: Optional[str] = None
+    #: 两层重复的生物学重复序号（单层组为 ``None``）。
+    bio_index: Optional[int] = None
     replicate_count: Optional[int] = None
     direction: Optional[str] = None
     #: 校准组标记：板对象为 True/False；7 列 CSV 为 None（来源没有这个信息）
@@ -160,15 +166,32 @@ def _plate_design_well(plate: object, well: str, group: object, record: object) 
         note = note if note is not None else getattr(group, "note", None)
 
     # 组别 / 重复与 7 列导出器同口径（两层组 alias-bio + tech，单层组 name + 序号）。
+    base_name = (
+        getattr(group, "alias", None) or getattr(group, "name", None)
+        if group is not None
+        else None
+    )
     roles = getattr(plate, "replicate_roles", lambda _w: None)(well) if group is not None else None
+    bio_index: Optional[int] = None
     if roles is not None:
         bio_index, tech_index = roles
-        group_label = f"{getattr(group, 'alias', None) or getattr(group, 'name', None)}-{bio_index}"
+        group_label = f"{base_name}-{bio_index}"
         repeat = str(tech_index)
     else:
-        group_label = getattr(group, "name", None) if group is not None else None
+        group_label = base_name
         index = plate.replicate_index(well)
         repeat = str(index) if index is not None else None
+
+    # b-1598 F10：展示标签（group_label）仍含基因后缀与 bio 序号；配对身份另算：
+    # 优先 design_group_id，否则去掉 ``-<gene>`` 后缀的组名（如 SC-Vtg → SC）。
+    group_gene = getattr(group, "gene", None) if group is not None else None
+    design_group_id = getattr(group, "design_group_id", None) if group is not None else None
+    design_group_name = base_name
+    if design_group_name and group_gene:
+        suffix = f"-{group_gene}"
+        if design_group_name.lower().endswith(suffix.lower()):
+            design_group_name = design_group_name[: -len(suffix)]
+    design_group_key = design_group_id or design_group_name
 
     return DesignWell(
         well=well,
@@ -178,7 +201,10 @@ def _plate_design_well(plate: object, well: str, group: object, record: object) 
         repeat=repeat,
         well_type=well_type,
         note=note,
-        design_group_id=getattr(group, "design_group_id", None) if group is not None else None,
+        design_group_id=design_group_id,
+        design_group_key=design_group_key,
+        design_group_name=design_group_name,
+        bio_index=bio_index,
         replicate_count=getattr(group, "replicate_count", None) if group is not None else None,
         direction=getattr(group, "direction", None) if group is not None else None,
         calibrator=_group_calibrator(group) if group is not None else False,

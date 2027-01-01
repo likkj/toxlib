@@ -12,11 +12,13 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import hmac
 import io
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -92,6 +94,8 @@ from adapters.ui import event_stream
 from adapters.ui import plugin_http
 from adapters.ui import plugin_view_state
 from adapters.ui import theme_store
+from adapters.ui import ui_events
+from adapters.ui import workbench_views
 from adapters.plugins import manager as plugin_manager
 from adapters.export.record_xlsx import XLSX_MEDIA_TYPE, build_record_workbook
 from core.plugins.manifest import PLUGIN_ID_RE
@@ -121,7 +125,12 @@ from core.calculators.plate.adapters.quantstudio_xls import (
 )
 from core.calculators.plate.adapters.registry import ExportFormat
 from core.calculators.plate.model import PlateBoard
-from core.calculators.plate.place import AutoFillSpec, assign_group, auto_fill
+from core.calculators.plate.place import (
+    AutoFillSpec,
+    RepeatConflictError,
+    assign_group,
+    auto_fill,
+)
 from core.calculators.qpcr import (
     PlateResult,
     QpcrSpec,
@@ -491,6 +500,21 @@ ERROR_ACTIONS: dict[str, str] = {
     "E_SCREENSHOT_FAILED": "检查错误详情后重试，或换 --method",
     "E_OUTPUT_DIR_NOT_FOUND": "新建输出目录或换已存在目录",
     "E_PLUGIN": "打开插件设置并启用对应插件后重试",
+    # b-1611：CLI 打开工作台标签（方案 B：/api/ui/* + SSE）。
+    "E_UI_AUTH": "重新打开界面后重试（界面重启会更新令牌）",
+    "E_NO_WINDOW": "打开 toxlib 界面并等页面加载完成后重试",
+    "E_VIEW_UNKNOWN": "换一个已注册的视图名（toxlib ui open --help）",
+    "E_PROJECT_MISMATCH": "打开 GUI 中的目标项目后再重试（不会自动切换项目）",
+    "E_LAUNCH_FAILED": "手动打开 toxlib 界面后重试，或检查 pywebview 是否已安装",
+    "E_OPEN_FAILED": "检查界面状态后重试",
+    "E_APPLY_TIMEOUT": "检查界面是否正忙或断开后重试",
+    # b-1657：CLI 关闭 / 重开工作台标签（/api/ui/open-tab 的 action=close-tab / reopen-tab）。
+    "E_UNSAVED_DRAFT": "关闭前先保存草稿或离开草稿表单；确认放弃请加 --force 强制关闭",
+    "E_TAB_NOT_FOUND": "检查当前标签：运行 toxlib ui state --json 查看后重试",
+    "E_NO_ACTIVE_TAB": "打开界面中要操作的标签页后重试",
+    "E_NO_CLOSED_TAB": "重新打开需要已关闭标签：先关闭一个标签再重试（关闭历史仅在当前界面会话内保留）",
+    "E_CLOSE_FAILED": "检查界面状态后重试",
+    "E_REOPEN_FAILED": "检查界面状态后重试",
 }
 
 def countable_assays() -> tuple[str, ...]:
@@ -1278,9 +1302,15 @@ def board_data(path: Optional[str], exp_id: Optional[str], plate_id: Optional[st
         board = PlateBoard(plate)
         groups = []
         by_id = {group.id: group for group in board.groups()}
+        # b-1643：GroupView.alias 对单层组恒为 None；/api/board 以源组真实 alias 为准
+        # （无 alias 的旧组保持 None，不回退 name），两层组行为不变。
+        source_alias_by_id: dict[str, Optional[str]] = {}
         for group in board.groups():
             roles = group_roles(group) if getattr(group, "bio_repeats", None) is not None else None
             source_group = plate.group_by_id(group.id)
+            raw_alias = getattr(source_group, "alias", None) if source_group is not None else None
+            source_alias_by_id[group.id] = raw_alias
+            alias_value = raw_alias if raw_alias is not None else (group.alias if roles is not None else None)
             full_labels = plate.group_labels(source_group) if source_group is not None else {}
             ordered_labels = list(full_labels.values())
             item = {
@@ -1292,13 +1322,13 @@ def board_data(path: Optional[str], exp_id: Optional[str], plate_id: Optional[st
                 "members": list(group.members),
                 "color": group.color,
                 "design_group_id": group.design_group_id,
-                "alias": group.alias,
+                "alias": alias_value,
                 "bio": group.bio_repeats,
                 "tech": group.tech_repeats,
                 "order": group.order_within_group,
                 "dilution": source_group.dilution if source_group is not None else None,
                 "two_level": roles is not None,
-                "prefix_segments": split_segments(group.alias) if group.alias else [],
+                "prefix_segments": split_segments(alias_value) if alias_value else [],
                 "full_labels": full_labels,
                 "label_range": (
                     [ordered_labels[0], ordered_labels[-1]] if ordered_labels else []
@@ -1327,7 +1357,9 @@ def board_data(path: Optional[str], exp_id: Optional[str], plate_id: Optional[st
                         "group_name": group.name if group is not None else None,
                         "group_type": group.type if group is not None else None,
                         "group_alias": (
-                            (group.alias or group.name) if group is not None else None
+                            (source_alias_by_id.get(group.id) or group.name)
+                            if group is not None
+                            else None
                         ),
                         "gene": cell.gene if cell is not None else None,
                         "dilution": cell.dilution if cell is not None else None,
@@ -4217,9 +4249,15 @@ def _analysis_run_body(
         AnalysisUnavailable,
         UnknownAnalysis,
     )
+    from core.design.plot_engine import (
+        PlotEngineUnavailable,
+        PlotRequestInvalid as PlotEngineRequestInvalid,
+        UnknownPlotEngine,
+    )
     from core.presentation.stats_input import build_stats_input
 
     try:
+        from adapters.analysis import plot_stage
         from adapters.analysis.errors import AnalysisFailed
         from adapters.analysis.storage import AnalysisStorageError, write_analysis
     except ImportError as exc:
@@ -4236,6 +4274,18 @@ def _analysis_run_body(
     params = payload.get("params") or {}
     if not isinstance(params, dict):
         raise ApiError("E_SCHEMA_INVALID", "params 必须是对象")
+
+    # b-1581：绘图引擎选择入口（params.plot_engine，缺省 builtin）——非法/未实现
+    # 在真正计算前拒绝；不传该键时与旧请求逐字一致。
+    try:
+        explicit_figure_engine = plot_stage.explicit_engine_name(params)
+        plot_engine = plot_stage.resolve_engine(params=params)
+    except PlotEngineRequestInvalid as exc:
+        raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
+    except UnknownPlotEngine as exc:
+        raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
+    except PlotEngineUnavailable as exc:
+        raise ApiError("E_ANALYSIS_UNAVAILABLE", str(exc)) from None
 
     preprocess_warnings: list[str] = []
     if tracker is not None:
@@ -4268,7 +4318,7 @@ def _analysis_run_body(
         raise
 
     try:
-        from adapters.analysis import run_analysis, run_analysis_composed
+        from adapters.analysis import run_analysis_composed
 
         if tracker is not None:
             tracker.update(step="analyze", current=2, total=4)
@@ -4301,26 +4351,36 @@ def _analysis_run_body(
     # sha256），结果 JSON 只留图名清单。前端必须经 /api/analysis/read 从磁盘读回
     # 再渲染（D4：不把内存 SVG 字符串直接塞进 DOM）。
     result_data = dict(result.data)
-    figures = result_data.pop("figures", None)
-    if figures is not None and not isinstance(figures, dict):
-        figures = None
+    result_data.pop("figures", None)
 
-    # b-895：报告选项选了「附加图」（箱线图 / 折线图）时，用同一批 rows 再跑一次
-    # 绘图后端，把统计结果与附加图合并落进同一份 analysis/<id>/。不选，则下面
-    # ``result_figure/figures`` 与改动前逐字一致。
+    # b-1581：绘图阶段统一入口 —— 旧图（result.figure / data['figures']）原样
+    # 透传、data['plot_requests'] 按选中绘图引擎渲染；默认 builtin 与旧路径逐字节
+    # 一致，单图失败只进 warnings。
+    outcome = plot_stage.stage_result(result, engine=plot_engine)
+    result_figure = outcome.figure
+    figures = dict(outcome.figures) or None
+    plot_warnings: list[str] = list(outcome.warnings)
+
+    # b-895：报告选项选了「附加图」（箱线图 / 折线图）时，用同一批 rows 建
+    # plot_request 并经绘图阶段渲染，把统计结果与附加图合并落进同一份
+    # analysis/<id>/。不选，则下面 ``result_figure/figures`` 与改动前逐字一致。
     figure_type = params.get("figure_type")
     extra_figure = None
-    plot_warnings: list[str] = []
     if figure_type in ("boxplot", "line_chart"):
         if tracker is not None:
             tracker.update(step="plot", current=3, total=4)
         try:
-            plot_result = run_analysis(
-                AnalysisRequest(method=figure_type, rows=stats["rows"], params=dict(params))
+            extra_figure, extra_warnings = plot_stage.stage_extra_plot(
+                figure_type, stats["rows"], params, engine=plot_engine
             )
-            extra_figure = plot_result.figure
-            plot_warnings = list(plot_result.warnings)
-        except (UnknownAnalysis, AnalysisRequestInvalid, AnalysisUnavailable, AnalysisFailed) as exc:
+            plot_warnings.extend(extra_warnings)
+        except (
+            UnknownAnalysis,
+            AnalysisRequestInvalid,
+            AnalysisUnavailable,
+            AnalysisFailed,
+            PlotEngineUnavailable,
+        ) as exc:
             # 附加图失败不拖垮统计结果：统计照常落盘，失败原因进 warnings。
             plot_warnings.append(f"附加图（{figure_type}）生成失败：{exc}")
         except Exception as exc:  # 绘图后端自身异常同样不拖垮统计
@@ -4328,7 +4388,6 @@ def _analysis_run_body(
                 f"附加图（{figure_type}）生成失败：{type(exc).__name__}: {exc}"
             )
 
-    result_figure = result.figure
     if extra_figure or figures:
         merged = dict(figures or {})
         if result_figure:
@@ -4375,6 +4434,9 @@ def _analysis_run_body(
                 # 互不包含，故不重复计入；manifest 落盘后 /api/analysis/read 才能读回。
                 warnings=list(result.warnings) + preprocess_warnings + plot_warnings,
                 graph_specs=graph_specs_value,
+                # b-1581：可选引擎元数据（旧后端/旧请求不写新键，旧 manifest 逐字不变）。
+                engine=plot_stage.result_engine(result),
+                figure_engine=explicit_figure_engine,
             )
     except AnalysisStorageError as exc:
         _analysis_job_finish(job_id, "failed", {"status": "error", "message": str(exc)})
@@ -4493,6 +4555,7 @@ _ANALYSIS_RERENDER_ALLOWED_KEYS = frozenset(
         "p_style",
         "p_digits",
         "alpha",
+        "plot_engine",
     }
 )
 
@@ -4525,6 +4588,7 @@ def analysis_rerender(payload: dict) -> tuple[Any, list]:
         AnalysisStorageError,
         validate_analysis_id,
     )
+    from core.design.plot_engine import PlotEngineUnavailable, UnknownPlotEngine
 
     analysis_id = payload.get("analysis_id")
     if not isinstance(analysis_id, str) or not analysis_id.strip():
@@ -4559,6 +4623,7 @@ def analysis_rerender(payload: dict) -> tuple[Any, list]:
         "p_style",
         "p_digits",
         "alpha",
+        "plot_engine",
     ):
         if key in payload and payload.get(key) is not None:
             overrides[key] = payload.get(key)
@@ -4582,6 +4647,10 @@ def analysis_rerender(payload: dict) -> tuple[Any, list]:
             )
     except GraphSpecInvalid as exc:
         raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
+    except UnknownPlotEngine as exc:
+        raise ApiError("E_SCHEMA_INVALID", str(exc)) from None
+    except PlotEngineUnavailable as exc:
+        raise ApiError("E_ANALYSIS_UNAVAILABLE", str(exc)) from None
     except AnalysisNotFoundError as exc:
         raise ApiError("E_NOT_FOUND", str(exc)) from None
     except AnalysisStorageError as exc:
@@ -4689,13 +4758,27 @@ def assets_raw_file(payload: dict) -> tuple[Any, list]:
 # 项目级素材库（b-1543）：上传登记 + 归类 / 别名 / 移出（asset_folders.json）
 # --------------------------------------------------------------------------- #
 def _asset_library_data(root: Path, study: Any) -> dict[str, Any]:
-    """素材库读侧结构化列表：study.assets 减去 removed，按扩展名派发类别。"""
+    """素材库读侧结构化列表：study.assets 减去 removed，按扩展名派发类别。
+
+    b-1715 F5：读侧按 ``study.assets`` 过滤历史脏条目（未登记路径的
+    assignments / aliases / removed 不再透出），不因旧脏数据报错。
+    """
     from adapters.storage.dir_manifest import asset_folders as folders_store
 
     sidecar = folders_store.read_asset_folders(root)
-    removed = set(sidecar["removed"])
-    assignments = sidecar["assignments"]
-    aliases = sidecar["aliases"]
+    known = {
+        str(getattr(asset, "path", "") or "")
+        for asset in (study.assets or [])
+    }
+    removed = {path for path in sidecar["removed"] if path in known}
+    assignments = {
+        path: fid
+        for path, fid in sidecar["assignments"].items()
+        if path in known
+    }
+    aliases = {
+        path: alias for path, alias in sidecar["aliases"].items() if path in known
+    }
     items: list[dict[str, Any]] = []
     for asset in study.assets or []:
         rel = str(getattr(asset, "path", "") or "")
@@ -4735,7 +4818,7 @@ def _asset_library_data(root: Path, study: Any) -> dict[str, Any]:
             }
             for cat in folders_store.CATEGORIES
         ],
-        "removed": list(sidecar["removed"]),
+        "removed": [path for path in sidecar["removed"] if path in known],
     }
 
 
@@ -4872,17 +4955,69 @@ def assets_library_upload(payload: dict) -> tuple[Any, list]:
     return result, []
 
 
+def _library_asset_path(
+    root: Path, study: Any, raw_path: Any, *, allow_removed: bool
+) -> str:
+    """校验素材库写操作（assign / alias / remove）的 ``asset_path``，返回归一后的相对路径。
+
+    b-1715 F5：非法形状（空串 / 绝对路径 / 含 ``..`` 段 / 越出项目根 / 不在 ``assets/``
+    下）抛 ``ValueError``（服务端 E_USAGE）；合法形状但未登记 ``study.assets`` 或磁盘
+    文件不存在抛 ``ApiError("E_NOT_FOUND")``；已移出素材库（removed）抛 ``ValueError``
+    （E_USAGE「素材已移出素材库」；``remove`` 自身幂等，``allow_removed=True``）。
+    """
+    from adapters.storage.dir_manifest import asset_folders as folders_store
+
+    text = str(raw_path or "").strip()
+    if not text:
+        raise ValueError("缺少素材路径")
+    if (
+        text.startswith(("/", "\\"))
+        or Path(text).is_absolute()
+        or (len(text) >= 2 and text[1] == ":")
+    ):
+        raise ValueError(f"素材路径必须是项目内 assets/ 下的相对路径：{text}")
+    path = folders_store._clean_path(text)
+    if any(part == ".." for part in path.split("/")):
+        raise ValueError(f"素材路径不能包含 .. 段：{text}")
+    if not path.startswith("assets/"):
+        raise ValueError(f"素材路径必须位于 assets/ 下：{text}")
+    try:
+        full = resolve_inside(root, path)
+    except StorageError:
+        raise ValueError(f"素材路径越出项目根：{text}") from None
+    registered = {
+        folders_store._clean_path(getattr(asset, "path", "") or "")
+        for asset in (study.assets or [])
+    }
+    if path not in registered:
+        raise ApiError(
+            "E_NOT_FOUND",
+            f"素材未登记在 study.assets：{path}",
+            hint="先用 asset list 查看已登记素材，或 asset add 上传",
+        )
+    if not full.is_file():
+        raise ApiError("E_NOT_FOUND", f"素材文件不存在：{path}")
+    if not allow_removed and path in set(
+        folders_store.read_asset_folders(root)["removed"]
+    ):
+        raise ValueError(f"素材已移出素材库：{path}")
+    return path
+
+
 def assets_folders_post(payload: dict) -> tuple[Any, list]:
     """``POST /api/assets/folders``：素材库归类 / 别名 / 移出写操作（b-1543）。
 
     动作：``create`` / ``rename`` / ``delete`` / ``assign`` / ``reorder`` /
     ``alias`` / ``remove``。项目写锁 + 原子写 + 发 ``assets.changed``。
+    b-1715 F5：assign / alias / remove 的 ``asset_path`` 先经 ``_library_asset_path``
+    校验（形状非法 E_USAGE、未登记 / 不存在 E_NOT_FOUND、已移出 E_USAGE），
+    失败时不改 ``asset_folders.json``。
     """
     from adapters.storage.dir_manifest import asset_folders as folders_store
 
     action = str(payload.get("action") or "").strip()
     try:
-        with _write_session(payload.get("path")) as (root, _store):
+        with _write_session(payload.get("path")) as (root, store):
             if action == "create":
                 saved, folder = folders_store.create_folder(
                     root, payload.get("category"), payload.get("name")
@@ -4895,19 +5030,28 @@ def assets_folders_post(payload: dict) -> tuple[Any, list]:
             elif action == "delete":
                 result = folders_store.delete_folder(root, payload.get("folder_id"))
             elif action == "assign":
+                asset_path = _library_asset_path(
+                    root, store.load().study, payload.get("asset_path"), allow_removed=False
+                )
                 result = folders_store.assign_asset(
-                    root, payload.get("asset_path"), payload.get("folder_id")
+                    root, asset_path, payload.get("folder_id")
                 )
             elif action == "reorder":
                 result = folders_store.reorder_folders(
                     root, payload.get("category"), payload.get("ids")
                 )
             elif action == "alias":
+                asset_path = _library_asset_path(
+                    root, store.load().study, payload.get("asset_path"), allow_removed=False
+                )
                 result = folders_store.set_alias(
-                    root, payload.get("asset_path"), payload.get("alias")
+                    root, asset_path, payload.get("alias")
                 )
             elif action == "remove":
-                result = folders_store.remove_asset(root, payload.get("asset_path"))
+                asset_path = _library_asset_path(
+                    root, store.load().study, payload.get("asset_path"), allow_removed=True
+                )
+                result = folders_store.remove_asset(root, asset_path)
             else:
                 raise ApiError("E_USAGE", f"未知素材库操作：{action!r}")
             design_events.emit(
@@ -5445,10 +5589,12 @@ def instrument_import_compute(payload: dict) -> tuple[Any, list]:
     source = _instrument_source(payload)
     parsed = _parse_instrument(source)
     block = _select_antioxidant_block(parsed, payload)
+    exp_plate_ids: list[str] = []
     with _read_session(payload.get("path")) as (root, store):
         project = store.load()
         if exp_id:
             experiment, _entry, _path = _find_experiment(root, project, exp_id)
+            exp_plate_ids = [str(item) for item in (experiment.plate_ids or [])]
             plate, resolved_plate_id = _plate_for(store, experiment, plate_id or None)
         else:
             try:
@@ -5480,9 +5626,10 @@ def instrument_import_compute(payload: dict) -> tuple[Any, list]:
             "missing_in_result": list(outcome.missing_in_result),
         }
     )
+    compute_warnings = list(computed.get("warnings") or [])
     computed["source_path"] = parsed.source_path
     computed["parse_warnings"] = list(parsed.warnings)
-    computed["warnings"] = list(computed.get("warnings") or []) + list(parsed.warnings)
+    computed["warnings"] = compute_warnings + list(parsed.warnings)
     computed["kind"] = parsed.kind
     computed["meta"] = parsed.meta
     computed["blocks"] = [block_info]
@@ -5496,7 +5643,46 @@ def instrument_import_compute(payload: dict) -> tuple[Any, list]:
                 "missing_in_result": list(outcome.missing_in_result),
             }
         )
-    return computed, []
+    # b-1598 F19⑤：dry-run（compute）与 commit 给出同一套完整告警码，
+    # 预览阶段就能看到 W_INSTRUMENT_UNMATCHED / W_ANTIOXIDANT 等。
+    envelope_warnings = [
+        _warn("W_INSTRUMENT_PARSE", message) for message in parsed.warnings
+    ]
+    envelope_warnings.extend(
+        _warn("W_ANTIOXIDANT", message) for message in compute_warnings
+    )
+    if exp_id and resolved_plate_id not in exp_plate_ids:
+        envelope_warnings.append(
+            _warn(
+                "W_INSTRUMENT_PLATE_UNBOUND",
+                f"板 {resolved_plate_id} 未挂在实验 {exp_id} 的 plate_ids 上",
+            )
+        )
+    if outcome.unmatched:
+        envelope_warnings.append(
+            _warn(
+                "W_INSTRUMENT_UNMATCHED",
+                f"{len(outcome.unmatched)} 个孔不在板上，已跳过",
+                {"wells": list(outcome.unmatched)},
+            )
+        )
+    if outcome.unmapped:
+        envelope_warnings.append(
+            _warn(
+                "W_INSTRUMENT_UNMAPPED",
+                f"{len(outcome.unmapped)} 个孔在板上但没有分组，已跳过",
+                {"wells": list(outcome.unmapped)},
+            )
+        )
+    if outcome.missing_in_result:
+        envelope_warnings.append(
+            _warn(
+                "W_INSTRUMENT_MISSING_IN_RESULT",
+                "板上有、文件里没有的孔已列出（未写入）",
+                {"wells": list(outcome.missing_in_result)},
+            )
+        )
+    return computed, envelope_warnings
 
 
 def _computed_summary(computed: dict) -> dict:
@@ -6858,6 +7044,8 @@ def plate_assign(payload: dict) -> tuple[Any, list]:
                 ),
                 on_conflict=on_conflict,
             )
+        except RepeatConflictError as exc:
+            raise ApiError("E_USAGE", str(exc)) from None
         except ValueError as exc:
             raise ApiError("E_CALC_INVALID", str(exc)) from None
         if result.invalid_wells:
@@ -6959,6 +7147,8 @@ def plate_generate_group(payload: dict) -> tuple[Any, list]:
                 order_within_group=order,
                 on_conflict=on_conflict,
             )
+        except RepeatConflictError as exc:
+            raise ApiError("E_USAGE", str(exc)) from None
         except ValueError as exc:
             raise ApiError("E_CALC_INVALID", str(exc)) from None
         if result.invalid_wells:
@@ -7077,7 +7267,8 @@ def plate_batch_alias(payload: dict) -> tuple[Any, list]:
                     plate,
                     group_id,
                     wells,
-                    name=alias,
+                    # b-1643：保存逐位前缀不覆盖既有组 name；仅 name 缺失时用 alias 兜底
+                    name=group.name or alias,
                     type=item.get("type") or group.type,
                     dilution=(
                         _optional_number(item.get("dilution"))
@@ -8293,6 +8484,58 @@ def plate_rename(payload: dict, *, dry_run: bool = False) -> tuple[Any, list]:
         return {"plate": plate.id, "name": name, "written": not dry_run}, []
 
 
+#: 「保存为运行记录」里视为显式 plan 输入的键（与 ``reagent_plan`` 的计数参数同口径）。
+RUN_PLAN_KEYS = ("assays", "assay", "treatnum", "treat", "units", "bio", "bio_repeats")
+
+
+def _run_record_plan(
+    root: Path, experiment: Experiment, payload: dict
+) -> tuple[Optional[dict[str, Any]], dict[str, bytes], dict[str, str], dict[str, str], str]:
+    """run record 的 plan → 产物计算（GUI ``run_record`` 与 CLI ``run record`` 共用）。
+
+    显式 plan 键（assays/assay/treatnum/treat/units/bio/bio_repeats）→ 按 payload
+    输入算；否则按实验设计重算。返回 ``(plan, outputs, output_kinds, calc_version,
+    output_kind)``；无可用计划时 ``plan=None``、``outputs={}``、``output_kind="payload"``。
+    """
+    has_explicit_plan = any(key in payload for key in RUN_PLAN_KEYS)
+    exp_id = payload.get("exp") or payload.get("exp_id") or experiment.exp_id
+    # 「保存为运行记录」：界面把当前这次计算的输入一起传来 → 落的就是屏幕上那份；
+    # 没传输入（菜单「运行」）才退回按实验设计重算。
+    plan = (
+        _plan_from_payload(
+            payload, design_groups=_design_group_infos(experiment.design)
+        )
+        if has_explicit_plan
+        else _design_reagent_plan(
+            experiment,
+            primer_volume_ul=_optional_float(payload, "primer_volume_ul"),
+            rna_measurements=_rna_measurements_for(root, str(exp_id)),
+        )
+    )
+    outputs: dict[str, bytes] = {}
+    output_kinds: dict[str, str] = {}
+    calc_version: dict[str, str] = {"core": "0.1.0"}
+    output_kind = "payload"
+    if plan is not None:
+        if plan.get("kind") == "qpcr-prep":
+            # b-471：qPCR 配液段有自己的产物，不冒充 reagent-plan。
+            outputs["qpcr-prep.json"] = json.dumps(
+                json_safe(plan), ensure_ascii=False, indent=2
+            ).encode("utf-8")
+            output_kinds["qpcr-prep.json"] = "qpcr-prep"
+            calc_version = {
+                "qpcr-prep": str(plan.get("calc_version") or PREP_CALC_VERSION)
+            }
+        else:
+            artifact = get_run_artifact("reagent-plan")
+            outputs[artifact.filename] = artifact.encode(plan)
+            # b-1682 C1：与 qPCR 分支对称写明 kind；与 output_kind 一致，server.run_record 输出不变。
+            output_kinds[artifact.filename] = artifact.kind
+            output_kind = artifact.kind
+            calc_version = {"count": str(plan.get("calc_version") or CALC_VERSION)}
+    return plan, outputs, output_kinds, calc_version, output_kind
+
+
 def run_record(payload: dict) -> tuple[Any, list]:
     """GUI「运行」：按当前实验设计发布一次不可变 run（与 ``run record`` 同实现）。"""
     exp_id = payload.get("exp") or payload.get("exp_id")
@@ -8301,38 +8544,9 @@ def run_record(payload: dict) -> tuple[Any, list]:
     with _write_session(payload.get("path")) as (root, store):
         project = store.load()
         experiment, entry, _exp_path = _find_experiment(root, project, exp_id)
-        outputs: dict[str, bytes] = {}
-        calc_version: dict[str, str] = {"core": "0.1.0"}
-        # 「保存为运行记录」：界面把当前这次计算的输入一起传来 → 落的就是屏幕上那份；
-        # 没传输入（菜单「运行」）才退回按实验设计重算。
-        has_explicit_plan = any(
-            key in payload
-            for key in ("assays", "assay", "treatnum", "treat", "units", "bio", "bio_repeats")
+        _plan, outputs, output_kinds, calc_version, output_kind = _run_record_plan(
+            root, experiment, payload
         )
-        plan = _plan_from_payload(
-            payload, design_groups=_design_group_infos(experiment.design)
-        ) if has_explicit_plan else _design_reagent_plan(
-            experiment,
-            primer_volume_ul=_optional_float(payload, "primer_volume_ul"),
-            rna_measurements=_rna_measurements_for(root, str(exp_id)),
-        )
-        output_kind = "payload"
-        output_kinds: dict[str, str] = {}
-        if plan is not None:
-            if plan.get("kind") == "qpcr-prep":
-                # b-471：qPCR 配液段有自己的产物，不冒充 reagent-plan。
-                outputs["qpcr-prep.json"] = json.dumps(
-                    json_safe(plan), ensure_ascii=False, indent=2
-                ).encode("utf-8")
-                output_kinds["qpcr-prep.json"] = "qpcr-prep"
-                calc_version = {
-                    "qpcr-prep": str(plan.get("calc_version") or PREP_CALC_VERSION)
-                }
-            else:
-                artifact = get_run_artifact("reagent-plan")
-                outputs[artifact.filename] = artifact.encode(plan)
-                output_kind = artifact.kind
-                calc_version = {"count": str(plan.get("calc_version") or CALC_VERSION)}
         if (experiment.purpose or experiment.type) == "acute_toxicity":
             artifact = get_run_artifact("acute-design")
             outputs[artifact.filename] = artifact.encode(
@@ -8707,20 +8921,99 @@ def plate_unassign(payload: dict) -> tuple[Any, list]:
                 hint="先新建板，或从板列表里选一块",
                 details={"plate": plate_id},
             ) from None
+        requested = list(dict.fromkeys(wells))
+        records = {item.well: item for item in plate.wells}
+        affected: dict[str, list[str]] = {}
+        for well in requested:
+            record = records.get(well)
+            if record is not None:
+                affected.setdefault(record.group_id, []).append(well)
+        # b-1598 F15：先校验、后落改（零部分修改）。两层重复组只能按完整生物重复单元、
+        # 完整技术重复单元或整组移出，并同步缩减排数量，保持 bio×tech == replicate_count。
+        plans: list[tuple[Any, list[str], Optional[int], Optional[int]]] = []
+        for group_id, group_wells in affected.items():
+            group = plate.group_by_id(group_id)
+            if group is None:
+                continue
+            members = list(group.members)
+            remaining = [member for member in members if member not in set(group_wells)]
+            bio_repeats = getattr(group, "bio_repeats", None)
+            tech_repeats = getattr(group, "tech_repeats", None)
+            roles = (
+                group_roles(group)
+                if bio_repeats is not None and tech_repeats is not None
+                else None
+            )
+            next_bio: Optional[int] = None
+            next_tech: Optional[int] = None
+            if roles is not None and remaining:
+                removed_set = set(group_wells)
+                by_bio: dict[int, set[str]] = {}
+                by_tech: dict[int, set[str]] = {}
+                for member in members:
+                    if member not in roles:
+                        continue
+                    bio_index, tech_index = roles[member]
+                    by_bio.setdefault(bio_index, set()).add(member)
+                    by_tech.setdefault(tech_index, set()).add(member)
+                bio_full = not any(
+                    (wells_in & removed_set) and not (wells_in <= removed_set)
+                    for wells_in in by_bio.values()
+                )
+                tech_full = not any(
+                    (wells_in & removed_set) and not (wells_in <= removed_set)
+                    for wells_in in by_tech.values()
+                )
+                if bio_full:
+                    done_bio = sum(
+                        1 for wells_in in by_bio.values() if wells_in <= removed_set
+                    )
+                    next_bio = int(bio_repeats) - done_bio
+                    next_tech = int(tech_repeats)
+                elif tech_full:
+                    done_tech = sum(
+                        1 for wells_in in by_tech.values() if wells_in <= removed_set
+                    )
+                    next_tech = int(tech_repeats) - done_tech
+                    next_bio = int(bio_repeats)
+                else:
+                    next_bio = -1
+                    next_tech = -1
+                if (
+                    next_bio < 1
+                    or next_tech < 1
+                    or next_bio * next_tech != len(remaining)
+                ):
+                    raise ApiError(
+                        "E_BOARD_INTEGRITY",
+                        f"组 {group_id} 是两层重复组（生物重复 {bio_repeats} × 技术重复 "
+                        f"{tech_repeats}），只能按完整生物重复单元、完整技术重复单元或整组"
+                        f"移出；本次移出孔 {sorted(removed_set)} 不成完整单元",
+                        hint="改选完整重复单元的全部孔，或一次移出该组全部孔",
+                        details={
+                            "group": group_id,
+                            "wells": sorted(removed_set),
+                            "remaining": remaining,
+                        },
+                    )
+            plans.append((group, remaining, next_bio, next_tech))
         cleared: list[str] = []
         removed: list[str] = []
-        for well in wells:
-            record = next((item for item in plate.wells if item.well == well), None)
-            if record is None:
+        for group, remaining, next_bio, next_tech in plans:
+            if not remaining:
+                plate.groups = [item for item in plate.groups if item is not group]
+                if group.id not in removed:
+                    removed.append(group.id)
                 continue
-            group = plate.group_by_id(record.group_id)
-            if group is not None:
-                group.members = [member for member in group.members if member != well]
-                group.replicate_count = len(group.members)
-                if not group.members:
-                    plate.groups = [item for item in plate.groups if item is not group]
-                    if group.id not in removed:
-                        removed.append(group.id)
+            group.members = remaining
+            group.replicate_count = len(remaining)
+            if next_bio is not None:
+                group.bio_repeats = next_bio
+            if next_tech is not None:
+                group.tech_repeats = next_tech
+        for well in requested:
+            if well not in records:
+                continue
             plate.wells = [item for item in plate.wells if item.well != well]
             cleared.append(well)
         store.save_plate(plate)
@@ -10224,13 +10517,27 @@ def record_groups_post(payload: dict) -> tuple[Any, list]:
     """记录归类文件夹写操作（b-1535）：create / rename / delete / assign。
 
     走项目写锁与原子写；assign 校验记录存在且归类与记录属于同一实验。
+    b-1715 F6：create 校验实验存在（不存在报 E_NOT_FOUND，不写 record_groups.json）；
+    同实验同名归类由存储层拒绝（E_USAGE）；删除后同实验剩余归类 order 重排连续。
     """
     from adapters.storage.dir_manifest import record_groups as groups_store
 
     action = str(payload.get("action") or "").strip()
     try:
-        with _write_session(payload.get("path")) as (root, _store):
+        with _write_session(payload.get("path")) as (root, store):
             if action == "create":
+                experiment = str(payload.get("experiment") or "").strip()
+                if experiment:
+                    project = store.load()
+                    if not any(
+                        entry.exp_id == experiment
+                        for entry in project.study.experiments
+                    ):
+                        raise ApiError(
+                            "E_NOT_FOUND",
+                            f"实验不存在：{experiment}",
+                            hint="先用 experiment list 查看已有实验",
+                        )
                 saved, group = groups_store.create_group(
                     root, payload.get("experiment"), payload.get("name")
                 )
@@ -13182,6 +13489,379 @@ _RAW_GET_ROUTES = {
     "/api/feedback/export": lambda q: feedback_export(q),
 }
 
+_UI_OPEN_VIEW_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+def _ui_norm_path(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip().replace("\\", "/")
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    return text.lower()
+
+
+def _active_ui_hub() -> ui_events.UiCommandHub:
+    server = _ACTIVE_SERVER
+    hub = getattr(server, "ui_hub", None) if server is not None else None
+    return hub if hub is not None else ui_events.UiCommandHub()
+
+
+def _ui_validate_open_payload(payload: dict) -> dict:
+    """校验 POST /api/ui/open-tab 请求体（未知字段忽略；失败抛 ApiError）。"""
+    if not isinstance(payload, dict):
+        raise ApiError("E_SCHEMA_INVALID", "请求体必须是 JSON 对象")
+
+    def opt_str(name: str, max_len: int = 200) -> Optional[str]:
+        value = payload.get(name)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ApiError("E_SCHEMA_INVALID", f"{name} 必须是字符串")
+        text = value.strip()
+        if not text:
+            return None
+        if len(text) > max_len:
+            raise ApiError("E_SCHEMA_INVALID", f"{name} 超过 {max_len} 字符")
+        return text
+
+    view = payload.get("view")
+    if not isinstance(view, str) or not view.strip():
+        raise ApiError("E_SCHEMA_INVALID", "view 必填且必须是字符串")
+    view = view.strip()
+    if not _UI_OPEN_VIEW_RE.match(view) or not workbench_views.is_openable_view(view):
+        raise ApiError(
+            "E_VIEW_UNKNOWN",
+            f"未知视图：{view!r}",
+            hint="可用视图：" + "、".join(workbench_views.OPENABLE_VIEW_LIST),
+        )
+    new = payload.get("new", False)
+    if not isinstance(new, bool):
+        raise ApiError("E_SCHEMA_INVALID", "new 必须是布尔值")
+    switch_project = payload.get("switchProject", False)
+    if not isinstance(switch_project, bool):
+        raise ApiError("E_SCHEMA_INVALID", "switchProject 必须是布尔值")
+    wait_raw = payload.get("waitMs", ui_events.UI_EVENT_DEFAULT_WAIT_MS)
+    if isinstance(wait_raw, bool) or not isinstance(wait_raw, int):
+        raise ApiError("E_SCHEMA_INVALID", "waitMs 必须是整数")
+    if wait_raw < 0 or wait_raw > ui_events.UI_EVENT_MAX_WAIT_MS:
+        raise ApiError(
+            "E_SCHEMA_INVALID",
+            f"waitMs 超出范围（0–{ui_events.UI_EVENT_MAX_WAIT_MS}）",
+        )
+    return {
+        "view": view,
+        "key": opt_str("key"),
+        "title": opt_str("title"),
+        "exp": opt_str("exp"),
+        "plate": opt_str("plate"),
+        "recordId": opt_str("recordId"),
+        "runId": opt_str("runId"),
+        "analysisId": opt_str("analysisId"),
+        "new": new,
+        # 用户拍板：不实现 --switch-project，跨项目一律拒绝。
+        "switchProject": False,
+        "project": opt_str("project", 1024),
+        "window": opt_str("window", 128),
+        "waitMs": wait_raw,
+    }
+
+
+def ui_open_tab(payload: dict, hub: Optional[ui_events.UiCommandHub] = None) -> tuple[Any, list]:
+    """POST /api/ui/open-tab：推工作台指令并等前端 ack（b-1611；b-1657 扩 close/reopen）。"""
+    action = payload.get("action", "open-tab") if isinstance(payload, dict) else "open-tab"
+    if action is None:
+        action = "open-tab"
+    if not isinstance(action, str):
+        raise ApiError("E_SCHEMA_INVALID", "action 必须是字符串")
+    action = action.strip() or "open-tab"
+    hub = hub if hub is not None else _active_ui_hub()
+    if action == "close-tab":
+        return _ui_close_tab(payload, hub)
+    if action == "reopen-tab":
+        return _ui_reopen_tab(payload, hub)
+    if action != "open-tab":
+        raise ApiError(
+            "E_USAGE",
+            f"未知动作：{action!r}",
+            hint="可用动作：open-tab / close-tab / reopen-tab",
+        )
+    req = _ui_validate_open_payload(payload)
+    target_project = req["project"]
+    if target_project:
+        current = current_project()
+        if current is None or _ui_norm_path(current) != _ui_norm_path(target_project):
+            current_text = str(current) if current is not None else "（未打开项目）"
+            raise ApiError(
+                "E_PROJECT_MISMATCH",
+                f"界面当前项目 {current_text} 与目标项目 {target_project} 不一致",
+                hint=f"请先在 GUI 中打开项目 {target_project} 后重试；ui open 不会自动切换项目",
+            )
+    event_payload = {
+        "command_id": uuid.uuid4().hex,
+        "view": req["view"],
+        "key": req["key"],
+        "title": req["title"],
+        "exp": req["exp"],
+        "plate": req["plate"],
+        "recordId": req["recordId"],
+        "runId": req["runId"],
+        "analysisId": req["analysisId"],
+        "new": req["new"],
+        "project": req["project"],
+        "switchProject": False,
+        "ts": ui_events.now_iso(),
+    }
+    try:
+        return (
+            hub.dispatch(
+                event_payload,
+                window=req["window"],
+                wait_ms=req["waitMs"],
+                front_window=ui_events.front_window_id(),
+            ),
+            [],
+        )
+    except ui_events.UiCommandError as exc:
+        raise ApiError(
+            exc.code,
+            exc.message,
+            hint=exc.hint,
+            action=ERROR_ACTIONS.get(exc.code, ""),
+            details=exc.details,
+        ) from None
+
+
+#: b-1657：/api/ui/open-tab 的关闭模式与重开动作。
+_UI_CLOSE_MODES = ("tab", "current", "view", "others", "right")
+
+
+def _ui_command_str(payload: dict, name: str, max_len: int = 200) -> Optional[str]:
+    value = payload.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ApiError("E_SCHEMA_INVALID", f"{name} 必须是字符串")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        raise ApiError("E_SCHEMA_INVALID", f"{name} 超过 {max_len} 字符")
+    return text
+
+
+def _ui_command_wait_ms(payload: dict) -> int:
+    wait_raw = payload.get("waitMs", ui_events.UI_EVENT_DEFAULT_WAIT_MS)
+    if isinstance(wait_raw, bool) or not isinstance(wait_raw, int):
+        raise ApiError("E_SCHEMA_INVALID", "waitMs 必须是整数")
+    if wait_raw < 0 or wait_raw > ui_events.UI_EVENT_MAX_WAIT_MS:
+        raise ApiError(
+            "E_SCHEMA_INVALID",
+            f"waitMs 超出范围（0–{ui_events.UI_EVENT_MAX_WAIT_MS}）",
+        )
+    return wait_raw
+
+
+def _ui_require_same_project(target_project: Optional[str]) -> None:
+    if not target_project:
+        return
+    current = current_project()
+    if current is None or _ui_norm_path(current) != _ui_norm_path(target_project):
+        current_text = str(current) if current is not None else "（未打开项目）"
+        raise ApiError(
+            "E_PROJECT_MISMATCH",
+            f"界面当前项目 {current_text} 与目标项目 {target_project} 不一致",
+            hint=f"请先在 GUI 中打开项目 {target_project} 后重试；ui open / ui close 不会自动切换项目",
+        )
+
+
+def _ui_validate_close_payload(payload: dict) -> dict:
+    """校验 POST /api/ui/open-tab（action=close-tab）请求体。"""
+    if not isinstance(payload, dict):
+        raise ApiError("E_SCHEMA_INVALID", "请求体必须是 JSON 对象")
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or not mode.strip():
+        raise ApiError("E_SCHEMA_INVALID", "mode 必填且必须是字符串")
+    mode = mode.strip()
+    if mode not in _UI_CLOSE_MODES:
+        raise ApiError(
+            "E_USAGE",
+            f"未知关闭模式：{mode!r}",
+            hint="可用模式：" + " / ".join(_UI_CLOSE_MODES),
+        )
+    force = payload.get("force", False)
+    if not isinstance(force, bool):
+        raise ApiError("E_SCHEMA_INVALID", "force 必须是布尔值")
+    tab_id = _ui_command_str(payload, "tabId")
+    view = _ui_command_str(payload, "view")
+    key = _ui_command_str(payload, "key")
+    if mode == "tab":
+        if not tab_id:
+            raise ApiError("E_USAGE", "mode=tab 需要 tabId")
+        if view or key:
+            raise ApiError("E_USAGE", "mode=tab 不接受 view / key")
+    elif mode == "view":
+        if not view:
+            raise ApiError("E_USAGE", "mode=view 需要 view")
+        if not _UI_OPEN_VIEW_RE.match(view) or not workbench_views.is_openable_view(view):
+            raise ApiError(
+                "E_VIEW_UNKNOWN",
+                f"未知视图：{view!r}",
+                hint="可用视图：" + "、".join(workbench_views.OPENABLE_VIEW_LIST),
+            )
+        if tab_id:
+            raise ApiError("E_USAGE", "mode=view 不接受 tabId")
+    else:
+        if tab_id or view or key:
+            raise ApiError("E_USAGE", f"mode={mode} 不接受 tabId / view / key")
+    return {
+        "action": "close-tab",
+        "mode": mode,
+        "tabId": tab_id,
+        "view": view,
+        "key": key if mode == "view" else None,
+        "force": force,
+        "project": _ui_command_str(payload, "project", 1024),
+        "window": _ui_command_str(payload, "window", 128),
+        "waitMs": _ui_command_wait_ms(payload),
+    }
+
+
+def _ui_validate_reopen_payload(payload: dict) -> dict:
+    """校验 POST /api/ui/open-tab（action=reopen-tab）请求体。"""
+    if not isinstance(payload, dict):
+        raise ApiError("E_SCHEMA_INVALID", "请求体必须是 JSON 对象")
+    return {
+        "action": "reopen-tab",
+        "project": _ui_command_str(payload, "project", 1024),
+        "window": _ui_command_str(payload, "window", 128),
+        "waitMs": _ui_command_wait_ms(payload),
+    }
+
+
+def _ui_shape_close_result(dispatched: dict) -> dict:
+    """把前端 ack 的关闭 / 重开结果从共享 hub 的 result.tab 载体提升到 ack 顶层。
+
+    ``UiCommandHub.dispatch`` 只保留 ack.result 的 ``action / tab / switched_project /
+    project``；close/reopen 的 ``closed / reopened`` 因此由前端放进 ``result.tab`` 透传。
+    """
+    ack = dispatched.get("ack") if isinstance(dispatched.get("ack"), dict) else {}
+    carrier = ack.get("tab") if isinstance(ack.get("tab"), dict) else {}
+    closed = carrier.get("closed") if isinstance(carrier.get("closed"), list) else []
+    reopened = carrier.get("reopened") if isinstance(carrier.get("reopened"), dict) else None
+    has_active = carrier.get("id") not in (None, "")
+    active_tab = (
+        {
+            "id": carrier.get("id"),
+            "view": carrier.get("view"),
+            "key": carrier.get("key"),
+            "title": carrier.get("title"),
+        }
+        if has_active
+        else None
+    )
+    return {
+        "command_id": dispatched.get("command_id"),
+        "delivered": dispatched.get("delivered"),
+        "window_id": dispatched.get("window_id"),
+        "elapsed_ms": dispatched.get("elapsed_ms"),
+        "ack": {
+            "status": "ok",
+            "action": ack.get("action"),
+            "tab": active_tab,
+            "closed": closed,
+            "reopened": reopened,
+            "switched_project": False,
+            "project": ack.get("project"),
+        },
+    }
+
+
+def _ui_dispatch_command(
+    hub: ui_events.UiCommandHub, event_payload: dict, req: dict
+) -> dict:
+    _ui_require_same_project(req["project"])
+    try:
+        dispatched = hub.dispatch(
+            event_payload,
+            window=req["window"],
+            wait_ms=req["waitMs"],
+            front_window=ui_events.front_window_id(),
+        )
+    except ui_events.UiCommandError as exc:
+        raise ApiError(
+            exc.code,
+            exc.message,
+            hint=exc.hint,
+            action=ERROR_ACTIONS.get(exc.code, ""),
+            details=exc.details,
+        ) from None
+    return _ui_shape_close_result(dispatched)
+
+
+def _ui_close_tab(payload: dict, hub: ui_events.UiCommandHub) -> tuple[Any, list]:
+    req = _ui_validate_close_payload(payload)
+    event_payload: dict[str, Any] = {
+        "command_id": uuid.uuid4().hex,
+        "action": "close-tab",
+        "mode": req["mode"],
+        "force": req["force"],
+        "project": req["project"],
+        "switchProject": False,
+        "ts": ui_events.now_iso(),
+    }
+    if req["mode"] == "tab":
+        event_payload["tabId"] = req["tabId"]
+    elif req["mode"] == "view":
+        event_payload["view"] = req["view"]
+        event_payload["key"] = req["key"]
+    return _ui_dispatch_command(hub, event_payload, req), []
+
+
+def _ui_reopen_tab(payload: dict, hub: ui_events.UiCommandHub) -> tuple[Any, list]:
+    req = _ui_validate_reopen_payload(payload)
+    event_payload = {
+        "command_id": uuid.uuid4().hex,
+        "action": "reopen-tab",
+        "project": req["project"],
+        "switchProject": False,
+        "ts": ui_events.now_iso(),
+    }
+    return _ui_dispatch_command(hub, event_payload, req), []
+
+
+def ui_open_tab_ack(payload: dict, hub: Optional[ui_events.UiCommandHub] = None) -> tuple[Any, list]:
+    """POST /api/ui/open-tab/ack：前端回传打开结果（终态幂等）。"""
+    hub = hub if hub is not None else _active_ui_hub()
+    try:
+        accepted = hub.ack(payload)
+    except ui_events.UiCommandError as exc:
+        raise ApiError(exc.code, exc.message, details=exc.details) from None
+    return {"accepted": bool(accepted)}, []
+
+
+def ui_state_snapshot(server: Any) -> dict:
+    """GET /api/ui/state 的返回体：实例身份 + 当前项目 + 已连接窗口。"""
+    hub = getattr(server, "ui_hub", None)
+    project = current_project()
+    host, port = server.server_address[:2]
+    conns = hub.list_connections() if hub is not None else []
+    return {
+        "schema": ui_events.UI_EVENT_SCHEMA,
+        "pid": os.getpid(),
+        "instance_id": getattr(server, "instance_id", "") or "",
+        "host": str(host),
+        "port": int(port),
+        "started_at": getattr(server, "started_at", "") or "",
+        "tool_version": TOOL_VERSION,
+        "project": str(project) if project is not None else None,
+        "connections": [
+            {"window_id": item.get("window_id"), "connected_at": item.get("connected_at")}
+            for item in conns
+        ],
+    }
+
+
 _POST_ROUTES = {
     "/api/project/init": project_init,
     "/api/project/open": project_open,
@@ -13302,6 +13982,9 @@ _POST_ROUTES = {
     # b-1033：上传裁剪后的应用图标 / 恢复默认；显式创建桌面快捷方式。
     "/api/app/icon": app_icon_update,
     "/api/app/icon/shortcut": app_icon_shortcut,
+    # b-1611：工作台打开指令（仅本机、需 X-Tox-Token；见 do_POST 的令牌门）。
+    "/api/ui/open-tab": ui_open_tab,
+    "/api/ui/open-tab/ack": ui_open_tab_ack,
 }
 
 
@@ -13327,6 +14010,27 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             query = parse_qs(parsed.query)
+            # b-1611：工作台事件流 / 实例状态（需本地令牌；在全部插件路由之前校验）。
+            if parsed.path in ("/api/ui/events", "/api/ui/state"):
+                token = _param(query, "token") or (self.headers.get("X-Tox-Token") or "")
+                if not self._ui_token_ok(token):
+                    self._send_json(
+                        _failure(
+                            ApiError(
+                                "E_UI_AUTH",
+                                "本地令牌缺失或不匹配",
+                                hint=ERROR_ACTIONS["E_UI_AUTH"],
+                                action=ERROR_ACTIONS["E_UI_AUTH"],
+                            )
+                        ),
+                        status=403,
+                    )
+                    return
+                if parsed.path == "/api/ui/state":
+                    self._send_json(_success(ui_state_snapshot(self.server), []))
+                    return
+                self._serve_ui_events(query)
+                return
             # b-1346：宿主托管的插件视图状态（插件前端 createPluginViewState 句柄）。
             if parsed.path.startswith("/api/plugin-view-state/"):
                 self._serve_plugin_view_state_get(parsed.path)
@@ -13349,6 +14053,67 @@ class _Handler(BaseHTTPRequestHandler):
             self._run(route, query)
             return
         self._serve_static(parsed.path)
+
+    def _ui_token_ok(self, token: Optional[str]) -> bool:
+        expected = getattr(self.server, "ui_token", "") or ""
+        if not expected or not token:
+            return False
+        return hmac.compare_digest(str(token), str(expected))
+
+    def _serve_ui_events(self, query: dict[str, list[str]]) -> None:
+        """b-1611：宿主 SSE ``GET /api/ui/events``（hello / open-tab / 心跳）。
+
+        不占插件流槽：独立连接上限由 ``UiCommandHub`` 管；shutdown 经 hub.close() 唤醒。
+        """
+        hub = getattr(self.server, "ui_hub", None)
+        if hub is None:
+            self._send_json(_failure(ApiError("E_USAGE", "界面事件中心未初始化")))
+            return
+        window_id = (_param(query, "window_id") or "").strip() or None
+        if window_id is not None and (
+            len(window_id) > 128 or not re.match(r"^[A-Za-z0-9._:-]+$", window_id)
+        ):
+            self._send_json(
+                _failure(ApiError("E_USAGE", "window_id 非法（1–128 位字母/数字/._:-）"))
+            )
+            return
+        project = current_project()
+        try:
+            conn = hub.register(window_id, project=str(project) if project is not None else None)
+        except event_stream.StreamLimitError as exc:
+            self._send_json(_failure(ApiError("E_USAGE", str(exc))))
+            return
+        except ui_events.UiCommandError as exc:
+            self._send_json(
+                _failure(ApiError(exc.code, exc.message, hint=exc.hint, details=exc.details))
+            )
+            return
+        try:
+            self.close_connection = True
+            self.send_response(200)
+            for key, value in event_stream.SSE_HEADERS:
+                self.send_header(key, value)
+            self.end_headers()
+            last_write = time.monotonic()
+            while not hub.closed and not conn.closed:
+                state, item = conn.get(timeout=0.2)
+                if state == "closed":
+                    break
+                if state == "item" and item is not None:
+                    self.wfile.write(item.encode("utf-8"))
+                    self.wfile.flush()
+                    last_write = time.monotonic()
+                    continue
+                if event_stream.client_gone(self.connection):
+                    break
+                if time.monotonic() - last_write >= hub.heartbeat:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_write = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            pass
+        finally:
+            hub.unregister(conn)
 
     def _serve_plugin_view_state_get(self, path: str) -> None:
         """b-1346：GET /api/plugin-view-state/<plugin_id>（缺失 / 损坏回落 null）。"""
@@ -13491,6 +14256,23 @@ class _Handler(BaseHTTPRequestHandler):
         if not parsed.path.startswith("/api/"):
             self._send_json(_failure(ApiError("E_USAGE", "只有 /api/ 接受 POST")))
             return
+        # b-1611：/api/ui/* 在 Origin 来源门之后追加本地令牌校验（X-Tox-Token）。
+        if parsed.path in ("/api/ui/open-tab", "/api/ui/open-tab/ack"):
+            if not self._ui_token_ok(self.headers.get("X-Tox-Token")):
+                self._drain_request_body()
+                self.close_connection = True
+                self._send_json(
+                    _failure(
+                        ApiError(
+                            "E_UI_AUTH",
+                            "本地令牌缺失或不匹配",
+                            hint=ERROR_ACTIONS["E_UI_AUTH"],
+                            action=ERROR_ACTIONS["E_UI_AUTH"],
+                        )
+                    ),
+                    status=403,
+                )
+                return
         if parsed.path.startswith("/api/plugin-view-state/"):
             self._serve_plugin_view_state_post(parsed.path)
             return
@@ -13606,6 +14388,11 @@ class _Handler(BaseHTTPRequestHandler):
         except ApiError as err:
             self._send_json(_failure(err))
             return
+        if route in (ui_open_tab, ui_open_tab_ack):
+            # b-1611：每台 server 自己的指令中心（不用进程级 _ACTIVE_SERVER）。
+            hub = getattr(self.server, "ui_hub", None)
+            self._execute(lambda: route(payload, hub=hub))
+            return
         self._execute(lambda: route(payload))
 
     # -- 运行 ---------------------------------------------------------- #
@@ -13683,6 +14470,14 @@ class _Handler(BaseHTTPRequestHandler):
             # 并在 /style.css 之后紧跟当前主题的 <link data-theme-link>；缺包 / 无效包
             # 由 theme_store 回退内置 classic。只注入属性，不新增静态 DOM id。
             body = _inject_theme_into_index(body)
+            # b-1611：把本次实例的本地令牌注入 meta 供前端 workbench_open 读（不写文件、
+            # 不新增静态 DOM id；仅 /api/ui/* 请求需要它）。
+            token = getattr(self.server, "ui_token", "") or ""
+            if token and b"</head>" in body:
+                meta = (
+                    f'<meta name="toxlib-ui-token" content="{html_escape(token, quote=True)}" />'
+                ).encode("utf-8")
+                body = body.replace(b"</head>", meta + b"\n</head>", 1)
         content_type = (
             _STATIC_TYPES.get(target.suffix)
             or _PLUGIN_STATIC_TYPES.get(target.suffix.lower())
@@ -13813,11 +14608,23 @@ class _UIHTTPServer(ThreadingHTTPServer):
     def shutdown(self) -> None:
         plugin_http.close_active_streams()
         plugin_http.close_event_hub()
+        hub = getattr(self, "ui_hub", None)
+        if hub is not None:
+            try:
+                hub.close()
+            except Exception:  # noqa: BLE001 - 关闭事件中心失败不阻断停服
+                pass
         super().shutdown()
 
     def server_close(self) -> None:
         plugin_http.close_active_streams()
         plugin_http.close_event_hub()
+        hub = getattr(self, "ui_hub", None)
+        if hub is not None:
+            try:
+                hub.close()
+            except Exception:  # noqa: BLE001 - 关闭事件中心失败不阻断停服
+                pass
         super().server_close()
 
 
@@ -13844,6 +14651,11 @@ def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     except Exception:
         pass
     server = _UIHTTPServer((host, int(port)), _Handler)
+    # b-1611：每实例本地令牌 + 工作台指令中心 + 实例身份（/api/ui/state、SSE 用）。
+    server.ui_token = secrets.token_urlsafe(24)
+    server.ui_hub = ui_events.UiCommandHub()
+    server.started_at = ui_events.now_iso()
+    server.instance_id = str(uuid.uuid4())
     # b-1187：插件路由 / SSE 由 live-follow 等插件在加载期注册；共享事件中心懒创建。
     plugin_http.reopen_streams()
     _ACTIVE_SERVER = server
@@ -13853,6 +14665,9 @@ def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
 __all__ = [
     "make_server",
     "ApiError",
+    "ui_open_tab",
+    "ui_open_tab_ack",
+    "ui_state_snapshot",
     "TOOL_VERSION",
     "feedback_submit",
     "feedback_reveal",

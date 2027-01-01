@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from typing import Mapping, Sequence
 
 from ._platform_compat import seed_platform_cache
@@ -22,7 +23,12 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import scikit_posthocs as sp  # noqa: E402
 from scipy import stats  # noqa: E402
+from scipy.optimize import brentq, minimize_scalar  # noqa: E402
+from scipy.special import gammaln  # noqa: E402
+import statsmodels.api as sm  # noqa: E402
+from statsmodels.stats.contingency_tables import Table2x2  # noqa: E402
 from statsmodels.stats.multicomp import pairwise_tukeyhsd  # noqa: E402
+from statsmodels.stats.proportion import proportion_confint  # noqa: E402
 
 from core.design.analysis import AnalysisRequestInvalid  # noqa: E402
 
@@ -62,6 +68,246 @@ def _mean_sd(values: Sequence[float]) -> tuple[float | None, float]:
     mean = _finite_or_none(np.mean(values)) if n else None
     sd = float(np.std(values, ddof=1)) if n > 1 else 0.0
     return mean, sd
+
+
+# ── b-1587：与 Prism 对齐的公共口径（配对 t 符号 / KW 精确置换 p / Dunnett 积分精度）──
+_KRUSKAL_EXACT_MAX_STATES = 6_000_000
+_KRUSKAL_EXACT_MAX_PERMUTATIONS = 2 ** 53  # float64 计数精确上限
+# b-1592：精确 DP 的代价 ≈ total_n × 状态数，再限制总步数避免大输入阻塞分析请求
+_KRUSKAL_EXACT_MAX_OPS = 200_000_000
+_DUNNETT_MAXPTS = 1_000_000
+
+
+def _kruskal_pair_stats(
+    smax: int, total_u: int, scale0: int, scale1: int
+) -> np.ndarray:
+    """k=2 的状态平方统计量，用 Python 大整数（object）精确计算。
+
+    b-1592：``sums1 = total_u − sums0`` 可达 N(N+1)（N=60001 时约 3.6e9），
+    平方后约 1.3e19 > int64 上限（9.22e18），int64 会溢出成负值并让
+    ``stat >= observed_stat`` 误判得到 p=0.0。object 数组无上溢，规模由
+    ``_KRUSKAL_EXACT_MAX_STATES`` / ``_KRUSKAL_EXACT_MAX_OPS`` 约束。
+    """
+    sums0 = np.arange(smax + 1, dtype=object)
+    sums1 = total_u - sums0
+    return sums0 * sums0 * scale0 + sums1 * sums1 * scale1
+
+
+def _kruskal_triple_stats(
+    smax_a: int,
+    smax_b: int,
+    total_u: int,
+    scale_a: int,
+    scale_b: int,
+    scale_c: int,
+) -> np.ndarray:
+    """k=3 的状态平方统计量，同样用 Python 大整数（object）避免溢出。"""
+    sums_a = np.arange(smax_a + 1, dtype=object)[:, None]
+    sums_b = np.arange(smax_b + 1, dtype=object)[None, :]
+    sums_c = total_u - sums_a - sums_b
+    return (
+        sums_a * sums_a * scale_a
+        + sums_b * sums_b * scale_b
+        + np.where(sums_c >= 0, sums_c * sums_c * scale_c, -1)
+    )
+
+
+def _kruskal_exact_p(arrays: Sequence[Sequence[float]]) -> float | None:
+    """Kruskal-Wallis 精确置换 p（对齐 Prism ``pValueExact``）。
+
+    原假设下把观测到的秩（并列取平均秩）在固定组大小的组间全部等可能分配，
+    p = P(H_分配 >= H_观测) = 满足条件的分配数 / 总分配数（Prism 实测 883158 /
+    17153136 = 0.05148667858751892）。仅当 k=2/3 且同时满足以下守卫时用整数 DP
+    精确计数，否则返回 ``None``，由调用方回退到渐近卡方近似（``p_method=asymptotic``）：
+
+    - 状态表 cells ≤ 6e6（``_KRUSKAL_EXACT_MAX_STATES``）；
+    - 总分配数 ≤ 2^53（float64 计数精确上限，``_KRUSKAL_EXACT_MAX_PERMUTATIONS``）；
+    - 总步数 total_n × cells ≤ 2e8（``_KRUSKAL_EXACT_MAX_OPS``，b-1592 新增，
+      避免 DP 长时间阻塞分析请求）。
+    """
+    k = len(arrays)
+    if k not in (2, 3):
+        return None
+    sizes = [len(values) for values in arrays]
+    total_n = sum(sizes)
+    if any(size < 1 for size in sizes) or total_n < 2:
+        return None
+    total_assignments = math.factorial(total_n)
+    for size in sizes:
+        total_assignments //= math.factorial(size)
+    if total_assignments > _KRUSKAL_EXACT_MAX_PERMUTATIONS:
+        return None
+    pooled = np.concatenate([np.asarray(values, dtype=float) for values in arrays])
+    ranks = stats.rankdata(pooled)
+    # 2×平均秩（并列时是半整数）：全部转成整数，Q 比较用整数精确进行
+    u = np.rint(ranks * 2.0).astype(np.int64)
+    total_u = int(u.sum())
+    sorted_u = np.sort(u)
+    observed_sums: list[int] = []
+    offset = 0
+    for values in arrays:
+        length = len(values)
+        observed_sums.append(int(u[offset:offset + length].sum()))
+        offset += length
+
+    if k == 2:
+        n0, n1 = sizes
+        smax = int(sorted_u[-n0:].sum())
+        cells = (n0 + 1) * (smax + 1)
+        if (
+            cells > _KRUSKAL_EXACT_MAX_STATES
+            or total_n * cells > _KRUSKAL_EXACT_MAX_OPS
+        ):
+            return None
+        scale0, scale1 = n1, n0
+        observed_stat = (
+            observed_sums[0] ** 2 * scale0 + observed_sums[1] ** 2 * scale1
+        )
+        dp = np.zeros((n0 + 1, smax + 1), dtype=np.float64)
+        dp[0, 0] = 1.0
+        for value in u:
+            ivalue = int(value)
+            nxt = dp.copy()  # 分给第二组（状态不变）
+            if ivalue <= smax:
+                nxt[1:, ivalue:] += dp[:-1, : smax + 1 - ivalue]
+            dp = nxt
+        stat = _kruskal_pair_stats(smax, total_u, scale0, scale1)
+        counts = dp[n0]
+        total = float(counts.sum())
+        if total <= 0:
+            return None
+        return float(counts[stat >= observed_stat].sum() / total)
+
+    n_a, n_b, n_c = sizes
+    smax_a = int(sorted_u[-n_a:].sum())
+    smax_b = int(sorted_u[-n_b:].sum())
+    cells = (n_a + 1) * (n_b + 1) * (smax_a + 1) * (smax_b + 1)
+    if (
+        cells > _KRUSKAL_EXACT_MAX_STATES
+        or total_n * cells > _KRUSKAL_EXACT_MAX_OPS
+    ):
+        return None
+    denominator = n_a * n_b * n_c
+    scale_a = denominator // n_a
+    scale_b = denominator // n_b
+    scale_c = denominator // n_c
+    observed_stat = (
+        observed_sums[0] ** 2 * scale_a
+        + observed_sums[1] ** 2 * scale_b
+        + observed_sums[2] ** 2 * scale_c
+    )
+    dp = np.zeros(
+        (n_a + 1, n_b + 1, smax_a + 1, smax_b + 1), dtype=np.float64
+    )
+    dp[0, 0, 0, 0] = 1.0
+    for value in u:
+        ivalue = int(value)
+        nxt = dp.copy()  # 分给第三组（状态不变）
+        if ivalue <= smax_a:
+            nxt[1:, :, ivalue:, :] += dp[:-1, :, : smax_a + 1 - ivalue, :]
+        if ivalue <= smax_b:
+            nxt[:, 1:, :, ivalue:] += dp[:, :-1, :, : smax_b + 1 - ivalue]
+        dp = nxt
+    final = dp[n_a, n_b]
+    stat = _kruskal_triple_stats(
+        smax_a, smax_b, total_u, scale_a, scale_b, scale_c
+    )
+    total = float(final.sum())
+    if total <= 0:
+        return None
+    return float(final[stat >= observed_stat].sum() / total)
+
+
+def _kruskal_wallis_core(arrays: Sequence[Sequence[float]]) -> dict:
+    """Kruskal-Wallis H 与双口径 p：主 ``p_value`` = 精确置换 p（Prism pValue），
+    ``p_value_approx`` = 渐近卡方 p（Prism pValueApproximate）；不可算时全 None。
+    """
+    statistic = None
+    p_approx = None
+    warnings: list[str] = []
+    try:
+        result = stats.kruskal(*arrays)
+        statistic = _finite_or_none(result.statistic)
+        p_approx = _finite_or_none(result.pvalue)
+    except Exception as exc:  # noqa: BLE001 - 与旧路径一致的失败降级
+        warnings.append(
+            f"Kruskal-Wallis 不可计算（{type(exc).__name__}: {exc}）"
+        )
+    p_exact = None
+    if statistic is not None and p_approx is not None:
+        try:
+            p_exact = _kruskal_exact_p(arrays)
+        except Exception:  # noqa: BLE001 - 精确路径失败退回渐近
+            p_exact = None
+    if statistic is None or p_approx is None:
+        if not warnings:
+            reason = _degenerate_reason(arrays) or "数值退化"
+            warnings.append(f"{reason}，Kruskal-Wallis 的统计量与 p 值不可计算")
+    method = (
+        "exact" if p_exact is not None
+        else ("asymptotic" if p_approx is not None else None)
+    )
+    p_value = p_exact if p_exact is not None else p_approx
+    return {
+        "statistic": statistic,
+        "p_value": p_value,
+        "p_value_exact": p_exact,
+        "p_value_approx": p_approx,
+        "p_method": method,
+        "warnings": warnings,
+    }
+
+
+def _dunnett_pvalues_high_precision(
+    statistic,
+    treat_arrays: Sequence[Sequence[float]],
+    control_array: Sequence[float],
+    df: int,
+    *,
+    alternative: str = "two-sided",
+) -> list[float]:
+    """Dunnett p 值：与 scipy.stats.dunnett 同一 multivariate_t.cdf 实现，但把
+    积分点数 maxpts 从默认 2000（QMC 误差 ~1e-4）提到 1e6（误差 ~1e-8）并固定
+    随机种子，对齐 Prism 的精确积分值（b-1587；b-1582 实测差 ~1.2e-4）。
+    """
+    stats_arr = np.atleast_1d(np.asarray(statistic, dtype=float))
+    if not stats_arr.size:
+        return []
+    if stats_arr.size == 1:
+        t_value = abs(float(stats_arr[0]))
+        if alternative == "two-sided":
+            return [float(2.0 * stats.t.sf(t_value, df))]
+        if alternative == "greater":
+            return [float(stats.t.sf(float(stats_arr[0]), df))]
+        return [float(stats.t.cdf(float(stats_arr[0]), df))]
+    n_control = float(len(control_array))
+    n_samples = np.array([len(values) for values in treat_arrays], dtype=float)
+    ratios = n_control / n_samples + 1.0
+    rho = 1.0 / np.sqrt(ratios[:, None] * ratios[None, :])
+    np.fill_diagonal(rho, 1.0)
+    dim = len(stats_arr)
+    out: list[float] = []
+    for value in stats_arr:
+        mvt = stats.multivariate_t(shape=rho, df=df, seed=0)
+        if alternative == "two-sided":
+            bound = np.full(dim, abs(float(value)))
+            cdf = float(
+                mvt.cdf(bound, lower_limit=-bound, maxpts=_DUNNETT_MAXPTS)
+            )
+            out.append(1.0 - cdf)
+        elif alternative == "greater":
+            bound = np.full(dim, float(value))
+            cdf = float(
+                mvt.cdf(bound, lower_limit=-np.inf, maxpts=_DUNNETT_MAXPTS)
+            )
+            out.append(1.0 - cdf)
+        else:
+            bound = np.full(dim, float(value))
+            cdf = float(
+                mvt.cdf(np.inf, lower_limit=bound, maxpts=_DUNNETT_MAXPTS)
+            )
+            out.append(1.0 - cdf)
+    return out
 
 
 def _require_two(groups: Mapping[str, Sequence[float]], test: str) -> tuple[str, str]:
@@ -443,6 +689,9 @@ def t_test(
             else:
                 df = len(a) + len(b) - 2
         statistic = _finite_or_none(result.statistic)
+        if test == "paired" and statistic is not None:
+            # b-1587：Prism 口径配对 t 取正（meanDiff = 第一组−第二组 仍带符号）
+            statistic = abs(statistic)
         p_value = _finite_or_none(result.pvalue)
         data = {
             "test": test,
@@ -591,6 +840,9 @@ def t_test(
         diffs = [float(u) - float(v) for u, v in zip(analysis_x, analysis_y)]
         result = stats.ttest_rel(analysis_x, analysis_y, alternative=alt)
         statistic = _finite_or_none(result.statistic)
+        if statistic is not None:
+            # b-1587：Prism 口径 t 取正；差值/CI 仍按 difference_order（默认 A−B）
+            statistic = abs(statistic)
         p_value = p_from_result(result)
         n_pairs = len(diffs)
         df = float(n_pairs - 1)
@@ -874,24 +1126,22 @@ def rank_test(groups: Mapping[str, Sequence[float]], test: str = "mannwhitney") 
     if test == "kruskal":
         if len(names) < 2:
             raise AnalysisRequestInvalid("Kruskal-Wallis 至少需要两个组")
-        result = stats.kruskal(*arrays)
-        statistic = _finite_or_none(result.statistic)
-        p_value = _finite_or_none(result.pvalue)
+        core = _kruskal_wallis_core(arrays)
         data = {
             "test": test,
             "groups": names,
             "n": [len(item) for item in arrays],
             "mean": means,
             "sd": sds,
-            "statistic": statistic,
-            "p_value": p_value,
+            "statistic": core["statistic"],
+            "p_value": core["p_value"],
+            "p_value_exact": core["p_value_exact"],
+            "p_value_approx": core["p_value_approx"],
+            "p_method": core["p_method"],
             "df": len(names) - 1,
         }
-        if statistic is None or p_value is None:
-            reason = _degenerate_reason(arrays) or "数值退化"
-            data["warnings"] = [
-                f"{reason}，Kruskal-Wallis 的统计量与 p 值不可计算"
-            ]
+        if core["warnings"]:
+            data["warnings"] = core["warnings"]
         return data
     raise AnalysisRequestInvalid(f"未知秩检验类型：{test}")
 
@@ -1515,12 +1765,23 @@ def multiple_comparison(
                 frame_out.loc[second, first] = p_value
             letters = choose_letters(frame_out, alpha)
         elif test == "dunn":
-            frame_out = _matrix_frame(
+            # b-1587：Prism 的 Dunn pValueAdjusted 是 Bonferroni 型（原始 p × 比较数），
+            # 不是 Holm 逐步下降（b-1582 Prism 实测 A-C 0.608665 / B-C 0.799953）。
+            raw_frame = _matrix_frame(
                 sp.posthoc_dunn(
-                    frame, val_col="value", group_col="group", p_adjust="holm"
+                    frame, val_col="value", group_col="group", p_adjust=None
                 ),
                 names,
             )
+            pair_count = len(names) * (len(names) - 1) // 2
+            frame_out = raw_frame.copy()
+            for pos, first in enumerate(names):
+                for second in names[pos + 1:]:
+                    p_adj = min(
+                        1.0, float(raw_frame.loc[first, second]) * pair_count
+                    )
+                    frame_out.loc[first, second] = p_adj
+                    frame_out.loc[second, first] = p_adj
             letters = choose_letters(frame_out, alpha)
         elif test == "games_howell":
             frame_out = _matrix_frame(
@@ -1532,10 +1793,30 @@ def multiple_comparison(
             reference = str(control or names[0])
             if reference not in names:
                 raise AnalysisRequestInvalid(f"对照 {reference!r} 不在分组里")
-            result = sp.posthoc_dunnett(
-                frame, val_col="value", group_col="group", control=reference
+            ref_idx = names.index(reference)
+            treat_names = [name for name in names if name != reference]
+            res = stats.dunnett(
+                *[arrays[names.index(name)] for name in treat_names],
+                control=arrays[ref_idx],
+                rng=0,
             )
-            frame_out = _matrix_frame(result, names)
+            pvals = _dunnett_pvalues_high_precision(
+                res.statistic,
+                [arrays[names.index(name)] for name in treat_names],
+                arrays[ref_idx],
+                len(arrays[ref_idx])
+                + sum(len(arrays[names.index(name)]) for name in treat_names)
+                - len(treat_names)
+                - 1,
+            )
+            frame_out = pd.DataFrame(
+                np.nan, index=names, columns=names, dtype=float
+            )
+            for pos, name in enumerate(names):
+                frame_out.iloc[pos, pos] = 1.0
+            for treat, p_val in zip(treat_names, pvals):
+                frame_out.loc[reference, treat] = p_val
+                frame_out.loc[treat, reference] = p_val
         else:
             raise AnalysisRequestInvalid(f"未知多重比较类型：{test}")
         pairs = _pairs_from_matrix(frame_out, names, alpha)
@@ -1648,8 +1929,16 @@ def multiple_comparison(
                 rng=0,
             )
             ci = res.confidence_interval(confidence_level=1.0 - effective_alpha)
+            # b-1587：p 值用同一 multivariate_t.cdf 的高精度积分（maxpts=1e6），
+            # 对齐 Prism 精确值；CI 仍沿用 scipy.confidence_interval。
+            pvals = _dunnett_pvalues_high_precision(
+                res.statistic,
+                [groups[name] for name in treat_names],
+                arrays[ref_idx],
+                total - k,
+            )
             for pos, treat in enumerate(treat_names):
-                p_val = float(res.pvalue[pos])
+                p_val = float(pvals[pos])
                 low, high = float(ci.low[pos]), float(ci.high[pos])
                 pair = (treat, reference_name)
                 dunnett_p[pair] = p_val
@@ -1842,15 +2131,13 @@ def multiple_comparison(
         elif test == "dunn":
             raw_p = base_raw(pair)
             if approach == "hypothesis":
-                # 假设检验路线：Dunn + Holm（沿用旧 p 矩阵口径）
-                holm_frame = _matrix_frame(
-                    sp.posthoc_dunn(
-                        frame, val_col="value", group_col="group", p_adjust="holm"
-                    ),
-                    names,
+                # b-1587：Prism 口径 Bonferroni 校正（原始 p × 比较数），对齐
+                # Prism Dunn pValueAdjusted；raw_p 来自 posthoc_dunn(p_adjust=None)。
+                adj_p = (
+                    None
+                    if raw_p is None
+                    else min(1.0, float(raw_p) * family_size)
                 )
-                value = holm_frame.loc[first, second]
-                adj_p = None if pd.isna(value) else float(value)
                 p_value = adj_p if (adjusted_p and adj_p is not None) else raw_p
             else:
                 adj_p = raw_p
@@ -2314,21 +2601,10 @@ def anova(
 
     if distribution == "nonparametric":
         summary = _group_summary(names, raw_arrays)
-        statistic = None
-        p_value = None
-        kruskal_warn: list[str] = []
-        try:
-            result = stats.kruskal(*raw_arrays)
-            statistic = _finite_or_none(result.statistic)
-            p_value = _finite_or_none(result.pvalue)
-        except Exception as exc:
-            kruskal_warn.append(
-                f"Kruskal-Wallis 不可计算（{type(exc).__name__}: {exc}）"
-            )
-        if statistic is None or p_value is None:
-            if not kruskal_warn:
-                reason = _degenerate_reason(raw_arrays) or "数值退化"
-                kruskal_warn.append(f"{reason}，Kruskal-Wallis 的 H 与 p 值不可计算")
+        core = _kruskal_wallis_core(raw_arrays)
+        statistic = core["statistic"]
+        p_value = core["p_value"]
+        kruskal_warn: list[str] = list(core["warnings"])
         data: dict = {
             "alpha": alpha,
             "equal_var": bool(equal_var),
@@ -2339,6 +2615,9 @@ def anova(
             "test": "kruskal_wallis",
             "statistic": statistic,
             "p_value": p_value,
+            "p_value_exact": core["p_value_exact"],
+            "p_value_approx": core["p_value_approx"],
+            "p_method": core["p_method"],
             "df": k - 1,
         }
         if kruskal_warn:
@@ -3261,6 +3540,1429 @@ def linear_regression(
     return data
 
 
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# b-1595 · P1 新方法（correlation / contingency / roc_curve / bland_altman /
+# identify_outliers / simple_logistic_regression / deming_regression）
+# 口径与开源底座：scipy / statsmodels；确无现成实现时的最小闭式公式在各自
+# 注释里注明来源与经验近似点。
+# ───────────────────────────────────────────────────────────────────────────
+
+
+def _clean_variable_values(values) -> list[float | None]:
+    """把一列值归一成 float 或 None（空 / NaN / inf 视作缺失）。"""
+    out: list[float | None] = []
+    for value in values:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            out.append(None)
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise AnalysisRequestInvalid(f"变量里出现非数字值：{value!r}") from None
+        out.append(number if math.isfinite(number) else None)
+    return out
+
+
+def _variable_selection(wide: Mapping[str, Sequence], variables) -> list[str]:
+    names = list(wide.keys())
+    if variables is None or variables == "" or variables == [] or variables == ():
+        selected = names
+    else:
+        if isinstance(variables, str):
+            selected = [item.strip() for item in re.split(r"[,，、;；\s]+", variables) if item.strip()]
+        elif isinstance(variables, (list, tuple)):
+            selected = [str(item).strip() for item in variables if str(item).strip()]
+        else:
+            raise AnalysisRequestInvalid("variables 必须是变量名数组")
+        deduped: list[str] = []
+        for item in selected:
+            if item not in deduped:
+                deduped.append(item)
+        selected = deduped
+    if len(selected) < 2:
+        raise AnalysisRequestInvalid("相关分析至少需要两个变量")
+    unknown = [name for name in selected if name not in wide]
+    if unknown:
+        raise AnalysisRequestInvalid("未知变量：" + "、".join(unknown))
+    return selected
+
+
+def correlation(
+    wide: Mapping[str, Sequence],
+    *,
+    method: str = "pearson",
+    variables=None,
+    alternative: str = "two-sided",
+    confidence: float = 95,
+    exclude_incomplete: bool = True,
+) -> dict:
+    """相关矩阵（Pearson / Spearman）。
+
+    r 与 p 直接调 scipy.stats.pearsonr / spearmanr（与 Prism 实测一致）；Pearson CI 用
+    scipy 的 Fisher z 区间（confidence_interval）；Spearman CI 用 Fisher z + 方差
+    1.06/(n−3)（Bonett–Wright 经验式，与 Prism 样本 24 逐位一致；n≤10 时仅近似，官网
+    也注明仅 n>10 近似）。列表缺失：exclude_incomplete=True 时按全部选中变量 listwise
+    删行，False 时按成对可用值。
+    """
+    method_key = str(method or "pearson").strip().lower()
+    aliases = {"parametric": "pearson", "nonparametric": "spearman"}
+    method_key = aliases.get(method_key, method_key)
+    if method_key not in {"pearson", "spearman"}:
+        raise AnalysisRequestInvalid("相关方法只能是 pearson 或 spearman")
+    alt = str(alternative or "two-sided").strip().lower()
+    alt_aliases = {"two_tailed": "two-sided", "two_tail": "two-sided", "双侧": "two-sided"}
+    alt = alt_aliases.get(alt, alt)
+    if alt not in {"two-sided", "less", "greater"}:
+        raise AnalysisRequestInvalid("alternative 只能是 two-sided / less / greater")
+    try:
+        conf = float(confidence)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"confidence 必须是数字：{confidence!r}") from None
+    if not (0 < conf < 100):
+        raise AnalysisRequestInvalid("confidence 必须在 0 到 100 之间")
+    alpha = 1.0 - conf / 100.0
+    selected = _variable_selection(wide, variables)
+    columns = {name: _clean_variable_values(wide[name]) for name in selected}
+    n_max = max(len(values) for values in columns.values())
+    for name in selected:
+        available = [value for value in columns[name] if value is not None]
+        if len(available) < 3:
+            raise AnalysisRequestInvalid(f"变量 {name!r} 的有效数据少于 3 个")
+        if float(np.ptp(available)) == 0.0:
+            raise AnalysisRequestInvalid(f"变量 {name!r} 为常量列，无法计算相关系数")
+
+    def present(name: str, position: int) -> bool:
+        values = columns[name]
+        return position < len(values) and values[position] is not None
+
+    k = len(selected)
+    matrix_r: list[list[float | None]] = [[None] * k for _ in range(k)]
+    matrix_p: list[list[float | None]] = [[None] * k for _ in range(k)]
+    matrix_n: list[list[int | None]] = [[None] * k for _ in range(k)]
+    pairs: list[dict] = []
+    warnings: list[str] = []
+    for i, left_name in enumerate(selected):
+        assigned = [value for value in columns[left_name] if value is not None]
+        matrix_r[i][i] = 1.0
+        matrix_p[i][i] = 0.0
+        matrix_n[i][i] = len(assigned)
+        for j in range(i + 1, k):
+            right_name = selected[j]
+            positions: list[int] = []
+            for position in range(n_max):
+                if exclude_incomplete:
+                    if all(present(name, position) for name in selected):
+                        positions.append(position)
+                elif present(left_name, position) and present(right_name, position):
+                    positions.append(position)
+            if len(positions) < 3:
+                raise AnalysisRequestInvalid(
+                    f"变量 {left_name!r} 与 {right_name!r} 的成对有效数据少于 3 个"
+                )
+            xs = np.array([columns[left_name][pos] for pos in positions], dtype=float)
+            ys = np.array([columns[right_name][pos] for pos in positions], dtype=float)
+            if float(np.ptp(xs)) == 0.0 or float(np.ptp(ys)) == 0.0:
+                raise AnalysisRequestInvalid(
+                    f"变量 {left_name!r} 或 {right_name!r} 在成对样本里为常量，无法计算相关"
+                )
+            if method_key == "pearson":
+                result = stats.pearsonr(xs, ys, alternative=alt)
+                r = float(result.statistic)
+                p_value = _finite_or_none(result.pvalue)
+                if abs(r) >= 1.0 - 1e-15:
+                    ci_low = ci_high = r
+                else:
+                    interval = result.confidence_interval(confidence_level=conf / 100.0)
+                    ci_low = float(interval.low)
+                    ci_high = float(interval.high)
+            else:
+                result = stats.spearmanr(xs, ys, alternative=alt)
+                r = float(result.statistic)
+                p_value = _finite_or_none(result.pvalue)
+                n_pair = len(xs)
+                if abs(r) >= 1.0 - 1e-15:
+                    ci_low = ci_high = r
+                elif n_pair > 3:
+                    z_value = math.atanh(r)
+                    zcrit = float(stats.norm.ppf(1.0 - alpha / 2.0))
+                    se_z = math.sqrt(1.06 / (n_pair - 3))
+                    ci_low = math.tanh(z_value - zcrit * se_z)
+                    ci_high = math.tanh(z_value + zcrit * se_z)
+                    if n_pair <= 10:
+                        warnings.append(
+                            f"Spearman CI（{left_name}–{right_name}）n={n_pair}≤10，Fisher z 仅近似"
+                        )
+                else:
+                    ci_low = ci_high = None
+                    warnings.append(f"Spearman CI（{left_name}–{right_name}）n≤3 不可计算")
+            pairs.append(
+                {
+                    "left": left_name,
+                    "right": right_name,
+                    "n": len(xs),
+                    "r": r,
+                    "r2": r * r,
+                    "p_value": p_value,
+                    "ci_low": ci_low,
+                    "ci_high": ci_high,
+                }
+            )
+            matrix_r[i][j] = matrix_r[j][i] = r
+            matrix_p[i][j] = matrix_p[j][i] = p_value
+            matrix_n[i][j] = matrix_n[j][i] = len(xs)
+    return {
+        "method": method_key,
+        "variables": selected,
+        "alternative": alt,
+        "confidence": conf,
+        "alpha": alpha,
+        "exclude_incomplete": bool(exclude_incomplete),
+        "pairs": pairs,
+        "matrix_r": matrix_r,
+        "matrix_p": matrix_p,
+        "matrix_n": matrix_n,
+        "notes": [
+            "Pearson CI 用 Fisher z（scipy.stats.pearsonr.confidence_interval）；"
+            "Spearman CI 用 Fisher z、方差 1.06/(n−3)（Bonett–Wright，n>10 才建议使用）"
+        ],
+        "warnings": warnings,
+    }
+
+
+def _fisher_exact_rxc(table, alternative: str = "two-sided") -> tuple[float, float | None]:
+    """Fisher 精确检验：2×2 走 scipy.stats.fisher_exact；R×C 用 Freeman–Halton 精确枚举。
+
+    2×2 的 p 与 Prism 逐位一致；R×C（如 2×3）对固定边际的列联表按多元超几何概率
+    精确求和（P(table) ≤ P(observed) 的表累加），与 Prism 的 FISHER_EXACT_TEST 结果一致。
+    表数上限 2,000,000 防爆；超出报可读错误（可用卡方近似）。
+    """
+    arr = np.asarray(table, dtype=float)
+    if arr.ndim != 2 or min(arr.shape) < 2:
+        raise AnalysisRequestInvalid("列联表至少需要 2 行 × 2 列")
+    if np.any(arr < 0):
+        raise AnalysisRequestInvalid("列联表计数不能为负")
+    if np.any(np.abs(arr - np.round(arr)) > 1e-9):
+        raise AnalysisRequestInvalid("Fisher 精确检验要求非负整数计数")
+    arr = np.round(arr).astype(int)
+    if arr.shape == (2, 2):
+        result = stats.fisher_exact(arr, alternative=alternative)
+        odds = float(result.statistic)
+        return float(result.pvalue), (odds if math.isfinite(odds) else None)
+    if alternative != "two-sided":
+        raise AnalysisRequestInvalid("R×C Fisher 精确检验只支持双侧（two-sided）")
+    row_sums = arr.sum(axis=1)
+    col_sums = arr.sum(axis=0)
+    total = int(arr.sum())
+    if total <= 0:
+        raise AnalysisRequestInvalid("列联表总计数为 0")
+    const_log = (
+        sum(gammaln(int(x) + 1) for x in row_sums)
+        + sum(gammaln(int(x) + 1) for x in col_sums)
+        - gammaln(total + 1)
+    )
+
+    def log_prob(rows_list) -> float:
+        lp = const_log
+        for row in rows_list:
+            lp -= sum(gammaln(int(x) + 1) for x in row)
+        return lp
+
+    obs_lp = log_prob(arr)
+    p_sum = 0.0
+    tables_seen = 0
+    row_count, col_count = arr.shape
+    remaining_cols = col_sums.astype(int).copy()
+    chosen: list[np.ndarray] = []
+    cap = 2_000_000
+
+    def recurse(row_index: int) -> None:
+        nonlocal p_sum, tables_seen
+        if tables_seen > cap:
+            raise AnalysisRequestInvalid("R×C Fisher 精确枚举表数超过上限，请改用卡方近似")
+        if row_index == row_count - 1:
+            last_row = remaining_cols.copy()
+            if np.any(last_row < 0) or int(last_row.sum()) != int(row_sums[row_index]):
+                return
+            chosen.append(last_row)
+            lp = log_prob(chosen)
+            tables_seen += 1
+            prob = math.exp(lp)
+            if lp <= obs_lp + 1e-9:
+                p_sum += prob
+            chosen.pop()
+            return
+        partial: list[int] = []
+
+        def compose(col_index: int, remain: int) -> None:
+            if col_index == col_count - 1:
+                if 0 <= remain <= int(remaining_cols[col_index]):
+                    row = np.array([*partial, remain], dtype=int)
+                    for idx in range(col_count):
+                        remaining_cols[idx] -= int(row[idx])
+                    chosen.append(row)
+                    recurse(row_index + 1)
+                    chosen.pop()
+                    for idx in range(col_count):
+                        remaining_cols[idx] += int(row[idx])
+                return
+            upper = min(remain, int(remaining_cols[col_index]))
+            for value in range(upper + 1):
+                partial.append(value)
+                compose(col_index + 1, remain - value)
+                partial.pop()
+
+        compose(0, int(row_sums[row_index]))
+
+    recurse(0)
+    return float(min(max(p_sum, 0.0), 1.0)), None
+
+
+def _wilson_ci(count: float, total: float, alpha: float) -> tuple[float | None, float | None]:
+    """Wilson score 比例的置信区间（statsmodels proportion_confint method='wilson'）。"""
+    if total <= 0:
+        return None, None
+    low, high = proportion_confint(float(count), float(total), alpha=alpha, method="wilson")
+    return float(low), float(high)
+
+
+def contingency(
+    row_labels: Sequence[str],
+    col_labels: Sequence[str],
+    matrix: Sequence[Sequence[float]],
+    *,
+    test: str = "chi_square",
+    correction: bool = False,
+    alternative: str = "two-sided",
+    alpha: float = 0.05,
+) -> dict:
+    """列联表检验：Pearson χ²（scipy.stats.chi2_contingency）或 Fisher 精确检验。
+
+    2×2 默认不做 Yates 校正（与 Prism CHI_SQUARE_TEST 实测 χ²=7.330316742081448 一致）；
+    ``correction=True`` 只在 2×2 时应用 Yates。2×2 效应量：OR / RR / 风险差 / 归因危险度 /
+    NNT / 敏感度 / 特异度 / PPV / NPV / LR+（点估计与 Prism 一致；区间：比例用 Wilson，
+    OR/RR 用 statsmodels Table2x2 的 Woolf/log 区间，与 Prism 的 Baptista–Pike / Koopman
+    精确区间不是同一算法，标为经验近似）。
+    """
+    labels_r = [str(item) for item in row_labels]
+    labels_c = [str(item) for item in col_labels]
+    arr = np.asarray(matrix, dtype=float)
+    if arr.ndim != 2 or arr.shape != (len(labels_r), len(labels_c)):
+        raise AnalysisRequestInvalid("列联表矩阵形状与行列标签不一致")
+    if min(arr.shape) < 2:
+        raise AnalysisRequestInvalid("列联表至少需要 2 行 × 2 列")
+    if np.any(arr < 0) or np.any(~np.isfinite(arr)):
+        raise AnalysisRequestInvalid("列联表计数必须是非负数字")
+    if np.any(np.abs(arr - np.round(arr)) > 1e-9):
+        raise AnalysisRequestInvalid("列联表计数必须是非负整数")
+    if float(arr.sum()) <= 0:
+        raise AnalysisRequestInvalid("列联表总计数为 0")
+    if np.any(arr.sum(axis=1) <= 0) or np.any(arr.sum(axis=0) <= 0):
+        raise AnalysisRequestInvalid("列联表行列合计必须为正")
+
+    raw_test = str(test or "chi_square").strip().lower().replace("-", "_")
+    test_aliases = {
+        "chi_square": "chi_square",
+        "chi2": "chi_square",
+        "chi_square_test": "chi_square",
+        "pearson": "chi_square",
+        "fisher": "fisher",
+        "fisher_exact": "fisher",
+        "fisher_exact_test": "fisher",
+    }
+    if raw_test not in test_aliases:
+        raise AnalysisRequestInvalid("test 只能是 chi_square 或 fisher")
+    test_key = test_aliases[raw_test]
+    alt = str(alternative or "two-sided").strip().lower()
+    if alt not in {"two-sided", "less", "greater"}:
+        raise AnalysisRequestInvalid("alternative 只能是 two-sided / less / greater")
+
+    warnings: list[str] = []
+    notes: list[str] = []
+    data: dict = {
+        "test": test_key,
+        "row_labels": labels_r,
+        "col_labels": labels_c,
+        "observed": [[float(v) for v in row] for row in arr.tolist()],
+        "n": float(arr.sum()),
+        "alpha": float(alpha),
+        "alternative": alt,
+    }
+    if test_key == "chi_square":
+        use_correction = bool(correction) and arr.shape == (2, 2)
+        chi2, p_value, df, expected = stats.chi2_contingency(
+            arr, correction=use_correction, lambda_=None
+        )
+        data["chi_square"] = {
+            "statistic": _finite_or_none(chi2),
+            "df": int(df),
+            "p_value": _finite_or_none(p_value),
+            "yates_correction": bool(use_correction),
+        }
+        data["expected"] = [[float(v) for v in row] for row in expected.tolist()]
+        if float(np.min(expected)) < 5.0:
+            warnings.append("部分期望频数 < 5，卡方近似可能不稳，可改用 Fisher 精确检验")
+        notes.append("Pearson χ² 由 scipy.stats.chi2_contingency 计算（2×2 默认不做 Yates 校正）")
+    else:
+        p_value, odds = _fisher_exact_rxc(arr, alternative=alt)
+        data["fisher"] = {
+            "p_value": _finite_or_none(p_value),
+            "odds_ratio": _finite_or_none(odds) if odds is not None else None,
+        }
+        if arr.shape == (2, 2):
+            notes.append("2×2 Fisher 精确检验由 scipy.stats.fisher_exact 计算")
+        else:
+            notes.append("R×C Fisher 精确检验用 Freeman–Halton 固定边际精确枚举（自写最小实现）")
+
+    if arr.shape == (2, 2):
+        a, b = float(arr[0, 0]), float(arr[0, 1])
+        c, d = float(arr[1, 0]), float(arr[1, 1])
+        r1, r2 = a + b, c + d
+        col1, col2 = a + c, b + d
+        total = r1 + r2
+
+        def ratio(num: float, den: float) -> float | None:
+            if den == 0:
+                return None
+            return _finite_or_none(num / den)
+
+        odds_ratio = ratio(a * d, b * c)
+        rr = ratio(a / r1 if r1 else float("nan"), c / r2 if r2 else float("nan"))
+        risk_diff = _finite_or_none(a / r1 - c / r2) if r1 and r2 else None
+        nnt = _finite_or_none(1.0 / abs(risk_diff)) if risk_diff not in (None, 0.0) else None
+        sens = _finite_or_none(a / col1) if col1 else None
+        spec = _finite_or_none(d / col2) if col2 else None
+        ppv = _finite_or_none(a / r1) if r1 else None
+        npv = _finite_or_none(d / r2) if r2 else None
+        lr_pos = _finite_or_none(sens / (1.0 - spec)) if sens is not None and spec not in (None, 1.0) else None
+        effects: dict = {
+            "odds_ratio": {
+                "estimate": odds_ratio,
+                "lower": None,
+                "upper": None,
+                "ci_note": "Woolf/log 近似（statsmodels Table2x2）",
+            },
+            "relative_risk": {
+                "estimate": rr,
+                "lower": None,
+                "upper": None,
+                "ci_note": "log 近似（statsmodels Table2x2）",
+            },
+            "risk_difference": {
+                "estimate": risk_diff,
+                "lower": None,
+                "upper": None,
+                "ci_note": "未计算区间",
+            },
+            "attributable_risk": {"estimate": risk_diff},
+            "nnt": {"estimate": nnt},
+            "sensitivity": {"estimate": sens, "lower": None, "upper": None},
+            "specificity": {"estimate": spec, "lower": None, "upper": None},
+            "ppv": {"estimate": ppv, "lower": None, "upper": None},
+            "npv": {"estimate": npv, "lower": None, "upper": None},
+            "likelihood_ratio_positive": lr_pos,
+        }
+        try:
+            table2 = Table2x2(arr)
+            or_ci = table2.oddsratio_confint(alpha=alpha)
+            rr_ci = table2.riskratio_confint(alpha=alpha)
+            effects["odds_ratio"]["lower"] = _finite_or_none(or_ci[0])
+            effects["odds_ratio"]["upper"] = _finite_or_none(or_ci[1])
+            effects["relative_risk"]["lower"] = _finite_or_none(rr_ci[0])
+            effects["relative_risk"]["upper"] = _finite_or_none(rr_ci[1])
+        except Exception as exc:  # 零格等导致区间不可算
+            warnings.append(f"OR/RR 区间不可计算：{exc}")
+        for key, count, total_n in (
+            ("sensitivity", a, col1),
+            ("specificity", d, col2),
+            ("ppv", a, r1),
+            ("npv", d, r2),
+        ):
+            low, high = _wilson_ci(count, total_n, alpha)
+            effects[key]["lower"] = low
+            effects[key]["upper"] = high
+        data["effect_sizes"] = effects
+        notes.append(
+            "2×2 效应量点估计与 Prism 一致；比例区间用 Wilson score，OR/RR 区间用 "
+            "statsmodels Table2x2 的 Woolf/log 近似（Prism 用 Baptista–Pike / Koopman，"
+            "标为经验近似）"
+        )
+    else:
+        if test_key == "chi_square":
+            chi2_value = data["chi_square"]["statistic"]
+            total = float(arr.sum())
+            expected_min = float(np.min(data["expected"]))
+            # 关联强度（Prism Pro 字段，顺带给出）：Cramér's V、Phi。
+            r_count, c_count = arr.shape
+            denom = total * max(min(r_count - 1, c_count - 1), 1)
+            cramers_v = math.sqrt(chi2_value / denom) if chi2_value is not None and denom > 0 else None
+            data["association"] = {
+                "cramers_v": _finite_or_none(cramers_v) if cramers_v is not None else None,
+                "min_expected": expected_min,
+            }
+    data["warnings"] = warnings
+    data["notes"] = notes
+    return data
+
+
+def _auc_wilson_brown_se(positive: np.ndarray, negative: np.ndarray, auc: float) -> float:
+    """Wilson/Brown 口径的 AUC 标准误（自写最小闭式，seed 12 逐位一致）。
+
+    经验 Hanley–McNeil 方差：
+    SE² = [A(1−A) + (n₁−1)(Q₁−A²) + (n₂−1)(Q₂−A²)] / (n₁ n₂)，
+    其中 Q₁ = mean_neg(P(pos>neg)+0.5·P(=))²，Q₂ = mean_pos(P(pos>neg)+0.5·P(=))²。
+    与 GraphPad 文档所称 Wilson/Brown 方法在 seed 12（n₁=n₂=20）与 Prism 15 位一致；
+    预测概率有并列时与 Prism 内部实现可能有细微差异（经验近似）。
+    """
+    n1 = len(positive)
+    n2 = len(negative)
+    if n1 == 0 or n2 == 0:
+        return float("nan")
+    s = (positive[:, None] > negative[None, :]).astype(float) + 0.5 * (
+        positive[:, None] == negative[None, :]
+    )
+    q_neg = s.mean(axis=0)  # 每个阴性样本的平均
+    q_pos = s.mean(axis=1)  # 每个阳性样本的平均
+    q1 = float(np.mean(q_neg ** 2))
+    q2 = float(np.mean(q_pos ** 2))
+    var = (
+        auc * (1.0 - auc)
+        + (n1 - 1) * (q1 - auc * auc)
+        + (n2 - 1) * (q2 - auc * auc)
+    ) / (n1 * n2)
+    return math.sqrt(max(var, 0.0))
+
+
+def _auc_delong_se(positive: np.ndarray, negative: np.ndarray) -> float:
+    """DeLong 标准误（scipy/statsmodels 无 ROC 包，用标准 U-统计量方差闭式）。"""
+    n1 = len(positive)
+    n2 = len(negative)
+    s = (positive[:, None] > negative[None, :]).astype(float) + 0.5 * (
+        positive[:, None] == negative[None, :]
+    )
+    v_pos = s.mean(axis=1)
+    v_neg = s.mean(axis=0)
+    if n1 < 2 or n2 < 2:
+        return float("nan")
+    var = float(np.var(v_pos, ddof=1)) / n1 + float(np.var(v_neg, ddof=1)) / n2
+    return math.sqrt(max(var, 0.0))
+
+
+def _auc_hanley_mcneil_se(positive: np.ndarray, negative: np.ndarray, auc: float) -> float:
+    """Hanley–McNeil 1982 指数近似 SE（备选口径）。"""
+    n1 = len(positive)
+    n2 = len(negative)
+    q1 = auc / (2.0 - auc)
+    q2 = 2.0 * auc * auc / (1.0 + auc)
+    var = (
+        auc * (1.0 - auc)
+        + (n1 - 1) * (q1 - auc * auc)
+        + (n2 - 1) * (q2 - auc * auc)
+    ) / (n1 * n2)
+    return math.sqrt(max(var, 0.0))
+
+
+def roc_curve(
+    negative: Sequence[float],
+    positive: Sequence[float],
+    *,
+    negative_group: str = "",
+    positive_group: str = "",
+    report_results_as: str = "percentage",
+    ci_method: str = "wilson_brown",
+    confidence: float = 95,
+) -> dict:
+    """ROC 曲线（AUC / SE / CI / 阈值表）。
+
+    AUC = Mann–Whitney U/(n₁·n₀)（含 0.5 tie）；p 用
+    scipy.stats.mannwhitneyu(method='asymptotic', use_continuity=False)
+    （与 Prism seed 12 的 p=6.450519799611077e-07 一致；精确置换 p 不采用）。
+    SE/CI：ci_method=wilson_brown（默认，经验 Hanley–McNeil 方差 + 正态 Wald；seed 12
+    与 Prism 一致）/ delong / hanley_mcneil。AUC<0.5 时交换两组并置 is_swapped=true。
+    阈值表：合并样本排序后依次取「观测值、相邻中点、观测值…」，按 score ≥ 阈值判阳性，
+    敏感度/特异度按 Prism 的百分比或小数输出；敏感度/特异度的 CI 用 Wilson score
+    （自写最小实现经 statsmodels proportion_confint method='wilson'；上界口径与 Prism
+    的 Wilson/Brown 在极端比例略有差异，标为经验近似）。
+    """
+    neg = np.asarray([float(v) for v in negative], dtype=float)
+    pos = np.asarray([float(v) for v in positive], dtype=float)
+    if len(neg) < 2 or len(pos) < 2:
+        raise AnalysisRequestInvalid("ROC 每组至少需要 2 个数值")
+    if np.any(~np.isfinite(neg)) or np.any(~np.isfinite(pos)):
+        raise AnalysisRequestInvalid("ROC 输入含非有限数值")
+    combined = np.concatenate([pos, neg])
+    if float(np.ptp(combined)) == 0.0:
+        raise AnalysisRequestInvalid("两组数值全部相同（常量），无法计算 ROC")
+    try:
+        conf = float(confidence)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"confidence 必须是数字：{confidence!r}") from None
+    if not (0 < conf < 100):
+        raise AnalysisRequestInvalid("confidence 必须在 0 到 100 之间")
+    alpha = 1.0 - conf / 100.0
+    method_key = str(ci_method or "wilson_brown").strip().lower().replace("-", "_")
+    aliases = {
+        "wilson_brown": "wilson_brown",
+        "wilsonbrown": "wilson_brown",
+        "delong": "delong",
+        "hanley_mcneil": "hanley_mcneil",
+        "hanleymcneil": "hanley_mcneil",
+    }
+    if method_key not in aliases:
+        raise AnalysisRequestInvalid("ci_method 只能是 wilson_brown / delong / hanley_mcneil")
+    method_key = aliases[method_key]
+    as_key = str(report_results_as or "percentage").strip().lower()
+    if as_key in {"percent", "percentage", "%"}:
+        as_key = "percentage"
+    elif as_key in {"decimal", "fraction", "proportion"}:
+        as_key = "decimal"
+    else:
+        raise AnalysisRequestInvalid("report_results_as 只能是 percentage 或 decimal")
+
+    neg_label = str(negative_group or "").strip()
+    pos_label = str(positive_group or "").strip()
+    is_swapped = False
+
+    def compute_auc(p_arr: np.ndarray, n_arr: np.ndarray) -> float:
+        s = (p_arr[:, None] > n_arr[None, :]).astype(float) + 0.5 * (
+            p_arr[:, None] == n_arr[None, :]
+        )
+        return float(s.mean())
+
+    auc = compute_auc(pos, neg)
+    if auc < 0.5:
+        pos, neg = neg, pos
+        pos_label, neg_label = neg_label, pos_label
+        is_swapped = True
+        auc = compute_auc(pos, neg)
+
+    u_result = stats.mannwhitneyu(
+        pos, neg, alternative="two-sided", method="asymptotic", use_continuity=False
+    )
+    # Prism 的 ROC p 用 Mann–Whitney 正态近似：无连续性校正、无并列（tie）校正
+    # （seed 12 无并列与 seed 07 预测概率有并列均逐位一致）；U 来自 scipy。
+    u_stat = float(u_result.statistic)
+    null_mean = len(pos) * len(neg) / 2.0
+    null_sd = math.sqrt(len(pos) * len(neg) * (len(pos) + len(neg) + 1) / 12.0)
+    z_null = abs(u_stat - null_mean) / null_sd if null_sd > 0 else 0.0
+    p_value = _finite_or_none(2.0 * stats.norm.sf(z_null))
+    if method_key == "wilson_brown":
+        se = _auc_wilson_brown_se(pos, neg, auc)
+    elif method_key == "delong":
+        se = _auc_delong_se(pos, neg)
+    else:
+        se = _auc_hanley_mcneil_se(pos, neg, auc)
+    se_value = _finite_or_none(se)
+    zcrit = float(stats.norm.ppf(1.0 - alpha / 2.0))
+    if se_value is None:
+        ci_low = ci_high = None
+    else:
+        ci_low = max(0.0, auc - zcrit * se_value)
+        ci_high = min(1.0, auc + zcrit * se_value)
+
+    all_scores = np.sort(np.unique(np.concatenate([pos, neg])))
+    thresholds: list[float] = []
+    for idx, value in enumerate(all_scores):
+        thresholds.append(float(value))
+        if idx + 1 < len(all_scores):
+            thresholds.append(float((value + all_scores[idx + 1]) / 2.0))
+    scale = 100.0 if as_key == "percentage" else 1.0
+    threshold_rows: list[dict] = []
+    best_row: dict | None = None
+    best_youden = -math.inf
+    n1, n2 = len(pos), len(neg)
+    for threshold in thresholds:
+        true_pos = int(np.sum(pos >= threshold))
+        true_neg = int(np.sum(neg < threshold))
+        sens = true_pos / n1
+        spec = true_neg / n2
+        if sens <= 0.0 or spec >= 1.0:
+            # 与 Prism 口径一致：极值阈值处若分母为 0 则 LR 记 null（Prism 在 spec=0 时给 1.0）
+            lr = sens / (1.0 - spec) if (1.0 - spec) > 0 else None
+        else:
+            lr = sens / (1.0 - spec)
+        sens_low, sens_high = _wilson_ci(true_pos, n1, alpha)
+        spec_low, spec_high = _wilson_ci(true_neg, n2, alpha)
+        youden = sens + spec - 1.0
+        row = {
+            "threshold": threshold,
+            "sensitivity": sens * scale,
+            "specificity": spec * scale,
+            "sensitivity_ci_lower": None if sens_low is None else sens_low * scale,
+            "sensitivity_ci_upper": None if sens_high is None else sens_high * scale,
+            "specificity_ci_lower": None if spec_low is None else spec_low * scale,
+            "specificity_ci_upper": None if spec_high is None else spec_high * scale,
+            "likelihood_ratio": _finite_or_none(lr) if lr is not None else None,
+            "youden": youden,
+        }
+        threshold_rows.append(row)
+        if youden > best_youden:
+            best_youden = youden
+            best_row = row
+
+    as_percent = as_key == "percentage"
+    result: dict = {
+        "test": "roc",
+        "ci_method": method_key,
+        "report_results_as": as_key,
+        "confidence": conf,
+        "alpha": alpha,
+        "negative_group": neg_label,
+        "positive_group": pos_label,
+        "n_negative": n2,
+        "n_positive": n1,
+        "area": auc,
+        "auc": auc,
+        "se": se_value,
+        "ci": {"lower": ci_low, "upper": ci_high, "level": conf},
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "p_value": p_value,
+        "is_swapped": is_swapped,
+        "youden_best": best_row,
+        "thresholds": threshold_rows,
+        "notes": [
+            "AUC=Mann–Whitney U/(n₁n₀)（0.5 tie）；p=渐近 Mann–Whitney（无连续性校正）；",
+            "wilson_brown SE 为 Wilson/Brown 经验 Hanley–McNeil 方差（自写最小闭式，"
+            "seed 12 与 Prism 一致）；阈值表敏感度/特异度 CI 用 Wilson score（经验近似）",
+        ],
+        "warnings": [],
+    }
+    if as_percent and best_row is not None:
+        result["youden_best"] = best_row
+    return result
+
+
+def bland_altman(
+    pairs: Sequence[tuple[float, float]],
+    *,
+    method_a_series: str = "",
+    method_b_series: str = "",
+    difference_order: str = "a_minus_b",
+    confidence: float = 95,
+) -> dict:
+    """Bland–Altman 一致性：bias、SD、95% 一致性限（LoA）。
+
+    d = A−B（或 B−A）；bias=mean(d)，sd=样本 SD(ddof=1)；LoA=bias±1.96·sd（95% 时用
+    1.96，与 Prism seed 13 逐位一致：bias=-1.5708, sd=3.96472878, LoA ±7.77086889）。
+    其他置信水平用正态分位数。附加 bias 的 t 区间与 LoA 的近似区间（Bland–Altman
+    1986 公式，标经验近似）。
+    """
+    data_pairs = [(float(a), float(b)) for a, b in pairs]
+    if len(data_pairs) < 2:
+        raise AnalysisRequestInvalid("Bland–Altman 至少需要 2 对数据")
+    order = str(difference_order or "a_minus_b").strip().lower().replace("-", "_")
+    if order in {"a_minus_b", "a_b", "ab"}:
+        sign = 1.0
+    elif order in {"b_minus_a", "b_a", "ba"}:
+        sign = -1.0
+    else:
+        raise AnalysisRequestInvalid("difference_order 只能是 a_minus_b 或 b_minus_a")
+    try:
+        conf = float(confidence)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"confidence 必须是数字：{confidence!r}") from None
+    if not (0 < conf < 100):
+        raise AnalysisRequestInvalid("confidence 必须在 0 到 100 之间")
+    alpha = 1.0 - conf / 100.0
+    a_vals = np.array([pair[0] for pair in data_pairs])
+    b_vals = np.array([pair[1] for pair in data_pairs])
+    diffs = sign * (a_vals - b_vals)
+    n = len(diffs)
+    bias = float(np.mean(diffs))
+    sd = float(np.std(diffs, ddof=1))
+    if sd == 0.0:
+        raise AnalysisRequestInvalid("所有差值完全相同（SD=0），无法计算一致性限")
+    if abs(conf - 95.0) < 1e-9:
+        factor = 1.96
+    else:
+        factor = float(stats.norm.ppf(1.0 - alpha / 2.0))
+    lower = bias - factor * sd
+    upper = bias + factor * sd
+    se_bias = sd / math.sqrt(n)
+    tcrit = float(stats.t.ppf(1.0 - alpha / 2.0, n - 1))
+    bias_ci_low = bias - tcrit * se_bias
+    bias_ci_high = bias + tcrit * se_bias
+    # Bland & Altman (1986) 推荐的一致性限近似区间（经验近似）
+    se_loa = sd * math.sqrt(1.0 / n + (factor * factor) / (2.0 * (n - 1)))
+    loa_ci_low = lower - tcrit * se_loa
+    loa_ci_high = upper + tcrit * se_loa
+    if sign < 0:
+        method_a_series, method_b_series = method_b_series, method_a_series
+    return {
+        "test": "bland_altman",
+        "method_a_series": str(method_a_series or ""),
+        "method_b_series": str(method_b_series or ""),
+        "difference_order": "a_minus_b" if sign > 0 else "b_minus_a",
+        "n": n,
+        "bias": bias,
+        "sd": sd,
+        "factor": factor,
+        "lower": lower,
+        "upper": upper,
+        "ci": {"lower": lower, "upper": upper, "level": conf},
+        "ci_low": lower,
+        "ci_high": upper,
+        "bias_ci": {"lower": bias_ci_low, "upper": bias_ci_high, "level": conf},
+        "loa_ci": {
+            "lower": loa_ci_low,
+            "upper": loa_ci_high,
+            "level": conf,
+            "approx": True,
+            "note": "Bland–Altman 1986 SE(LoA)=sd·√(1/n + 1.96²/(2(n−1)))（经验近似）",
+        },
+        "alpha": alpha,
+        "confidence": conf,
+        "warnings": [],
+        "notes": [
+            "d=A−B；bias=mean(d)；SD 用 ddof=1；95% LoA=bias±1.96·SD（Prism seed 13 逐位一致）"
+        ],
+    }
+
+
+def identify_outliers(
+    groups: Mapping[str, Sequence[float]],
+    *,
+    method: str = "rout",
+    alpha: float = 0.05,
+    q: float = 1.0,
+    max_iterations: int = 10,
+) -> dict:
+    """离群值识别：ROUT（经验近似）/ Grubbs 单点 / 迭代 Grubbs。
+
+    - Grubbs 单点：G=max|x−x̄|/s（s 用 ddof=1），临界值
+      Gcrit=(n−1)/√n·√(t²/(n−2+t²))，t=t_{1−α/(2n), n−2}（闭式，与 Prism seed 16 一致）。
+    - 迭代 Grubbs（GRUBBS_MULTIPLE）：每次删最大值后重算，直到 G≤Gcrit 或剩余 <3。
+    - ROUT：已装库无现成实现，用 statsmodels RLM（Tukey biweight）+ Studentized 残差
+      + Benjamini–Hochberg FDR（q%）近似（【经验近似】，Prism 精确算法未公开/未核）；
+      seed 16（q=1.0, alpha=0.05）三组各检出 1 个离群值，与 Prism 总数 3 一致。
+    拒算：任一组 n<3、方差为 0、alpha 不在 (0,1)、q 不在 (0,100)。
+    """
+    try:
+        alpha_f = float(alpha)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"alpha 必须是数字：{alpha!r}") from None
+    if not (0 < alpha_f < 1):
+        raise AnalysisRequestInvalid("alpha 必须在 0 到 1 之间")
+    try:
+        q_f = float(q)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"q 必须是数字：{q!r}") from None
+    if not (0 < q_f < 100):
+        raise AnalysisRequestInvalid("q（ROUT 的 FDR 百分数）必须在 0 到 100 之间")
+    try:
+        max_iter = int(max_iterations)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid("max_iterations 必须是整数") from None
+    if max_iter < 1:
+        raise AnalysisRequestInvalid("max_iterations 至少为 1")
+    raw_method = str(method or "rout").strip().lower().replace("-", "_").replace(" ", "_")
+    method_aliases = {
+        "rout": "rout",
+        "grubbs": "grubbs",
+        "grubbs_single": "grubbs",
+        "grubbs_multiple": "grubbs_multiple",
+        "grubbs_iterative": "grubbs_multiple",
+        "iterative_grubbs": "grubbs_multiple",
+        "iterativegrubbs": "grubbs_multiple",
+    }
+    if raw_method not in method_aliases:
+        raise AnalysisRequestInvalid("method 只能是 rout / grubbs / grubbs_multiple")
+    method_key = method_aliases[raw_method]
+    display = {
+        "rout": "ROUT",
+        "grubbs": "Grubbs",
+        "grubbs_multiple": "Iterative Grubbs",
+    }[method_key]
+    if not groups:
+        raise AnalysisRequestInvalid("没有可检验的分组")
+
+    def grubbs_critical(n_points: int) -> float:
+        t_val = float(stats.t.ppf(1.0 - alpha_f / (2.0 * n_points), n_points - 2))
+        return float((n_points - 1) / math.sqrt(n_points) * math.sqrt(t_val * t_val / (n_points - 2 + t_val * t_val)))
+
+    results: list[dict] = []
+    warnings: list[str] = []
+    notes: list[str] = []
+    if method_key == "rout":
+        notes.append(
+            "【经验近似】ROUT 用 statsmodels RLM（Tukey biweight）+ Studentized 残差 + "
+            "BH-FDR(q%) 近似；Prism 精确 ROUT 算法未公开/未核"
+        )
+    for name, raw_values in groups.items():
+        values = np.asarray([float(v) for v in raw_values], dtype=float)
+        n = len(values)
+        if n < 3:
+            raise AnalysisRequestInvalid(f"组 {name!r} 只有 {n} 个点（至少 3 个）")
+        if np.any(~np.isfinite(values)):
+            raise AnalysisRequestInvalid(f"组 {name!r} 含非有限数值")
+        mean = float(np.mean(values))
+        sd = float(np.std(values, ddof=1))
+        if sd == 0.0:
+            raise AnalysisRequestInvalid(f"组 {name!r} 方差为 0（所有值相同），无法识别离群值")
+        entry: dict = {
+            "group": str(name),
+            "point_count": n,
+            "mean": mean,
+            "sd": sd,
+            "method": display,
+        }
+        if method_key == "grubbs":
+            deviations = np.abs(values - mean)
+            index = int(np.argmax(deviations))
+            g_stat = float(deviations[index] / sd)
+            g_crit = grubbs_critical(n)
+            is_outlier = g_stat > g_crit
+            entry.update(
+                {
+                    "grubbs_g": g_stat,
+                    "grubbs_critical": g_crit,
+                    "outlier_indices": [index] if is_outlier else [],
+                    "outlier_values": [float(values[index])] if is_outlier else [],
+                    "outlier_count": 1 if is_outlier else 0,
+                }
+            )
+        elif method_key == "grubbs_multiple":
+            remaining = list(range(n))
+            removed: list[dict] = []
+            steps: list[dict] = []
+            for _ in range(max_iter):
+                if len(remaining) < 3:
+                    break
+                subset = values[remaining]
+                sub_mean = float(np.mean(subset))
+                sub_sd = float(np.std(subset, ddof=1))
+                if sub_sd == 0.0:
+                    break
+                deviations = np.abs(subset - sub_mean)
+                local = int(np.argmax(deviations))
+                g_stat = float(deviations[local] / sub_sd)
+                g_crit = grubbs_critical(len(remaining))
+                if g_stat <= g_crit:
+                    break
+                original_index = int(remaining.pop(local))
+                removed.append(original_index)
+                steps.append(
+                    {
+                        "n": len(remaining) + 1,
+                        "grubbs_g": g_stat,
+                        "grubbs_critical": g_crit,
+                        "outlier_index": original_index,
+                        "outlier_value": float(values[original_index]),
+                    }
+                )
+            entry.update(
+                {
+                    "grubbs_critical": grubbs_critical(n),
+                    "outlier_indices": removed,
+                    "outlier_values": [float(values[idx]) for idx in removed],
+                    "outlier_count": len(removed),
+                    "steps": steps,
+                }
+            )
+        else:  # rout
+            design = np.ones((n, 1), dtype=float)
+            try:
+                rlm = sm.RLM(values, design, M=sm.robust.norms.TukeyBiweight()).fit()
+                center = float(rlm.params[0])
+                scale = float(rlm.scale)
+                residuals = values - center
+            except Exception as exc:
+                raise AnalysisRequestInvalid(f"组 {name!r} 的 ROUT 稳健拟合失败：{exc}") from None
+            if not math.isfinite(scale) or scale <= 0:
+                med = float(np.median(values))
+                mad = float(np.median(np.abs(values - med))) * 1.4826
+                if mad <= 0:
+                    raise AnalysisRequestInvalid(f"组 {name!r} 的稳健尺度为 0，无法计算 ROUT")
+                center, scale = med, mad
+                residuals = values - center
+            t_stats = np.abs(residuals) / (scale * math.sqrt(1.0 - 1.0 / n))
+            p_values = 2.0 * stats.t.sf(t_stats, df=n - 2)
+            order = np.argsort(p_values)
+            q_frac = q_f / 100.0
+            kmax = 0
+            for rank, idx in enumerate(order, start=1):
+                if float(p_values[idx]) <= rank / n * q_frac:
+                    kmax = rank
+            outlier_indices = sorted(int(idx) for idx in order[:kmax])
+            entry.update(
+                {
+                    "robust_center": center,
+                    "robust_scale": scale,
+                    "p_values": [float(p) for p in p_values.tolist()],
+                    "outlier_indices": outlier_indices,
+                    "outlier_values": [float(values[idx]) for idx in outlier_indices],
+                    "outlier_count": len(outlier_indices),
+                }
+            )
+        results.append(entry)
+    out = {
+        "test": "identify_outliers",
+        "method": display,
+        "method_key": method_key,
+        "alpha": alpha_f,
+        "q": q_f,
+        "max_iterations": max_iter,
+        "groups": results,
+        "total_outlier_count": sum(item["outlier_count"] for item in results),
+        "total_point_count": sum(item["point_count"] for item in results),
+        "warnings": warnings,
+        "notes": notes,
+    }
+    return out
+
+
+def _profile_root(func, center: float, sign: int, init_step: float, limit: float = 200.0):
+    """在 center 一侧寻找 func(v)=0 的第一个根（func(center)<0）。"""
+    step = max(float(init_step), 1e-4)
+    prev = float(center)
+    for _ in range(80):
+        current = prev + sign * step
+        try:
+            f_current = float(func(current))
+        except (OverflowError, ValueError):
+            f_current = -1.0
+        if f_current >= 0.0:
+            try:
+                return float(brentq(func, min(prev, current), max(prev, current), xtol=1e-10))
+            except ValueError:
+                return None
+        if abs(current - center) > limit:
+            return None
+        prev = current
+        step *= 1.6
+    return None
+
+
+def simple_logistic_regression(
+    x: Sequence[float],
+    y: Sequence[float],
+    *,
+    alpha: float = 0.05,
+    include_roc: bool = True,
+) -> dict:
+    """简单（单变量）logistic 回归：statsmodels Logit 拟合 + profile likelihood CI。
+
+    拟合与 OR/伪 R²（r2CS / r2TJ）/ deviance / LR 检验用 statsmodels.api.Logit
+    （与 Prism seed 07 一致：β₀=-3.39827, β₁=0.682258, r2CS=0.46189, r2TJ=0.52517,
+    deviance=27.15225）。系数与「X when Y=50%」的 CI 用 profile likelihood（对 llf 反演
+    χ²₁，scipy.optimize 一维嵌套优化）——与 Prism 的 profile CI 逐位一致；
+    Wald z/p 也一并给出。X when Y=50% 的 SE 用 delta 法（与 Prism 逐位一致）。
+    预测概率 ROC 的 AUC/CI 复用 roc_curve（Wilson/Brown 经验 SE）。
+    """
+    x_arr = np.asarray([float(v) for v in x], dtype=float)
+    y_arr = np.asarray([float(v) for v in y], dtype=float)
+    if len(x_arr) != len(y_arr):
+        raise AnalysisRequestInvalid("X 与 Y 长度不一致")
+    if len(x_arr) < 3:
+        raise AnalysisRequestInvalid("简单逻辑回归至少需要 3 个观测")
+    if np.any(~np.isfinite(x_arr)) or np.any(~np.isfinite(y_arr)):
+        raise AnalysisRequestInvalid("输入含非有限数值")
+    if not np.all(np.isin(y_arr, [0.0, 1.0])):
+        raise AnalysisRequestInvalid("简单逻辑回归的 Y 必须是 0 / 1 二分类")
+    if float(np.sum(y_arr == 1.0)) == 0 or float(np.sum(y_arr == 0.0)) == 0:
+        raise AnalysisRequestInvalid("Y 必须同时包含 0 和 1 两类结果")
+    if float(np.ptp(x_arr)) == 0.0:
+        raise AnalysisRequestInvalid("X 为常量，无法拟合逻辑回归")
+    try:
+        alpha_f = float(alpha)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"alpha 必须是数字：{alpha!r}") from None
+    if not (0 < alpha_f < 1):
+        raise AnalysisRequestInvalid("alpha 必须在 0 到 1 之间")
+    level = (1.0 - alpha_f) * 100.0
+
+    design = sm.add_constant(x_arr, has_constant="add")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fitted = sm.Logit(y_arr, design).fit(disp=0, maxiter=200)
+    except Exception as exc:
+        raise AnalysisRequestInvalid(
+            f"简单逻辑回归拟合失败（可能完全分离或共线）：{exc}"
+        ) from None
+    if not np.all(np.isfinite(fitted.params)):
+        raise AnalysisRequestInvalid("简单逻辑回归拟合结果非有限（可能完全分离）")
+    retvals = getattr(fitted, "mle_retvals", {}) or {}
+    if retvals.get("converged") is False:
+        raise AnalysisRequestInvalid("简单逻辑回归拟合未收敛（数据可能完全分离或共线）")
+    beta = np.asarray(fitted.params, dtype=float)
+    se = np.asarray(fitted.bse, dtype=float)
+    if not np.all(np.isfinite(se)) or np.any(se > 1e6):
+        raise AnalysisRequestInvalid(
+            "简单逻辑回归标准误异常（数据可能完全分离或共线），无法给出可靠区间"
+        )
+    cov = np.asarray(fitted.cov_params(), dtype=float)
+    ll_max = float(fitted.llf)
+    ll_null = float(fitted.llnull)
+    n = len(x_arr)
+    crit = float(stats.chi2.ppf(1.0 - alpha_f, 1))
+    zcrit = float(stats.norm.ppf(1.0 - alpha_f / 2.0))
+
+    def best_ll_fixed(j: int, value: float) -> float:
+        other = 1 - j
+
+        def nll(other_value: float) -> float:
+            b = [value if j == 0 else other_value, other_value if j == 0 else value]
+            eta = b[0] + b[1] * x_arr
+            return float(np.sum(np.logaddexp(0.0, eta) - y_arr * eta))
+
+        result = minimize_scalar(nll, bounds=(-100.0, 100.0), method="bounded", options={"xatol": 1e-10})
+        return -float(result.fun)
+
+    def profile_ci(j: int) -> tuple[float | None, float | None]:
+        def f(value: float) -> float:
+            return 2.0 * (ll_max - best_ll_fixed(j, value)) - crit
+
+        low = _profile_root(f, float(beta[j]), -1, float(se[j]) * 0.5)
+        high = _profile_root(f, float(beta[j]), 1, float(se[j]) * 0.5)
+        return low, high
+
+    profile_bounds = [profile_ci(0), profile_ci(1)]
+    coefficients: dict[str, dict] = {}
+    for j, name in ((0, "intercept"), (1, "slope")):
+        ci_low, ci_high = profile_bounds[j]
+        if ci_low is None or ci_high is None:
+            ci_low = float(beta[j] - zcrit * se[j])
+            ci_high = float(beta[j] + zcrit * se[j])
+            ci_method = "wald (profile 边界未收敛)"
+        else:
+            ci_method = "profile_likelihood"
+        wald_z = float(beta[j] / se[j]) if se[j] > 0 else None
+        wald_p = float(2.0 * stats.norm.sf(abs(wald_z))) if wald_z is not None else None
+        coefficients[name] = {
+            "estimate": float(beta[j]),
+            "se": float(se[j]),
+            "z": _finite_or_none(wald_z) if wald_z is not None else None,
+            "p_value_wald": _finite_or_none(wald_p) if wald_p is not None else None,
+            "ci_lower": _finite_or_none(ci_low),
+            "ci_upper": _finite_or_none(ci_high),
+            "ci": {
+                "lower": _finite_or_none(ci_low),
+                "upper": _finite_or_none(ci_high),
+                "level": level,
+                "method": ci_method,
+            },
+        }
+    lr_stat = 2.0 * (ll_max - ll_null)
+    lr_p = float(stats.chi2.sf(lr_stat, 1))
+    coefficients["slope"]["significance_test"] = {
+        "statistic": float(lr_stat),
+        "df": 1,
+        "p_value": _finite_or_none(lr_p),
+    }
+    odds_ratios = {
+        name: {
+            "estimate": _finite_or_none(math.exp(float(coefficients[name]["estimate"]))),
+            "ci_lower": _finite_or_none(
+                math.exp(float(coefficients[name]["ci_lower"]))
+            ) if coefficients[name]["ci_lower"] is not None else None,
+            "ci_upper": _finite_or_none(
+                math.exp(float(coefficients[name]["ci_upper"]))
+            ) if coefficients[name]["ci_upper"] is not None else None,
+        }
+        for name in ("intercept", "slope")
+    }
+    predictions = fitted.predict(design)
+    y1 = predictions[y_arr == 1.0]
+    y0 = predictions[y_arr == 0.0]
+    r2_tj = float(np.mean(y1) - np.mean(y0))
+    r2_cs = float(1.0 - math.exp(2.0 * (ll_null - ll_max) / n))
+    denom = 1.0 - math.exp(2.0 * ll_null / n)
+    r2_n = float(r2_cs / denom) if denom != 0 else None
+
+    # X when Y=50%：-β0/β1；SE 用 delta 法（Prism 一致）；CI 用 profile likelihood。
+    b0, b1 = float(beta[0]), float(beta[1])
+    x50 = -b0 / b1 if b1 != 0 else None
+    if x50 is not None:
+        var_x50 = (
+            float(cov[0, 0]) + x50 * x50 * float(cov[1, 1]) + 2.0 * x50 * float(cov[0, 1])
+        ) / (b1 * b1)
+        se_x50 = math.sqrt(max(var_x50, 0.0))
+
+        def best_ll_x50(value: float) -> float:
+            span = max(abs(b1), 0.1) * 50.0
+
+            def nll(slope_value: float) -> float:
+                eta = slope_value * (x_arr - value)
+                return float(np.sum(np.logaddexp(0.0, eta) - y_arr * eta))
+
+            result = minimize_scalar(
+                nll, bounds=(b1 - span, b1 + span), method="bounded", options={"xatol": 1e-10}
+            )
+            return -float(result.fun)
+
+        def f_x50(value: float) -> float:
+            return 2.0 * (ll_max - best_ll_x50(value)) - crit
+
+        x50_low = _profile_root(f_x50, x50, -1, max(se_x50, 0.1))
+        x50_high = _profile_root(f_x50, x50, 1, max(se_x50, 0.1))
+        x50_ci_method = "profile_likelihood"
+        if x50_low is None or x50_high is None:
+            x50_low = x50 - zcrit * se_x50
+            x50_high = x50 + zcrit * se_x50
+            x50_ci_method = "wald (profile 边界未收敛)"
+        x50_payload = {
+            "estimate": float(x50),
+            "se": _finite_or_none(se_x50),
+            "ci_lower": _finite_or_none(x50_low),
+            "ci_upper": _finite_or_none(x50_high),
+            "ci_method": x50_ci_method,
+        }
+    else:
+        x50_payload = None
+
+    equation = f"log odds = {b0:.4g}" + (
+        f"+{b1:.4g}*X" if b1 >= 0 else f"{b1:.4g}*X"
+    )
+    data: dict = {
+        "test": "simple_logistic_regression",
+        "alpha": alpha_f,
+        "equation": equation,
+        "coefficients": coefficients,
+        "odds_ratios": odds_ratios,
+        "likelihood_ratio_test": {
+            "statistic": float(lr_stat),
+            "df": 1,
+            "p_value": _finite_or_none(lr_p),
+        },
+        "goodness_of_fit": {
+            "llf": float(ll_max),
+            "llnull": float(ll_null),
+            "deviance": float(-2.0 * ll_max),
+            "r2_cs": _finite_or_none(r2_cs),
+            "r2_tj": _finite_or_none(r2_tj),
+            "r2_n": _finite_or_none(r2_n) if r2_n is not None else None,
+            "aic": _finite_or_none(fitted.aic),
+            "bic": _finite_or_none(fitted.bic),
+        },
+        "x_when_y50": x50_payload,
+        "data_summary": {
+            "rows_analyzed": n,
+            "outcome1_count": int(np.sum(y_arr == 1.0)),
+            "outcome0_count": int(np.sum(y_arr == 0.0)),
+            "par_total": 2,
+        },
+        "warnings": [],
+        "notes": [
+            "拟合/OR/伪 R²/deviance/LR 检验由 statsmodels.api.Logit 提供；"
+            "系数与 X when Y=50% 的 CI 用 profile likelihood（χ²₁ 反演），与 Prism 对齐；"
+            "X when Y=50% 的 SE 用 delta 法"
+        ],
+    }
+    if include_roc:
+        if np.ptp(predictions) > 0:
+            roc = roc_curve(
+                predictions[y_arr == 0.0],
+                predictions[y_arr == 1.0],
+                negative_group="0",
+                positive_group="1",
+                report_results_as="decimal",
+                ci_method="wilson_brown",
+                confidence=level,
+            )
+            data["roc_analysis"] = {
+                "status": "VALID",
+                "area": roc["area"],
+                "se": roc["se"],
+                "ci": roc["ci"],
+                "p_value": roc["p_value"],
+                "ci_method": roc["ci_method"],
+                "note": "预测概率 ROC；SE 用 Wilson/Brown 经验 Hanley–McNeil 方差（经验近似）",
+            }
+        else:
+            data["warnings"].append("预测概率为常量，未生成 ROC 分析")
+    return data
+
+
+def deming_regression(
+    x: Sequence[float],
+    y: Sequence[float],
+    *,
+    sd_type: str = "equal_sd",
+    x_sd: float = 1.0,
+    y_sd: float = 1.0,
+    alpha: float = 0.05,
+    y_ci: bool = False,
+    y_ci_x: float = 0.0,
+) -> dict:
+    """Deming（Model II）回归：闭式斜率/截距 + jackknife 标准误与 CI。
+
+    闭式（已装库无 Deming 实现，最小自写，与 Prism seed 19 逐位一致）：
+    λ=(y_sd/x_sd)²（equal_sd 时 λ=1）；
+    b=(Syy−λSxx+√((Syy−λSxx)²+4λSxy²))/(2Sxy)，a=ȳ−b·x̄。
+    SE 用留一 jackknife：SE=√((n−1)/n·Σ(θᵢ−θ̄*)²)，CI=θ±t_{1−α/2,n−2}·SE
+    （与 Prism 一致：slope SE 0.0645175 / CI 0.84267–1.11376；Y 截距 CI 1.87941–14.62510）。
+    拟合优度沿用 Prism 字段：lfv = OLS 残差平方和 Syy−Sxy²/Sxx，syx=√(lfv/(n−2))，
+    r²=Sxy²/(Sxx·Syy)，Slope 的 F 与 p 用 r² 口径 F=(r²/(1−r²))(n−2)（与 Prism 一致）。
+    Y 预测区间（y_ci）用 jackknife SE（【经验近似】）。
+    """
+    x_arr = np.asarray([float(v) for v in x], dtype=float)
+    y_arr = np.asarray([float(v) for v in y], dtype=float)
+    if len(x_arr) != len(y_arr):
+        raise AnalysisRequestInvalid("X 与 Y 长度不一致")
+    n = len(x_arr)
+    if n < 3:
+        raise AnalysisRequestInvalid("Deming 回归至少需要 3 个点")
+    if np.any(~np.isfinite(x_arr)) or np.any(~np.isfinite(y_arr)):
+        raise AnalysisRequestInvalid("输入含非有限数值")
+    if float(np.ptp(x_arr)) == 0.0:
+        raise AnalysisRequestInvalid("X 为常量，无法拟合 Deming 回归")
+    try:
+        alpha_f = float(alpha)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid(f"alpha 必须是数字：{alpha!r}") from None
+    if not (0 < alpha_f < 1):
+        raise AnalysisRequestInvalid("alpha 必须在 0 到 1 之间")
+    raw_sd = str(sd_type or "equal_sd").strip().lower().replace("-", "_")
+    sd_aliases = {
+        "equal_sd": "equal_sd",
+        "equal": "equal_sd",
+        "ratio": "ratio",
+        "from_replicates": "from_replicates",
+        "replicates": "from_replicates",
+    }
+    if raw_sd not in sd_aliases:
+        raise AnalysisRequestInvalid("sd_type 只能是 equal_sd / ratio / from_replicates")
+    sd_key = sd_aliases[raw_sd]
+    try:
+        x_sd_f = float(x_sd)
+        y_sd_f = float(y_sd)
+    except (TypeError, ValueError):
+        raise AnalysisRequestInvalid("x_sd / y_sd 必须是数字") from None
+    if sd_key == "equal_sd":
+        lam = 1.0
+    else:
+        if x_sd_f <= 0 or y_sd_f <= 0:
+            raise AnalysisRequestInvalid("ratio / from_replicates 的 x_sd 与 y_sd 必须 > 0")
+        lam = (y_sd_f / x_sd_f) ** 2
+
+    def fit_slope_intercept(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float]:
+        mx = float(xs.mean())
+        my = float(ys.mean())
+        sxx = float(np.sum((xs - mx) ** 2))
+        syy = float(np.sum((ys - my) ** 2))
+        sxy = float(np.sum((xs - mx) * (ys - my)))
+        if abs(sxy) < 1e-15:
+            raise AnalysisRequestInvalid("Sxy=0（协方差为 0），Deming 斜率不可计算")
+        diff = syy - lam * sxx
+        slope = (diff + math.sqrt(diff * diff + 4.0 * lam * sxy * sxy)) / (2.0 * sxy)
+        return float(slope), float(my - slope * mx)
+
+    mx = float(x_arr.mean())
+    my = float(y_arr.mean())
+    sxx = float(np.sum((x_arr - mx) ** 2))
+    syy = float(np.sum((y_arr - my) ** 2))
+    sxy = float(np.sum((x_arr - mx) * (y_arr - my)))
+    if syy <= 0:
+        raise AnalysisRequestInvalid("Y 为常量，无法拟合 Deming 回归")
+    slope, intercept = fit_slope_intercept(x_arr, y_arr)
+
+    jack_slopes: list[float] = []
+    jack_intercepts: list[float] = []
+    for index in range(n):
+        mask = np.ones(n, dtype=bool)
+        mask[index] = False
+        try:
+            b_i, a_i = fit_slope_intercept(x_arr[mask], y_arr[mask])
+        except AnalysisRequestInvalid:
+            raise AnalysisRequestInvalid("留一 jackknife 时出现 Sxy=0，无法计算标准误") from None
+        jack_slopes.append(b_i)
+        jack_intercepts.append(a_i)
+    js = np.asarray(jack_slopes)
+    ja = np.asarray(jack_intercepts)
+    se_slope = math.sqrt((n - 1) / n * float(np.sum((js - js.mean()) ** 2)))
+    se_intercept = math.sqrt((n - 1) / n * float(np.sum((ja - ja.mean()) ** 2)))
+    df = n - 2
+    tcrit = float(stats.t.ppf(1.0 - alpha_f / 2.0, df))
+    level = (1.0 - alpha_f) * 100.0
+    lfv = float(syy - sxy * sxy / sxx)
+    r2 = float(sxy * sxy / (sxx * syy))
+    syx = math.sqrt(max(lfv, 0.0) / df) if df > 0 else None
+    if r2 < 1.0:
+        f_stat = (r2 / (1.0 - r2)) * df
+        f_p = float(stats.f.sf(f_stat, 1, df))
+    else:
+        f_stat = None
+        f_p = None
+    x_intercept = -intercept / slope if slope != 0 else None
+    equation = f"Y = {slope:.4g}*X " + (f"+ {intercept:.4g}" if intercept >= 0 else f"- {abs(intercept):.4g}")
+    data: dict = {
+        "test": "deming",
+        "alpha": alpha_f,
+        "confidence": level,
+        "equation": equation,
+        "sd_type": sd_key,
+        "x_sd": x_sd_f,
+        "y_sd": y_sd_f,
+        "lambda": lam,
+        "n": n,
+        "slope": {
+            "estimate": slope,
+            "se": se_slope,
+            "ci_lower": slope - tcrit * se_slope,
+            "ci_upper": slope + tcrit * se_slope,
+            "ci": {
+                "lower": slope - tcrit * se_slope,
+                "upper": slope + tcrit * se_slope,
+                "level": level,
+            },
+            "f_stat": _finite_or_none(f_stat) if f_stat is not None else None,
+            "df_numerator": 1,
+            "df_denominator": df,
+            "p_value": _finite_or_none(f_p) if f_p is not None else None,
+        },
+        "y_intercept": {
+            "estimate": intercept,
+            "se": se_intercept,
+            "ci_lower": intercept - tcrit * se_intercept,
+            "ci_upper": intercept + tcrit * se_intercept,
+            "ci": {
+                "lower": intercept - tcrit * se_intercept,
+                "upper": intercept + tcrit * se_intercept,
+                "level": level,
+            },
+        },
+        "x_intercept": {
+            "estimate": _finite_or_none(x_intercept) if x_intercept is not None else None,
+            "se": None,
+            "ci": {"lower": None, "upper": None, "level": level},
+        },
+        "goodness_of_fit": {
+            "df": df,
+            "lfv": lfv,
+            "r2": r2,
+            "syx": _finite_or_none(syx) if syx is not None else None,
+        },
+        "data_summary": {"points_analyzed": n, "x_values": n},
+        "warnings": [],
+        "notes": [
+            "Deming 闭式斜率/截距 + 留一 jackknife SE（与 Prism seed 19 逐位一致）；"
+            "lfv/syx/r²/F 沿用 Prism 的 OLS 残差口径"
+        ],
+    }
+    if y_ci:
+        try:
+            x0 = float(y_ci_x if y_ci_x is not None else 0.0)
+        except (TypeError, ValueError):
+            raise AnalysisRequestInvalid("y_ci_x 必须是数字") from None
+        yhat = intercept + slope * x0
+        jack_pred = ja + js * x0
+        se_pred = math.sqrt((n - 1) / n * float(np.sum((jack_pred - jack_pred.mean()) ** 2)))
+        data["y_confidence_interval"] = {
+            "x": x0,
+            "estimate": float(yhat),
+            "se": _finite_or_none(se_pred),
+            "ci_lower": _finite_or_none(yhat - tcrit * se_pred),
+            "ci_upper": _finite_or_none(yhat + tcrit * se_pred),
+            "level": level,
+            "approx": True,
+            "note": "预测值 CI 用留一 jackknife SE 近似（经验近似）",
+        }
+    return data
+
+
 __all__ = [
     "describe",
     "t_test",
@@ -3273,4 +4975,11 @@ __all__ = [
     "one_sample_test",
     "repeated_measures",
     "compact_letters_semantic",
+    "correlation",
+    "contingency",
+    "roc_curve",
+    "bland_altman",
+    "identify_outliers",
+    "simple_logistic_regression",
+    "deming_regression",
 ]

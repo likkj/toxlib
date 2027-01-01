@@ -23,7 +23,7 @@ toxlib project set --project DIR --title "某某研究（修订）" --purpose "�
   --compound-name "受试物" --compound-entity CMP-1 \
   --ethics "2026-A-001" --site "某实验室" \
   --period-start 2026-12-01 --period-end 2026-12-31 \
-  --background-json '{"problem":"...","objective":"...","hypothesis":"...","assessment_endpoints":["MDA"]}' \
+  --background-json '{"problem":"...","objective":"...","hypothesis":"...","assessment_endpoints":"死亡率、MDA、SOD"}' \
   --json
 ```
 
@@ -44,6 +44,10 @@ toxlib project set --project DIR --title "某某研究（修订）" --purpose "�
 | `--background` / `--background-json` | 研究背景：自由文本，或结构化 JSON（`problem` / `objective` / `hypothesis` / `assessment_endpoints`）；**二选一** |
 | `--rationale` / `--rationale-json` | 立足点，子项同 `background`；**二选一** |
 
+- 结构化 JSON 的四个子项（`problem` / `objective` / `hypothesis` / `assessment_endpoints`）**均为字符串**
+  （不是数组；如 `"assessment_endpoints":"死亡率、MDA、SOD"`），任一项传数组等非字符串会报
+  `E_USAGE`（`background.<子项> 必须是字符串`）。`--rationale-json` 同规则、同子项。
+
 - 一个字段都不给 → `E_USAGE`；写入前校验，失败 `E_SCHEMA_INVALID` 且不落盘。
 - `--dry-run` 只返回 `changed` / `would_write`，不写 `study.toxproj`。
 - 受试物没关联化合物库条目时给 warning `W_COMPOUND_UNLINKED`（不是失败）。
@@ -61,7 +65,7 @@ toxlib project export --project P --out pkg.zip --include experiment,plate,recor
 toxlib project export --project P --out pkg.zip --keys experiment:E1,plate:PL1 --exp E1 --no-assets --json
 toxlib project export --project P --dry-run --json          # 成员 / 依赖 / 计数预览
 
-# 导入（先 dry-run 看冲突，再真写；--exp-map 处理实验编号冲突）
+# 导入（需要看冲突计划时先 dry-run；--exp-map 处理实验编号冲突）
 toxlib project import --project TARGET --file pkg.zip --dry-run --json
 toxlib project import --project TARGET --file pkg.zip --on-conflict rename --json
 toxlib project import --project TARGET --file pkg.zip --select experiment:E1 --skip plate:PL9 \

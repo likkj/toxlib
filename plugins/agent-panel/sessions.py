@@ -42,6 +42,7 @@ from hermes_client import HermesClient
 from redact import redact_obj
 
 import agent_config
+import ask_diag
 import attachments as attachment_store
 import env_probe
 import notify_hooks
@@ -64,6 +65,11 @@ HISTORY_PAGE_MAX = 200
 MAX_LIVE_RUNTIMES = 8
 BACKGROUND_IDLE_TTL_SECONDS = 1800
 SESSION_REAPER_INTERVAL_SECONDS = 30
+# E4（b-1625）：后台保活软上限（可经 settings.session.maxBackgroundSessions 配置，默认 4，范围 0..8）
+DEFAULT_MAX_BACKGROUND_SESSIONS = 4
+MAX_BACKGROUND_SESSIONS_LIMIT = MAX_LIVE_RUNTIMES
+# 退出时 keepAlive=true 的会话在下次启动自动恢复；启动恢复线程只跑一次
+BOOT_RESTORE_DELAY_SECONDS = 0.2
 # b-1348：对话目录标题与 claudian formatConversationDirectoryTitle 同口径（首行、80 UTF-16 码元）
 CONVERSATION_DIRECTORY_TITLE_MAX_LENGTH = 80
 HISTORY_LOCK_NAME = "state.lock"
@@ -183,6 +189,12 @@ _STATE_RECORDS: list[dict[str, Any]] = []
 # b-1360：后台空闲会话回收 daemon（首次 start_session 成功后懒启动，幂等）
 _REAPER_LOCK = threading.Lock()
 _REAPER_THREAD: Optional[threading.Thread] = None
+# E4：启动恢复 daemon（进程启动后按 keepAlive 恢复上次仍 live 的会话；幂等只跑一次）
+_BOOT_RESTORE_LOCK = threading.Lock()
+_BOOT_RESTORE_STARTED = False
+_BOOT_RESTORE_THREAD: Optional[threading.Thread] = None
+# 启动恢复进行中：暂不按后台上限清退（恢复中的会话此刻都无订阅者，稍后由前端订阅/reaper 处理）
+_BOOT_RESTORING = False
 
 _SESSION_ID_RE = re.compile(r"^sess-[a-f0-9]{8,32}$")
 _ACTIVE_STATES = ("starting", "ready", "running", "idle")
@@ -748,6 +760,8 @@ class SessionRuntime:
         self.last_activity_ms: int = _now
         self.history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LIMIT)
         self.pending_interactions: dict[str, dict[str, Any]] = {}
+        # E4 F01：非持久化 review attention（后台完成/出错时置位，subscribe 首次订阅清空；不落盘）
+        self.review_attention: Optional[dict[str, Any]] = None
         self._emit_lock = threading.RLock()
         # b-1290 F4：send_message 调用客户端期间暂存回吐事件（保证 user_message 顺序 + 失败不污染）
         self._defer_depth = 0
@@ -883,6 +897,18 @@ class SessionRuntime:
                 interaction_id = str(event.get("interactionId") or "")
                 if interaction_id:
                     self.pending_interactions[interaction_id] = event
+                # F09：SSE 侧发出交互请求的形状诊断（仅 claude；不记正文）
+                if str(self.record.get("provider") or "") == "claude":
+                    ask_diag.record_interaction_emitted(
+                        session_id=self.id,
+                        event_type=event_type,
+                        provider="claude",
+                        interaction_id=interaction_id,
+                        tool_name=str(event.get("toolName") or event.get("name") or ""),
+                        tool_use_id=str(event.get("toolUseId") or ""),
+                        questions=event.get("questions"),
+                        input_data=event.get("input"),
+                    )
             elif event_type == "turn_completed":
                 self.turn_active = False
                 self._interrupt_wait = False
@@ -890,6 +916,16 @@ class SessionRuntime:
                 if self.record.get("status") not in ("stopped", "error"):
                     self.record["status"] = "idle"
                     persist = True
+                # E4 F01：后台会话轮次结束记 review attention（非持久化；前台完成清空）
+                if self.is_background():
+                    outcome = "error" if event.get("isError") is True else "completed"
+                    self.review_attention = {
+                        "kind": "review",
+                        "outcome": outcome,
+                        "since": ts,
+                    }
+                else:
+                    self.review_attention = None
             elif event_type == "error":
                 # 队列单条投递失败的 error 带 queueId，不代表轮次结束
                 if not event.get("queueId"):
@@ -899,6 +935,10 @@ class SessionRuntime:
                     if self.record.get("status") not in ("stopped", "error"):
                         self.record["status"] = "idle"
                         persist = True
+                    if self.is_background():
+                        self.review_attention = {"kind": "review", "outcome": "error", "since": ts}
+                    else:
+                        self.review_attention = None
             elif event_type == "context":
                 summary_ctx = {
                     key: event.get(key)
@@ -1252,6 +1292,8 @@ class SessionRuntime:
             self.subscribers.append(sub)
             if len(self.subscribers) == 1:
                 self.background_since_ms = None
+                # E4 F01：用户重新订阅（打开会话）即视为已查看，清空非持久化 review attention
+                self.review_attention = None
             self.last_activity_ms = _now_ms()
         return sub
 
@@ -1490,6 +1532,7 @@ def _build_client(
     resume_session_id: str,
     fork_native_session_id: str = "",
     system_prompt: str = "",
+    diag_session_id: str = "",
 ) -> Any:
     env_snapshot = _probe_for_session(provider, provider_cfg)
     cli_path = _resolve_cli_path(provider, provider_cfg, env_snapshot, override_cli_path)
@@ -1511,6 +1554,7 @@ def _build_client(
             enable_chrome=bool(provider_cfg.get("enableChrome")),
             on_event=on_event,
             secrets=secrets_values,
+            diag_session_id=diag_session_id,
         )
     if provider == "codex":
         node = env_snapshot.get("node") or {}
@@ -1891,12 +1935,74 @@ def build_linked_context_block(ctx: dict[str, Any]) -> str:
     return _LINKED_CONTEXT_HEADER + _LINKED_CONTEXT_OPEN + payload + _LINKED_CONTEXT_CLOSE
 
 
+def max_background_sessions_setting() -> int:
+    """E4：后台保活软上限（settings.session.maxBackgroundSessions，默认 4，范围 0..8）。"""
+    try:
+        settings = agent_config.load_settings()
+    except Exception:  # noqa: BLE001
+        settings = {}
+    block = settings.get("session") if isinstance(settings, dict) else None
+    raw = block.get("maxBackgroundSessions") if isinstance(block, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return DEFAULT_MAX_BACKGROUND_SESSIONS
+    return max(0, min(int(raw), MAX_BACKGROUND_SESSIONS_LIMIT))
+
+
+def enforce_background_limit(max_bg: Optional[int] = None) -> list[str]:
+    """E4：后台保活软上限——只清退最久空闲的后台会话（保留 30 分钟空闲 TTL）。
+
+    计数口径：live 且无 SSE 订阅者（is_background()）。运行中/待交互/有队列的后台
+    会话受保护（允许暂时超限，等轮次结束后由 reaper 下一轮再清退）；被清退的会话
+    走 stop_session(reason='evicted')：保留历史、status=stopped、keepAlive=false。
+    """
+    cap = max_background_sessions_setting() if max_bg is None else max(0, int(max_bg))
+    if _BOOT_RESTORING:
+        return []
+    stopped: list[str] = []
+    while True:
+        with _LOCK:
+            _load_locked()
+            entries = list(_RUNTIMES.items())
+        background = []
+        for sid, runtime in entries:
+            try:
+                if runtime.is_background():
+                    background.append((sid, runtime))
+            except Exception:  # noqa: BLE001 - 单个 runtime 状态异常不阻断上限检查
+                continue
+        if len(background) <= cap:
+            break
+        candidates: list[tuple[int, str]] = []
+        for sid, runtime in background:
+            try:
+                idle, since = runtime._background_idle_state()
+            except Exception:  # noqa: BLE001
+                continue
+            if idle:
+                candidates.append((int(since or 0), sid))
+        if not candidates:
+            break
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        target = candidates[0][1]
+        try:
+            stop_session(target, reason="evicted")
+            stopped.append(target)
+        except Exception:  # noqa: BLE001 - 清退失败停止本轮，避免死循环
+            break
+    return stopped
+
+
 def _ensure_runtime_capacity() -> None:
     """start_session 在创建 client 前确保总活跃 runtime < MAX_LIVE_RUNTIMES。
 
-    达到上限先按 last_activity_ms 升序淘汰最旧的空闲后台 runtime（锁外 stop_session），
-    仍满抛 E_SESSION_LIMIT；前台/运行中/待交互/有 pending 队列的会话绝不驱逐。
+    先按后台保活上限清退最久空闲后台；仍达上限再按 last_activity_ms 升序淘汰最旧
+    空闲后台 runtime（锁外 stop_session），仍满抛 E_SESSION_LIMIT；前台/运行中/
+    待交互/有 pending 队列的会话绝不驱逐。
     """
+    try:
+        enforce_background_limit()
+    except Exception:  # noqa: BLE001 - 上限清退异常不阻断容量检查
+        pass
     with _LOCK:
         _load_locked()
         entries = list(_RUNTIMES.items())
@@ -1916,7 +2022,7 @@ def _ensure_runtime_capacity() -> None:
             if len(_RUNTIMES) < MAX_LIVE_RUNTIMES:
                 return
         try:
-            stop_session(sid)
+            stop_session(sid, reason="evicted")
         except Exception:  # noqa: BLE001 - 淘汰失败继续尝试下一个候选
             continue
     with _LOCK:
@@ -1925,10 +2031,10 @@ def _ensure_runtime_capacity() -> None:
     if remaining >= MAX_LIVE_RUNTIMES:
         raise SessionError(
             "E_SESSION_LIMIT",
-            f"并发活跃会话已达上限 {MAX_LIVE_RUNTIMES}，请停止空闲后台会话后重试",
+            f"并发活跃会话已达上限 {MAX_LIVE_RUNTIMES}，请稍后重试",
             hint=(
                 f"最多同时保留 {MAX_LIVE_RUNTIMES} 个活跃会话（含前台与后台）；"
-                f"可先 POST session/stop 停止空闲会话，或等待后台空闲 {BACKGROUND_IDLE_TTL_SECONDS // 60} 分钟自动回收"
+                f"后台会话超过上限会自动终止最久空闲者，或等待后台空闲 {BACKGROUND_IDLE_TTL_SECONDS // 60} 分钟自动回收"
             ),
             details={"limit": MAX_LIVE_RUNTIMES, "live": remaining},
         )
@@ -2084,7 +2190,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
                 raise SessionError(
                     "E_SESSION_BUSY",
                     f"会话 {reuse_from_session_id} 正在运行或启动中，不能原地复用",
-                    hint="请先停止该会话，或等待启动完成后再试",
+                    hint="请等待会话空闲后再试",
                 )
             _STARTING_IDS.add(reuse_from_session_id)
             reuse_reserved = True
@@ -2125,6 +2231,9 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             record["id"] = session_id
             record["provider"] = provider
             record["status"] = "starting"
+            # E4：启动/恢复的会话默认保活（退出时仍 keepAlive=true 的下次开机自动恢复）
+            record["keepAlive"] = True
+            record["stopReason"] = ""
             record["updatedAt"] = now
             record["model"] = model
             record["effort"] = effort
@@ -2146,6 +2255,8 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
                 "createdAt": now,
                 "updatedAt": now,
                 "status": "starting",
+                "keepAlive": True,
+                "stopReason": "",
                 "model": model,
                 "effort": effort,
                 "permissionMode": permission_mode,
@@ -2162,7 +2273,7 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
                     raise SessionError(
                         "E_SESSION_BUSY",
                         f"会话 {session_id} 正在运行或启动中，不能原地复用",
-                        hint="请先停止该会话，或等待启动完成后再试",
+                        hint="请等待会话空闲后再试",
                     )
                 if not reuse_reserved:
                     _STARTING_IDS.add(session_id)
@@ -2181,8 +2292,21 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
 
     client: Any = None
     runtime: Optional[SessionRuntime] = None
-    try:
-        client = _build_client(
+    # E4 F07④：codex/dsh 无原生 resume，仅能 fork（thread/fork / session/fork）承接旧上下文；
+    # 仅原地复用恢复时传旧 native id，fork 不支持/失败则回退为不带 native 的新会话。
+    native_fork_id = ""
+    if (
+        reuse_requested
+        and provider in ("codex", "dsh")
+        and resume_session_id
+        and not _SESSION_ID_RE.match(resume_session_id)
+    ):
+        native_fork_id = resume_session_id
+
+    _probe: dict[str, Any] = {"client": None}
+
+    def _build_and_start(fork_native_id: str) -> tuple[Any, SessionRuntime]:
+        built = _build_client(
             provider,
             provider_cfg,
             cwd=cwd,
@@ -2194,11 +2318,34 @@ def start_session(payload: dict[str, Any]) -> dict[str, Any]:
             on_event=on_event,
             override_cli_path=override_cli,
             resume_session_id=resume_session_id,
+            fork_native_session_id=fork_native_id,
             system_prompt=system_prompt,
+            diag_session_id=session_id,
         )
-        runtime = SessionRuntime(record, client, secrets=secrets_values)
-        holder["runtime"] = runtime
-        start_result = client.start()
+        _probe["client"] = built
+        rt = SessionRuntime(record, built, secrets=secrets_values)
+        holder["runtime"] = rt
+        built.start()
+        return built, rt
+
+    try:
+        try:
+            client, runtime = _build_and_start(native_fork_id)
+        except (SessionError, ClientError):
+            if not native_fork_id:
+                raise
+            # 回退新会话：清理半成品客户端，清空旧 native id 后再启动一次
+            holder.pop("runtime", None)
+            partial = _probe.get("client")
+            _probe["client"] = None
+            try:
+                if partial is not None:
+                    partial.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            client = None
+            record["nativeSessionId"] = ""
+            client, runtime = _build_and_start("")
         native_id = str(getattr(client, "native_session_id", "") or "")
         if native_id:
             record["nativeSessionId"] = native_id
@@ -2676,12 +2823,50 @@ def queue_action(session_id: Any, queue_id: Any, action: Any) -> dict[str, Any]:
         }
 
 
+def _settle_pending_interactions(runtime: SessionRuntime, reason: str = "stopped") -> int:
+    """结算待处理 question/approval/plan 交互（decision=cancel），避免 Ask dock / 审批卡残留。"""
+    entries = [
+        entry for entry in list(runtime.pending_interactions.values())
+        if isinstance(entry, dict)
+    ]
+    provider = str(runtime.record.get("provider") or "")
+    settled = 0
+    for entry in entries:
+        pending_type = str(entry.get("type") or "")
+        resolved_type = {
+            "question_request": "question_resolved",
+            "approval_request": "approval_resolved",
+            "plan_request": "plan_resolved",
+        }.get(pending_type, "")
+        if not resolved_type:
+            continue
+        interaction_id = str(entry.get("interactionId") or "")
+        payload: dict[str, Any] = {
+            "type": resolved_type,
+            "interactionId": interaction_id,
+            "provider": str(entry.get("provider") or provider),
+            "toolName": str(entry.get("toolName") or entry.get("name") or ""),
+            "decision": "cancel",
+            "reason": reason,
+        }
+        if pending_type == "question_request":
+            payload["answers"] = {}
+        try:
+            runtime.emit(payload)
+            settled += 1
+        except Exception:  # noqa: BLE001 - 单条结算失败不阻断中断/停止
+            pass
+    return settled
+
+
 def interrupt_session(session_id: Any, restore_queued: bool = False) -> dict[str, Any]:
     """POST session/interrupt：只中断当前轮（不弹出 runtime、不改 stopped、不清理历史）。
 
     b-1365：参数 restore_queued 对应 HTTP 字段 restoreQueued（严格布尔，缺省 False）。True（前端 Esc 传入）时，
     客户端接受中断后清空 pending 并随响应返回 queuedMessages（FIFO），供调用窗口回填输入框；
     默认 False 保持旧语义（轮次结束后自动排空）。
+    E4：中断时把未决 question/approval/plan 交互结算为已取消（reason=interrupted），避免 Ask dock 残留；
+    不改变 live/keepAlive/历史。
     """
     sid = str(session_id or "").strip()
     if not sid:
@@ -2715,6 +2900,8 @@ def interrupt_session(session_id: Any, restore_queued: bool = False) -> dict[str
             # 因此必须在它之后调用 note_interrupt_requested 重新武装兜底。
             removed = runtime.cancel_pending(reason="interrupt_restore")
             queued_messages = [_pending_item_payload(item) for item in removed]
+        _settle_pending_interactions(runtime, reason="interrupted")
+        runtime.pending_interactions.clear()
         runtime.note_interrupt_requested()
         return {
             "interrupted": True,
@@ -2728,7 +2915,12 @@ def interrupt_session(session_id: Any, restore_queued: bool = False) -> dict[str
         }
 
 
-def stop_session(session_id: Any) -> dict[str, Any]:
+def stop_session(session_id: Any, reason: str = "stopped") -> dict[str, Any]:
+    """内部终止会话（杀进程 + 清 keepAlive）；用户 UI 不再有手动入口。
+
+    reason：'stopped'（默认/切 provider/fork/取消启动）| 'evicted'（后台上限/容量淘汰）
+    | 'idle-ttl'（后台空闲 TTL）| 'app-exit'（进程退出，stop_all 走独立实现）。
+    """
     sid = str(session_id or "").strip()
     if not sid:
         raise SessionError("E_USAGE", "缺少 sessionId")
@@ -2746,33 +2938,18 @@ def stop_session(session_id: Any) -> dict[str, Any]:
         return {"stopped": True, "sessionId": sid, "session": copy.deepcopy(record)}
     removed = runtime.cancel_pending(reason="stopped")
     queued_messages = [_pending_item_payload(item) for item in removed]
-    # b-1401 E：停止会话时结算待回答 Ask 卡片（前端置灰/历史卡留流内），先于 session_state stopped
-    pending_questions = [
-        entry for entry in list(runtime.pending_interactions.values())
-        if isinstance(entry, dict) and entry.get("type") == "question_request"
-    ]
-    for entry in pending_questions:
-        try:
-            runtime.emit(
-                {
-                    "type": "question_resolved",
-                    "interactionId": str(entry.get("interactionId") or ""),
-                    "provider": str(entry.get("provider") or runtime.record.get("provider") or ""),
-                    "toolName": str(entry.get("toolName") or entry.get("name") or ""),
-                    "answers": {},
-                    "decision": "cancel",
-                    "reason": "stopped",
-                }
-            )
-        except Exception:  # noqa: BLE001 - 单条结算失败不阻断停止
-            pass
+    # b-1401 E / E4：停止会话时结算待回答/审批/计划交互（先于 session_state stopped）
+    _settle_pending_interactions(runtime, reason="stopped")
     try:
         runtime.client.stop()
     except Exception:  # noqa: BLE001 - 清理失败仍要落状态
         pass
     runtime.record["status"] = "stopped"
+    runtime.record["keepAlive"] = False
+    runtime.record["stopReason"] = str(reason or "stopped")
     runtime.record["updatedAt"] = _now_ms()
     runtime.pending_interactions.clear()
+    runtime.review_attention = None
     _persist_record(runtime.record)
     # 通知 SSE 订阅者会话已停止
     runtime.emit({"type": "session_state", "state": "stopped", "provider": runtime.record.get("provider")})
@@ -2789,7 +2966,8 @@ def stop_session(session_id: Any) -> dict[str, Any]:
 # b-1360：后台空闲会话回收（reaper）
 # --------------------------------------------------------------------------- #
 def reap_idle_sessions(now_ms: Optional[int] = None) -> list[str]:
-    """单次扫描并回收空闲 >= TTL 的后台会话（短锁收集候选、锁外 stop_session）。"""
+    """单次扫描并回收空闲 >= TTL 的后台会话（短锁收集候选、锁外 stop_session），
+    随后按后台保活上限清退最久空闲后台。"""
     now = _now_ms() if now_ms is None else int(now_ms)
     with _LOCK:
         _load_locked()
@@ -2804,11 +2982,128 @@ def reap_idle_sessions(now_ms: Optional[int] = None) -> list[str]:
                 current = _RUNTIMES.get(sid)
             if current is not runtime or not current.should_reap(now):
                 continue
-            stop_session(sid)
+            stop_session(sid, reason="idle-ttl")
             stopped.append(sid)
         except Exception:  # noqa: BLE001 - 单个会话回收失败不影响其余候选
             continue
+    try:
+        stopped.extend(enforce_background_limit())
+    except Exception:  # noqa: BLE001 - 上限清退失败不影响回收结果
+        pass
     return stopped
+
+
+# --------------------------------------------------------------------------- #
+# E4：退出保活会话的启动自动恢复
+# --------------------------------------------------------------------------- #
+def restore_retained_sessions(limit: Optional[int] = None) -> list[dict[str, Any]]:
+    """把上次退出时 keepAlive=true 且非归档的会话按 updatedAt 倒序串行恢复为 live。
+
+    - 只恢复持久记录；已 live/启动中的跳过；
+    - 复用 start_session 原地复用路径（resumeFromSessionId/reuseFromSessionId=旧 sid），
+      保留标题/历史/归档等元数据；codex/dsh 走 native fork 承接旧上下文；
+    - 单个失败不抛出：清 keepAlive、记 stopReason='restore-failed' 后继续下一个。
+    """
+    with _LOCK:
+        _load_locked()
+        candidates = [
+            copy.deepcopy(record)
+            for record in _STATE_RECORDS
+            if isinstance(record, dict)
+            and record.get("keepAlive") is True
+            and record.get("archived") is not True
+            and isinstance(record.get("id"), str)
+            and _SESSION_ID_RE.match(str(record.get("id")))
+        ]
+    candidates.sort(key=lambda item: int(item.get("updatedAt") or 0), reverse=True)
+    if limit is not None:
+        candidates = candidates[: max(0, int(limit))]
+    results: list[dict[str, Any]] = []
+    global _BOOT_RESTORING
+    with _BOOT_RESTORE_LOCK:
+        _BOOT_RESTORING = True
+    try:
+        return _restore_candidates(candidates, results)
+    finally:
+        with _BOOT_RESTORE_LOCK:
+            _BOOT_RESTORING = False
+
+
+def _restore_candidates(
+    candidates: list[dict[str, Any]], results: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    for record in candidates:
+        sid = str(record.get("id") or "")
+        with _LOCK:
+            _load_locked()
+            if sid in _RUNTIMES or sid in _STARTING_IDS:
+                results.append({"sessionId": sid, "ok": True, "live": True, "alreadyLive": True})
+                continue
+        provider = str(record.get("provider") or "")
+        payload: dict[str, Any] = {
+            "provider": provider,
+            "cwd": str(record.get("cwd") or ""),
+            "model": str(record.get("model") or ""),
+            "effort": str(record.get("effort") or ""),
+            "permissionMode": str(record.get("permissionMode") or ""),
+            "resumeFromSessionId": sid,
+            "reuseFromSessionId": sid,
+        }
+        native = str(record.get("nativeSessionId") or "").strip()
+        if native and not _SESSION_ID_RE.match(native):
+            payload["resumeSessionId"] = native
+        try:
+            start_session(payload)
+            results.append({"sessionId": sid, "ok": True, "live": True})
+        except SessionError as exc:
+            if exc.code == "E_SESSION_BUSY":
+                results.append({"sessionId": sid, "ok": True, "live": True, "alreadyLive": True})
+                continue
+            _mark_restore_failed(sid, exc.code)
+            results.append({"sessionId": sid, "ok": False, "live": False, "error": exc.code})
+        except Exception as exc:  # noqa: BLE001 - 恢复失败不阻断其余会话
+            _mark_restore_failed(sid, "E_SESSION_START_FAILED")
+            results.append({"sessionId": sid, "ok": False, "live": False, "error": type(exc).__name__})
+    return results
+
+
+def _mark_restore_failed(sid: str, code: str) -> None:
+    with _LOCK:
+        _load_locked()
+        target = _find_record_locked(sid)
+        if target is None:
+            return
+        target["keepAlive"] = False
+        target["stopReason"] = "restore-failed"
+        target["restoreError"] = str(code or "")[:80]
+        target["updatedAt"] = _now_ms()
+        _persist_locked()
+
+
+def _boot_restore_loop() -> None:
+    try:
+        time.sleep(max(0.0, float(BOOT_RESTORE_DELAY_SECONDS)))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        restore_retained_sessions()
+    except Exception:  # noqa: BLE001 - 启动恢复异常不得影响进程
+        pass
+
+
+def start_boot_restore_async() -> bool:
+    """进程启动后起一次 daemon 线程恢复 keepAlive 会话（幂等）；返回是否新建线程。"""
+    global _BOOT_RESTORE_STARTED, _BOOT_RESTORE_THREAD
+    with _BOOT_RESTORE_LOCK:
+        if _BOOT_RESTORE_STARTED:
+            return False
+        _BOOT_RESTORE_STARTED = True
+        thread = threading.Thread(
+            target=_boot_restore_loop, name="agent-panel-boot-restore", daemon=True
+        )
+        _BOOT_RESTORE_THREAD = thread
+        thread.start()
+        return True
 
 
 def _reaper_loop(stop_event: Optional[threading.Event] = None) -> None:
@@ -3104,7 +3399,7 @@ def delete_session(session_id: Any) -> dict[str, Any]:
             raise SessionError(
                 "E_SESSION_BUSY",
                 "会话正在运行，无法删除",
-                hint="先停止该会话（POST session/stop）后再删除",
+                hint="会话正在运行，暂时无法删除",
             )
         record = _find_record_locked(sid)
         path = plugin_state.plugin_state_path(PLUGIN_ID, _history_filename(sid))
@@ -3654,6 +3949,8 @@ def fork_session(session_id: Any) -> dict[str, Any]:
         "createdAt": now,
         "updatedAt": now,
         "status": "starting",
+        "keepAlive": True,
+        "stopReason": "",
         "model": model,
         "effort": effort,
         "permissionMode": permission_mode,
@@ -3700,6 +3997,7 @@ def fork_session(session_id: Any) -> dict[str, Any]:
             resume_session_id="",
             fork_native_session_id=native_id,
             system_prompt=system_prompt,
+            diag_session_id=new_id,
         )
         new_runtime = SessionRuntime(new_record, client, secrets=secrets_values)
         holder["runtime"] = new_runtime
@@ -3877,6 +4175,13 @@ def list_sessions() -> list[dict[str, Any]]:
         item["archived"] = item.get("archived") is True
         item["isPinned"] = item.get("isPinned") is True
         item["needsInput"] = bool(live and needs_input_by_id.get(sid))
+        # E4 F01：非持久化 review attention（后台完成/出错 → unread/error；subscribe 清空；不落盘）
+        attention = None
+        for rt_sid, runtime in live_entries:
+            if rt_sid == sid and isinstance(getattr(runtime, "review_attention", None), dict):
+                attention = copy.deepcopy(runtime.review_attention)
+                break
+        item["attention"] = attention
         item["project"] = _session_project_label(item, default_root)
     return items
 
@@ -3896,9 +4201,15 @@ def subscribe_events(session_id: Any) -> tuple[SessionRuntime, "queue.Queue[dict
 
 def unsubscribe_events(runtime: SessionRuntime, sub: "queue.Queue[dict[str, Any]]") -> None:
     runtime.unsubscribe(sub)
+    # E4：最后一个订阅者离开（会话转后台）后立即检查后台保活上限
+    try:
+        enforce_background_limit()
+    except Exception:  # noqa: BLE001 - 上限清退异常不影响退订
+        pass
 
 
 def stop_all() -> None:
+    """进程退出清理：停掉所有 live 会话，但保留 keepAlive（下次启动自动恢复）。"""
     with _LOCK:
         runtimes = list(_RUNTIMES.items())
         _RUNTIMES.clear()
@@ -3909,6 +4220,7 @@ def stop_all() -> None:
         except Exception:  # noqa: BLE001
             pass
         runtime.record["status"] = "stopped"
+        runtime.record["stopReason"] = "app-exit"
         runtime.record["updatedAt"] = _now_ms()
         _persist_record(runtime.record)
 
@@ -3936,6 +4248,12 @@ __all__ = [
     "MAX_LIVE_RUNTIMES",
     "BACKGROUND_IDLE_TTL_SECONDS",
     "SESSION_REAPER_INTERVAL_SECONDS",
+    "DEFAULT_MAX_BACKGROUND_SESSIONS",
+    "MAX_BACKGROUND_SESSIONS_LIMIT",
+    "max_background_sessions_setting",
+    "enforce_background_limit",
+    "restore_retained_sessions",
+    "start_boot_restore_async",
     "SessionError",
     "SessionRuntime",
     "reap_idle_sessions",

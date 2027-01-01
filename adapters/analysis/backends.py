@@ -30,16 +30,10 @@ from core.design.analysis import (  # noqa: E402
     validate_request,
 )
 
+from . import plot_stage  # noqa: E402
 from . import statistics  # noqa: E402
-from core.design.figure_renderer import get_figure_renderer  # noqa: E402
 from .annotations import build_annotations_for_figure  # noqa: E402
-from .figure import ensure_default_figure_renderer  # noqa: E402,F401  导入即注册默认渲染器
-from .figure import (  # noqa: E402
-    render_difference_ci,
-    render_qq_plot,
-    render_regression_residuals,
-    render_residual_plot,
-)
+from .figure import ensure_default_figure_renderer  # noqa: E402,F401  导入即注册默认 figure_renderer（向后兼容）
 from .graph_meta import (  # noqa: E402
     auto_graph_any,
     auto_graph_enabled,
@@ -49,8 +43,12 @@ from .probit import DEFAULT_LEVEL, probit_analysis  # noqa: E402
 from .dialog_schema import dialog_param_keys  # noqa: E402
 from .rows import (  # noqa: E402
     pick_series,
+    select_contingency_table,
+    select_dose_rows,
     select_groups,
+    select_paired_series,
     select_regression_rows,
+    select_series_wide,
     triplets_from_long_rows,
 )
 
@@ -138,15 +136,35 @@ def _auto_residual_figures(method_key: str, data: dict, params: dict):
     warnings: list[str] = []
     if "residual_plot" in requested:
         try:
-            figures["residual_plot"] = render_residual_plot(
-                residuals, title="残差图", format=fmt, axes=axes_spec
+            figures["residual_plot"] = plot_stage.render_plot(
+                {
+                    "plot": "residual_plot",
+                    "data": {"residuals": residuals},
+                    "spec": {
+                        "format": fmt,
+                        "axes": axes_spec,
+                        "meta": {"name": "residual_plot"},
+                    },
+                    "labels": {"title": "残差图"},
+                },
+                params=params,
             )
         except Exception as exc:
             warnings.append(f"残差图（residual_plot）生成失败：{exc}")
     if "qq_plot" in requested:
         try:
-            figures["qq_plot"] = render_qq_plot(
-                residuals, title="Q-Q 图", format=fmt, axes=axes_spec
+            figures["qq_plot"] = plot_stage.render_plot(
+                {
+                    "plot": "qq_plot",
+                    "data": {"residuals": residuals},
+                    "spec": {
+                        "format": fmt,
+                        "axes": axes_spec,
+                        "meta": {"name": "qq_plot"},
+                    },
+                    "labels": {"title": "Q-Q 图"},
+                },
+                params=params,
             )
         except Exception as exc:
             warnings.append(f"Q-Q 图（qq_plot）生成失败：{exc}")
@@ -189,17 +207,23 @@ class _GroupedBackend:
         figure = None
         if params.get("figure", True) is not False:
             fmt, axes_spec = resolve_render_options(params, "method")
-            render_kwargs: dict = {
-                "annotations": annotations,
-                "alpha": alpha,
-                "title": self.description or self.key,
-                "ylabel": unit or "值",
-            }
-            if fmt is not None:
-                render_kwargs["format"] = fmt
-            if axes_spec is not None:
-                render_kwargs["axes"] = axes_spec
-            figure = get_figure_renderer().grouped_bar(groups, **render_kwargs)
+            figure = plot_stage.render_plot(
+                {
+                    "plot": "grouped_bar",
+                    "data": {"groups": groups},
+                    "spec": {
+                        "format": fmt,
+                        "axes": axes_spec,
+                        "annotations": annotations,
+                        "meta": {"alpha": alpha},
+                    },
+                    "labels": {
+                        "title": self.description or self.key,
+                        "y": unit or "值",
+                    },
+                },
+                params=params,
+            )
         return AnalysisResult(
             method=self.key,
             version=self.version,
@@ -233,7 +257,8 @@ class TTestBackend(_GroupedBackend):
         "两组均值比较：t=(x̄₁−x̄₂)/SE。Student 用合并方差与 df=n₁+n₂−2；"
         "Welch 用 SE=√(s₁²/n₁+s₂²/n₂) 与 Welch–Satterthwaite 近似 df"
         "（两者均为 scipy.stats.ttest_ind）；配对用 t=d̄/(s_d/√n)、df=n−1"
-        "（scipy.stats.ttest_rel）；p 值按 alternative 取双侧/单侧。"
+        "（scipy.stats.ttest_rel，b-1587 起按 Prism 口径取 t 为正、差值/CI 仍按"
+        "difference_order 默认 A−B）；p 值按 alternative 取双侧/单侧。"
         "b-1144 扩展（opt-in）：lognormal Welch / lognormal t（对 log 值做 t 检验 + 反变换几何均值比）、"
         "ratio paired（d_i=ln(y1_i/y2_i) 单样本 t）、Mann-Whitney（Hodges-Lehmann 中位数差）、"
         "Wilcoxon 配对符号秩、两样本 Kolmogorov-Smirnov；另给差值/置信区间"
@@ -320,7 +345,11 @@ class RankTestBackend(_GroupedBackend):
     # 照 statistics.rank_test：mannwhitneyu(alternative=two-sided) / kruskal。
     formula = (
         "Mann-Whitney U：两组秩和检验（scipy.stats.mannwhitneyu，双侧）；"
-        "Kruskal-Wallis：多组秩的 H 检验（scipy.stats.kruskal，df=k−1）。"
+        "Kruskal-Wallis：多组秩的 H 检验（scipy.stats.kruskal 的 H，df=k−1）；"
+        "主 p_value = 精确置换 p（Prism pValue/pValueExact 口径：观测秩在固定组大小间"
+        "等可能分配，k=2/3 且状态表 ≤6e6、分配数 ≤2^53、总步数 total_n×状态数 ≤2e8 "
+        "时整数 DP 计数，统计量用 Python 大整数避免溢出），同时给 p_value_approx = 渐近"
+        "卡方 p（Prism pValueApproximate）；超出精确计数边界时 p_method=asymptotic 回退。"
         "不依赖正态假设。"
     )
 
@@ -376,9 +405,11 @@ class MultipleComparisonBackend(_GroupedBackend):
     # 照 statistics.multiple_comparison 的四条分支与 compact_letter_display。
     formula = (
         "两两比较的校正 p 值与显著性字母：Tukey HSD"
-        "（statsmodels pairwise_tukeyhsd）；Dunn 秩和 + Holm 校正"
-        "（scikit-posthocs posthoc_dunn）；Games-Howell（不等方差，"
-        "posthoc_games_howell）；Dunnett 仅与对照比较（posthoc_dunnett）。"
+        "（statsmodels pairwise_tukeyhsd）；Dunn 秩和原始 p（scikit-posthocs "
+        "posthoc_dunn p_adjust=None）+ Bonferroni 型校正（原始 p × 比较数，"
+        "对齐 Prism Dunn pValueAdjusted）；Games-Howell（不等方差，"
+        "posthoc_games_howell）；Dunnett 仅与对照比较（scipy.stats.dunnett 统计量/"
+        "CI + multivariate_t.cdf maxpts=1e6 高精度 p，对齐 Prism 精确积分）。"
         "字母由 compact_letter_display 生成（Piepho 2004）。"
     )
 
@@ -648,17 +679,23 @@ class AnovaBackend(_GroupedBackend):
         figure = None
         if params.get("figure", True) is not False:
             fmt, axes_spec = resolve_render_options(params, "method")
-            render_kwargs: dict = {
-                "annotations": None,
-                "alpha": alpha,
-                "title": self.description or self.key,
-                "ylabel": unit or "值",
-            }
-            if fmt is not None:
-                render_kwargs["format"] = fmt
-            if axes_spec is not None:
-                render_kwargs["axes"] = axes_spec
-            figure = get_figure_renderer().grouped_bar(groups, **render_kwargs)
+            figure = plot_stage.render_plot(
+                {
+                    "plot": "grouped_bar",
+                    "data": {"groups": groups},
+                    "spec": {
+                        "format": fmt,
+                        "axes": axes_spec,
+                        "annotations": None,
+                        "meta": {"alpha": alpha},
+                    },
+                    "labels": {
+                        "title": self.description or self.key,
+                        "y": unit or "值",
+                    },
+                },
+                params=params,
+            )
         return AnalysisResult(
             method=self.key,
             version=self.version,
@@ -709,8 +746,18 @@ class LinearRegressionBackend:
             fmt, axes_spec = resolve_render_options(params, "method")
             curves = data.get("curves") or []
             try:
-                figures["regression_residuals"] = render_regression_residuals(
-                    curves, title="回归残差", format=fmt, axes=axes_spec
+                figures["regression_residuals"] = plot_stage.render_plot(
+                    {
+                        "plot": "regression_residuals",
+                        "data": {"curves": curves},
+                        "spec": {
+                            "format": fmt,
+                            "axes": axes_spec,
+                            "meta": {"name": "regression_residuals"},
+                        },
+                        "labels": {"title": "回归残差"},
+                    },
+                    params=params,
                 )
             except Exception as exc:
                 warnings.append(f"回归残差图（regression_residuals）生成失败：{exc}")
@@ -783,21 +830,23 @@ class ProbitBackend:
                 )
             else:
                 note = None
-            dose_kwargs: dict = {
-                "level": float(data["lc50"]["level"]),
-                "title": self.description,
-                "gof": data["goodness_of_fit"],
-                "note": note,
-            }
             fmt, axes_spec = resolve_render_options(params, "method")
-            if fmt is not None:
-                dose_kwargs["format"] = fmt
-            if axes_spec is not None:
-                dose_kwargs["axes"] = axes_spec
-            figure = get_figure_renderer().dose_response(
-                data["lcx"],
-                data["doses_used"],
-                **dose_kwargs,
+            figure = plot_stage.render_plot(
+                {
+                    "plot": "dose_response",
+                    "data": {
+                        "lcx": data["lcx"],
+                        "doses": data["doses_used"],
+                        "gof": data["goodness_of_fit"],
+                    },
+                    "spec": {
+                        "format": fmt,
+                        "axes": axes_spec,
+                        "meta": {"level": float(data["lc50"]["level"])},
+                    },
+                    "labels": {"title": self.description, "note": note},
+                },
+                params=params,
             )
 
         return AnalysisResult(
@@ -858,13 +907,18 @@ class QpcrFiguresBackend:
             f"{max_diff:.1%}（详见结果 comparison）"
         )
         rel_fmt, rel_axes = resolve_render_options(params, "relative_expression")
-        rel_kwargs: dict = {}
-        if rel_fmt is not None:
-            rel_kwargs["format"] = rel_fmt
-        if rel_axes is not None:
-            rel_kwargs["axes"] = rel_axes
-        figures["relative_expression"] = get_figure_renderer().relative_expression(
-            groups, title="相对表达量（2^(−ΔΔCt)）", note=note, **rel_kwargs
+        figures["relative_expression"] = plot_stage.render_plot(
+            {
+                "plot": "relative_expression",
+                "data": {"groups": groups},
+                "spec": {
+                    "format": rel_fmt,
+                    "axes": rel_axes,
+                    "meta": {"name": "relative_expression"},
+                },
+                "labels": {"title": "相对表达量（2^(−ΔΔCt)）", "note": note},
+            },
+            params=params,
         )
 
         # ── ②③ 熔解 / 扩增：来自记录 refs.raw 落盘的原始 xls ────────────────
@@ -911,31 +965,43 @@ class QpcrFiguresBackend:
                 warnings.append("原始 xls 里没有有效孔：熔解与扩增图没有可画的曲线")
 
         melt_fmt, melt_axes = resolve_render_options(params, "melt_curves")
-        melt_kwargs: dict = {}
-        if melt_fmt is not None:
-            melt_kwargs["format"] = melt_fmt
-        if melt_axes is not None:
-            melt_kwargs["axes"] = melt_axes
-        figures["melt_curves"] = get_figure_renderer().melt_curves(
-            melt_curves,
-            title="熔解曲线（−dF/dT，自算差分）",
-            note="曲线 = 荧光对温度中心差分取负 + 3 点平滑；只画有效孔；不用仪器「导数」列",
-            **melt_kwargs,
+        figures["melt_curves"] = plot_stage.render_plot(
+            {
+                "plot": "melt_curves",
+                "data": {"curves": melt_curves},
+                "spec": {
+                    "format": melt_fmt,
+                    "axes": melt_axes,
+                    "meta": {"name": "melt_curves"},
+                },
+                "labels": {
+                    "title": "熔解曲线（−dF/dT，自算差分）",
+                    "note": "曲线 = 荧光对温度中心差分取负 + 3 点平滑；只画有效孔；不用仪器「导数」列",
+                },
+            },
+            params=params,
         )
         threshold_values = sorted({round(value, 6) for value in thresholds.values()})
         amp_fmt, amp_axes = resolve_render_options(params, "amplification_curves")
-        amp_kwargs: dict = {}
-        if amp_fmt is not None:
-            amp_kwargs["format"] = amp_fmt
-        if amp_axes is not None:
-            amp_kwargs["axes"] = amp_axes
-        figures["amplification_curves"] = get_figure_renderer().amplification_curves(
-            amplification,
-            thresholds=thresholds,
-            cts=cts,
-            title="扩增曲线（ΔRn 与 Ct 阈值）",
-            note="ΔRn 用仪器已算好的值（不做二次归一化）；缺测点不补 0、不插值",
-            **amp_kwargs,
+        figures["amplification_curves"] = plot_stage.render_plot(
+            {
+                "plot": "amplification_curves",
+                "data": {
+                    "series": amplification,
+                    "thresholds": thresholds,
+                    "cts": cts,
+                },
+                "spec": {
+                    "format": amp_fmt,
+                    "axes": amp_axes,
+                    "meta": {"name": "amplification_curves"},
+                },
+                "labels": {
+                    "title": "扩增曲线（ΔRn 与 Ct 阈值）",
+                    "note": "ΔRn 用仪器已算好的值（不做二次归一化）；缺测点不补 0、不插值",
+                },
+            },
+            params=params,
         )
 
         data = {
@@ -1013,6 +1079,320 @@ def _compare_aggregate_caliber(restored, groups) -> tuple[list[dict], float]:
     return rows, worst
 
 
+
+
+def _confidence_from_alpha(alpha: float) -> float:
+    return (1.0 - float(alpha)) * 100.0
+
+
+class _P1BackendBase:
+    """P1 新方法公共部分：取 alpha / 包装 AnalysisResult（均不出方法自带图）。"""
+
+    key = ""
+    version = VERSION
+    description = ""
+    purpose = ""
+    formula = ""
+    param_keys: tuple[str, ...] = ()
+
+    def _alpha(self, params: dict) -> float:
+        try:
+            return float(params.get("alpha", 0.05))
+        except (TypeError, ValueError):
+            return 0.05
+
+    def _result(self, data: dict, warnings: list[str]) -> AnalysisResult:
+        return AnalysisResult(
+            method=self.key,
+            version=self.version,
+            data=data,
+            figure=None,
+            warnings=warnings,
+        )
+
+
+class CorrelationBackend(_P1BackendBase):
+    key = "correlation"
+    description = "相关（Pearson / Spearman）"
+    purpose = "inspect"
+    param_keys = dialog_param_keys("correlation")
+    formula = (
+        "多变量两两相关：Pearson r 与 p 用 scipy.stats.pearsonr，CI 用 Fisher z"
+        "（pearsonr.confidence_interval）；Spearman ρ 与 p 用 scipy.stats.spearmanr，"
+        "CI 用 Fisher z（方差 1.06/(n−3)，Bonett–Wright 经验式，与 Prism 样本一致；"
+        "n≤10 仅近似）。缺失：exclude_incomplete=true 时按全部变量 listwise 删行，"
+        "false 时按成对可用值。r 矩阵与 p 矩阵同时返回。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        variables, columns, unit = select_series_wide(request)
+        data = statistics.correlation(
+            columns,
+            method=params.get("method") or params.get("test") or "pearson",
+            variables=None,
+            alternative=params.get("alternative") or "two-sided",
+            confidence=_confidence_from_alpha(alpha),
+            exclude_incomplete=_flag(params.get("exclude_incomplete"), True),
+        )
+        warnings = [str(item) for item in (data.pop("warnings", None) or [])]
+        payload = {"series": list(variables), "unit": unit, **data}
+        return self._result(payload, warnings)
+
+
+class ContingencyBackend(_P1BackendBase):
+    key = "contingency"
+    description = "列联表（卡方 / Fisher 精确）"
+    purpose = "compare"
+    param_keys = dialog_param_keys("contingency")
+    formula = (
+        "列联表计数（group=行标签、series=列标签、value=非负整数计数）："
+        "Pearson χ² 用 scipy.stats.chi2_contingency（2×2 默认不做 Yates 校正，"
+        "correction=true 才做）；Fisher 精确检验 2×2 用 scipy.stats.fisher_exact，"
+        "R×C 用 Freeman–Halton 固定边际精确枚举（自写最小实现）。2×2 另给 OR / RR / "
+        "风险差 / NNT / 敏感度 / 特异度 / PPV / NPV / LR+（点估计与 Prism 一致；"
+        "比例区间 Wilson、OR/RR 区间 statsmodels Table2x2 的 Woolf/log 近似，标经验近似）。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        row_labels, col_labels, grid = select_contingency_table(request)
+        data = statistics.contingency(
+            row_labels,
+            col_labels,
+            grid,
+            test=params.get("test") or "chi_square",
+            correction=_flag(params.get("correction"), False),
+            alternative=params.get("alternative") or "two-sided",
+            alpha=alpha,
+        )
+        warnings = [str(item) for item in (data.pop("warnings", None) or [])]
+        payload = {"series": list(col_labels), "unit": None, **data}
+        return self._result(payload, warnings)
+
+
+class RocCurveBackend(_P1BackendBase):
+    key = "roc_curve"
+    description = "ROC 曲线（AUC / 阈值表）"
+    purpose = "compare"
+    param_keys = dialog_param_keys("roc_curve")
+    formula = (
+        "两组（series=指标、group=阴性组/阳性组）的 ROC：AUC=Mann–Whitney U/(n₁n₀)"
+        "（含 0.5 tie，U 由 scipy.stats.mannwhitneyu 给出）；p 用 Mann–Whitney 正态近似"
+        "（无连续性/并列校正，与 Prism 一致）。SE/CI 可选 wilson_brown（默认，经验 "
+        "Hanley–McNeil 方差 + 正态 Wald；seed 12 逐位一致）/ delong / hanley_mcneil。"
+        "阈值表取「排序观测值、相邻中点、观测值…」，按 score≥阈值判阳性；敏感度/特异度"
+        "CI 用 Wilson score（经验近似）。AUC<0.5 时自动交换两组并置 is_swapped。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        series, groups, unit = select_groups(request)
+        names = list(groups.keys())
+        neg_name = str(params.get("negative_group") or "").strip()
+        pos_name = str(params.get("positive_group") or "").strip()
+        if not neg_name and not pos_name:
+            if len(names) != 2:
+                raise AnalysisRequestInvalid(
+                    "ROC 需要恰好两组；当前分组：" + "、".join(names)
+                    + "（可在 params.negative_group / params.positive_group 指定）"
+                )
+            neg_name, pos_name = names[0], names[1]
+        elif not neg_name:
+            others = [name for name in names if name != pos_name]
+            if not others:
+                raise AnalysisRequestInvalid(f"找不到阴性组：除了 {pos_name!r} 没有其它组")
+            neg_name = others[0]
+        elif not pos_name:
+            others = [name for name in names if name != neg_name]
+            if not others:
+                raise AnalysisRequestInvalid(f"找不到阳性组：除了 {neg_name!r} 没有其它组")
+            pos_name = others[0]
+        if neg_name == pos_name:
+            raise AnalysisRequestInvalid("阴性组与阳性组不能相同")
+        for label, name in (("negative_group", neg_name), ("positive_group", pos_name)):
+            if name not in groups:
+                raise AnalysisRequestInvalid(
+                    f"params.{label} {name!r} 不在分组里；可用：" + "、".join(names)
+                )
+        data = statistics.roc_curve(
+            groups[neg_name],
+            groups[pos_name],
+            negative_group=neg_name,
+            positive_group=pos_name,
+            report_results_as=params.get("report_results_as") or "percentage",
+            ci_method=params.get("ci_method") or "wilson_brown",
+            confidence=_confidence_from_alpha(alpha),
+        )
+        warnings = [str(item) for item in (data.pop("warnings", None) or [])]
+        payload = {"series": series, "unit": unit, **data}
+        return self._result(payload, warnings)
+
+
+class BlandAltmanBackend(_P1BackendBase):
+    key = "bland_altman"
+    description = "Bland–Altman 一致性"
+    purpose = "compare"
+    param_keys = dialog_param_keys("bland_altman")
+    formula = (
+        "成对双序列（method_a_series / method_b_series）：d=A−B（diff_order=a_minus_b，"
+        "或 b_minus_a）；bias=mean(d)，SD=样本 SD（ddof=1），95% 一致性限 "
+        "LoA=bias±1.96·SD（其他置信水平用正态分位数）。附加 bias 的 t 区间与 LoA 的 "
+        "Bland–Altman 1986 近似区间（标经验近似）。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        a_name, b_name, pairs, unit = select_paired_series(request)
+        data = statistics.bland_altman(
+            pairs,
+            method_a_series=a_name,
+            method_b_series=b_name,
+            difference_order=params.get("diff_order") or "a_minus_b",
+            confidence=_confidence_from_alpha(alpha),
+        )
+        warnings = [str(item) for item in (data.pop("warnings", None) or [])]
+        payload = {"series": [a_name, b_name], "unit": unit, **data}
+        return self._result(payload, warnings)
+
+
+class IdentifyOutliersBackend(_P1BackendBase):
+    key = "identify_outliers"
+    description = "离群值识别（ROUT / Grubbs / 迭代 Grubbs）"
+    purpose = "inspect"
+    param_keys = dialog_param_keys("identify_outliers")
+    formula = (
+        "逐组离群值：Grubbs 单点 G=max|x−x̄|/s（ddof=1），临界值 "
+        "Gcrit=(n−1)/√n·√(t²/(n−2+t²))、t=t_{1−α/(2n),n−2}（闭式，与 Prism 一致）；"
+        "迭代 Grubbs 每删一个最大值后重算至 G≤Gcrit；ROUT 用 statsmodels RLM（Tukey "
+        "biweight）+ Studentized 残差 + BH-FDR(q%) 近似（【经验近似】，Prism 精确 ROUT "
+        "算法未公开/未核）。输出每组离群索引（0 基）/值、G 与临界值、outlierCount。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        series, groups, unit = select_groups(request)
+        data = statistics.identify_outliers(
+            groups,
+            method=params.get("method") or params.get("test") or "rout",
+            alpha=alpha,
+            q=params.get("q", 1.0),
+            max_iterations=params.get("max_iterations", 10),
+        )
+        warnings = [str(item) for item in (data.pop("warnings", None) or [])]
+        payload = {"series": series, "unit": unit, **data}
+        return self._result(payload, warnings)
+
+
+def _dose_curves(rows: list[dict]) -> list[tuple[str, list[float], list[float]]]:
+    order: list[str] = []
+    grouped: dict[str, tuple[list[float], list[float]]] = {}
+    for row in rows:
+        sample = str(row.get("sample") or "curve1")
+        if sample not in grouped:
+            grouped[sample] = ([], [])
+            order.append(sample)
+        xs, ys = grouped[sample]
+        xs.append(float(row["concentration"]))
+        ys.append(float(row["response"]))
+    return [(sample, grouped[sample][0], grouped[sample][1]) for sample in order]
+
+
+class SimpleLogisticRegressionBackend(_P1BackendBase):
+    key = "simple_logistic_regression"
+    description = "简单逻辑回归"
+    purpose = "curve"
+    param_keys = dialog_param_keys("simple_logistic_regression")
+    formula = (
+        "单变量 logistic 回归（group=数值 X、value=0/1 结果 Y）：statsmodels.api.Logit "
+        "拟合 logit(p)=β₀+β₁X；系数/SE、OR、r2CS / r2TJ / r2N、deviance、似然比 χ²(1) "
+        "检验与 Prism 一致。系数与 X when Y=50%（-β₀/β₁）的 CI 用 profile likelihood"
+        "（χ²₁ 反演，scipy 一维嵌套优化），SE 用 delta 法；预测概率 ROC 用 "
+        "roc_curve（Wilson/Brown 经验 SE）。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        series, rows, unit = select_dose_rows(
+            request, what="简单逻辑回归", x_name="X", y_name="Y"
+        )
+        curves: list[dict] = []
+        for sample, xs, ys in _dose_curves(rows):
+            result = statistics.simple_logistic_regression(
+                xs,
+                ys,
+                alpha=alpha,
+                include_roc=_flag(params.get("roc_curve"), True),
+            )
+            curves.append({"sample": sample, **result})
+        warnings: list[str] = []
+        for item in curves:
+            warnings.extend(str(text) for text in (item.pop("warnings", None) or []))
+        payload: dict = {"series": series, "unit": unit}
+        if len(curves) == 1:
+            payload.update(curves[0])
+        else:
+            payload.update({"test": "simple_logistic_regression", "alpha": alpha, "curves": curves})
+        return self._result(payload, warnings)
+
+
+class DemingRegressionBackend(_P1BackendBase):
+    key = "deming_regression"
+    description = "Deming（Model II）回归"
+    purpose = "curve"
+    param_keys = dialog_param_keys("deming_regression")
+    formula = (
+        "Deming 回归（group=数值 X=MethodA、value=数值 Y=MethodB）：λ=(y_sd/x_sd)²"
+        "（equal_sd 时 λ=1）；闭式 b=(Syy−λSxx+√((Syy−λSxx)²+4λSxy²))/(2Sxy)，"
+        "a=ȳ−b·x̄（与 Prism seed 19 逐位一致）。SE 用留一 jackknife："
+        "SE=√((n−1)/n·Σ(θᵢ−θ̄*)²)，CI=θ±t_{1−α/2,n−2}·SE；拟合优度沿用 Prism 字段："
+        "lfv=OLS 残差平方和、syx=√(lfv/(n−2))、r²=Sxy²/(Sxx·Syy)、"
+        "F=(r²/(1−r²))(n−2)。Y 预测区间用 jackknife SE（经验近似）。"
+    )
+
+    def analyze(self, request: AnalysisRequest) -> AnalysisResult:
+        validate_request(request)
+        params = dict(request.params or {})
+        alpha = self._alpha(params)
+        series, rows, unit = select_dose_rows(
+            request, what="Deming 回归", x_name="X", y_name="Y"
+        )
+        curves: list[dict] = []
+        for sample, xs, ys in _dose_curves(rows):
+            result = statistics.deming_regression(
+                xs,
+                ys,
+                sd_type=params.get("sd_type") or "equal_sd",
+                x_sd=params.get("x_sd", 1.0),
+                y_sd=params.get("y_sd", 1.0),
+                alpha=alpha,
+                y_ci=_flag(params.get("y_ci"), False),
+                y_ci_x=params.get("y_ci_x", 0.0),
+            )
+            curves.append({"sample": sample, **result})
+        warnings: list[str] = []
+        for item in curves:
+            warnings.extend(str(text) for text in (item.pop("warnings", None) or []))
+        payload: dict = {"series": series, "unit": unit}
+        if len(curves) == 1:
+            payload.update(curves[0])
+        else:
+            payload.update({"test": "deming", "alpha": alpha, "curves": curves})
+        return self._result(payload, warnings)
+
+
 PYTHON_BACKENDS = (
     DescribeBackend(),
     TTestBackend(),
@@ -1025,6 +1405,13 @@ PYTHON_BACKENDS = (
     LinearRegressionBackend(),
     ProbitBackend(),
     QpcrFiguresBackend(),
+    CorrelationBackend(),
+    ContingencyBackend(),
+    RocCurveBackend(),
+    BlandAltmanBackend(),
+    IdentifyOutliersBackend(),
+    SimpleLogisticRegressionBackend(),
+    DemingRegressionBackend(),
 )
 
 __all__ = [
@@ -1041,4 +1428,11 @@ __all__ = [
     "LinearRegressionBackend",
     "ProbitBackend",
     "QpcrFiguresBackend",
+    "CorrelationBackend",
+    "ContingencyBackend",
+    "RocCurveBackend",
+    "BlandAltmanBackend",
+    "IdentifyOutliersBackend",
+    "SimpleLogisticRegressionBackend",
+    "DemingRegressionBackend",
 ]

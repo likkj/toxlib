@@ -42,8 +42,14 @@ SCALAR_FIELDS = frozenset({
     "date",
     "timepoint",
     "operator",
+    # b-1675（N1）：前端 DRAFT_SCALAR_FIELDS 已支持的标题与四个富文本正文。
+    "title",
     "purpose",
     "summary",
+    "objective_text",
+    "materials_text",
+    "results_text",
+    "analysis_text",
     "notes",
     "method",
     "instrument",
@@ -55,6 +61,8 @@ READ_ONLY_FIELDS = frozenset({
     "experiment",
     "refs",
     "qpcr",
+    # b-1675（N1）：与前端 DRAFT_READ_ONLY_FIELDS 对齐，patch 报 E_READ_ONLY_FIELD。
+    "antioxidant",
 })
 STRUCTURED_FIELDS = frozenset({
     "kind",
@@ -219,15 +227,18 @@ def _select_target_window(window: Optional[str]) -> str:
             )
     state = selected.get("state")
     records = state.get("records") if isinstance(state, dict) else None
-    if (
-        not isinstance(records, dict)
-        or records.get("formOpen") is not True
-        or not isinstance(records.get("draft"), dict)
-    ):
+    if not isinstance(records, dict) or records.get("formOpen") is not True:
         raise PluginActionError(
             "E_FORM_NOT_OPEN",
             "目标窗口的记录表单没有打开",
             hint="先在界面打开记录表单（新建或编辑），再重试写回",
+            details={"window_id": selected.get("window_id")},
+        )
+    if not isinstance(records.get("draft"), dict):
+        raise PluginActionError(
+            "E_FORM_DRAFT_EMPTY",
+            "目标窗口的记录表单已打开，但界面没有上报草稿",
+            hint="等界面重新上报 ui state 后再试；若仍为空，先关闭再重开记录表单",
             details={"window_id": selected.get("window_id")},
         )
     return str(selected.get("window_id") or "")

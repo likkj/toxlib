@@ -565,6 +565,11 @@ export function renderSettingsPanel() {
         </span>
       </label>
       <label class="agent-panel-field">
+        <span class="agent-panel-field-title">后台保活上限</span>
+        <span class="agent-panel-field-desc">后台会话保活软上限（session.maxBackgroundSessions，0..8，默认 4）；超过后自动终止最久空闲的后台会话，不提供手动终止入口。</span>
+        <input class="agent-panel-input" type="number" min="0" max="8" step="1" data-ap-general="maxBackgroundSessions" data-tour="tour-agent-settings-max-background">
+      </label>
+      <label class="agent-panel-field">
         <span class="agent-panel-field-title">全局系统提示</span>
         <span class="agent-panel-field-desc">对 ${escapeHtml(providerNameList)} 共 ${PROVIDERS.length} 个 provider 均生效；追加为 CLI 系统提示，不污染用户消息正文（systemPrompt）。</span>
         <textarea class="agent-panel-input agent-panel-textarea" data-ap-general="systemPrompt" data-tour="tour-agent-settings-system-prompt" rows="3" placeholder="可留空"></textarea>
@@ -1764,6 +1769,12 @@ export function bindSettingsPanel(el, ctx) {
     setValue('[data-ap-general="proxyUrl"]', inst.proxyUrl || '');
     setValue('[data-ap-general="systemPrompt"]', settings.systemPrompt || '');
     setValue('[data-ap-general="sharedEnvironmentVariables"]', settings.sharedEnvironmentVariables || '');
+    const sessionCfg = settings.session || {};
+    const maxBgRaw = Number(sessionCfg.maxBackgroundSessions);
+    setValue(
+      '[data-ap-general="maxBackgroundSessions"]',
+      Number.isInteger(maxBgRaw) && maxBgRaw >= 0 && maxBgRaw <= 8 ? maxBgRaw : 4,
+    );
     const adminEl = find('[data-ap-general="allowAdmin"]');
     if (adminEl) adminEl.checked = Boolean(inst.allowAdmin);
     settingsUi.snippets = Array.isArray(settings.envSnippets) ? deepCopy(settings.envSnippets) : [];
@@ -2922,6 +2933,7 @@ export function bindSettingsPanel(el, ctx) {
       allowAdmin: Boolean((find('[data-ap-general="allowAdmin"]') || {}).checked),
       systemPrompt: (find('[data-ap-general="systemPrompt"]') || {}).value || '',
       sharedEnvironmentVariables: (find('[data-ap-general="sharedEnvironmentVariables"]') || {}).value || '',
+      maxBackgroundSessions: (find('[data-ap-general="maxBackgroundSessions"]') || {}).value,
     };
     const built = buildGeneralSettingsPatch(raw);
     if (built.error) {

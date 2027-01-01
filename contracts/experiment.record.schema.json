@@ -389,7 +389,7 @@
     },
     "lc50": {
       "type": "object",
-      "description": "LC50 / probit 录入参数（b-1109 attempt-2，可选；仅 kind=lc50 记录写入，旧记录 / 其他 kind 缺该键仍合法，读侧回落 log_base=10、level=0.5）。",
+      "description": "LC50 / probit 录入参数（b-1109 attempt-2，可选；仅 kind=lc50 记录写入，旧记录 / 其他 kind 缺该键仍合法，读侧回落 log_base=10、level=0.5）。b-1604 F04 起可带 entry_mode（录入模式）与 controls（剂量 0 对照，不进 probit）；两键可选，旧记录缺键仍合法。",
       "additionalProperties": false,
       "required": [
         "log_base",
@@ -408,6 +408,57 @@
           "exclusiveMinimum": 0,
           "exclusiveMaximum": 1,
           "description": "LC 水平（0–1 之间，默认 0.5 即 LC50）。"
+        },
+        "entry_mode": {
+          "type": "string",
+          "enum": [
+            "death",
+            "survival"
+          ],
+          "description": "录入模式（b-1604 F04，可选）：death=按死亡数录入（缺省，旧记录视同 death），survival=按存活数录入（保存长表时 ndead=ntested−存活数）。与 core/design/experiment_record.py::normalize_lc50 的 LC50_ENTRY_MODES 一致。"
+        },
+        "controls": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "剂量 0 对照（BC / VC 等，b-1604 F04，可选）：只存记录与展示，不进 probit 拟合；每项 label 必填非空白、dose 恒为 0，ntested / nsurvival 若给出为非负整数且存活 ≤ 受试（后者由 normalize_lc50 校验）。",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "label",
+              "dose"
+            ],
+            "properties": {
+              "label": {
+                "type": "string",
+                "pattern": "\\S",
+                "description": "对照标签（必填，不能为空或纯空白）。"
+              },
+              "dose": {
+                "type": "number",
+                "const": 0,
+                "description": "剂量固定为 0（对照）。"
+              },
+              "unit": {
+                "type": "string",
+                "description": "剂量单位（可选）。"
+              },
+              "ntested": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "受试数（可选，非负整数）。"
+              },
+              "nsurvival": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "存活数（可选，非负整数且不大于 ntested）。"
+              },
+              "note": {
+                "type": "string",
+                "description": "备注（可选）。"
+              }
+            }
+          }
         }
       }
     },

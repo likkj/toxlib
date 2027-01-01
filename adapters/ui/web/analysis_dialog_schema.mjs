@@ -4284,6 +4284,1546 @@ export const ANALYSIS_DIALOG_SCHEMA = {
         "test",
         "timeout"
       ]
+    },
+    "correlation": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-correlation-method",
+              "key": "test",
+              "type": "select",
+              "label_code": "analysis.ctrl.correlation_method",
+              "help_code": "analysis.help.correlation_method",
+              "default": "pearson",
+              "options_from": "analysis.test.correlation",
+              "values": [
+                "pearson",
+                "spearman"
+              ],
+              "option_help": {
+                "pearson": "stats.pearson_correlation",
+                "spearman": "stats.spearman_correlation"
+              },
+              "glossary_codes": [
+                "stats.pearson_correlation",
+                "stats.spearman_correlation"
+              ]
+            },
+            {
+              "id": "analysis-variables",
+              "key": "variables",
+              "type": "multi_select",
+              "label_code": "analysis.ctrl.variables",
+              "help_code": "analysis.help.variables",
+              "default": [],
+              "dynamic_options": "series",
+              "glossary_codes": []
+            },
+            {
+              "id": "analysis-contingency-alternative",
+              "key": "alternative",
+              "type": "select",
+              "label_code": "analysis.ctrl.alternative",
+              "help_code": "analysis.help.alternative",
+              "default": "two-sided",
+              "options_from": "analysis.opt.alternative",
+              "values": [
+                "two-sided",
+                "less",
+                "greater"
+              ],
+              "option_help": {
+                "two-sided": "analysis.opt.alt_two_sided",
+                "less": "analysis.opt.alt_less",
+                "greater": "analysis.opt.alt_greater"
+              },
+              "glossary_codes": [
+                "stats.alternative",
+                "stats.p_value"
+              ]
+            },
+            {
+              "id": "analysis-exclude-incomplete",
+              "key": "exclude_incomplete",
+              "type": "checkbox",
+              "label_code": "analysis.ctrl.exclude_incomplete",
+              "help_code": "analysis.help.exclude_incomplete",
+              "default": true,
+              "glossary_codes": [
+                "stats.correlation"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.correlation_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.pearson_correlation",
+        "stats.spearman_correlation",
+        "stats.correlation",
+        "stats.alternative",
+        "stats.p_value",
+        "stats.confidence_level",
+        "stats.confidence_interval",
+        "stats.significance_stars"
+      ],
+      "param_keys": [
+        "alpha",
+        "alternative",
+        "confidence",
+        "exclude_incomplete",
+        "figure",
+        "figure_type",
+        "group_by",
+        "p_digits",
+        "p_style",
+        "series",
+        "test",
+        "timeout",
+        "variables"
+      ]
+    },
+    "contingency": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-test",
+              "key": "test",
+              "type": "select",
+              "label_code": "analysis.ctrl.contingency_test",
+              "help_code": "analysis.help.contingency",
+              "default": "chi_square",
+              "options_from": "analysis.test.contingency",
+              "values": [
+                "chi_square",
+                "fisher"
+              ],
+              "option_help": {
+                "chi_square": "stats.chi_square",
+                "fisher": "stats.fisher_exact"
+              },
+              "glossary_codes": [
+                "stats.chi_square",
+                "stats.fisher_exact"
+              ]
+            },
+            {
+              "id": "analysis-columns",
+              "key": "columns",
+              "type": "multi_select",
+              "label_code": "analysis.ctrl.columns",
+              "help_code": "analysis.help.columns",
+              "default": [],
+              "dynamic_options": "series",
+              "glossary_codes": []
+            },
+            {
+              "id": "analysis-correction",
+              "key": "correction",
+              "type": "checkbox",
+              "label_code": "analysis.ctrl.correction",
+              "help_code": "analysis.help.correction",
+              "default": false,
+              "glossary_codes": [
+                "stats.chi_square"
+              ]
+            },
+            {
+              "id": "analysis-contingency-alternative",
+              "key": "alternative",
+              "type": "select",
+              "label_code": "analysis.ctrl.alternative",
+              "help_code": "analysis.help.alternative",
+              "default": "two-sided",
+              "options_from": "analysis.opt.alternative",
+              "values": [
+                "two-sided",
+                "less",
+                "greater"
+              ],
+              "option_help": {
+                "two-sided": "analysis.opt.alt_two_sided",
+                "less": "analysis.opt.alt_less",
+                "greater": "analysis.opt.alt_greater"
+              },
+              "glossary_codes": [
+                "stats.alternative",
+                "stats.p_value"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.contingency_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.chi_square",
+        "stats.fisher_exact",
+        "stats.alternative",
+        "stats.p_value",
+        "stats.confidence_level",
+        "stats.confidence_interval",
+        "stats.significance_stars"
+      ],
+      "param_keys": [
+        "alpha",
+        "alternative",
+        "columns",
+        "confidence",
+        "correction",
+        "figure",
+        "figure_type",
+        "group_by",
+        "p_digits",
+        "p_style",
+        "series",
+        "test",
+        "timeout"
+      ]
+    },
+    "roc_curve": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-negative-group",
+              "key": "negative_group",
+              "type": "text",
+              "label_code": "analysis.ctrl.negative_group",
+              "help_code": "analysis.help.negative_group",
+              "default": "",
+              "placeholder_code": "analysis.placeholder.group_auto",
+              "glossary_codes": [
+                "stats.roc_curve",
+                "stats.auc"
+              ]
+            },
+            {
+              "id": "analysis-positive-group",
+              "key": "positive_group",
+              "type": "text",
+              "label_code": "analysis.ctrl.positive_group",
+              "help_code": "analysis.help.positive_group",
+              "default": "",
+              "placeholder_code": "analysis.placeholder.group_auto",
+              "glossary_codes": [
+                "stats.roc_curve",
+                "stats.auc"
+              ]
+            },
+            {
+              "id": "analysis-report-results-as",
+              "key": "report_results_as",
+              "type": "select",
+              "label_code": "analysis.ctrl.report_results_as",
+              "help_code": "analysis.help.report_results_as",
+              "default": "percentage",
+              "options_from": "analysis.opt.report_results_as",
+              "values": [
+                "percentage",
+                "decimal"
+              ],
+              "option_help": {
+                "percentage": "analysis.opt.report_percentage",
+                "decimal": "analysis.opt.report_decimal"
+              },
+              "glossary_codes": [
+                "stats.auc"
+              ]
+            },
+            {
+              "id": "analysis-ci-method",
+              "key": "ci_method",
+              "type": "select",
+              "label_code": "analysis.ctrl.ci_method",
+              "help_code": "analysis.help.ci_method",
+              "default": "wilson_brown",
+              "options_from": "analysis.opt.roc_ci_method",
+              "values": [
+                "wilson_brown",
+                "delong",
+                "hanley_mcneil"
+              ],
+              "option_help": {
+                "wilson_brown": "analysis.opt.ci_wilson_brown",
+                "delong": "analysis.opt.ci_delong",
+                "hanley_mcneil": "analysis.opt.ci_hanley_mcneil"
+              },
+              "glossary_codes": [
+                "stats.auc",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.roc_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.roc_curve",
+        "stats.auc",
+        "stats.confidence_level",
+        "stats.confidence_interval",
+        "stats.p_value",
+        "stats.significance_stars"
+      ],
+      "param_keys": [
+        "alpha",
+        "ci_method",
+        "confidence",
+        "figure",
+        "figure_type",
+        "group_by",
+        "negative_group",
+        "p_digits",
+        "p_style",
+        "positive_group",
+        "report_results_as",
+        "series",
+        "timeout"
+      ]
+    },
+    "bland_altman": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-method-a-series",
+              "key": "method_a_series",
+              "type": "select",
+              "label_code": "analysis.ctrl.method_a_series",
+              "help_code": "analysis.help.method_a_series",
+              "default": "",
+              "dynamic_options": "series",
+              "glossary_codes": [
+                "stats.bland_altman"
+              ]
+            },
+            {
+              "id": "analysis-method-b-series",
+              "key": "method_b_series",
+              "type": "select",
+              "label_code": "analysis.ctrl.method_b_series",
+              "help_code": "analysis.help.method_b_series",
+              "default": "",
+              "dynamic_options": "series",
+              "glossary_codes": [
+                "stats.bland_altman"
+              ]
+            },
+            {
+              "id": "analysis-diff-order",
+              "key": "diff_order",
+              "type": "select",
+              "label_code": "analysis.ctrl.diff_order",
+              "help_code": "analysis.help.diff_order",
+              "default": "a_minus_b",
+              "options_from": "analysis.opt.diff_order",
+              "values": [
+                "a_minus_b",
+                "b_minus_a"
+              ],
+              "option_help": {
+                "a_minus_b": "analysis.opt.diff_a_minus_b",
+                "b_minus_a": "analysis.opt.diff_b_minus_a"
+              },
+              "glossary_codes": [
+                "stats.bland_altman"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.bland_altman_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.bland_altman",
+        "stats.confidence_level",
+        "stats.confidence_interval"
+      ],
+      "param_keys": [
+        "alpha",
+        "confidence",
+        "diff_order",
+        "figure",
+        "figure_type",
+        "group_by",
+        "method_a_series",
+        "method_b_series",
+        "p_digits",
+        "p_style",
+        "series",
+        "timeout"
+      ]
+    },
+    "identify_outliers": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-outliers-method",
+              "key": "test",
+              "type": "select",
+              "label_code": "analysis.ctrl.outlier_method",
+              "help_code": "analysis.help.outlier_method",
+              "default": "rout",
+              "options_from": "analysis.test.identify_outliers",
+              "values": [
+                "rout",
+                "grubbs",
+                "grubbs_multiple"
+              ],
+              "option_help": {
+                "rout": "stats.rout",
+                "grubbs": "stats.grubbs",
+                "grubbs_multiple": "stats.grubbs_multiple"
+              },
+              "glossary_codes": [
+                "stats.rout",
+                "stats.grubbs",
+                "stats.outlier"
+              ]
+            },
+            {
+              "id": "analysis-outlier-q",
+              "key": "q",
+              "type": "number",
+              "label_code": "analysis.ctrl.q",
+              "help_code": "analysis.help.q",
+              "default": 1.0,
+              "min": 0.01,
+              "max": 50,
+              "step": 0.1,
+              "glossary_codes": [
+                "stats.rout"
+              ]
+            },
+            {
+              "id": "analysis-max-iterations",
+              "key": "max_iterations",
+              "type": "number",
+              "label_code": "analysis.ctrl.max_iterations",
+              "help_code": "analysis.help.max_iterations",
+              "default": 10,
+              "min": 1,
+              "max": 100,
+              "step": 1,
+              "glossary_codes": [
+                "stats.grubbs_multiple"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.outliers_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.rout",
+        "stats.grubbs",
+        "stats.grubbs_multiple",
+        "stats.outlier"
+      ],
+      "param_keys": [
+        "alpha",
+        "confidence",
+        "figure",
+        "figure_type",
+        "group_by",
+        "max_iterations",
+        "p_digits",
+        "p_style",
+        "q",
+        "series",
+        "test",
+        "timeout"
+      ]
+    },
+    "simple_logistic_regression": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-logistic-roc",
+              "key": "roc_curve",
+              "type": "checkbox",
+              "label_code": "analysis.ctrl.logistic_roc",
+              "help_code": "analysis.help.logistic_roc",
+              "default": true,
+              "glossary_codes": [
+                "stats.logistic_regression",
+                "stats.auc"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.logistic_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.logistic_regression",
+        "stats.auc",
+        "stats.confidence_interval",
+        "stats.p_value",
+        "stats.significance_stars"
+      ],
+      "param_keys": [
+        "alpha",
+        "confidence",
+        "figure",
+        "figure_type",
+        "group_by",
+        "p_digits",
+        "p_style",
+        "roc_curve",
+        "series",
+        "timeout"
+      ]
+    },
+    "deming_regression": {
+      "tabs": [
+        {
+          "id": "design",
+          "label_code": "analysis.tab.design",
+          "help_code": "analysis.help.tab.design",
+          "controls": [
+            {
+              "id": "analysis-sd-type",
+              "key": "sd_type",
+              "type": "select",
+              "label_code": "analysis.ctrl.sd_type",
+              "help_code": "analysis.help.sd_type",
+              "default": "equal_sd",
+              "options_from": "analysis.opt.sd_type",
+              "values": [
+                "equal_sd",
+                "ratio",
+                "from_replicates"
+              ],
+              "option_help": {
+                "equal_sd": "analysis.opt.sd_equal",
+                "ratio": "analysis.opt.sd_ratio",
+                "from_replicates": "analysis.opt.sd_replicates"
+              },
+              "glossary_codes": [
+                "stats.deming"
+              ]
+            },
+            {
+              "id": "analysis-x-sd",
+              "key": "x_sd",
+              "type": "number",
+              "label_code": "analysis.ctrl.x_sd",
+              "help_code": "analysis.help.x_sd",
+              "default": 1.0,
+              "min": 0.0001,
+              "max": 1000000,
+              "step": 0.1,
+              "glossary_codes": [
+                "stats.deming"
+              ]
+            },
+            {
+              "id": "analysis-y-sd",
+              "key": "y_sd",
+              "type": "number",
+              "label_code": "analysis.ctrl.y_sd",
+              "help_code": "analysis.help.y_sd",
+              "default": 1.0,
+              "min": 0.0001,
+              "max": 1000000,
+              "step": 0.1,
+              "glossary_codes": [
+                "stats.deming"
+              ]
+            },
+            {
+              "id": "analysis-y-ci",
+              "key": "y_ci",
+              "type": "checkbox",
+              "label_code": "analysis.ctrl.y_ci",
+              "help_code": "analysis.help.y_ci",
+              "default": false,
+              "glossary_codes": [
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-y-ci-x",
+              "key": "y_ci_x",
+              "type": "number",
+              "label_code": "analysis.ctrl.y_ci_x",
+              "help_code": "analysis.help.y_ci_x",
+              "default": 0.0,
+              "step": 0.1,
+              "glossary_codes": [
+                "stats.deming"
+              ]
+            },
+            {
+              "type": "static",
+              "text_code": "analysis.notes.deming_approx",
+              "static_kind": "message"
+            }
+          ]
+        },
+        {
+          "id": "options",
+          "label_code": "analysis.tab.options",
+          "help_code": "analysis.help.tab.options",
+          "controls": [
+            {
+              "id": "analysis-confidence",
+              "key": "confidence",
+              "type": "number",
+              "label_code": "analysis.ctrl.confidence",
+              "help_code": "analysis.help.confidence",
+              "default": 95,
+              "min": 50,
+              "max": 99.9,
+              "step": 0.1,
+              "hint_code": "analysis.l1316_0",
+              "glossary_codes": [
+                "stats.confidence_level",
+                "stats.confidence_interval"
+              ]
+            },
+            {
+              "id": "analysis-p-style",
+              "key": "p_style",
+              "type": "select",
+              "label_code": "analysis.ctrl.p_style",
+              "help_code": "analysis.help.p_style",
+              "default": "gp",
+              "options": [
+                {
+                  "value": "gp",
+                  "label_code": "analysis.pstyle.gp",
+                  "help_code": "analysis.help.p_gp"
+                },
+                {
+                  "value": "apa",
+                  "label_code": "analysis.pstyle.apa",
+                  "help_code": "analysis.help.p_apa"
+                },
+                {
+                  "value": "nejm",
+                  "label_code": "analysis.pstyle.nejm",
+                  "help_code": "analysis.help.p_nejm"
+                }
+              ],
+              "glossary_codes": [
+                "stats.p_value",
+                "stats.significance_stars"
+              ]
+            },
+            {
+              "id": "analysis-p-digits",
+              "key": "p_digits",
+              "type": "number",
+              "label_code": "analysis.ctrl.p_digits",
+              "help_code": "analysis.help.p_digits",
+              "default": 4,
+              "min": 1,
+              "max": 15,
+              "step": 1
+            }
+          ]
+        },
+        {
+          "id": "report",
+          "label_code": "analysis.tab.report",
+          "help_code": "analysis.help.tab.report",
+          "controls": [
+            {
+              "id": "analysis-figure-type",
+              "key": "figure_type",
+              "type": "figure_picker",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.figure.none",
+                  "help_code": "analysis.figure.none_help"
+                },
+                {
+                  "value": "boxplot",
+                  "label_code": "analysis.figure.boxplot",
+                  "help_code": "analysis.figure.boxplot_help"
+                },
+                {
+                  "value": "line_chart",
+                  "label_code": "analysis.figure.line_chart",
+                  "help_code": "analysis.figure.line_chart_help"
+                }
+              ],
+              "glossary_codes": [
+                "analysis.figure.boxplot",
+                "analysis.figure.line_chart",
+                "analysis.figure.method"
+              ]
+            },
+            {
+              "id": "analysis-figure-params",
+              "key": "__figure_params__",
+              "type": "figure_params",
+              "label_code": "analysis.figure.label",
+              "help_code": "analysis.figure.hint",
+              "default": ""
+            },
+            {
+              "id": "analysis-group-by",
+              "key": "group_by",
+              "type": "select",
+              "label_code": "analysis.ctrl.group_by",
+              "help_code": "analysis.help.group_by",
+              "default": "",
+              "options": [
+                {
+                  "value": "",
+                  "label_code": "analysis.opt.group_by_group",
+                  "help_code": "analysis.help.group_by"
+                },
+                {
+                  "value": "group,sample",
+                  "label_code": "analysis.opt.group_by_sample",
+                  "help_code": "analysis.help.group_by"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "glossary_codes": [
+        "stats.deming",
+        "stats.confidence_level",
+        "stats.confidence_interval",
+        "stats.p_value"
+      ],
+      "param_keys": [
+        "alpha",
+        "confidence",
+        "figure",
+        "figure_type",
+        "group_by",
+        "p_digits",
+        "p_style",
+        "series",
+        "sd_type",
+        "timeout",
+        "x_sd",
+        "y_ci",
+        "y_ci_x",
+        "y_sd"
+      ]
     }
   },
   "strict_param_keys": [

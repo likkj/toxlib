@@ -107,13 +107,13 @@
 .notify-hub-btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--bg);
+  color: var(--tox-color-on-accent);
 }
 
 .notify-hub-btn-primary:hover {
-  background: var(--accent-strong);
-  border-color: var(--accent-strong);
-  color: var(--bg);
+  background: var(--tox-color-accent-hover);
+  border-color: var(--tox-color-accent-hover);
+  color: var(--tox-color-on-accent);
 }
 
 .notify-hub-notice {
@@ -425,12 +425,13 @@
   border: 0;
   border-radius: var(--tox-radius-button);
   background: transparent;
-  color: var(--fg);
+  color: var(--tox-color-on-accent);
   cursor: pointer;
 }
 
 .notify-hub-bell:hover {
-  background: var(--line);
+  background: var(--tox-color-accent-hover);
+  color: var(--tox-color-on-accent);
 }
 
 .notify-hub-bell:focus-visible {

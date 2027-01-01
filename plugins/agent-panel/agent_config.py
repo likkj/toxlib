@@ -123,6 +123,9 @@ _RESERVED_PRESET_PLUGINS = frozenset(
 SYSTEM_PROMPT_LIMIT = 16384
 ENV_TEXT_LIMIT = 8192
 SNIPPET_LIMIT = 64
+# E4（b-1625）：后台保活软上限（settings.session.maxBackgroundSessions，默认 4，范围 0..8）
+DEFAULT_MAX_BACKGROUND_SESSIONS = 4
+MAX_BACKGROUND_SESSIONS_LIMIT = 8
 
 
 class ConfigError(Exception):
@@ -216,6 +219,8 @@ def default_settings() -> dict[str, Any]:
         "systemPrompt": "",
         "sharedEnvironmentVariables": "",
         "envSnippets": [],
+        # E4（b-1625）：会话生命周期设置——后台保活软上限（默认 4，范围 0..8）
+        "session": {"maxBackgroundSessions": DEFAULT_MAX_BACKGROUND_SESSIONS},
     }
 
 
@@ -1450,6 +1455,27 @@ def _validate_ui_patch(patch: Any) -> dict[str, Any]:
     return out
 
 
+def _validate_session_patch(value: Any) -> dict[str, Any]:
+    """校验 settings.session 补丁（目前只有 maxBackgroundSessions）。"""
+    obj = _need_dict(value, "settings.session")
+    _check_keys(obj, {"maxBackgroundSessions"}, "settings.session")
+    out: dict[str, Any] = {}
+    if "maxBackgroundSessions" in obj:
+        raw = obj["maxBackgroundSessions"]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ConfigError(
+                "E_SCHEMA_INVALID",
+                f"settings.session.maxBackgroundSessions 必须是 0..{MAX_BACKGROUND_SESSIONS_LIMIT} 的整数（收到 {_type_name(raw)}）",
+            )
+        if raw < 0 or raw > MAX_BACKGROUND_SESSIONS_LIMIT:
+            raise ConfigError(
+                "E_SCHEMA_INVALID",
+                f"settings.session.maxBackgroundSessions 超出范围（0..{MAX_BACKGROUND_SESSIONS_LIMIT}，收到 {raw}）",
+            )
+        out["maxBackgroundSessions"] = raw
+    return out
+
+
 def validate_settings_patch(patch: Any) -> dict[str, Any]:
     """严格校验部分 settings（未知字段拒绝）；返回可合并的规范化补丁。"""
     obj = _need_dict(patch, "settings")
@@ -1458,6 +1484,7 @@ def validate_settings_patch(patch: Any) -> dict[str, Any]:
         "providers",
         "ui",
         "install",
+        "session",
         "systemPrompt",
         "sharedEnvironmentVariables",
         "envSnippets",
@@ -1481,6 +1508,8 @@ def validate_settings_patch(patch: Any) -> dict[str, Any]:
         out["ui"] = _validate_ui_patch(obj["ui"])
     if "install" in obj:
         out["install"] = _validate_install_patch(obj["install"])
+    if "session" in obj:
+        out["session"] = _validate_session_patch(obj["session"])
     if "systemPrompt" in obj:
         out["systemPrompt"] = _need_multiline(
             obj["systemPrompt"], "settings.systemPrompt", limit=SYSTEM_PROMPT_LIMIT
@@ -1682,6 +1711,11 @@ def _sanitize_loaded_settings(raw: Any) -> dict[str, Any]:
         if "install" in raw:
             try:
                 settings["install"].update(_validate_install_patch(raw["install"]))
+            except ConfigError:
+                pass
+        if "session" in raw:
+            try:
+                settings["session"].update(_validate_session_patch(raw["session"]))
             except ConfigError:
                 pass
         if "systemPrompt" in raw:

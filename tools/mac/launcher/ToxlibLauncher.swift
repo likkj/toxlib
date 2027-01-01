@@ -1,4 +1,4 @@
-// toxlib 薄壳启动器（b-655，macOS；b-1485 加启动位置守卫）。
+// toxlib 薄壳启动器（b-655，macOS；b-1485 加启动位置守卫；b-1700 F1 P6）。
 //
 // 为什么是 Swift 编的 Mach-O：macOS Sequoia 起 Launch Constraint 拒绝把 shell 脚本
 // 当 .app 的主可执行文件（Apple DTS thread 765950），脚本壳双击会被系统直接拒。
@@ -14,10 +14,15 @@
 //        /usr/bin/open -n 重启 → 成功删旧 bundle、失败回滚；
 //   1. 找仓库根：$TOXLIB_HOME > app 内 Resources/installdir > ~/toxlib；
 //   2. 用 <仓库>/.venv/bin/python 跑 `-m adapters.ui`，命令行参数原样转发；
-//   3. 等子进程退出，用它的退出码退出；SIGINT/SIGTERM 转发成子进程 terminate。
+//      b-1700 F1（P6）：.app 内最终用 execv 直接替换进 bundle 内的 python 软链
+//      Contents/MacOS/toxlib-py（指向 resolvePython()），单进程、进程身份归
+//      Toxlib.app（Dock 显示 toxlib 而不是 python3.12）；软链缺失先 /bin/ln -sf 自愈，
+//      execv 失败则回退旧的 Process spawn 路径；
+//   3. 回退路径等子进程退出，用它的退出码退出；SIGINT/SIGTERM 转发成子进程 terminate。
 //
 // 构建见同目录 build-app.sh（swiftc -O -swift-version 5 -framework Foundation）。
 
+import Darwin
 import Foundation
 
 let kTranslocationMarker = "AppTranslocation"
@@ -502,14 +507,75 @@ guard let python = resolvePython() else {
     fail("找不到 Python 解释器 \(root)/.venv/bin/python；按《23_Mac安装与更新》建 .venv，或设 TOXLIB_PYTHON")
 }
 
+// MARK: - 最终启动（b-1700 F1 P6：execv bundle 内 python 软链）
+
+/// 薄壳同目录的 python 软链名（P6）：CFBundleExecutable 仍是 toxlib，最终 execv
+/// 该软链 → 进程身份归 Toxlib.app，Dock 显示 toxlib 而不是 python3.12。
+let kPythonLinkName = "toxlib-py"
+
+func launcherExecutablePath() -> String {
+    return Bundle.main.executablePath ?? CommandLine.arguments[0]
+}
+
+/// 软链路径：与薄壳（Bundle.main.executablePath）同目录的 Contents/MacOS/toxlib-py。
+func pythonLinkPath(launcherPath: String) -> String {
+    let directory = (launcherPath as NSString).deletingLastPathComponent
+    return directory + "/" + kPythonLinkName
+}
+
+/// 软链缺失 / 悬空 / 指向别处时用 /bin/ln -sf 自愈（目标 resolvePython() 的结果）。
+func ensurePythonLink(linkPath: String, target: String) -> Bool {
+    let manager = FileManager.default
+    if manager.isExecutableFile(atPath: linkPath) { return true }
+    let result = runLaunchTool("/bin/ln", ["-sf", target, linkPath])
+    if result.status != 0 {
+        FileHandle.standardError.write(
+            ("toxlib: 创建软链 \(linkPath) 失败：" + shortToolOutput(result.output) + "\n").data(using: .utf8)!
+        )
+    }
+    return manager.isExecutableFile(atPath: linkPath)
+}
+
+/// C argv（末位 nil），供 execv 使用；execv 成功不返回。
+func makeCArguments(_ arguments: [String]) -> [UnsafeMutablePointer<CChar>?] {
+    var result: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
+    result.append(nil)
+    return result
+}
+
+let launcherPath = launcherExecutablePath()
+let pythonArguments = ["-m", "adapters.ui"] + Array(CommandLine.arguments.dropFirst())
+
+// P6：只在 .app 形态启用 execv（开发态直接执行 swiftc 产物时不碰软链）。
+if Bundle.main.bundlePath.hasSuffix(".app") {
+    let linkPath = pythonLinkPath(launcherPath: launcherPath)
+    if ensurePythonLink(linkPath: linkPath, target: python) {
+        // execv 继承环境：把 TOXLIB_LAUNCHER 指向本薄壳（重启链直接重新拉起薄壳）。
+        setenv("TOXLIB_LAUNCHER", launcherPath, 1)
+        if FileManager.default.changeCurrentDirectoryPath(root) {
+            // b-1702（b-1701 C1）：execv 的 kernel 执行路径保持 linkPath（LaunchServices 身份仍归
+            // Toxlib.app），但 argv[0] 必须是 resolvePython() 的 venv python 路径：CPython 3.12
+            // getpath.py 在 POSIX/macOS 用 argv[0] 定位 executable，再在 dirname(dirname(argv[0]))
+            // 找 pyvenv.cfg；argv[0]=linkPath 时 venv 不激活，sys.prefix 回落 <install>/.python。
+            let argv = [python] + pythonArguments
+            let cArguments = makeCArguments(argv)
+            _ = execv(linkPath, cArguments)
+            FileHandle.standardError.write(
+                "toxlib: execv \(linkPath) 失败，回退子进程启动\n".data(using: .utf8)!
+            )
+        }
+    }
+}
+
+// 回退旧路径：Process 启动外部 python（缺软链 / execv 失败时仍可用）。
 let process = Process()
 process.executableURL = URL(fileURLWithPath: python)
-process.arguments = ["-m", "adapters.ui"] + Array(CommandLine.arguments.dropFirst())
+process.arguments = pythonArguments
 process.currentDirectoryURL = URL(fileURLWithPath: root)
 
 var childEnvironment = environment
 // 不依赖 argv[0] 的形态：重启（/api/plugins/restart）直接重新拉起本壳。
-childEnvironment["TOXLIB_LAUNCHER"] = Bundle.main.executablePath ?? CommandLine.arguments[0]
+childEnvironment["TOXLIB_LAUNCHER"] = launcherPath
 process.environment = childEnvironment
 
 // 在后台队列接 SIGINT/SIGTERM：主线程在 waitUntilExit 阻塞，主队列收不到事件。

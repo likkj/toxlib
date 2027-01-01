@@ -24,6 +24,7 @@ from core.design.analysis import (
     validate_request,
 )
 
+from . import plot_stage
 from .errors import AnalysisFailed
 from .figure import render_dose_response, render_grouped_bar
 from .storage import (
@@ -129,13 +130,11 @@ def run_analysis_composed(
         return result, params
 
     from .annotations import build_annotations_for_figure
-    from .figure import render_difference_ci
     from .graph_meta import (
         auto_graph_enabled,
         resolve_annotation_configs,
         resolve_render_options,
     )
-    from core.design.figure_renderer import get_figure_renderer
 
     auto_diff = auto_graph_enabled(params, "difference_ci")
     _ann_pair, _ann_cld, _ann_order = resolve_annotation_configs(params, "method")
@@ -335,20 +334,25 @@ def run_analysis_composed(
                     fmt, axes_spec = resolve_render_options(params, "method")
                     from core.design.analysis import get_analysis
 
-                    render_kwargs: dict = {
-                        "annotations": ann,
-                        "alpha": params.get("alpha", 0.05),
-                        "title": str(
-                            getattr(get_analysis("anova"), "description", "") or "anova"
-                        ),
-                        "ylabel": unit or "值",
-                    }
-                    if fmt is not None:
-                        render_kwargs["format"] = fmt
-                    if axes_spec is not None:
-                        render_kwargs["axes"] = axes_spec
-                    figure_override = get_figure_renderer().grouped_bar(
-                        groups_sel, **render_kwargs
+                    figure_override = plot_stage.render_plot(
+                        {
+                            "plot": "grouped_bar",
+                            "data": {"groups": groups_sel},
+                            "spec": {
+                                "format": fmt,
+                                "axes": axes_spec,
+                                "annotations": ann,
+                                "meta": {"alpha": params.get("alpha", 0.05)},
+                            },
+                            "labels": {
+                                "title": str(
+                                    getattr(get_analysis("anova"), "description", "")
+                                    or "anova"
+                                ),
+                                "y": unit or "值",
+                            },
+                        },
+                        params=params,
                     )
             except Exception as exc:
                 composed_warnings.append(f"ANOVA 图挂显著性标注失败：{exc}")
@@ -362,12 +366,21 @@ def run_analysis_composed(
         pairs = mc_result.data.get("pairs") or []
         fmt, axes_spec = resolve_render_options(params, "method")
         try:
-            figures_data["difference_ci"] = render_difference_ci(
-                pairs,
-                title="均值差 95% CI",
-                alpha=params.get("alpha", 0.05),
-                format=fmt,
-                axes=axes_spec,
+            figures_data["difference_ci"] = plot_stage.render_plot(
+                {
+                    "plot": "difference_ci",
+                    "data": {"pairs": pairs},
+                    "spec": {
+                        "format": fmt,
+                        "axes": axes_spec,
+                        "meta": {
+                            "alpha": params.get("alpha", 0.05),
+                            "name": "difference_ci",
+                        },
+                    },
+                    "labels": {"title": "均值差 95% CI"},
+                },
+                params=params,
             )
         except Exception as exc:
             composed_warnings.append(f"差异 CI 图（difference_ci）未生成：{exc}")

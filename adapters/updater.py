@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -78,6 +79,8 @@ __all__ = [
     "proxy_url_from_settings",
     "read_version_at",
     "rebuild_app",
+    "ensure_app_launcher_synced",
+    "app_needs_launcher_upgrade",
     "record_apply_failure",
     "repair_install_on_startup",
     "record_apply_failure_from_result",
@@ -3363,6 +3366,18 @@ def _refresh_cli_shim(
         return info
 
 
+#: b-1707：每进程只跑一次启动自愈——``python -m adapters.ui`` / ``adapters.cli`` 会先
+#: 执行包 ``__init__`` 再执行 ``__main__``，两处各调一次 repair_install_on_startup()
+#: （b-1700 误判 old-launcher 时每次启动因此重建两次 .app）。测试用
+#: ``_reset_repair_once_for_tests()`` 重置。
+_REPAIR_ON_STARTUP_DONE = False
+
+
+def _reset_repair_once_for_tests() -> None:
+    global _REPAIR_ON_STARTUP_DONE
+    _REPAIR_ON_STARTUP_DONE = False
+
+
 def repair_install_on_startup(
     *,
     config_file: Optional[str | Path] = None,
@@ -3374,13 +3389,28 @@ def repair_install_on_startup(
     守卫与 ``sync_skill_on_startup`` 一致：无 ``installer.json`` / 配置无效 /
     运行根不是安装根（开发态）跳过。用于覆盖「旧版进程执行 apply_staged」首跳
     （Mac 1.5.x→1.6.0）场景——新入口在重型模块 import 之前调用本函数。
+
+    b-1707：每进程只执行一次；同进程后续调用返回 ``skipped="already-ran"``。
     """
+    global _REPAIR_ON_STARTUP_DONE
+    if _REPAIR_ON_STARTUP_DONE:
+        return {
+            "changed": False,
+            "skipped": "already-ran",
+            "pycache_cleared": 0,
+            "cli_shim": None,
+            "app_plist": None,
+            "app_launcher": None,
+            "warnings": [],
+        }
+    _REPAIR_ON_STARTUP_DONE = True
     result: dict[str, Any] = {
         "changed": False,
         "skipped": None,
         "pycache_cleared": 0,
         "cli_shim": None,
         "app_plist": None,
+        "app_launcher": None,
         "warnings": [],
     }
     try:
@@ -3444,11 +3474,22 @@ def repair_install_on_startup(
             result["warnings"] = list(result.get("warnings") or []) + [
                 f"同步 Toxlib.app Info.plist 版本失败：{plist_sync.get('error') or plist_sync.get('reason')}"
             ]
+        # b-1700 F1（P6）：已装 Toxlib.app 若是旧薄壳 / 缺 Contents/MacOS/toxlib-py 软链，
+        # 启动自愈时自动重建（复用 build-app.sh）；无 swiftc 降级保持旧行为并给 warning。
+        app_sync = ensure_app_launcher_synced(
+            app_dir=plist_app_dir,
+            install_dir=str(install),
+            version=read_version_at(install),
+        )
+        result["app_launcher"] = app_sync
+        for item in app_sync.get("warnings") or []:
+            result["warnings"] = list(result.get("warnings") or []) + [str(item)]
         result["changed"] = bool(
             result.get("pycache_cleared")
             or shim.get("changed")
             or (shim.get("path") or {}).get("changed")
             or plist_sync.get("changed")
+            or app_sync.get("rebuilt")
         )
         try:
             append_update_log(
@@ -3460,6 +3501,11 @@ def repair_install_on_startup(
                     "cli_shim_action": shim.get("action"),
                     "cli_shim_changed": bool(shim.get("changed")),
                     "app_plist": plist_sync,
+                    "app_launcher": {
+                        "action": app_sync.get("action"),
+                        "reason": app_sync.get("reason"),
+                        "rebuilt": bool(app_sync.get("rebuilt")),
+                    },
                     "warnings": result["warnings"],
                 },
             )
@@ -5048,6 +5094,22 @@ def _apply_update_in_place(
             "warnings": cli_shim.get("warnings") or [],
         },
     )
+    # b-1700 F1（P6）：已装 Toxlib.app 若是旧薄壳 / 缺 toxlib-py 软链，更新后自动重建
+    # （无 swiftc 或重建失败只降级 + warning，不拖垮已完成的更新）。
+    app_launcher = ensure_app_launcher_synced(
+        install_dir=str(install), version=str(version)
+    )
+    append_update_log(
+        "apply",
+        "app_launcher",
+        version=version,
+        details={
+            "action": app_launcher.get("action"),
+            "reason": app_launcher.get("reason"),
+            "rebuilt": bool(app_launcher.get("rebuilt")),
+            "warnings": app_launcher.get("warnings") or [],
+        },
+    )
     append_update_log(
         "apply",
         "applied",
@@ -5062,6 +5124,7 @@ def _apply_update_in_place(
             "skill_sync_warnings": skill_sync.get("warnings") or [],
             "pycache_cleared": pycache_cleared,
             "cli_shim": cli_shim.get("action"),
+            "app_launcher": app_launcher.get("action"),
             "manifest": str(manifest_path) if manifest_path else "",
         },
     )
@@ -5077,6 +5140,7 @@ def _apply_update_in_place(
         "skill_sync": skill_sync,
         "pycache_cleared": pycache_cleared,
         "cli_shim": cli_shim,
+        "app_launcher": app_launcher,
     }
 
 
@@ -6296,6 +6360,99 @@ def _find_swiftc() -> Optional[str]:
     return None
 
 
+# b-1700 F1（P6）：薄壳 Contents/MacOS/toxlib-py → <install_dir>/.venv/bin/python 软链。
+APP_PYTHON_LINK_NAME = "toxlib-py"
+# b-1707（b-1706 根因 A）：新薄壳标记改读 Info.plist 的 ToxlibLauncherProtocol 键。
+# b-1700 用二进制字节串 b"toxlib-py" 判新薄壳，但 Swift 小字符串（≤15 字节）内联进指令、
+# 编译产物不含该字面量 → 新薄壳永远被判 old-launcher、每次启动都自动重建。plist 键是
+# build-app.sh / ToxlibInstaller.swift 都写的确定性标记；旧 .app 无键 → 只重建一次。
+APP_LAUNCHER_PROTOCOL_KEY = "ToxlibLauncherProtocol"
+APP_LAUNCHER_PROTOCOL_VALUE = "p6-execv"
+# 自动重建时默认自定义图标（与 server.app_rebuild 的 state_png 同文件；见 _default_app_icon）。
+APP_ICON_FILENAME = "app-icon.png"
+#: b-1702（b-1701 C2）：自动重建失败 / 无 swiftc 的节流标记，放在 .app 旁（不写进已签名的 bundle，
+#: 也不污染 state 数据）；记录已尝试的版本与原因，同版本不再每次启动/更新重跑 swiftc。
+APP_LAUNCHER_SYNC_MARKER = ".Toxlib.app.launcher-sync.json"
+
+
+def _launcher_sync_marker_path(app_home: Path) -> Path:
+    return Path(app_home) / APP_LAUNCHER_SYNC_MARKER
+
+
+def _read_launcher_sync_marker(app_home: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(_launcher_sync_marker_path(app_home).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_launcher_sync_marker(app_home: Path, *, reason: str, version: str) -> None:
+    try:
+        path = _launcher_sync_marker_path(app_home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(
+            json.dumps(
+                {"reason": str(reason), "version": str(version), "at": _now_utc()},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temp, path)
+    except OSError:
+        pass
+
+
+def _clear_launcher_sync_marker(app_home: Path) -> None:
+    try:
+        _launcher_sync_marker_path(app_home).unlink()
+    except OSError:
+        pass
+
+
+def app_needs_launcher_upgrade(
+    app_home: Path | str,
+    *,
+    is_link: Optional[Callable[[Path], bool]] = None,
+) -> tuple[bool, str]:
+    """已装 ``Toxlib.app`` 是否需要按 b-1700 P6 重建（纯检查，不抛异常）。
+
+    返回 ``(needs, reason)``：
+    - ``no-app``：没装 .app（不建、不动）；
+    - ``missing-python-link``：缺 ``Contents/MacOS/toxlib-py`` 软链；
+    - ``missing-launcher`` / ``old-launcher``：薄壳缺失，或 Info.plist 缺
+      ``ToxlibLauncherProtocol=p6-execv``（旧薄壳，见 b-1707）；
+    - ``ok``：已是新薄壳 + 软链。
+    """
+    bundle = Path(app_home) / APP_BUNDLE_NAME
+    if not bundle.exists():
+        return False, "no-app"
+    macos = bundle / "Contents" / "MacOS"
+    link = macos / APP_PYTHON_LINK_NAME
+    link_check = is_link or (lambda p: p.is_symlink())
+    try:
+        if not link_check(link):
+            return True, "missing-python-link"
+    except OSError:
+        return True, "missing-python-link"
+    launcher = macos / "toxlib"
+    try:
+        if not launcher.is_file():
+            return True, "missing-launcher"
+    except OSError:
+        return True, "missing-launcher"
+    try:
+        info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+    except Exception:  # noqa: BLE001 - 缺文件 / 坏 plist 一律按缺键（旧薄壳）处理
+        info = {}
+    if not isinstance(info, dict) or (
+        info.get(APP_LAUNCHER_PROTOCOL_KEY) != APP_LAUNCHER_PROTOCOL_VALUE
+    ):
+        return True, "old-launcher"
+    return False, "ok"
+
+
 def rebuild_app(
     *,
     app_dir: Optional[str] = None,
@@ -6383,6 +6540,19 @@ def rebuild_app(
             "构建脚本没有产出可执行的 .app",
             details={"expected": str(temp / "Contents" / "MacOS" / "toxlib")},
         )
+    # b-1700 P6：新 bundle 必须带 Contents/MacOS/toxlib-py → <install>/.venv/bin/python
+    # 软链。build-app.sh 已负责创建；若复用旧构建脚本没建（或软链失败）而 .venv 在，则在此补建。
+    python_link = temp / "Contents" / "MacOS" / APP_PYTHON_LINK_NAME
+    python_target = install / ".venv" / "bin" / "python"
+    if python_target.is_file() and not python_link.is_symlink():
+        try:
+            python_link.unlink()
+        except OSError:
+            pass
+        try:
+            os.symlink(str(python_target), str(python_link))
+        except OSError:
+            pass  # 补建失败不阻断；新薄壳启动时会尝试 ln -sf 自愈
 
     emit("换入新的 .app")
     moved_old = False
@@ -6407,6 +6577,8 @@ def rebuild_app(
         ) from exc
 
     shutil.rmtree(backup, ignore_errors=True)
+    # b-1702：重建成功 → 清掉失败节流标记（下次判定恢复 ok）。
+    _clear_launcher_sync_marker(app_home)
     return {
         "rebuilt": True,
         "path": str(final),
@@ -6414,6 +6586,142 @@ def rebuild_app(
         "restart_required": True,
         "message": "已重建应用程序（含图标）；请退出并重新打开 Toxlib 生效",
     }
+
+
+def _default_app_icon(config: dict[str, Any]) -> Optional[str]:
+    """b-1707（b-1706 根因 B）：自动重建时的默认自定义图标路径，没有就返回 None。
+
+    先看 ``<state_home>/app-icon.png``（与 ``server.app_rebuild`` 的 ``state_png`` 同文件，
+    用纯标准库 ``state_home_dir()``，不导入 ``adapters.ui`` 以免触发 repair 递归），
+    再看 installer.json 的 ``data_dir``/app-icon.png。文件不存在 → None（构建脚本回退默认图标）。
+    """
+    candidates: list[Path] = []
+    try:
+        candidates.append(state_home_dir() / APP_ICON_FILENAME)
+    except Exception:  # noqa: BLE001 - 状态目录解析失败只跳过该候选
+        pass
+    data_dir = config.get("data_dir")
+    if isinstance(data_dir, str) and data_dir:
+        candidates.append(Path(_expand(data_dir)) / APP_ICON_FILENAME)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def ensure_app_launcher_synced(
+    *,
+    app_dir: Optional[str] = None,
+    install_dir: Optional[str] = None,
+    version: Optional[str] = None,
+    icon: Optional[str] = None,
+    stage: Optional[ProgressFn] = None,
+) -> dict[str, Any]:
+    """b-1700 F1（P6）：更新 / 启动修复时让已装 ``Toxlib.app`` 跟上新薄壳 + 软链。
+
+    - 没装 ``Toxlib.app`` → ``action="none"``（不建、不动）；
+    - 已是新薄壳（Info.plist 含 ``ToxlibLauncherProtocol=p6-execv``）且软链在 → ``action="ok"``；
+    - 旧薄壳 / 缺 ``Contents/MacOS/toxlib-py`` 软链 → 自动 ``rebuild_app``（复用 build-app.sh）；
+    - b-1707（b-1706 根因 B）：``icon`` 缺省（启动 / 更新自愈）时自动取
+      ``_default_app_icon(config)``（``<state_home>/app-icon.png``），保住用户自定义图标；
+      显式传 ``icon`` 时优先用它；
+    - b-1702（b-1701 C2）：缺软链且安装根没有 ``.venv/bin/python`` 可链接 → 重建也建不出软链，
+      直接跳过（``action="skipped-no-venv"``，不调用 swiftc）；
+    - 没有 ``swiftc`` → 降级保持旧行为（``action="skipped-no-swiftc"``），warning 提示
+      用户在「设置 → 关于」点「重建应用」；
+    - 重建失败 / 无 swiftc 写 ``.Toxlib.app.launcher-sync.json``（.app 旁，记录版本与原因）节流：
+      版本变化或显式重建前不再每次启动重跑 swiftc（``action="skipped-recent-failure"``）；
+      重建成功后清标记，下次判定恢复 ``ok``；
+    - 重建失败同样只降级 + warning；**永不抛异常**（不能拖垮更新 / 启动）。
+    """
+    result: dict[str, Any] = {
+        "action": "none",
+        "reason": "no-app",
+        "rebuilt": False,
+        "warnings": [],
+    }
+    attempted = False
+    app_home: Optional[Path] = None
+    resolved_version = ""
+    try:
+        config = load_config()
+        app_home = Path(_expand(app_dir or config.get("app_dir") or "~/Applications"))
+        needs, reason = app_needs_launcher_upgrade(app_home)
+        result["reason"] = reason
+        if not needs:
+            result["action"] = "ok" if reason == "ok" else "none"
+            if reason == "ok":
+                _clear_launcher_sync_marker(app_home)
+            return result
+        install = Path(_expand(install_dir or config.get("install_dir") or "~/toxlib"))
+        resolved_version = str(
+            version or read_version_at(install) or config.get("version") or "0.0.0"
+        )
+        # b-1702（b-1701 C2）：安装根存在但没有 .venv/bin/python 时，build-app.sh 与
+        # rebuild_app 都建不出 toxlib-py 软链 → 跳过重建，不把降级形态误判为「需重建」。
+        if (
+            reason == "missing-python-link"
+            and install.is_dir()
+            and not (install / ".venv" / "bin" / "python").is_file()
+        ):
+            result["action"] = "skipped-no-venv"
+            result["warnings"].append(
+                "Toxlib.app 缺 toxlib-py 软链，但安装根没有 .venv/bin/python 可链接，已跳过自动重建；"
+                "建好 .venv 后薄壳启动时会自愈软链，或在 设置 → 关于 点「重建应用」。"
+            )
+            return result
+        marker = _read_launcher_sync_marker(app_home)
+        if (
+            marker.get("reason") == "rebuild-failed"
+            and str(marker.get("version") or "") == resolved_version
+        ):
+            result["action"] = "skipped-recent-failure"
+            result["warnings"].append(
+                f"Toxlib.app 自动重建此前已失败（版本 {resolved_version}），不再重复尝试；"
+                "升级到新版本后会自动重试，或现在到 设置 → 关于 点「重建应用」。"
+            )
+            return result
+        if _find_swiftc() is None:
+            result["action"] = "skipped-no-swiftc"
+            _write_launcher_sync_marker(
+                app_home, reason="no-swiftc", version=resolved_version
+            )
+            result["warnings"].append(
+                "Toxlib.app 仍是旧版薄壳（缺 toxlib-py 软链或旧启动方式），且本机没有可用的 "
+                "swiftc，已保持旧行为；请安装 Xcode Command Line Tools 后在 设置 → 关于 "
+                "点「重建应用」重建应用。"
+            )
+            return result
+        attempted = True
+        resolved_icon = icon or _default_app_icon(config)
+        rebuilt = rebuild_app(
+            app_dir=str(app_home),
+            install_dir=str(install),
+            version=resolved_version,
+            icon=resolved_icon,
+            stage=stage,
+        )
+        _clear_launcher_sync_marker(app_home)
+        result.update(
+            action="rebuilt",
+            rebuilt=True,
+            path=rebuilt.get("path"),
+            version=rebuilt.get("version"),
+        )
+    except Exception as exc:  # noqa: BLE001 - 自动同步失败不能拖垮更新 / 启动
+        result["action"] = "rebuild-failed" if attempted else "error"
+        if attempted and app_home is not None:
+            _write_launcher_sync_marker(
+                app_home, reason="rebuild-failed", version=resolved_version
+            )
+        result["warnings"].append(
+            f"自动重建 Toxlib.app 失败（保持旧行为）：{exc}；"
+            "可在 设置 → 关于 点「重建应用」手动重试。"
+        )
+    return result
 
 
 

@@ -767,6 +767,10 @@ function anovaSummaryHtml(data, options) {
       ? term('analysis.l310_0')
       : `${pStat(data.p_value, opts)} <span class="analysis-stars">${pStars(data.p_value, opts.pStyle)}</span>`);
   }
+  if (data.p_value_approx !== undefined && data.p_value_approx !== null
+      && data.p_value_approx !== '') {
+    add('p 值（渐近）', pStat(data.p_value_approx, opts));
+  }
   add('α', fmt(data.alpha, opts.pDigits));
   add(term('analysis.l314_0'), data.equal_var ? msg('analysis.l314_1') : term('analysis.l314_2'));
   const parts = [];
@@ -851,6 +855,353 @@ function linearRegressionSummaryHtml(data, options) {
   return summaryShell(parts);
 }
 
+/* b-1595：P1 七个新方法的结果摘要（只渲染后端真实字段，不造数）。 */
+function correlationSummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const parts = [];
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  add('方法', escapeHtml(opt('analysis.test.correlation', data.method, data.method)));
+  add('变量', escapeHtml((data.variables || []).join('、')));
+  add('尾数', escapeHtml(opt('analysis.opt.alternative', data.alternative, data.alternative)));
+  add('α', fmt(data.alpha, opts.pDigits));
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  if (Array.isArray(data.pairs) && data.pairs.length) {
+    parts.push(tableHtml(
+      ['变量对', 'n', 'r', 'r²', 'p 值', 'CI'],
+      data.pairs.map((item) => [
+        escapeHtml(`${item.left} – ${item.right}`),
+        fmt(item.n, opts.pDigits),
+        fmt(item.r, opts.pDigits),
+        fmt(item.r2, opts.pDigits),
+        `${pStat(item.p_value, opts)} <span class="analysis-stars">${pStars(item.p_value, opts.pStyle)}</span>`,
+        ciText(item.ci_low, item.ci_high, opts.pDigits),
+      ]),
+    ));
+  }
+  return summaryShell(parts);
+}
+
+function contingencySummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const parts = [];
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  add('检验', escapeHtml(opt('analysis.test.contingency', data.test, data.test)));
+  add('总计数', fmt(data.n, opts.pDigits));
+  add('α', fmt(data.alpha, opts.pDigits));
+  if (data.chi_square) {
+    add('χ²', fmtStat(data.chi_square.statistic, opts.pDigits));
+    add('df', fmt(data.chi_square.df, opts.pDigits));
+    add('p 值', data.chi_square.p_value === null ? term('analysis.l227_0')
+      : `${pStat(data.chi_square.p_value, opts)} <span class="analysis-stars">${pStars(data.chi_square.p_value, opts.pStyle)}</span>`);
+  }
+  if (data.fisher) {
+    add('Fisher p 值', data.fisher.p_value === null ? term('analysis.l227_0')
+      : `${pStat(data.fisher.p_value, opts)} <span class="analysis-stars">${pStars(data.fisher.p_value, opts.pStyle)}</span>`);
+    if (data.fisher.odds_ratio !== null && data.fisher.odds_ratio !== undefined) {
+      add('比值比（2×2）', fmt(data.fisher.odds_ratio, opts.pDigits));
+    }
+  }
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  if (Array.isArray(data.observed) && data.observed.length) {
+    parts.push(tableHtml(
+      ['', ...(data.col_labels || [])],
+      data.observed.map((row, index) => [
+        escapeHtml((data.row_labels || [])[index] || ''),
+        ...row.map((cell) => fmt(cell, opts.pDigits)),
+      ]),
+    ));
+  }
+  const eff = data.effect_sizes;
+  if (eff && typeof eff === 'object') {
+    const rows = [];
+    const push = (label, item) => {
+      if (!item || item.estimate === undefined || item.estimate === null) return;
+      rows.push([
+        escapeHtml(label),
+        fmt(item.estimate, opts.pDigits),
+        ciText(item.lower, item.upper, opts.pDigits),
+      ]);
+    };
+    push('Odds ratio', eff.odds_ratio);
+    push('Relative risk', eff.relative_risk);
+    push('Risk difference', eff.risk_difference);
+    push('Sensitivity', eff.sensitivity);
+    push('Specificity', eff.specificity);
+    push('PPV', eff.ppv);
+    push('NPV', eff.npv);
+    if (rows.length) {
+      parts.push(tableHtml(['效应量', '估计', '区间'], rows));
+      parts.push(`<p class="hint">效应量区间：比例用 Wilson，OR/RR 用 Woolf/log 近似（经验近似）</p>`);
+    }
+  }
+  return summaryShell(parts);
+}
+
+function rocSummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const parts = [];
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  add('阴性组', escapeHtml(data.negative_group));
+  add('阳性组', escapeHtml(data.positive_group));
+  add('AUC', fmt(data.area, opts.pDigits));
+  add('SE', fmt(data.se, opts.pDigits));
+  add('95% CI', ciText(data.ci_low, data.ci_high, opts.pDigits));
+  add('p 值', data.p_value === null ? term('analysis.l227_0')
+    : `${pStat(data.p_value, opts)} <span class="analysis-stars">${pStars(data.p_value, opts.pStyle)}</span>`);
+  add('CI 方法', escapeHtml(data.ci_method));
+  add('结果刻度', escapeHtml(data.report_results_as));
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  if (data.youden_best) {
+    parts.push(tableHtml(
+      ['最佳阈值（Youden）', '敏感度', '特异度', 'Youden J'],
+      [[
+        fmt(data.youden_best.threshold, opts.pDigits),
+        fmt(data.youden_best.sensitivity, opts.pDigits),
+        fmt(data.youden_best.specificity, opts.pDigits),
+        fmt(data.youden_best.youden, opts.pDigits),
+      ]],
+    ));
+  }
+  if (Array.isArray(data.thresholds) && data.thresholds.length) {
+    parts.push(tableHtml(
+      ['阈值', '敏感度（CI）', '特异度（CI）', 'LR+'],
+      data.thresholds.map((row) => [
+        fmt(row.threshold, opts.pDigits),
+        `${fmt(row.sensitivity, opts.pDigits)}（${ciText(row.sensitivity_ci_lower, row.sensitivity_ci_upper, opts.pDigits)}）`,
+        `${fmt(row.specificity, opts.pDigits)}（${ciText(row.specificity_ci_lower, row.specificity_ci_upper, opts.pDigits)}）`,
+        fmt(row.likelihood_ratio, opts.pDigits),
+      ]),
+    ));
+  }
+  return summaryShell(parts);
+}
+
+function blandAltmanSummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  add('方法 A', escapeHtml(data.method_a_series));
+  add('方法 B', escapeHtml(data.method_b_series));
+  add('差值方向', escapeHtml(opt('analysis.opt.diff_order', data.difference_order, data.difference_order)));
+  add('n', fmt(data.n, opts.pDigits));
+  add('Bias', fmt(data.bias, opts.pDigits));
+  add('SD', fmt(data.sd, opts.pDigits));
+  add('LoA 下限', fmt(data.lower, opts.pDigits));
+  add('LoA 上限', fmt(data.upper, opts.pDigits));
+  add('LoA 置信区间', ciText(data.ci_low, data.ci_high, opts.pDigits));
+  if (data.bias_ci) add('Bias 的 t 区间', ciText(data.bias_ci.lower, data.bias_ci.upper, opts.pDigits));
+  if (data.loa_ci) add('LoA 的近似区间', ciText(data.loa_ci.lower, data.loa_ci.upper, opts.pDigits));
+  const parts = [];
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  parts.push('<p class="hint">一致性限为 bias ± 1.96·SD（95%）；LoA 区间为经验近似</p>');
+  return summaryShell(parts);
+}
+
+function outliersSummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  add('方法', escapeHtml(data.method));
+  add('α', fmt(data.alpha, opts.pDigits));
+  if (data.method_key === 'rout') add('Q(%)', fmt(data.q, opts.pDigits));
+  add('离群值总数', fmt(data.total_outlier_count, opts.pDigits));
+  add('总点数', fmt(data.total_point_count, opts.pDigits));
+  const parts = [];
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  const groups = Array.isArray(data.groups) ? data.groups : [];
+  if (groups.length) {
+    parts.push(tableHtml(
+      ['组', 'n', '离群数', '离群值（0 基索引）', 'G', 'G 临界值'],
+      groups.map((item) => [
+        escapeHtml(item.group),
+        fmt(item.point_count, opts.pDigits),
+        fmt(item.outlier_count, opts.pDigits),
+        escapeHtml((item.outlier_indices || []).map((idx, pos) => (
+          `${idx}: ${fmt((item.outlier_values || [])[pos], opts.pDigits)}`
+        )).join('；')),
+        fmt(item.grubbs_g, opts.pDigits),
+        fmt(item.grubbs_critical, opts.pDigits),
+      ]),
+    ));
+  }
+  if (data.method_key === 'rout') {
+    parts.push('<p class="hint">【经验近似】ROUT 用 statsmodels RLM（Tukey biweight）+ BH-FDR 近似；精确算法未核</p>');
+  }
+  return summaryShell(parts);
+}
+
+function logisticCurveSummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  if (data.sample) add('曲线', escapeHtml(data.sample));
+  add('方程', escapeHtml(data.equation));
+  add('α', fmt(data.alpha, opts.pDigits));
+  if (data.x_when_y50) {
+    add('X when Y=50%', fmt(data.x_when_y50.estimate, opts.pDigits));
+    add('X50 SE', fmt(data.x_when_y50.se, opts.pDigits));
+    add('X50 CI', ciText(data.x_when_y50.ci_lower, data.x_when_y50.ci_upper, opts.pDigits));
+  }
+  const parts = [];
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  const coef = data.coefficients || {};
+  const coefRows = [];
+  const pushCoef = (name, item) => {
+    if (!item) return;
+    coefRows.push([
+      escapeHtml(name),
+      fmt(item.estimate, opts.pDigits),
+      fmt(item.se, opts.pDigits),
+      fmt(item.z, opts.pDigits),
+      pStat(item.p_value_wald, opts),
+      ciText(item.ci_lower, item.ci_upper, opts.pDigits),
+    ]);
+  };
+  pushCoef('截距 β₀', coef.intercept);
+  pushCoef('斜率 β₁', coef.slope);
+  if (coefRows.length) parts.push(tableHtml(['系数', '估计', 'SE', 'z', 'p 值（Wald）', 'CI（profile）'], coefRows));
+  const orRows = [];
+  Object.entries(data.odds_ratios || {}).forEach(([name, item]) => {
+    if (!item) return;
+    orRows.push([
+      escapeHtml(name),
+      fmt(item.estimate, opts.pDigits),
+      ciText(item.ci_lower, item.ci_upper, opts.pDigits),
+    ]);
+  });
+  if (orRows.length) parts.push(tableHtml(['Odds ratio', '估计', 'CI'], orRows));
+  const gof = data.goodness_of_fit || {};
+  if (Object.keys(gof).length) {
+    parts.push(tableHtml(
+      ['deviance', 'r²(CS)', 'r²(TJ)', 'r²(N)', 'AIC'],
+      [[
+        fmt(gof.deviance, opts.pDigits),
+        fmt(gof.r2_cs, opts.pDigits),
+        fmt(gof.r2_tj, opts.pDigits),
+        fmt(gof.r2_n, opts.pDigits),
+        fmt(gof.aic, opts.pDigits),
+      ]],
+    ));
+  }
+  if (data.likelihood_ratio_test) {
+    parts.push(tableHtml(
+      ['似然比 χ²', 'df', 'p 值'],
+      [[
+        fmt(data.likelihood_ratio_test.statistic, opts.pDigits),
+        fmt(data.likelihood_ratio_test.df, opts.pDigits),
+        `${pStat(data.likelihood_ratio_test.p_value, opts)} <span class="analysis-stars">${pStars(data.likelihood_ratio_test.p_value, opts.pStyle)}</span>`,
+      ]],
+    ));
+  }
+  if (data.roc_analysis) {
+    parts.push(tableHtml(
+      ['ROC AUC', 'SE', '95% CI', 'p 值'],
+      [[
+        fmt(data.roc_analysis.area, opts.pDigits),
+        fmt(data.roc_analysis.se, opts.pDigits),
+        ciText(data.roc_analysis.ci && data.roc_analysis.ci.lower, data.roc_analysis.ci && data.roc_analysis.ci.upper, opts.pDigits),
+        pStat(data.roc_analysis.p_value, opts),
+      ]],
+    ));
+  }
+  return summaryShell(parts);
+}
+
+function simpleLogisticSummaryHtml(data, options) {
+  if (Array.isArray(data.curves) && data.curves.length && !data.coefficients) {
+    const parts = [simpleLogisticSummaryHtml(curve, options)];
+    return parts.join('');
+  }
+  return logisticCurveSummaryHtml(data, options);
+}
+
+function demingCurveSummaryHtml(data, options) {
+  const opts = formatOptions(options);
+  const meta = [];
+  const add = (label, value) => {
+    if (value === undefined || value === null || value === '') return;
+    meta.push(`<tr><th>${escapeHtml(label)}</th><td>${value}</td></tr>`);
+  };
+  if (data.sample) add('曲线', escapeHtml(data.sample));
+  add('方程', escapeHtml(data.equation));
+  add('n', fmt(data.n, opts.pDigits));
+  add('SD 口径', escapeHtml(data.sd_type));
+  add('λ', fmt(data.lambda, opts.pDigits));
+  add('α', fmt(data.alpha, opts.pDigits));
+  if (data.y_confidence_interval) {
+    const yci = data.y_confidence_interval;
+    add('Y 预测区间', `X=${fmt(yci.x, opts.pDigits)} → ${fmt(yci.estimate, opts.pDigits)}（${ciText(yci.ci_lower, yci.ci_upper, opts.pDigits)}，近似）`);
+  }
+  const parts = [];
+  if (meta.length) parts.push(`<table class="analysis-summary-table">${meta.join('')}</table>`);
+  const rows = [];
+  const slope = data.slope || {};
+  if (slope.estimate !== undefined) {
+    rows.push(['斜率', fmt(slope.estimate, opts.pDigits), fmt(slope.se, opts.pDigits), ciText(slope.ci_lower, slope.ci_upper, opts.pDigits)]);
+  }
+  const yint = data.y_intercept || {};
+  if (yint.estimate !== undefined) {
+    rows.push(['Y 截距', fmt(yint.estimate, opts.pDigits), fmt(yint.se, opts.pDigits), ciText(yint.ci_lower, yint.ci_upper, opts.pDigits)]);
+  }
+  const xint = data.x_intercept || {};
+  if (xint.estimate !== undefined && xint.estimate !== null) {
+    rows.push(['X 截距', fmt(xint.estimate, opts.pDigits), '—', '—']);
+  }
+  if (rows.length) parts.push(tableHtml(['参数', '估计', 'SE', 'CI'], rows));
+  const gof = data.goodness_of_fit || {};
+  if (Object.keys(gof).length) {
+    parts.push(tableHtml(
+      ['r²', 'syx', 'lfv', 'df'],
+      [[
+        fmt(gof.r2, opts.pDigits),
+        fmt(gof.syx, opts.pDigits),
+        fmt(gof.lfv, opts.pDigits),
+        fmt(gof.df, opts.pDigits),
+      ]],
+    ));
+  }
+  if (slope.f_stat !== undefined && slope.f_stat !== null) {
+    parts.push(tableHtml(
+      ['F', 'df1', 'df2', 'p 值'],
+      [[
+        fmt(slope.f_stat, opts.pDigits),
+        fmt(slope.df_numerator, opts.pDigits),
+        fmt(slope.df_denominator, opts.pDigits),
+        `${pStat(slope.p_value, opts)} <span class="analysis-stars">${pStars(slope.p_value, opts.pStyle)}</span>`,
+      ]],
+    ));
+  }
+  return summaryShell(parts);
+}
+
+function demingSummaryHtml(data, options) {
+  if (Array.isArray(data.curves) && data.curves.length && !data.slope) {
+    return data.curves.map((curve) => demingCurveSummaryHtml(curve, options)).join('');
+  }
+  return demingCurveSummaryHtml(data, options);
+}
+
 /**
  * 结果摘要表（纯函数，返回 HTML）。只显示后端 result 里真实存在的字段；
  * 没有的字段用「—」占位，不造数、不拿近似值顶替。
@@ -864,6 +1215,13 @@ export function renderSummaryHtml(result, methodKey, options) {
   if (method === 'anova') return anovaSummaryHtml(data, opts);
   if (method === 'linear_regression') return linearRegressionSummaryHtml(data, opts);
   if (method === 'one_sample_test') return oneSampleSummaryHtml(data, opts);
+  if (method === 'correlation') return correlationSummaryHtml(data, opts);
+  if (method === 'contingency') return contingencySummaryHtml(data, opts);
+  if (method === 'roc_curve') return rocSummaryHtml(data, opts);
+  if (method === 'bland_altman') return blandAltmanSummaryHtml(data, opts);
+  if (method === 'identify_outliers') return outliersSummaryHtml(data, opts);
+  if (method === 'simple_logistic_regression') return simpleLogisticSummaryHtml(data, opts);
+  if (method === 'deming_regression') return demingSummaryHtml(data, opts);
   const meta = [];
   const push = (label, value) => {
     if (value === undefined || value === null || value === '') return;
@@ -880,6 +1238,10 @@ export function renderSummaryHtml(result, methodKey, options) {
         ? term('analysis.l417_0')
         : `${pStat(data.p_value, opts)} <span class="analysis-stars">${pStars(data.p_value, opts.pStyle)}</span>`,
     );
+  }
+  if (data.p_value_approx !== undefined && data.p_value_approx !== null
+      && data.p_value_approx !== '') {
+    push('p 值（渐近）', pStat(data.p_value_approx, opts));
   }
   push('α', fmt(data.alpha, opts.pDigits));
   push(term('analysis.l422_0'), escapeHtml(data.control));
@@ -1921,6 +2283,8 @@ function controlValueAttr(control, values) {
 function renderControlHtml(control, values, context) {
   if (!control || !control.type) return '';
   if (control.visible_when && !conditionHolds(control.visible_when, values)) return '';
+  const contextColumns = (context && Array.isArray(context.columns)) ? context.columns : [];
+  const dynamicSeries = control.dynamic_options === 'series';
   if (control.type === 'static') {
     const text = resolveText(control.text_code, control.static_kind, values);
     if (!text) return '';
@@ -1951,7 +2315,32 @@ function renderControlHtml(control, values, context) {
     : '';
   const disabledAttr = enabled ? '' : ' disabled aria-disabled="true"';
   let html = `<div class="analysis-control analysis-control-${escapeHtml(control.type)}"${rowAttr}>`;
-  if (control.type === 'checkbox') {
+  if (control.type === 'multi_select') {
+    const rawValue = values[control.key];
+    const selected = Array.isArray(rawValue)
+      ? rawValue.map(String)
+      : String(rawValue || '').split(/[,，、;；\s]+/).filter(Boolean);
+    if (!contextColumns.length) {
+      const placeholder = control.placeholder_code ? codeLabel(control.placeholder_code, '') : '';
+      html += '<label for="' + id + '">' + escapeHtml(label) + ' '
+        + '<input id="' + id + '" data-dialog-key="' + key + '" data-dialog-multi="1" type="text"'
+        + ' value="' + escapeHtml(selected.join(', ')) + '"'
+        + (placeholder ? ' placeholder="' + escapeHtml(placeholder) + '"' : '')
+        + disabledAttr + '></label>';
+    } else {
+      const names = contextColumns.slice();
+      selected.forEach((name) => { if (!names.includes(name)) names.push(name); });
+      const boxes = names.map((name) => (
+        '<label class="analysis-multi-option"><input type="checkbox" data-dialog-key="'
+        + key + '" data-dialog-multi="1" value="' + escapeHtml(name) + '"'
+        + (selected.includes(name) ? ' checked' : '') + disabledAttr + '> '
+        + escapeHtml(name) + '</label>'
+      )).join('');
+      html += '<div class="analysis-multi-select" id="' + id + '" data-dialog-multi-container="1"'
+        + ' data-multi-key="' + key + '"><span class="analysis-multi-label">'
+        + escapeHtml(label) + '</span>' + boxes + '</div>';
+    }
+  } else if (control.type === 'checkbox') {
     const checked = Boolean(controlValueAttr(control, values)) ? ' checked' : '';
     html += '<label class="analysis-check">'
       + '<input id="' + id + '" data-dialog-key="' + key + '" type="checkbox"'
@@ -1970,6 +2359,26 @@ function renderControlHtml(control, values, context) {
       + '" value="' + escapeHtml(value) + '"'
       + (placeholder ? ' placeholder="' + escapeHtml(placeholder) + '"' : '')
       + numeric + disabledAttr + '></label>';
+  } else if (control.type === 'select' && dynamicSeries) {
+    const current = String(controlValueAttr(control, values) ?? '');
+    if (!contextColumns.length) {
+      const placeholder = control.placeholder_code ? codeLabel(control.placeholder_code, '') : '';
+      html += '<label for="' + id + '">' + escapeHtml(label) + ' '
+        + '<input id="' + id + '" data-dialog-key="' + key + '" type="text"'
+        + ' value="' + escapeHtml(current) + '"'
+        + (placeholder ? ' placeholder="' + escapeHtml(placeholder) + '"' : '')
+        + disabledAttr + '></label>';
+    } else {
+      const autoLabel = term('analysis.opt.auto', '自动');
+      const optionsHtml = [`<option value=""${current === '' ? ' selected' : ''}>`
+        + `${escapeHtml(autoLabel)}</option>`]
+        .concat(contextColumns.map((name) =>
+          `<option value="${escapeHtml(name)}"${name === current ? ' selected' : ''}>`
+          + `${escapeHtml(name)}</option>`)).join('');
+      html += '<label for="' + id + '">' + escapeHtml(label) + ' '
+        + '<select id="' + id + '" data-dialog-key="' + key + '"' + disabledAttr + '>'
+        + optionsHtml + '</select></label>';
+    }
   } else if (control.type === 'select' || control.type === 'figure_picker') {
     const current = String(controlValueAttr(control, values) ?? '');
     const optionsHtml = options.map((item) =>
@@ -2007,7 +2416,7 @@ function renderControlHtml(control, values, context) {
 }
 
 /** 某方法某页签的控件 HTML（schema 驱动；rawValues 缺省时用 schema 缺省值）。 */
-export function methodTabHtml(method, tabId, rawValues) {
+export function methodTabHtml(method, tabId, rawValues, context) {
   const tabs = dialogTabs(method);
   const tab = tabs.find((item) => item.id === tabId) || tabs[0];
   if (!tab) return '';
@@ -2016,8 +2425,9 @@ export function methodTabHtml(method, tabId, rawValues) {
   const head = tabHelp
     ? `<p class="hint analysis-tab-help" data-tab-help="${escapeHtml(tab.id)}">${escapeHtml(tabHelp)}</p>`
     : '';
+  const columns = context && Array.isArray(context.columns) ? context.columns : [];
   const controls = (tab.controls || [])
-    .map((control) => renderControlHtml(control, values, { method, tabId: tab.id }))
+    .map((control) => renderControlHtml(control, values, { method, tabId: tab.id, columns }))
     .join('');
   return head + controls;
 }
@@ -2586,6 +2996,37 @@ export function buildParams(input) {
     if (source.figure !== undefined) params.figure = Boolean(source.figure);
     return params;
   }
+  /* b-1595：P1 七个新方法的参数分支（多列 / 成对 / 列联 / Time-Event 选择器）。 */
+  if (P1_METHOD_PARAM_KEYS[source.method]) {
+    P1_METHOD_PARAM_KEYS[source.method].forEach((key) => {
+      const value = source[key];
+      if (value === undefined || value === null || value === '') return;
+      if (Array.isArray(value)) {
+        const items = value.map((item) => String(item).trim()).filter(Boolean);
+        if (items.length) params[key] = items;
+        return;
+      }
+      if (typeof value === 'boolean') { params[key] = value; return; }
+      if (typeof value === 'number') {
+        if (Number.isFinite(value)) params[key] = value;
+        return;
+      }
+      const text = String(value).trim();
+      if (!text) return;
+      if (key === 'variables' || key === 'columns') {
+        const items = text.split(/[,，、;；\s]+/).map((item) => item.trim()).filter(Boolean);
+        if (items.length) params[key] = items;
+      } else if (P1_NUMBER_KEYS.includes(key)) {
+        const num = Number(text);
+        if (Number.isFinite(num)) params[key] = num;
+      } else {
+        params[key] = text;
+      }
+    });
+    if (source.series) params.series = source.series;
+    if (source.figure !== undefined) params.figure = Boolean(source.figure);
+    return params;
+  }
   /* b-1438：插件 LC50 probit 方法的参数分支（schema 标 probit_params，宿主不硬编码
    * 插件名）。series 缺省与 probit_entry 同口径；ntested_constant 与 ntested_series
    * 二选一（给常数后不再下发 series，后端两者同时给会报错）。 */
@@ -2653,10 +3094,17 @@ export function buildParams(input) {
  * 非 ANOVA 方法返回空对象。
  */
 export function dialogNewParamsInput(method, rawValues, touched) {
+  const values = rawValues || {};
+  if (P1_METHOD_PARAM_KEYS[method]) {
+    const out = {};
+    P1_METHOD_PARAM_KEYS[method].forEach((key) => {
+      if (values[key] !== undefined && values[key] !== null) out[key] = values[key];
+    });
+    return out;
+  }
   if (method !== 'anova' && method !== 't_test' && method !== 'one_sample_test') {
     return {};
   }
-  const values = rawValues || {};
   const touchedKeys = touched || {};
   const residualsOn = values.residuals === true;
   const heteroOn = values.residual_heteroscedastic !== false;
@@ -2741,6 +3189,18 @@ export function dialogNewParamsInput(method, rawValues, touched) {
   if (residualsOn) input.residuals = true;
   return { ...input, ...diagInput() };
 }
+
+/* b-1595：P1 七个新方法的对话框控件 → params 键（schema 与后端 param_keys 同源）。 */
+const P1_METHOD_PARAM_KEYS = {
+  correlation: ['test', 'variables', 'alternative', 'exclude_incomplete'],
+  contingency: ['test', 'columns', 'correction', 'alternative'],
+  roc_curve: ['negative_group', 'positive_group', 'report_results_as', 'ci_method'],
+  bland_altman: ['method_a_series', 'method_b_series', 'diff_order'],
+  identify_outliers: ['test', 'q', 'max_iterations'],
+  simple_logistic_regression: ['roc_curve'],
+  deming_regression: ['sd_type', 'x_sd', 'y_sd', 'y_ci', 'y_ci_x'],
+};
+const P1_NUMBER_KEYS = ['q', 'max_iterations', 'x_sd', 'y_sd', 'y_ci_x'];
 
 /** 运行请求体（纯函数）：契约 {path, method, record_ids, exp?, params} 不变。 */
 export function buildRunPayload(input) {
@@ -3296,6 +3756,22 @@ function renderDialogSummary(method, values) {
   box.textContent = dialogSummaryHtml(method, values);
 }
 
+/** 当前数据表里可选的 series 名（多列 / 成对 / 列联选择器用）。 */
+function dialogColumnNames() {
+  const table = activeTable();
+  const data = table && table.data;
+  const names = [];
+  const add = (value) => {
+    const text = String(value === undefined || value === null ? '' : value).trim();
+    if (text && !names.includes(text)) names.push(text);
+  };
+  const tables = data && Array.isArray(data.tables) ? data.tables : [];
+  tables.forEach((entry) => (entry.series || []).forEach(add));
+  if (!names.length && data && Array.isArray(data.series)) data.series.forEach(add);
+  if (!names.length && table && table.series) add(table.series);
+  return names;
+}
+
 function renderDialogParams() {
   const method = state.method;
   const tabs = dialogTabs(method);
@@ -3311,7 +3787,7 @@ function renderDialogParams() {
     if (!pane) return;
     const has = tabs.some((tab) => tab.id === tabId);
     pane.hidden = !has || tabId !== state.paramTab;
-    pane.innerHTML = has ? methodTabHtml(method, tabId, resolved) : '';
+    pane.innerHTML = has ? methodTabHtml(method, tabId, resolved, { columns: dialogColumnNames() }) : '';
   });
   setParamTab();
   renderDialogSummary(method, resolved);
@@ -3345,10 +3821,32 @@ function updateDialogLive() {
   syncConfidenceHint();
 }
 
+function collectMultiValue(key) {
+  const dialog = byId('analysis-dialog');
+  if (!dialog) return [];
+  const nodes = dialog.querySelectorAll('[data-dialog-multi="1"][data-dialog-key="' + key + '"]');
+  const out = [];
+  nodes.forEach((el) => {
+    if (el.type === 'checkbox') {
+      if (el.checked) out.push(el.value);
+    } else {
+      String(el.value || '').split(/[,，、;；\s]+/).map((item) => item.trim())
+        .filter(Boolean).forEach((item) => { if (!out.includes(item)) out.push(item); });
+    }
+  });
+  return out;
+}
+
 function onDialogControlInput(event) {
   const target = event.target;
   if (!target || !target.dataset || !target.dataset.dialogKey) return;
   if (target.type === 'checkbox') return;
+  if (target.dataset.dialogMulti === '1') {
+    state.dialogValues[target.dataset.dialogKey] = collectMultiValue(target.dataset.dialogKey);
+    markDialogTouched(target.dataset.dialogKey);
+    updateDialogLive();
+    return;
+  }
   state.dialogValues[target.dataset.dialogKey] = target.value;
   markDialogTouched(target.dataset.dialogKey);
   updateDialogLive();
@@ -3358,6 +3856,14 @@ function onDialogControlChange(event) {
   const target = event.target;
   if (!target || !target.dataset || !target.dataset.dialogKey) return;
   const key = target.dataset.dialogKey;
+  if (target.dataset.dialogMulti === '1') {
+    state.dialogValues[key] = target.type === 'checkbox'
+      ? collectMultiValue(key)
+      : String(target.value || '').split(/[,，、;；\s]+/).map((item) => item.trim()).filter(Boolean);
+    markDialogTouched(key);
+    updateDialogLive();
+    return;
+  }
   const value = target.type === 'checkbox' ? Boolean(target.checked) : target.value;
   state.dialogValues[key] = value;
   markDialogTouched(key);
@@ -3383,9 +3889,26 @@ function readDialogDomIntoState() {
   const dialog = byId('analysis-dialog');
   if (!dialog) return;
   const defaults = methodDefaults(state.method);
+  const multiChecked = {};
   dialog.querySelectorAll('[data-dialog-key]').forEach((el) => {
     const key = el.dataset.dialogKey;
     if (!key) return;
+    if (el.dataset.dialogMulti === '1') {
+      if (el.type === 'checkbox') {
+        if (!multiChecked[key]) multiChecked[key] = [];
+        if (el.checked) multiChecked[key].push(el.value);
+        state.dialogValues[key] = multiChecked[key].slice();
+      } else {
+        state.dialogValues[key] = String(el.value || '')
+          .split(/[,，、;；\s]+/).map((item) => item.trim()).filter(Boolean);
+      }
+      const defaults = methodDefaults(state.method);
+      if (Object.prototype.hasOwnProperty.call(defaults, key)
+          && JSON.stringify(defaults[key] || []) !== JSON.stringify(state.dialogValues[key] || [])) {
+        state.dialogTouched[key] = true;
+      }
+      return;
+    }
     let value;
     if (el.type === 'checkbox') value = Boolean(el.checked);
     else if (el.type === 'number') {
@@ -4228,6 +4751,57 @@ function openStoredAnalysis(host, item) {
   });
 }
 
+/**
+ * b-1611：工作台打开桥用的「按 analysis_id 打开结果标签」。
+ * 先 GET /api/analysis/read 取 method / record_ids 算 resultTabKey（与 GUI 自身打开的同 key 可去重）；
+ * 同 key 已开且未 --new → 切换（switched）；未开总是新开（forceNew=!exists）；--new 强制新开。
+ * 返回 `{action, key, title}`；分析不存在时原样抛出带 E_NOT_FOUND 的 API 错误。
+ */
+export async function openAnalysisResultById(host, analysisId, options) {
+  const opts = options || {};
+  const id = String(analysisId == null ? '' : analysisId).trim();
+  if (!id) {
+    const err = new Error('缺少 analysisId');
+    err.code = 'E_USAGE';
+    throw err;
+  }
+  const project = host.app && host.app.state ? host.app.state.project : '';
+  if (!project) {
+    const err = new Error('未打开项目');
+    err.code = 'E_PROJECT_MISMATCH';
+    throw err;
+  }
+  const body = await host.app.api(host.app.withQuery('/api/analysis/read', {
+    path: project,
+    analysis_id: id,
+  }));
+  const data = (body && body.data) || {};
+  state.analysisId = id;
+  const method = data.method || '';
+  // b-1655 F6：/api/analysis/read 的记录 id 在 manifest.record_ids（无顶层 record_ids）。
+  const manifestRecordIds = data.manifest && Array.isArray(data.manifest.record_ids)
+    ? data.manifest.record_ids
+    : [];
+  const recordIds = Array.isArray(data.record_ids)
+    ? data.record_ids.map(String)
+    : manifestRecordIds.map(String);
+  state.analysisRecordIds = recordIds.slice();
+  const key = resultTabKey(method, recordIds);
+  const recordsLabel = recordIds.length === 1
+    ? recordIds[0]
+    : msg('analysis.l1567_0', { length: recordIds.length });
+  const title = opts.title || resultTabTitle(methodLabel(method), recordsLabel);
+  const tabs = host.shell && Array.isArray(host.shell.tabs) ? host.shell.tabs : [];
+  const exists = tabs.some(
+    (tab) => tab.view === 'analysis-result' && (tab.key || null) === key,
+  );
+  const wantNew = Boolean(opts.forceNew);
+  const forceNew = wantNew || !exists;
+  const action = exists && !wantNew ? 'switched' : (wantNew ? 'new' : 'opened');
+  host.activateView('analysis-result', { key, title, forceNew, analysisId: id });
+  return { action, key, title };
+}
+
 //: b-1138 / b-1144：对话框确认路径读取的新控件（key, DOM id）。
 const DIALOG_NEW_CONTROLS = [
   ['design', 'analysis-design'],
@@ -4256,13 +4830,35 @@ const DIALOG_NEW_CONTROLS = [
   ['residuals', 'analysis-residuals'],
   ['residual_heteroscedastic', 'analysis-residual-heteroscedastic'],
   ['residual_normality', 'analysis-residual-normality'],
+  /* b-1595：P1 新方法控件（DOM 读取；缺失时回落 state.dialogValues）。 */
+  ['test', 'analysis-correlation-method'],
+  ['test', 'analysis-outliers-method'],
+  ['variables', 'analysis-variables'],
+  ['exclude_incomplete', 'analysis-exclude-incomplete'],
+  ['columns', 'analysis-columns'],
+  ['correction', 'analysis-correction'],
+  ['negative_group', 'analysis-negative-group'],
+  ['positive_group', 'analysis-positive-group'],
+  ['report_results_as', 'analysis-report-results-as'],
+  ['ci_method', 'analysis-ci-method'],
+  ['method_a_series', 'analysis-method-a-series'],
+  ['method_b_series', 'analysis-method-b-series'],
+  ['diff_order', 'analysis-diff-order'],
+  ['q', 'analysis-outlier-q'],
+  ['max_iterations', 'analysis-max-iterations'],
+  ['roc_curve', 'analysis-logistic-roc'],
+  ['sd_type', 'analysis-sd-type'],
+  ['x_sd', 'analysis-x-sd'],
+  ['y_sd', 'analysis-y-sd'],
+  ['y_ci', 'analysis-y-ci'],
+  ['y_ci_x', 'analysis-y-ci-x'],
 ];
 
 function readDialogNewValues() {
   const values = {};
   for (const [key, id] of DIALOG_NEW_CONTROLS) {
     const el = byId(id);
-    if (el) {
+    if (el && !(el.dataset && el.dataset.dialogMultiContainer === '1')) {
       if (el.type === 'checkbox') values[key] = Boolean(el.checked);
       else if (el.type === 'number') values[key] = el.value === '' ? undefined : Number(el.value);
       else values[key] = el.value;

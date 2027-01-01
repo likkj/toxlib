@@ -13,7 +13,8 @@
         "A2",
         "A3"
       ],
-      "design_group_id": "G1"
+      "design_group_id": "G1",
+      "alias": "SMP-CAT-G1"
     },
     {
       "id": "G2",
@@ -26,7 +27,8 @@
         "B2",
         "B3"
       ],
-      "design_group_id": "G2"
+      "design_group_id": "G2",
+      "alias": "SMP-CAT-G2"
     },
     {
       "id": "G3",
@@ -39,7 +41,8 @@
         "C2",
         "C3"
       ],
-      "design_group_id": "G3"
+      "design_group_id": "G3",
+      "alias": "SMP-CAT-G3"
     },
     {
       "id": "G4",
@@ -52,7 +55,8 @@
         "D2",
         "D3"
       ],
-      "design_group_id": "G4"
+      "design_group_id": "G4",
+      "alias": "SMP-CAT-G4"
     },
     {
       "id": "G5",
@@ -65,7 +69,8 @@
         "E2",
         "E3"
       ],
-      "design_group_id": "G5"
+      "design_group_id": "G5",
+      "alias": "SMP-CAT-G5"
     },
     {
       "id": "BLANK-CAT",
@@ -77,7 +82,8 @@
         "F1",
         "F2",
         "F3"
-      ]
+      ],
+      "alias": "BLK-CAT-null"
     },
     {
       "id": "SC-CAT-0",
@@ -90,7 +96,8 @@
         "G5",
         "H5"
       ],
-      "dilution": 0.0
+      "dilution": 0.0,
+      "alias": "SC-CAT-0"
     },
     {
       "id": "SC-CAT-1",
@@ -103,7 +110,8 @@
         "G6",
         "H6"
       ],
-      "dilution": 0.0025
+      "dilution": 0.0025,
+      "alias": "SC-CAT-1"
     },
     {
       "id": "SC-CAT-2",
@@ -116,7 +124,8 @@
         "G7",
         "H7"
       ],
-      "dilution": 0.005
+      "dilution": 0.005,
+      "alias": "SC-CAT-2"
     },
     {
       "id": "SC-CAT-3",
@@ -129,7 +138,8 @@
         "G8",
         "H8"
       ],
-      "dilution": 0.01
+      "dilution": 0.01,
+      "alias": "SC-CAT-3"
     },
     {
       "id": "SC-CAT-4",
@@ -142,7 +152,8 @@
         "G9",
         "H9"
       ],
-      "dilution": 0.015
+      "dilution": 0.015,
+      "alias": "SC-CAT-4"
     }
   ],
   "wells": [
